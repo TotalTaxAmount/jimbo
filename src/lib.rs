@@ -1,0 +1,9 @@
+use std::io::{self, Read, Write};
+
+pub fn get_input() -> String {
+    print!("> ");
+    let _ = io::stdout().flush();
+    let mut input = String::new();
+    let _ = io::stdin().read_line(&mut input);
+    input.trim().to_string()
+}
