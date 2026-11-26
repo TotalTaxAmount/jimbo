@@ -21,7 +21,11 @@ use balatro_rs::{
     rank::HandRank,
     stage::Stage,
 };
-use jimbo::balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT};
+use jimbo::{
+    balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
+    config::Config,
+    engine::micro::{Action as MicroAction, Micro},
+};
 use serde_json::{Value as JsonValue, json};
 use strum::IntoEnumIterator;
 use tokio::time::sleep;
@@ -87,6 +91,7 @@ const fn je(key: &'static str, edition: &'static str) -> JokerSpec {
 enum Suite {
     Score,
     Exotic,
+    Planner,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -134,6 +139,8 @@ enum Step {
     CashOut,
     NextRound,
     SelectBlind,
+    /// Run the live micro planner, apply its plan, and validate the prediction.
+    Micro,
     Wait(u64),
     Refresh,
 }
@@ -148,6 +155,7 @@ struct Scenario {
     steps: Vec<Step>,
     initial_money: Option<i64>,
     initial_discards: Option<usize>,
+    initial_chips: Option<usize>,
     diff: DiffPolicy,
 }
 
@@ -169,6 +177,7 @@ impl Scenario {
             steps: Vec::new(),
             initial_money: None,
             initial_discards: None,
+            initial_chips: None,
             diff: DiffPolicy::Exact,
         }
     }
@@ -189,8 +198,30 @@ impl Scenario {
             steps,
             initial_money: None,
             initial_discards: None,
+            initial_chips: None,
             diff: DiffPolicy::Exact,
         }
+    }
+
+    fn planner(name: impl Into<String>, jokers: &[JokerSpec], cards: &[CardSpec]) -> Self {
+        Self {
+            name: name.into(),
+            jokers: jokers.to_vec(),
+            cards: cards.to_vec(),
+            play: Vec::new(),
+            hands: 4,
+            suite: Suite::Planner,
+            steps: vec![Step::Micro],
+            initial_money: None,
+            initial_discards: None,
+            initial_chips: None,
+            diff: DiffPolicy::Exact,
+        }
+    }
+
+    fn with_chips(mut self, chips: usize) -> Self {
+        self.initial_chips = Some(chips);
+        self
     }
 
     fn with_initial(mut self, money: Option<i64>, discards: Option<usize>) -> Self {
@@ -292,6 +323,13 @@ const FLUSH_FIVE: [CardSpec; 5] = [
     c("H_K", "BONUS"),
     c("H_K", "BONUS"),
 ];
+const BARON_RED_KINGS: [CardSpec; 5] = [
+    cs("H_K", "BONUS", "RED"),
+    cs("H_K", "BONUS", "RED"),
+    cs("H_K", "BONUS", "RED"),
+    cs("H_K", "BONUS", "RED"),
+    cs("H_K", "BONUS", "RED"),
+];
 const FLUSH_HOUSE: [CardSpec; 5] = [
     c("H_K", "BONUS"),
     c("H_K", "BONUS"),
@@ -387,6 +425,28 @@ const RAMEN_CARDS: [CardSpec; 5] = [
     c("S_5", "BONUS"),
     c("H_6", "BONUS"),
 ];
+
+fn planner_scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario::planner(
+            "planner:copy_order",
+            &[j("j_blueprint"), j("j_mime"), j("j_baron")],
+            &[c("S_K", "STEEL"), c("H_K", ""), c("S_2", "")],
+        ),
+        Scenario::planner(
+            "planner:cash_order",
+            &[j("j_blueprint"), j("j_baron"), j("j_mime"), j("j_joker")],
+            &[
+                c("C_A", ""),
+                c("D_A", ""),
+                c("S_K", "GOLD"),
+                c("H_K", "GOLD"),
+            ],
+        )
+        .with_chips(49_990)
+        .with_diff(DiffPolicy::Economy),
+    ]
+}
 
 fn scenarios() -> (Vec<Scenario>, Vec<String>) {
     let mut out = Vec::new();
@@ -689,6 +749,27 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
         &[j("j_baron")],
         &FLUSH_FIVE,
         &[0, 1],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_mime@baron_kings",
+        &[j("j_mime"), j("j_baron")],
+        &FLUSH_FIVE,
+        &[0, 1],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_mime@baron_red_kings",
+        &[j("j_mime"), j("j_baron")],
+        &BARON_RED_KINGS,
+        &[0, 1],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_mime@baron_red_kings_small",
+        &[j("j_mime"), j("j_baron")],
+        &BARON_RED_KINGS,
+        &[0, 1, 2, 3],
         4,
     ));
     out.push(Scenario::new(
@@ -1025,6 +1106,7 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
     ));
 
     out.extend(exotic_scenarios());
+    out.extend(planner_scenarios());
 
     (out, skipped)
 }
@@ -1334,7 +1416,10 @@ fn exotic_scenarios() -> Vec<Scenario> {
 }
 
 fn card_json(spec: &CardSpec) -> JsonValue {
-    let mut value = json!({ "key": spec.key, "enhancement": spec.enhancement });
+    let mut value = json!({ "key": spec.key });
+    if !spec.enhancement.is_empty() {
+        value["enhancement"] = json!(spec.enhancement);
+    }
     if let Some(edition) = spec.edition {
         value["edition"] = json!(edition);
     }
@@ -1441,7 +1526,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
 
     bot.load(BASE_SAVE).await?;
     let mut setup = json!({
-        "chips": 0,
+        "chips": scenario.initial_chips.unwrap_or(0),
         "hands": scenario.hands,
         "discards": scenario.initial_discards.unwrap_or(4),
     });
@@ -1885,6 +1970,128 @@ async fn execute_step(
             *live = bot.select_blind().await?;
             sim.apply_live_action(LiveAction::SelectNextBlind)?;
         }
+        Step::Micro => {
+            let config = Config::load()
+                .map(|config| config.micro)
+                .unwrap_or_default();
+            let plan = Micro::with_config(config).decide(live);
+            println!(
+                "      plan: play={} fallback={:?} hand_order={:?} order={:?} p={:?} cash={:?}",
+                plan.play_count,
+                plan.fallback_play,
+                plan.hand_order,
+                plan.joker_order,
+                plan.p_clear,
+                plan.expected_cash
+            );
+
+            if let Some(order) = &plan.joker_order {
+                *live = bot
+                    .rearrange_jokers(order)
+                    .await
+                    .map_err(|error| format!("rearrange jokers {order:?}: {error}"))?;
+                // The client may mint new ids on rearrange; mirror the result.
+                sim.jokers = live.jokers.clone();
+                sim.register_jokers();
+            }
+
+            let mut hand_order_applied = false;
+            if let Some(order) = &plan.hand_order {
+                *live = bot
+                    .rearrange_hand(order)
+                    .await
+                    .map_err(|error| format!("rearrange hand {order:?}: {error}"))?;
+                // Mirror the live hand; the client may mint new card ids.
+                sim.available = Available::from_cards(
+                    live.available
+                        .cards()
+                        .into_iter()
+                        .map(|card| (card, false))
+                        .collect(),
+                );
+                hand_order_applied = true;
+            }
+
+            match &plan.action {
+                MicroAction::Play => {
+                    let indices: Vec<usize> = if hand_order_applied {
+                        (0..plan.play_count).collect()
+                    } else {
+                        plan.fallback_play.clone()
+                    };
+                    let cards = live.available.cards();
+                    let ids: Vec<usize> = indices
+                        .iter()
+                        .map(|index| {
+                            cards
+                                .get(*index)
+                                .map(|card| card.id)
+                                .ok_or_else(|| format!("planner play index {index} out of range"))
+                        })
+                        .collect::<Result<_, _>>()?;
+
+                    println!(
+                        "      sim kings={} sim hand={:?} predicted={:?}",
+                        sim.available
+                            .cards()
+                            .iter()
+                            .filter(|card| card.value == Value::King)
+                            .count(),
+                        sim.available
+                            .cards()
+                            .iter()
+                            .map(card_display)
+                            .collect::<Vec<_>>(),
+                        plan.predicted
+                            .as_ref()
+                            .map(|prediction| (prediction.score, prediction.min_score))
+                    );
+                    let before_score = live.score;
+                    let before_money = live.money as i64;
+                    *live = bot
+                        .play_hand(&indices)
+                        .await
+                        .map_err(|error| format!("live play {indices:?}: {error}"))?;
+                    sim.apply_live_action(LiveAction::Play(ids.clone()))
+                        .map_err(|error| format!("sim play {ids:?}: {error}"))?;
+
+                    if !matches!(live.stage, Stage::PostBlind())
+                        && let Some(prediction) = &plan.predicted
+                    {
+                        let actual_score = live.score as i64 - before_score as i64;
+                        let actual_money = live.money as i64 - before_money;
+                        let score_ok = if prediction.triggers == 0 {
+                            (prediction.score - actual_score as f64).abs() < 1e-6
+                        } else {
+                            actual_score as f64 >= prediction.min_score as f64
+                                && actual_score as f64 <= prediction.max_score as f64
+                        };
+                        let money_ok = prediction.triggers != 0
+                            || (prediction.money_delta - actual_money as f64).abs() < 1e-6;
+                        if !score_ok || !money_ok {
+                            return Err(format!(
+                                "planner mismatch: predicted {:.2} ({}..{}) / {:+.2}$, actual {actual_score} / {actual_money:+}$",
+                                prediction.score,
+                                prediction.min_score,
+                                prediction.max_score,
+                                prediction.money_delta
+                            )
+                            .into());
+                        }
+                    }
+                }
+                MicroAction::Discard(indices) => {
+                    let cards = live.available.cards();
+                    let ids: Vec<usize> = indices.iter().map(|index| cards[*index].id).collect();
+                    *live = bot
+                        .discard_hand(indices)
+                        .await
+                        .map_err(|error| format!("live discard {indices:?}: {error}"))?;
+                    sim.apply_live_action(LiveAction::Discard(ids.clone()))
+                        .map_err(|error| format!("sim discard {ids:?}: {error}"))?;
+                }
+            }
+        }
         Step::Wait(ms) => {
             sleep(Duration::from_millis(*ms)).await;
         }
@@ -2288,17 +2495,20 @@ async fn main() -> MatrixResult<()> {
                 suite = match args.next().ok_or("--suite needs a value")?.as_str() {
                     "score" => Some(Suite::Score),
                     "exotic" => Some(Suite::Exotic),
+                    "planner" => Some(Suite::Planner),
                     "all" => None,
                     other => {
                         return Err(format!(
-                            "unknown suite {other}; expected score, exotic, or all"
+                            "unknown suite {other}; expected score, exotic, planner, or all"
                         )
                         .into());
                     }
                 };
             }
             "--help" | "-h" => {
-                println!("matrix [--suite score|exotic|all] [--filter substring] [--limit N]");
+                println!(
+                    "matrix [--suite score|exotic|planner|all] [--filter substring] [--limit N]"
+                );
                 return Ok(());
             }
             other => return Err(format!("unknown argument: {other}").into()),
