@@ -7,6 +7,9 @@ use crate::balatrobot::jsonrpc::RpcClient;
 pub mod jsonrpc;
 pub mod model;
 
+pub const DEFAULT_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PORT: u16 = 12346;
+
 /// Thin typed wrapper around the BalatroBot JSON-RPC API.
 ///
 /// Every mutating endpoint returns the post-action gamestate, which we parse
@@ -62,10 +65,6 @@ impl BalatroBot {
         self.game_call("select", serde_json::json!({})).await
     }
 
-    pub async fn skip_blind(&self) -> BotResult<Game> {
-        self.game_call("skip", serde_json::json!({})).await
-    }
-
     // --- hand actions ----------------------------------------------------
 
     pub async fn play_hand(&self, indices: &[usize]) -> BotResult<Game> {
@@ -92,19 +91,6 @@ impl BalatroBot {
             .await
     }
 
-    pub async fn rearrange_consumables(&self, order: &[usize]) -> BotResult<Game> {
-        self.game_call("rearrange", serde_json::json!({ "consumables": order }))
-            .await
-    }
-
-    pub async fn use_consumable(&self, index: usize, cards: Option<&[usize]>) -> BotResult<Game> {
-        let mut params = serde_json::json!({ "consumable": index });
-        if let Some(cards) = cards {
-            params["cards"] = serde_json::json!(cards);
-        }
-        self.game_call("use", params).await
-    }
-
     // --- round / shop transitions ---------------------------------------
 
     pub async fn cash_out(&self) -> BotResult<Game> {
@@ -113,47 +99,6 @@ impl BalatroBot {
 
     pub async fn next_round(&self) -> BotResult<Game> {
         self.game_call("next_round", serde_json::json!({})).await
-    }
-
-    // --- shop ------------------------------------------------------------
-
-    pub async fn buy_card(&self, index: usize) -> BotResult<Game> {
-        self.game_call("buy", serde_json::json!({ "card": index }))
-            .await
-    }
-
-    pub async fn buy_voucher(&self, index: usize) -> BotResult<Game> {
-        self.game_call("buy", serde_json::json!({ "voucher": index }))
-            .await
-    }
-
-    pub async fn buy_pack(&self, index: usize) -> BotResult<Game> {
-        self.game_call("buy", serde_json::json!({ "pack": index }))
-            .await
-    }
-
-    pub async fn sell_joker(&self, index: usize) -> BotResult<Game> {
-        self.game_call("sell", serde_json::json!({ "joker": index }))
-            .await
-    }
-
-    pub async fn sell_consumable(&self, index: usize) -> BotResult<Game> {
-        self.game_call("sell", serde_json::json!({ "consumable": index }))
-            .await
-    }
-
-    pub async fn reroll(&self) -> BotResult<Game> {
-        self.game_call("reroll", serde_json::json!({})).await
-    }
-
-    pub async fn pack_select(&self, card: usize) -> BotResult<Game> {
-        self.game_call("pack", serde_json::json!({ "card": card }))
-            .await
-    }
-
-    pub async fn pack_skip(&self) -> BotResult<Game> {
-        self.game_call("pack", serde_json::json!({ "skip": true }))
-            .await
     }
 
     // --- test / fidelity helpers ----------------------------------------

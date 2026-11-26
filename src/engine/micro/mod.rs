@@ -10,13 +10,13 @@ use balatro_rs::{
 };
 use itertools::Itertools;
 use log::{debug, info};
-use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rayon::prelude::*;
 
 use crate::config::MicroConfig;
 
-mod m4;
 mod rollout;
+mod search;
 
 use rollout::{RootAction, Trial};
 
@@ -174,11 +174,11 @@ impl CandidateGenerator {
                 continue;
             }
             let cards: Vec<Card> = ordered.iter().map(|index| hand[*index]).collect();
-            if let Some(evaluation) = game.calc_score_pure(&cards) {
-                if compare_scores(&evaluation, &best).is_lt() {
-                    best = evaluation;
-                    best_indices = ordered;
-                }
+            if let Some(evaluation) = game.calc_score_pure(&cards)
+                && compare_scores(&evaluation, &best).is_lt()
+            {
+                best = evaluation;
+                best_indices = ordered;
             }
         }
         (best_indices, best)
@@ -220,11 +220,11 @@ impl CandidateGenerator {
             variant
                 .effect_registry
                 .register_jokers(jokers, &variant.clone());
-            if let Some(evaluation) = variant.calc_score_pure(&cards) {
-                if compare_scores(&evaluation, &best_evaluation).is_lt() {
-                    best_evaluation = evaluation;
-                    best_order = Some(permutation);
-                }
+            if let Some(evaluation) = variant.calc_score_pure(&cards)
+                && compare_scores(&evaluation, &best_evaluation).is_lt()
+            {
+                best_evaluation = evaluation;
+                best_order = Some(permutation);
             }
         }
 
@@ -494,10 +494,10 @@ impl Micro {
             if !candidate.evaluation.exact || candidate.evaluation.min_score < remaining {
                 continue;
             }
-            if let Some(cash) = cash_if_clears(game, hand, &candidate.indices) {
-                if best.as_ref().is_none_or(|(best_cash, _)| cash > *best_cash) {
-                    best = Some((cash, candidate));
-                }
+            if let Some(cash) = cash_if_clears(game, hand, &candidate.indices)
+                && best.as_ref().is_none_or(|(best_cash, _)| cash > *best_cash)
+            {
+                best = Some((cash, candidate));
             }
         }
 
@@ -648,20 +648,19 @@ impl Micro {
             let mut indices = base.indices.clone();
             indices.extend(kickers);
             let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
-            if let Some(evaluation) = eval_game.calc_score_pure(&cards) {
-                if evaluation.score + 1e-6 >= base.evaluation.score
-                    && evaluation.money_delta + 1e-6 >= base.evaluation.money_delta
-                {
-                    add_play_root(
-                        &mut roots,
-                        &mut seen,
-                        "play:cycle".to_string(),
-                        indices,
-                        evaluation,
-                        hand,
-                        joker_order,
-                    );
-                }
+            if let Some(evaluation) = eval_game.calc_score_pure(&cards)
+                && evaluation.score + 1e-6 >= base.evaluation.score
+                && evaluation.money_delta + 1e-6 >= base.evaluation.money_delta
+            {
+                add_play_root(
+                    &mut roots,
+                    &mut seen,
+                    "play:cycle".to_string(),
+                    indices,
+                    evaluation,
+                    hand,
+                    joker_order,
+                );
             }
         }
 
@@ -744,7 +743,7 @@ impl Micro {
             roots
                 .iter()
                 .map(|root| {
-                    m4::evaluate_root(
+                    search::evaluate_root(
                         game,
                         &root.action,
                         world,
@@ -1229,12 +1228,16 @@ mod tests {
 
     #[test]
     fn parallel_worlds_match_serial_results() {
-        let mut serial = MicroConfig::default();
-        serial.parallel = false;
-        serial.search_budget_ms = Some(0);
-        serial.worlds = 4;
-        let mut parallel = serial.clone();
-        parallel.parallel = true;
+        let serial = MicroConfig {
+            parallel: false,
+            search_budget_ms: Some(0),
+            worlds: 4,
+            ..MicroConfig::default()
+        };
+        let parallel = MicroConfig {
+            parallel: true,
+            ..serial.clone()
+        };
 
         let mut game = deterministic_game();
         game.required_score_override = Some(40);

@@ -19,8 +19,8 @@ use balatro_rs::{
     stage::{Blind, End, Stage},
     voucher::{Voucher, Vouchers},
 };
-use balatro_types::joker::{JokerState, SelectorValue};
 use balatro_types::BossBlind;
+use balatro_types::joker::{JokerState, SelectorValue};
 use log::{debug, warn};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
@@ -469,10 +469,8 @@ fn ability_number(ability: &serde_json::Value, path: &[&str]) -> Option<f32> {
             }
         }
     }
-    if nested {
-        if let Some(number) = value.as_f64() {
-            return Some(number as f32);
-        }
+    if nested && let Some(number) = value.as_f64() {
+        return Some(number as f32);
     }
     if path.len() > 1 {
         for key in path {

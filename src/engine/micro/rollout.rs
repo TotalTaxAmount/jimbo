@@ -174,13 +174,12 @@ fn best_play(game: &Game, hand: &[Card]) -> Option<(Vec<Card>, f64)> {
     for count in 1..=max_cards {
         for selection in (0..hand.len()).combinations(count) {
             let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
-            if let Some(evaluation) = game.calc_score_pure(&cards) {
-                if best
+            if let Some(evaluation) = game.calc_score_pure(&cards)
+                && best
                     .as_ref()
                     .is_none_or(|(score, _)| evaluation.score > *score)
-                {
-                    best = Some((evaluation.score, cards));
-                }
+            {
+                best = Some((evaluation.score, cards));
             }
         }
     }

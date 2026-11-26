@@ -221,9 +221,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shipped_file_matches_code_defaults() {
+    fn shipped_config_parses() {
         let config = Config::from_yaml(include_str!("../jimbo.yaml")).expect("jimbo.yaml parses");
-        assert_eq!(config, Config::default());
+        // The shipped file may tune the code defaults, so only validate it.
+        assert!(config.micro.worlds >= 1);
+        assert!(config.micro.top_plays >= 1);
+        assert!((0.0..=1.0).contains(&config.micro.risk_epsilon));
     }
 
     #[test]

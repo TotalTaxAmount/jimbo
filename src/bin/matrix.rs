@@ -14,15 +14,15 @@ use std::time::Duration;
 
 use balatro_rs::{
     available::Available,
-    card::{card_display, Card, Enhancement, Suit, Value},
+    card::{Card, Enhancement, Suit, Value, card_display},
     game::{Game, LiveAction},
     hand::SelectHand,
     joker::{JokerEffects, Jokers, SelectorValue},
     rank::HandRank,
     stage::Stage,
 };
-use jimbo::balatrobot::BalatroBot;
-use serde_json::{json, Value as JsonValue};
+use jimbo::balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT};
+use serde_json::{Value as JsonValue, json};
 use strum::IntoEnumIterator;
 use tokio::time::sleep;
 
@@ -114,10 +114,8 @@ enum DiffPolicy {
 }
 
 /// A live action in a multi-step scenario.
-#[allow(dead_code)]
 enum Step {
     PlayAdded(Vec<usize>),
-    PlayFirst,
     DiscardAdded(Vec<usize>),
     DiscardFirst,
     /// Add cards matching the joker's live selector.
@@ -130,22 +128,12 @@ enum Step {
         key: &'static str,
         count: usize,
     },
-    Set {
-        money: Option<i64>,
-        chips: Option<usize>,
-        hands: Option<usize>,
-        discards: Option<usize>,
-    },
     /// Set chips to target-1, reset money/hands/discards, and play the first
     /// card to clear the current blind.
     ClearBlind,
     CashOut,
     NextRound,
     SelectBlind,
-    SellJoker(usize),
-    UseConsumable(usize),
-    Reroll,
-    SkipPack,
     Wait(u64),
     Refresh,
 }
@@ -956,7 +944,7 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
         4,
     ));
 
-    // --- Wave 1 structural jokers / hand rules ----------------------
+    // --- Structural jokers / hand rules ------------------------------
     out.push(Scenario::new(
         "rule:four_fingers_flush4",
         &[j("j_four_fingers")],
@@ -1053,10 +1041,8 @@ fn advance_to_select() -> Vec<Step> {
 }
 
 fn exotic_scenarios() -> Vec<Scenario> {
-    let mut out = Vec::new();
-
     // --- blind selection / round start --------------------------------
-    out.push(
+    let mut out = vec![
         Scenario::exotic(
             "exotic:blind:marble",
             &[j("j_marble")],
@@ -1067,7 +1053,7 @@ fn exotic_scenarios() -> Vec<Scenario> {
             stone_count: true,
             ..Default::default()
         })),
-    );
+    ];
     out.push(Scenario::exotic(
         "exotic:blind:burglar",
         &[j("j_burglar")],
@@ -1751,20 +1737,13 @@ async fn execute_step(
     step: &Step,
     live: &mut Game,
     sim: &mut Game,
-    added_ids: &mut Vec<usize>,
+    added_ids: &[usize],
 ) -> MatrixResult<()> {
     match step {
         Step::PlayAdded(offsets) => {
             let ids = resolve_added_ids(added_ids, offsets)?;
             play_and_check(bot, live, &ids).await?;
             sim.apply_live_action(LiveAction::Play(ids))?;
-        }
-        Step::PlayFirst => {
-            let Some(card) = live.available.cards().first().copied() else {
-                return Err("no cards in hand".into());
-            };
-            play_and_check(bot, live, &[card.id]).await?;
-            sim.apply_live_action(LiveAction::Play(vec![card.id]))?;
         }
         Step::DiscardAdded(offsets) => {
             let ids = resolve_added_ids(added_ids, offsets)?;
@@ -1873,32 +1852,6 @@ async fn execute_step(
             sim.apply_live_action(LiveAction::Discard(sim_ids))
                 .map_err(|error| format!("sim discard failed: {error}"))?;
         }
-        Step::Set {
-            money,
-            chips,
-            hands,
-            discards,
-        } => {
-            let mut params = json!({});
-            if let Some(value) = money {
-                params["money"] = json!(value);
-                sim.money = (*value).max(0) as usize;
-                sim.debt = (-*value).max(0) as usize;
-            }
-            if let Some(value) = chips {
-                params["chips"] = json!(value);
-                sim.score = *value;
-            }
-            if let Some(value) = hands {
-                params["hands"] = json!(value);
-                sim.plays = *value;
-            }
-            if let Some(value) = discards {
-                params["discards"] = json!(value);
-                sim.discards_remaining = *value;
-            }
-            *live = bot.set(params).await?;
-        }
         Step::ClearBlind => {
             let target = live.required_score();
             let Some(first) = live.available.cards().first().copied() else {
@@ -1931,22 +1884,6 @@ async fn execute_step(
         Step::SelectBlind => {
             *live = bot.select_blind().await?;
             sim.apply_live_action(LiveAction::SelectNextBlind)?;
-        }
-        Step::SellJoker(index) => {
-            *live = bot.sell_joker(*index).await?;
-            sim.apply_live_action(LiveAction::SellJoker(*index))?;
-        }
-        Step::UseConsumable(index) => {
-            *live = bot.use_consumable(*index, None).await?;
-            sim.apply_live_action(LiveAction::UseConsumable(*index))?;
-        }
-        Step::Reroll => {
-            *live = bot.reroll().await?;
-            sim.apply_live_action(LiveAction::Reroll)?;
-        }
-        Step::SkipPack => {
-            *live = bot.pack_skip().await?;
-            sim.apply_live_action(LiveAction::SkipPack)?;
         }
         Step::Wait(ms) => {
             sleep(Duration::from_millis(*ms)).await;
@@ -2166,14 +2103,14 @@ async fn run_exotic(
     bot: &BalatroBot,
     scenario: &Scenario,
     mut live: Game,
-    mut added_ids: Vec<usize>,
+    added_ids: Vec<usize>,
 ) -> MatrixResult<Row> {
     let before_money = live.money as i64;
     let before_score = live.score;
     let mut sim = live.clone();
 
     for (index, step) in scenario.steps.iter().enumerate() {
-        if let Err(error) = execute_step(bot, step, &mut live, &mut sim, &mut added_ids).await {
+        if let Err(error) = execute_step(bot, step, &mut live, &mut sim, &added_ids).await {
             return Ok(Row {
                 name: scenario.name.clone(),
                 status: format!("ERROR: step {}: {error}", index + 1),
@@ -2368,7 +2305,7 @@ async fn main() -> MatrixResult<()> {
         }
     }
 
-    let bot = BalatroBot::new("127.0.0.1", 12346);
+    let bot = BalatroBot::new(DEFAULT_HOST, DEFAULT_PORT);
     let base_game = ensure_base(&bot).await?;
     let base_hand = base_game
         .available

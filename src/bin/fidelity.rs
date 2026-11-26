@@ -19,11 +19,8 @@ use balatro_rs::{
     stage::Stage,
 };
 use itertools::Itertools;
-use jimbo::balatrobot::BalatroBot;
+use jimbo::balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT};
 use serde_json::Value;
-
-const IP: &str = "127.0.0.1";
-const PORT: u16 = 12346;
 
 type HarnessResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -95,7 +92,7 @@ async fn main() -> HarnessResult<()> {
         .init();
 
     let args = Args::parse()?;
-    let bot = BalatroBot::new(IP, PORT);
+    let bot = BalatroBot::new(DEFAULT_HOST, DEFAULT_PORT);
 
     let mut game = bot.get_gamestate().await?;
     if matches!(game.stage, Stage::PreBlind()) {

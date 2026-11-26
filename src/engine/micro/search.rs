@@ -4,11 +4,11 @@ use std::time::Instant;
 use balatro_rs::{action::Action, card::Card, deck::Deck, game::Game, stage::Stage};
 
 use super::rollout::{self, RootAction, Trial};
-use super::{discard_candidates, CandidateGenerator};
+use super::{CandidateGenerator, discard_candidates};
 
 /// Evaluate a root action with a one-ply recursive expectimax: after the
 /// root's draw, the next decision is chosen by lookahead rather than a fixed
-/// greedy policy. Depth 0 falls back to the M3 rollout policy.
+/// greedy policy. Depth 0 falls back to the greedy rollout policy.
 pub(crate) fn evaluate_root(
     game: &Game,
     action: &RootAction,
@@ -114,20 +114,20 @@ fn next_actions(game: &Game, generator: &CandidateGenerator) -> Vec<RootAction> 
         push_play(&mut actions, &mut seen, &money.indices, &hand);
     }
 
-    if let Some(base) = base {
-        if game.discards_remaining > 0 && !game.deck.cards().is_empty() {
-            if let Some(discard) = discard_candidates(&hand, &base).into_iter().next() {
-                let mut key = discard.clone();
-                key.sort_unstable();
-                if seen.insert((1, key)) {
-                    let cards: Vec<Card> = discard.iter().map(|index| hand[*index]).collect();
-                    actions.push(RootAction {
-                        play: None,
-                        discard: Some(cards),
-                        joker_order: None,
-                    });
-                }
-            }
+    if let Some(base) = base
+        && game.discards_remaining > 0
+        && !game.deck.cards().is_empty()
+        && let Some(discard) = discard_candidates(&hand, &base).into_iter().next()
+    {
+        let mut key = discard.clone();
+        key.sort_unstable();
+        if seen.insert((1, key)) {
+            let cards: Vec<Card> = discard.iter().map(|index| hand[*index]).collect();
+            actions.push(RootAction {
+                play: None,
+                discard: Some(cards),
+                joker_order: None,
+            });
         }
     }
 

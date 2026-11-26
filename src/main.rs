@@ -3,11 +3,12 @@ use std::sync::Arc;
 use balatro_rs::card::card_display;
 use balatro_rs::game::Game;
 use balatro_rs::joker::JokerEffects;
-use jimbo::{balatrobot::BalatroBot, engine::Engine, get_input};
+use jimbo::{
+    balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
+    engine::Engine,
+    get_input,
+};
 use log::{info, warn};
-
-const IP: &str = "127.0.0.1";
-const PORT: u16 = 12346;
 
 #[tokio::main]
 async fn main() {
@@ -15,7 +16,7 @@ async fn main() {
         .filter_level(log::LevelFilter::Info)
         .parse_default_env()
         .init();
-    let bot = Arc::new(BalatroBot::new(IP, PORT));
+    let bot = Arc::new(BalatroBot::new(DEFAULT_HOST, DEFAULT_PORT));
     let engine = Engine::new(bot.clone());
 
     info!("Starting Jimbo engine");

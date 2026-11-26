@@ -9,34 +9,34 @@ A Balatro bot. The long-term design has two engines:
 
 ## Status
 
-M4: recursive one-ply micro planner. Wave 2 completes vanilla joker coverage
-(all 150 jokers).
+The micro planner covers all 150 vanilla jokers and runs a one-ply recursive
+search.
 
 - `balatrobot` gamestate is parsed into a `balatro-rs::Game`.
 - Jokers are mapped generically with `Jokers::from_id`; unknown jokers are
   reported instead of silently faked.
-- Wave 1 adds Four Fingers, Shortcut, Smeared Joker, Splash, Blueprint,
-  Brainstorm, and Seltzer. Rule-flag jokers feed hand classification; Splash
-  makes every played card score, including for card-counting jokers; Blueprint
-  and Brainstorm copy the neighboring joker's effects; Seltzer retriggers and
-  tracks its remaining hands.
-- Wave 2 adds the remaining 69 jokers: passive/config jokers, scaling and
-  selector jokers, round-end economy and destruction, blind-selection and
-  card-generation effects, and the shop/macro jokers. A generic lifecycle
-  event hook covers blind selection, hand play, discards, card add/destroy,
+- Structural jokers include Four Fingers, Shortcut, Smeared Joker, Splash,
+  Blueprint, Brainstorm, and Seltzer. Rule-flag jokers feed hand classification;
+  Splash makes every played card score, including for card-counting jokers;
+  Blueprint and Brainstorm copy the neighboring joker's effects; Seltzer
+  retriggers and tracks its remaining hands.
+- The remaining jokers cover passive/config effects, scaling and selector
+  jokers, round-end economy and destruction, blind-selection and
+  card-generation effects, and shop/macro effects. A generic lifecycle event
+  hook covers blind selection, hand play, discards, card add/destroy,
   consumable use, rerolls, packs, sales, bosses, and shop exit.
 - The mod exposes sanitized per-card ability state (joker counters, scaling
   values, selectors, sell bonuses), stable blind keys, skips, and the discard
   pile.
 - The pure scorer matches the client on hand types, enhancements, editions,
-  seals, Stone/Gold timing, and the client's Glass multiplier. The live
-  differential matrix is 233/233 with all 150 jokers and no skips.
+  seals, Stone/Gold timing, boss rules, and the client's Glass multiplier. The
+  live differential matrix passes with all 150 jokers and no skips.
 - The planner enumerates plays, optimizes card and joker order, and evaluates
-  discard/play choices with Monte Carlo rollouts over the known draw pile using
-  common random numbers.
-- M4 adds a one-ply recursive expectimax after the root action: the next hand's
-  play/discard choice is chosen by lookahead rather than a fixed greedy policy,
-  with exact last-hand handling.
+  discard/play choices with Monte Carlo rollouts over the remaining draw pile
+  using common random numbers.
+- After the root action, a one-ply recursive expectimax chooses the next hand's
+  play/discard by lookahead rather than a fixed greedy policy, with exact
+  last-hand handling.
 - If a play is guaranteed to clear the blind, it is taken immediately (best
   clearing play by cash-out money). The planner never discards a winning hand.
 - The objective prefers survival, then cash-out money (blind reward + interest
@@ -82,8 +82,12 @@ Both submodules track the `jimbo` branch on their fork:
 ## Running
 
 ```bash
-cargo run
+cargo run --release
 ```
+
+Release builds are strongly recommended: the planner evaluates tens of worlds
+per decision, and debug builds are roughly an order of magnitude slower. The
+rollout budget in `jimbo.yaml` caps a decision either way.
 
 The bot talks to Balatro over JSON-RPC at `127.0.0.1:12346`. Start Balatro with
 the balatrobot mod first. To use the vendored mod:
@@ -114,8 +118,8 @@ runs both; `--filter` and `--limit` still apply.
 
 ## Current limitations
 
-- M4 is one-ply recursion plus exact last-hand handling; deeper expectimax,
-  beam search, and richer chance sampling are future work.
+- The planner is one-ply recursion plus exact last-hand handling; deeper
+  expectimax, beam search, and richer chance sampling are future work.
 - All 150 vanilla jokers are implemented, but some boss blinds and tag effects
   are still simplified.
 - Stateful jokers import their live counters/selectors from the mod. A few
