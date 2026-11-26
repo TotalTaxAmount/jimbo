@@ -1139,6 +1139,33 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
         4,
     ));
     out.push(Scenario::new(
+        "joker:j_smiley@full_order",
+        &[
+            j("j_smiley"),
+            je("j_photograph", "FOIL"),
+            j("j_gros_michel"),
+            j("j_flash"),
+            j("j_constellation"),
+        ],
+        &TRIPS_FACE,
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_smiley@photo_order",
+        &[j("j_smiley"), je("j_photograph", "FOIL")],
+        &[c("H_K", "BONUS")],
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_photograph@smiley_order",
+        &[je("j_photograph", "FOIL"), j("j_smiley")],
+        &[c("H_K", "BONUS")],
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
         "joker:j_photograph@additive_order",
         &[
             j("j_popcorn"),

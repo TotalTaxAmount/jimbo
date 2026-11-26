@@ -953,6 +953,22 @@ mod tests {
     }
 
     #[test]
+    fn orders_smiley_before_photograph() {
+        let king = Card::new(Value::King, Suit::Heart);
+        let jokers = vec![
+            Jokers::Photograph(balatro_rs::joker::Photograph::default()),
+            Jokers::SmileyFace(balatro_rs::joker::SmileyFace::default()),
+        ];
+        let game = game_with(vec![king], jokers);
+
+        let plan = Micro::new().decide(&game);
+
+        assert!(matches!(plan.action, Action::Play));
+        // Smiley's +5 must be doubled by Photograph.
+        assert_eq!(plan.joker_order, Some(vec![1, 0]));
+    }
+
+    #[test]
     fn orders_mult_before_glass() {
         let mut mult = Card::new(Value::King, Suit::Heart);
         mult.enhancement = Some(Enhancement::Mult);
