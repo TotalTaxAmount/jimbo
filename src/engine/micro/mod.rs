@@ -72,6 +72,18 @@ impl CandidateGenerator {
     }
 
     pub(crate) fn top_plays(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
+        let mut candidates = self.enumerate(game, hand);
+        candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
+        candidates.truncate(limit);
+
+        let mut ordered = self.order_all(game, hand, candidates);
+        ordered.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
+        ordered
+    }
+
+    /// Score every legal play subset once. `top_plays` and `money_plays` rank
+    /// this same result by different keys.
+    fn enumerate(&self, game: &Game, hand: &[Card]) -> Vec<Candidate> {
         let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
         let mut candidates = Vec::new();
 
@@ -86,21 +98,21 @@ impl CandidateGenerator {
                 }
             }
         }
+        candidates
+    }
 
-        candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
-        candidates.truncate(limit);
-
-        let mut ordered = Vec::new();
-        for candidate in candidates {
-            let (indices, evaluation) =
-                self.best_card_order(game, hand, &candidate.indices, candidate.evaluation);
-            ordered.push(Candidate {
-                indices,
-                evaluation,
-            });
-        }
-        ordered.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
-        ordered
+    fn order_all(&self, game: &Game, hand: &[Card], candidates: Vec<Candidate>) -> Vec<Candidate> {
+        candidates
+            .into_iter()
+            .map(|candidate| {
+                let (indices, evaluation) =
+                    self.best_card_order(game, hand, &candidate.indices, candidate.evaluation);
+                Candidate {
+                    indices,
+                    evaluation,
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn best_play(&self, game: &Game, hand: &[Card]) -> Option<Candidate> {
@@ -110,33 +122,11 @@ impl CandidateGenerator {
     }
 
     pub(crate) fn money_plays(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
-        let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
-        let mut candidates = Vec::new();
-
-        for count in 1..=max_cards {
-            for selection in (0..hand.len()).combinations(count) {
-                let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
-                if let Some(evaluation) = game.calc_score_pure(&cards) {
-                    candidates.push(Candidate {
-                        indices: selection,
-                        evaluation,
-                    });
-                }
-            }
-        }
-
+        let mut candidates = self.enumerate(game, hand);
         candidates.sort_by(compare_money);
         candidates.truncate(limit);
 
-        let mut ordered = Vec::new();
-        for candidate in candidates {
-            let (indices, evaluation) =
-                self.best_card_order(game, hand, &candidate.indices, candidate.evaluation);
-            ordered.push(Candidate {
-                indices,
-                evaluation,
-            });
-        }
+        let mut ordered = self.order_all(game, hand, candidates);
         ordered.sort_by(compare_money);
         ordered
     }
@@ -1136,6 +1126,93 @@ mod tests {
             (Action::Play, Action::Play) => {}
             (Action::Discard(left), Action::Discard(right)) => assert_eq!(left, right),
             _ => panic!("action kind changed between runs"),
+        }
+    }
+
+    fn fingerprint(candidates: &[Candidate]) -> Vec<(Vec<usize>, u64, u64)> {
+        candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.indices.clone(),
+                    candidate.evaluation.score.to_bits(),
+                    candidate.evaluation.money_delta.to_bits(),
+                )
+            })
+            .collect()
+    }
+
+    /// The pre-dedupe implementation: one full enumeration per ranking.
+    fn legacy_ranked(
+        generator: &CandidateGenerator,
+        game: &Game,
+        hand: &[Card],
+        limit: usize,
+        money: bool,
+    ) -> Vec<Candidate> {
+        let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
+        let mut candidates = Vec::new();
+        for count in 1..=max_cards {
+            for selection in (0..hand.len()).combinations(count) {
+                let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
+                if let Some(evaluation) = game.calc_score_pure(&cards) {
+                    candidates.push(Candidate {
+                        indices: selection,
+                        evaluation,
+                    });
+                }
+            }
+        }
+
+        let compare = |left: &Candidate, right: &Candidate| {
+            if money {
+                compare_money(left, right)
+            } else {
+                compare_scores(&left.evaluation, &right.evaluation)
+            }
+        };
+        candidates.sort_by(compare);
+        candidates.truncate(limit);
+
+        let mut ordered = Vec::new();
+        for candidate in candidates {
+            let (indices, evaluation) =
+                generator.best_card_order(game, hand, &candidate.indices, candidate.evaluation);
+            ordered.push(Candidate {
+                indices,
+                evaluation,
+            });
+        }
+        ordered.sort_by(compare);
+        ordered
+    }
+
+    #[test]
+    fn deduped_enumeration_matches_legacy_ranking() {
+        let hand = vec![
+            Card::new(Value::King, Suit::Heart),
+            Card::new(Value::King, Suit::Diamond),
+            Card::new(Value::Queen, Suit::Club),
+            Card::new(Value::Jack, Suit::Spade),
+            Card::new(Value::Ten, Suit::Heart),
+            Card::new(Value::Nine, Suit::Diamond),
+            Card::new(Value::Three, Suit::Club),
+            Card::new(Value::Two, Suit::Spade),
+        ];
+        let game = game_with(hand.clone(), Vec::new());
+        let generator = CandidateGenerator::new();
+
+        for limit in [1, 3, 8] {
+            assert_eq!(
+                fingerprint(&generator.top_plays(&game, &hand, limit)),
+                fingerprint(&legacy_ranked(&generator, &game, &hand, limit, false)),
+                "score ranking with limit {limit}"
+            );
+            assert_eq!(
+                fingerprint(&generator.money_plays(&game, &hand, limit)),
+                fingerprint(&legacy_ranked(&generator, &game, &hand, limit, true)),
+                "money ranking with limit {limit}"
+            );
         }
     }
 }
