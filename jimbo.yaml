@@ -37,7 +37,11 @@ micro:
   # coordinate ascent (card order then joker order).
   joint_exact_jokers: 5
   joint_iterations: 3
-  joint_budget_ms: 1500
+  # Multiple starting orders and a joint neighbourhood polish after the
+  # coordinate ascent. The budget is shared by all of them.
+  joint_starts: 3
+  joint_polish_passes: 2
+  joint_budget_ms: 2000
   joint_candidates: 4
 
   # Number of made-hand ranks kept as setup candidates, and the maximum

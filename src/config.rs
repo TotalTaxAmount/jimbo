@@ -40,6 +40,10 @@ pub struct MicroConfig {
     pub joint_exact_jokers: usize,
     /// Coordinate-ascent iterations for larger joint searches.
     pub joint_iterations: usize,
+    /// Maximum starting orders for the approximate joint search.
+    pub joint_starts: usize,
+    /// Joint neighbourhood polish passes after coordinate ascent.
+    pub joint_polish_passes: usize,
     /// Wall-clock budget per joint play-configuration search.
     pub joint_budget_ms: Option<u64>,
     /// How many top plays get a joint card+joker search.
@@ -69,6 +73,8 @@ impl Default for MicroConfig {
             order_budget_ms: None,
             joint_exact_jokers: 5,
             joint_iterations: 3,
+            joint_starts: 3,
+            joint_polish_passes: 2,
             joint_budget_ms: Some(1_500),
             joint_candidates: 4,
             rank_candidates: 5,
@@ -129,6 +135,10 @@ impl MicroConfig {
                 }
                 "JIMBO_JOINT_ITERATIONS" => {
                     set(key, value, &mut self.joint_iterations, &mut warnings)
+                }
+                "JIMBO_JOINT_STARTS" => set(key, value, &mut self.joint_starts, &mut warnings),
+                "JIMBO_JOINT_POLISH_PASSES" => {
+                    set(key, value, &mut self.joint_polish_passes, &mut warnings)
                 }
                 "JIMBO_JOINT_BUDGET_MS" => {
                     set_optional(key, value, &mut self.joint_budget_ms, &mut warnings)

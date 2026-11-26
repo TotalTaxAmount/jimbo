@@ -431,14 +431,14 @@ fn planner_scenarios() -> Vec<Scenario> {
         Scenario::planner(
             "planner:copy_order",
             &[j("j_blueprint"), j("j_mime"), j("j_baron")],
-            &[c("S_K", "STEEL"), c("H_K", ""), c("S_2", "")],
+            &[c("S_K", "STEEL"), c("H_K", "BONUS"), c("S_2", "BONUS")],
         ),
         Scenario::planner(
             "planner:cash_order",
             &[j("j_blueprint"), j("j_baron"), j("j_mime"), j("j_joker")],
             &[
-                c("C_A", ""),
-                c("D_A", ""),
+                c("C_A", "BONUS"),
+                c("D_A", "BONUS"),
                 c("S_K", "GOLD"),
                 c("H_K", "GOLD"),
             ],
