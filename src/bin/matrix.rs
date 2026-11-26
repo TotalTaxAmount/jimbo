@@ -119,6 +119,7 @@ enum Step {
     PlayAdded(Vec<usize>),
     PlayFirst,
     DiscardAdded(Vec<usize>),
+    DiscardFirst,
     /// Add cards matching the joker's live selector.
     AddSelectorCards {
         key: &'static str,
@@ -1169,6 +1170,12 @@ fn exotic_scenarios() -> Vec<Scenario> {
 
     // --- discard-specific / selectors ---------------------------------
     out.push(Scenario::exotic(
+        "exotic:green:play_discard",
+        &[j("j_green_joker")],
+        &[c("H_A", "BONUS"), c("D_K", "BONUS")],
+        vec![Step::PlayAdded(vec![0]), Step::DiscardFirst],
+    ));
+    out.push(Scenario::exotic(
         "exotic:discard:ramen",
         &[j("j_ramen")],
         &RAMEN_CARDS,
@@ -1751,6 +1758,17 @@ async fn execute_step(
             let indices = ids_to_indices(live, &ids)?;
             *live = bot.discard_hand(&indices).await?;
             sim.apply_live_action(LiveAction::Discard(ids))?;
+        }
+        Step::DiscardFirst => {
+            let Some(live_card) = live.available.cards().first().copied() else {
+                return Err("no cards to discard".into());
+            };
+            let Some(sim_card) = sim.available.cards().first().copied() else {
+                return Err("sim has no cards to discard".into());
+            };
+            let indices = ids_to_indices(live, &[live_card.id])?;
+            *live = bot.discard_hand(&indices).await?;
+            sim.apply_live_action(LiveAction::Discard(vec![sim_card.id]))?;
         }
         Step::AddSelectorCards { key, count } => {
             let selector = live

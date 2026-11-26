@@ -705,6 +705,14 @@ fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
                 state.aux = value;
             }
         }
+        "j_green_joker" => {
+            if let Some(value) = ability_number(ability, &["mult"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra", "hand_add"]) {
+                state.aux = value;
+            }
+        }
         "j_hallucination" => {
             if let Some(value) = ability_number(ability, &["extra"]) {
                 state.aux = value;
@@ -781,7 +789,6 @@ fn parse_joker(info: &CardInfo) -> Option<Jokers> {
 /// so the adapter warns instead of silently producing wrong scores.
 const STATEFUL_JOKERS: &[&str] = &[
     "j_ride_the_bus",
-    "j_green_joker",
     "j_obelisk",
     "j_spare_trousers",
     "j_wee",
@@ -1301,6 +1308,19 @@ mod tests {
             game.jokers[0].state().selector,
             Some(SelectorValue::Value(Value::Ten))
         );
+    }
+
+    #[test]
+    fn imports_green_joker_state() {
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_green_joker");
+        state["jokers"]["cards"][0]["label"] = json!("Green Joker");
+        state["jokers"]["cards"][0]["state"] = json!({
+            "ability": { "mult": 3.0, "extra": { "hand_add": 1, "discard_sub": 1 } }
+        });
+        let game = parse_gamestate(state).expect("Green Joker state should parse");
+        assert!((game.jokers[0].state().counter - 3.0).abs() < 1e-6);
+        assert!((game.jokers[0].state().aux - 1.0).abs() < 1e-6);
     }
 
     #[test]
