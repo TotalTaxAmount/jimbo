@@ -105,6 +105,13 @@ scripts/link-mod.sh
 | `auto [STEPS]` | Advance up to STEPS steps (default 100) |
 | `quit` | Exit |
 
+### Differential matrix
+
+`cargo run --bin matrix -- --suite score` runs the scoring scenarios (all 150
+jokers). `--suite exotic` runs blind-selection, first hand/discard,
+discard-specific, end-of-blind, and condition-gap scenarios. `--suite all`
+runs both; `--filter` and `--limit` still apply.
+
 ## Current limitations
 
 - M4 is one-ply recursion plus exact last-hand handling; deeper expectimax,

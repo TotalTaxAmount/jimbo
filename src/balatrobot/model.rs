@@ -546,6 +546,21 @@ fn selector_from_effect(effect: &str) -> Option<SelectorValue> {
     Some(SelectorValue::Suit(suit))
 }
 
+fn suit_from_effect(effect: &str) -> Option<Suit> {
+    ["Spade", "Heart", "Club", "Diamond"]
+        .into_iter()
+        .find(|name| effect.contains(name))
+        .and_then(suit_from_name)
+}
+
+fn value_from_effect(effect: &str) -> Option<Value> {
+    let tail = effect.split("discarded ").nth(1)?;
+    let token = tail
+        .split(|ch: char| ch == ',' || ch.is_whitespace())
+        .next()?;
+    value_from_name(token)
+}
+
 fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
     let ability = &info.state.ability;
     let mut state: JokerState = joker.state();
@@ -695,6 +710,25 @@ fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
                 state.aux = value;
             }
         }
+        "j_castle" => {
+            if let Some(value) = ability_number(ability, &["extra", "chips"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra", "chip_mod"]) {
+                state.aux = value;
+            }
+            if let Some(effect) = info.value.effect.as_deref() {
+                state.selector = suit_from_effect(effect).map(SelectorValue::Suit);
+            }
+        }
+        "j_mail" => {
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+            if let Some(effect) = info.value.effect.as_deref() {
+                state.selector = value_from_effect(effect).map(SelectorValue::Value);
+            }
+        }
         _ => {}
     }
 
@@ -751,9 +785,6 @@ const STATEFUL_JOKERS: &[&str] = &[
     "j_obelisk",
     "j_spare_trousers",
     "j_wee",
-    "j_square",
-    "j_castle",
-    "j_mail",
     "j_hit_the_road",
     "j_yorick",
 ];
@@ -1238,6 +1269,38 @@ mod tests {
         });
         let game = parse_gamestate(state).expect("Ramen state should parse");
         assert!((game.jokers[0].state().counter - 1.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn imports_castle_and_mail_selectors() {
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_castle");
+        state["jokers"]["cards"][0]["label"] = json!("Castle");
+        state["jokers"]["cards"][0]["value"] = json!({
+            "effect": "This Joker gains +3 Chips per discarded Heart card, suit changes every round"
+        });
+        state["jokers"]["cards"][0]["state"] = json!({
+            "ability": { "extra": { "chip_mod": 3, "chips": 0 } }
+        });
+        let game = parse_gamestate(state).expect("Castle state should parse");
+        assert_eq!(
+            game.jokers[0].state().selector,
+            Some(SelectorValue::Suit(Suit::Heart))
+        );
+        assert!((game.jokers[0].state().aux - 3.0).abs() < 1e-6);
+
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_mail");
+        state["jokers"]["cards"][0]["label"] = json!("Mail-In Rebate");
+        state["jokers"]["cards"][0]["value"] = json!({
+            "effect": "Earn $5 for each discarded 10, rank changes every round"
+        });
+        state["jokers"]["cards"][0]["state"] = json!({ "ability": { "extra": 5 } });
+        let game = parse_gamestate(state).expect("Mail-In Rebate state should parse");
+        assert_eq!(
+            game.jokers[0].state().selector,
+            Some(SelectorValue::Value(Value::Ten))
+        );
     }
 
     #[test]
