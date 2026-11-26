@@ -7,13 +7,15 @@
 //! Run: `cargo run --bin matrix` (the game must be running with balatrobot).
 //! Optional: `--filter substring` and `--limit N`.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::time::Duration;
 
 use balatro_rs::{
+    available::Available,
     card::{card_display, Card, Enhancement, Suit, Value},
-    game::Game,
+    game::{Game, LiveAction},
     joker::{JokerEffects, Jokers, SelectorValue},
     rank::HandRank,
     stage::Stage,
@@ -84,6 +86,19 @@ const fn je(key: &'static str, edition: &'static str) -> JokerSpec {
 enum Suite {
     Score,
     Exotic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffPolicy {
+    /// Compare every deterministic field, including joker/card identities.
+    Exact,
+    /// Compare counts/types and stable fields; ignore random generated card
+    /// and joker identities.
+    Invariants,
+    /// Compare economy/joker/card state, but ignore the client's PostBlind
+    /// display of score/plays/discards/blind (the simulator resets the round
+    /// immediately on clear).
+    Economy,
 }
 
 /// A live action in a multi-step scenario.
@@ -402,6 +417,7 @@ struct Scenario {
     checks: Vec<Check>,
     initial_money: Option<i64>,
     initial_discards: Option<usize>,
+    diff: DiffPolicy,
 }
 
 impl Scenario {
@@ -423,6 +439,7 @@ impl Scenario {
             checks: Vec::new(),
             initial_money: None,
             initial_discards: None,
+            diff: DiffPolicy::Exact,
         }
     }
 
@@ -444,12 +461,18 @@ impl Scenario {
             checks,
             initial_money: None,
             initial_discards: None,
+            diff: DiffPolicy::Exact,
         }
     }
 
     fn with_initial(mut self, money: Option<i64>, discards: Option<usize>) -> Self {
         self.initial_money = money;
         self.initial_discards = discards;
+        self
+    }
+
+    fn with_diff(mut self, diff: DiffPolicy) -> Self {
+        self.diff = diff;
         self
     }
 }
@@ -1216,74 +1239,74 @@ fn exotic_scenarios() -> Vec<Scenario> {
     let mut out = Vec::new();
 
     // --- blind selection / round start --------------------------------
-    out.push(Scenario::exotic(
-        "exotic:blind:marble",
-        &[j("j_marble")],
-        &[],
-        advance_to_select(),
-        vec![Check::DeckStoneCount(1)],
-    ));
+    out.push(
+        Scenario::exotic(
+            "exotic:blind:marble",
+            &[j("j_marble")],
+            &[],
+            advance_to_select(),
+            vec![],
+        )
+        .with_diff(DiffPolicy::Invariants),
+    );
     out.push(Scenario::exotic(
         "exotic:blind:burglar",
         &[j("j_burglar")],
         &[],
         advance_to_select(),
-        vec![Check::Plays(7), Check::Discards(0)],
+        vec![],
     ));
-    out.push(Scenario::exotic(
-        "exotic:blind:cartomancer",
-        &[j("j_cartomancer")],
-        &[],
-        advance_to_select(),
-        vec![Check::ConsumableCount(1)],
-    ));
-    out.push(Scenario::exotic(
-        "exotic:blind:riff_raff",
-        &[j("j_riff_raff")],
-        &[],
-        advance_to_select(),
-        vec![Check::JokerCount(3)],
-    ));
+    out.push(
+        Scenario::exotic(
+            "exotic:blind:cartomancer",
+            &[j("j_cartomancer")],
+            &[],
+            advance_to_select(),
+            vec![],
+        )
+        .with_diff(DiffPolicy::Invariants),
+    );
+    out.push(
+        Scenario::exotic(
+            "exotic:blind:riff_raff",
+            &[j("j_riff_raff")],
+            &[],
+            advance_to_select(),
+            vec![],
+        )
+        .with_diff(DiffPolicy::Invariants),
+    );
     out.push(Scenario::exotic(
         "exotic:blind:ceremonial",
         &[j("j_ceremonial"), j("j_joker")],
         &[],
         advance_to_select(),
-        vec![
-            Check::JokerCount(1),
-            Check::JokerCounter {
-                key: "j_ceremonial",
-                value: 2.0,
-            },
-        ],
+        vec![],
     ));
     out.push(Scenario::exotic(
         "exotic:blind:madness",
         &[j("j_madness"), j("j_joker")],
         &[],
         advance_to_select(),
-        vec![
-            Check::JokerCount(1),
-            Check::JokerCounter {
-                key: "j_madness",
-                value: 1.5,
-            },
-        ],
+        vec![],
     ));
-    out.push(Scenario::exotic(
-        "exotic:blind:certificate",
-        &[j("j_certificate")],
-        &[],
-        vec![
-            Step::ClearBlind,
-            Step::CashOut,
-            Step::NextRound,
-            Step::SelectBlind,
-            Step::Wait(2000),
-            Step::Refresh,
-        ],
-        vec![Check::HandCount(9), Check::HandSealCount(1)],
-    ));
+    out.push(
+        Scenario::exotic(
+            "exotic:blind:certificate",
+            &[j("j_certificate")],
+            &[],
+            vec![
+                Step::ClearBlind,
+                Step::CashOut,
+                Step::NextRound,
+                Step::SelectBlind,
+                Step::Wait(2000),
+                Step::Refresh,
+            ],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Invariants),
+    );
 
     // --- first hand / first discard -----------------------------------
     out.push(Scenario::exotic(
@@ -1291,24 +1314,24 @@ fn exotic_scenarios() -> Vec<Scenario> {
         &[j("j_dna")],
         &SINGLE_ACE,
         vec![Step::PlayAdded(vec![0])],
-        vec![Check::HandCount(9)],
+        vec![],
     ));
-    out.push(Scenario::exotic(
-        "exotic:first:sixth_sense",
-        &[j("j_sixth_sense")],
-        &SINGLE_SIX,
-        vec![Step::PlayAdded(vec![0])],
-        vec![Check::ConsumableCount(1), Check::HandCount(8)],
-    ));
+    out.push(
+        Scenario::exotic(
+            "exotic:first:sixth_sense",
+            &[j("j_sixth_sense")],
+            &SINGLE_SIX,
+            vec![Step::PlayAdded(vec![0])],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Invariants),
+    );
     out.push(Scenario::exotic(
         "exotic:first:burnt",
         &[j("j_burnt")],
         &STRAIGHT,
         vec![Step::DiscardAdded(vec![0, 1, 2, 3, 4])],
-        vec![Check::HandLevel {
-            rank: HandRank::Straight,
-            level: 2,
-        }],
+        vec![],
     ));
     out.push(
         Scenario::exotic(
@@ -1316,7 +1339,7 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_trading")],
             &SINGLE_ACE,
             vec![Step::DiscardAdded(vec![0])],
-            vec![Check::Money(3), Check::HandCount(8)],
+            vec![],
         )
         .with_initial(Some(0), None),
     );
@@ -1326,7 +1349,7 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_faceless")],
             &FACELESS_CARDS,
             vec![Step::DiscardAdded(vec![0, 1, 2])],
-            vec![Check::Money(5)],
+            vec![],
         )
         .with_initial(Some(0), None),
     );
@@ -1337,10 +1360,7 @@ fn exotic_scenarios() -> Vec<Scenario> {
         &[j("j_ramen")],
         &RAMEN_CARDS,
         vec![Step::DiscardAdded(vec![0, 1, 2, 3, 4])],
-        vec![Check::JokerCounter {
-            key: "j_ramen",
-            value: 1.95,
-        }],
+        vec![],
     ));
     out.push(Scenario::exotic(
         "exotic:discard:castle",
@@ -1356,10 +1376,7 @@ fn exotic_scenarios() -> Vec<Scenario> {
                 count: 5,
             },
         ],
-        vec![Check::JokerCounter {
-            key: "j_castle",
-            value: 15.0,
-        }],
+        vec![],
     ));
     out.push(
         Scenario::exotic(
@@ -1376,90 +1393,102 @@ fn exotic_scenarios() -> Vec<Scenario> {
                     count: 3,
                 },
             ],
-            vec![Check::Money(15)],
+            vec![],
         )
         .with_initial(Some(0), None),
     );
 
     // --- end of blind / round end -------------------------------------
-    out.push(Scenario::exotic(
-        "exotic:end:golden",
-        &[j("j_golden")],
-        &[],
-        vec![Step::ClearBlind, Step::CashOut],
-        vec![Check::Money(10)],
-    ));
-    out.push(Scenario::exotic(
-        "exotic:end:cloud9",
-        &[j("j_cloud_9")],
-        &[],
-        vec![Step::ClearBlind, Step::CashOut],
-        vec![Check::Money(10)],
-    ));
-    out.push(Scenario::exotic(
-        "exotic:end:rocket",
-        &[j("j_rocket")],
-        &[],
-        vec![Step::ClearBlind, Step::CashOut],
-        vec![Check::Money(7)],
-    ));
-    out.push(Scenario::exotic(
-        "exotic:end:delayed",
-        &[j("j_delayed_grat")],
-        &[],
-        vec![Step::ClearBlind, Step::CashOut],
-        vec![Check::Money(14)],
-    ));
-    out.push(Scenario::exotic(
-        "exotic:end:egg",
-        &[j("j_egg")],
-        &[],
-        vec![Step::ClearBlind],
-        vec![Check::JokerSellValue {
-            key: "j_egg",
-            value: 5,
-        }],
-    ));
-    out.push(Scenario::exotic(
-        "exotic:end:turtle",
-        &[j("j_turtle_bean")],
-        &[],
-        vec![Step::ClearBlind],
-        vec![Check::JokerCounter {
-            key: "j_turtle_bean",
-            value: 4.0,
-        }],
-    ));
-    out.push(Scenario::exotic(
-        "exotic:end:popcorn",
-        &[j("j_popcorn")],
-        &[],
-        vec![Step::ClearBlind],
-        vec![Check::JokerCounter {
-            key: "j_popcorn",
-            value: 16.0,
-        }],
-    ));
-    out.push(Scenario::exotic(
-        "exotic:end:invisible",
-        &[j("j_invisible")],
-        &[],
-        vec![Step::ClearBlind],
-        vec![Check::JokerCounter {
-            key: "j_invisible",
-            value: 1.0,
-        }],
-    ));
-    out.push(Scenario::exotic(
-        "exotic:end:gift",
-        &[j("j_gift"), j("j_joker")],
-        &[],
-        vec![Step::ClearBlind],
-        vec![Check::JokerSellValue {
-            key: "j_joker",
-            value: 2,
-        }],
-    ));
+    out.push(
+        Scenario::exotic(
+            "exotic:end:golden",
+            &[j("j_golden")],
+            &[],
+            vec![Step::ClearBlind, Step::CashOut],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Economy),
+    );
+    out.push(
+        Scenario::exotic(
+            "exotic:end:cloud9",
+            &[j("j_cloud_9")],
+            &[],
+            vec![Step::ClearBlind, Step::CashOut],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Economy),
+    );
+    out.push(
+        Scenario::exotic(
+            "exotic:end:rocket",
+            &[j("j_rocket")],
+            &[],
+            vec![Step::ClearBlind, Step::CashOut],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Economy),
+    );
+    out.push(
+        Scenario::exotic(
+            "exotic:end:delayed",
+            &[j("j_delayed_grat")],
+            &[],
+            vec![Step::ClearBlind, Step::CashOut],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Economy),
+    );
+    out.push(
+        Scenario::exotic(
+            "exotic:end:egg",
+            &[j("j_egg")],
+            &[],
+            vec![Step::ClearBlind],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Economy),
+    );
+    out.push(
+        Scenario::exotic(
+            "exotic:end:turtle",
+            &[j("j_turtle_bean")],
+            &[],
+            vec![Step::ClearBlind],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Economy),
+    );
+    out.push(
+        Scenario::exotic(
+            "exotic:end:popcorn",
+            &[j("j_popcorn")],
+            &[],
+            vec![Step::ClearBlind],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Economy),
+    );
+    out.push(
+        Scenario::exotic(
+            "exotic:end:invisible",
+            &[j("j_invisible")],
+            &[],
+            vec![Step::ClearBlind],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Economy),
+    );
+    out.push(
+        Scenario::exotic(
+            "exotic:end:gift",
+            &[j("j_gift"), j("j_joker")],
+            &[],
+            vec![Step::ClearBlind],
+            vec![],
+        )
+        .with_diff(DiffPolicy::Economy),
+    );
 
     // --- base-scoring condition gaps ----------------------------------
     out.push(
@@ -1501,7 +1530,7 @@ fn exotic_scenarios() -> Vec<Scenario> {
         &[j("j_hiker")],
         &SINGLE_ACE,
         vec![Step::PlayAdded(vec![0])],
-        vec![Check::AnyDiscardedBonus(5)],
+        vec![],
     ));
 
     out
@@ -1526,8 +1555,8 @@ fn joker_json(spec: &JokerSpec) -> JsonValue {
     value
 }
 
-fn expected_card(spec: &CardSpec) -> Option<Card> {
-    let (raw_suit, raw_value) = spec.key.split_once('_')?;
+fn card_from_key(key: &str) -> Option<Card> {
+    let (raw_suit, raw_value) = key.split_once('_')?;
     let suit = match raw_suit {
         "S" => Suit::Spade,
         "C" => Suit::Club,
@@ -1551,7 +1580,12 @@ fn expected_card(spec: &CardSpec) -> Option<Card> {
         "A" => Value::Ace,
         _ => return None,
     };
-    let enhancement = match spec.enhancement {
+    Some(Card::new(value, suit))
+}
+
+fn expected_card(spec: &CardSpec) -> Option<Card> {
+    let mut card = card_from_key(spec.key)?;
+    card.enhancement = match spec.enhancement {
         "BONUS" => Some(Enhancement::Bonus),
         "MULT" => Some(Enhancement::Mult),
         "WILD" => Some(Enhancement::Wild),
@@ -1562,8 +1596,6 @@ fn expected_card(spec: &CardSpec) -> Option<Card> {
         "LUCKY" => Some(Enhancement::Lucky),
         _ => None,
     };
-    let mut card = Card::new(value, suit);
-    card.enhancement = enhancement;
     Some(card)
 }
 
@@ -1804,29 +1836,37 @@ fn selector_matches(game: &Game, selector: &SelectorValue, card: &Card) -> bool 
     }
 }
 
-fn resolve_added(game: &Game, added_ids: &[usize], offsets: &[usize]) -> MatrixResult<Vec<usize>> {
-    let hand = game.available.cards();
-    let mut indices = Vec::new();
-    for offset in offsets {
-        let id = *added_ids
-            .get(*offset)
-            .ok_or_else(|| format!("added card offset {offset} out of range"))?;
-        let index = hand
-            .iter()
-            .position(|card| card.id == id)
-            .ok_or_else(|| format!("added card id {id} is not in hand"))?;
-        indices.push(index);
-    }
-    Ok(indices)
+fn resolve_added_ids(added_ids: &[usize], offsets: &[usize]) -> MatrixResult<Vec<usize>> {
+    offsets
+        .iter()
+        .map(|offset| {
+            added_ids
+                .get(*offset)
+                .copied()
+                .ok_or_else(|| format!("added card offset {offset} out of range").into())
+        })
+        .collect()
 }
 
-async fn play_and_check(bot: &BalatroBot, game: &mut Game, indices: &[usize]) -> MatrixResult<()> {
+fn ids_to_indices(game: &Game, ids: &[usize]) -> MatrixResult<Vec<usize>> {
     let hand = game.available.cards();
+    ids.iter()
+        .map(|id| {
+            hand.iter()
+                .position(|card| card.id == *id)
+                .ok_or_else(|| format!("card id {id} is not in hand").into())
+        })
+        .collect()
+}
+
+async fn play_and_check(bot: &BalatroBot, live: &mut Game, ids: &[usize]) -> MatrixResult<()> {
+    let indices = ids_to_indices(live, ids)?;
+    let hand = live.available.cards();
     let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
-    let prediction = game.calc_score_pure(&cards).ok_or("illegal exotic play")?;
-    let before_score = game.score;
-    let before_money = game.money;
-    let after = bot.play_hand(indices).await?;
+    let prediction = live.calc_score_pure(&cards).ok_or("illegal exotic play")?;
+    let before_score = live.score;
+    let before_money = live.money;
+    let after = bot.play_hand(&indices).await?;
 
     if !matches!(after.stage, Stage::PostBlind()) {
         let actual_score = after.score as i64 - before_score as i64;
@@ -1855,33 +1895,38 @@ async fn play_and_check(bot: &BalatroBot, game: &mut Game, indices: &[usize]) ->
         }
     }
 
-    *game = after;
+    *live = after;
     Ok(())
 }
 
 async fn execute_step(
     bot: &BalatroBot,
     step: &Step,
-    game: &mut Game,
+    live: &mut Game,
+    sim: &mut Game,
     added_ids: &mut Vec<usize>,
 ) -> MatrixResult<()> {
     match step {
         Step::PlayAdded(offsets) => {
-            let indices = resolve_added(game, added_ids, offsets)?;
-            play_and_check(bot, game, &indices).await?;
+            let ids = resolve_added_ids(added_ids, offsets)?;
+            play_and_check(bot, live, &ids).await?;
+            sim.apply_live_action(LiveAction::Play(ids))?;
         }
         Step::PlayFirst => {
-            if game.available.cards().is_empty() {
+            let Some(card) = live.available.cards().first().copied() else {
                 return Err("no cards in hand".into());
-            }
-            play_and_check(bot, game, &[0]).await?;
+            };
+            play_and_check(bot, live, &[card.id]).await?;
+            sim.apply_live_action(LiveAction::Play(vec![card.id]))?;
         }
         Step::DiscardAdded(offsets) => {
-            let indices = resolve_added(game, added_ids, offsets)?;
-            *game = bot.discard_hand(&indices).await?;
+            let ids = resolve_added_ids(added_ids, offsets)?;
+            let indices = ids_to_indices(live, &ids)?;
+            *live = bot.discard_hand(&indices).await?;
+            sim.apply_live_action(LiveAction::Discard(ids))?;
         }
         Step::AddSelectorCards { key, count } => {
-            let selector = game
+            let selector = live
                 .jokers
                 .iter()
                 .find(|joker| joker.id() == *key)
@@ -1906,38 +1951,69 @@ async fn execute_step(
                 }
             };
             for key in keys {
-                let before = game.available.cards().len();
-                *game = bot.add(json!({ "key": key })).await?;
-                let hand = game.available.cards();
-                if hand.len() <= before {
-                    return Err(format!("failed to add {key}").into());
-                }
-                added_ids.push(hand.last().expect("added card").id);
+                *live = bot
+                    .add(json!({ "key": key, "enhancement": "BONUS" }))
+                    .await?;
+                let mut added =
+                    card_from_key(&key).ok_or_else(|| format!("invalid added card key {key}"))?;
+                added.enhancement = Some(Enhancement::Bonus);
+                let mut cards: Vec<(Card, bool)> = sim
+                    .available
+                    .cards()
+                    .into_iter()
+                    .map(|card| (card, false))
+                    .collect();
+                cards.push((added, false));
+                sim.available = Available::from_cards(cards);
             }
         }
         Step::DiscardSelectorCards { key, count } => {
-            let selector = game
+            let selector = live
                 .jokers
                 .iter()
                 .find(|joker| joker.id() == *key)
                 .and_then(|joker| joker.state().selector)
                 .ok_or_else(|| format!("{key} has no live selector"))?;
-            let hand = game.available.cards();
-            let indices: Vec<usize> = hand
+            let hand = live.available.cards();
+            let matching: Vec<(usize, usize)> = hand
                 .iter()
                 .enumerate()
-                .filter(|(_, card)| selector_matches(game, &selector, card))
-                .map(|(index, _)| index)
+                .filter(|(_, card)| selector_matches(live, &selector, card))
+                .map(|(index, card)| (index, card.id))
                 .take(*count)
                 .collect();
-            if indices.len() < *count {
+            if matching.len() < *count {
                 return Err(format!(
                     "{key} found {} matching cards, needed {count}",
-                    indices.len()
+                    matching.len()
                 )
                 .into());
             }
-            *game = bot.discard_hand(&indices).await?;
+            let indices: Vec<usize> = matching.iter().map(|(index, _)| *index).collect();
+            let sim_hand = sim.available.cards();
+            let sim_matching: Vec<(usize, usize)> = sim_hand
+                .iter()
+                .enumerate()
+                .filter(|(_, card)| selector_matches(sim, &selector, card))
+                .map(|(index, card)| (index, card.id))
+                .take(*count)
+                .collect();
+            if sim_matching.len() < *count {
+                return Err(format!(
+                    "{key} sim found {} matching cards, needed {count}",
+                    sim_matching.len()
+                )
+                .into());
+            }
+            let sim_ids: Vec<usize> = sim_matching.iter().map(|(_, id)| *id).collect();
+            *live = bot.discard_hand(&indices).await.map_err(|error| {
+                format!(
+                    "live discard failed: {error}; hand={:?}",
+                    hand.iter().map(|card| card.id).collect::<Vec<_>>()
+                )
+            })?;
+            sim.apply_live_action(LiveAction::Discard(sim_ids))
+                .map_err(|error| format!("sim discard failed: {error}"))?;
         }
         Step::Set {
             money,
@@ -1948,21 +2024,29 @@ async fn execute_step(
             let mut params = json!({});
             if let Some(value) = money {
                 params["money"] = json!(value);
+                sim.money = (*value).max(0) as usize;
+                sim.debt = (-*value).max(0) as usize;
             }
             if let Some(value) = chips {
                 params["chips"] = json!(value);
+                sim.score = *value;
             }
             if let Some(value) = hands {
                 params["hands"] = json!(value);
+                sim.plays = *value;
             }
             if let Some(value) = discards {
                 params["discards"] = json!(value);
+                sim.discards_remaining = *value;
             }
-            *game = bot.set(params).await?;
+            *live = bot.set(params).await?;
         }
         Step::ClearBlind => {
-            let target = game.required_score();
-            *game = bot
+            let target = live.required_score();
+            let Some(first) = live.available.cards().first().copied() else {
+                return Err("no cards to clear the blind".into());
+            };
+            *live = bot
                 .set(json!({
                     "money": 0,
                     "chips": target.saturating_sub(1),
@@ -1970,59 +2054,257 @@ async fn execute_step(
                     "discards": 4,
                 }))
                 .await?;
-            if game.available.cards().is_empty() {
-                return Err("no cards to clear the blind".into());
-            }
-            *game = bot.play_hand(&[0]).await?;
+            *live = bot.play_hand(&[0]).await?;
+            sim.money = 0;
+            sim.debt = 0;
+            sim.score = target.saturating_sub(1);
+            sim.plays = 4;
+            sim.discards_remaining = 4;
+            sim.apply_live_action(LiveAction::Play(vec![first.id]))?;
         }
         Step::CashOut => {
-            *game = bot.cash_out().await?;
+            *live = bot.cash_out().await?;
+            sim.apply_live_action(LiveAction::CashOut)?;
         }
         Step::NextRound => {
-            *game = bot.next_round().await?;
+            *live = bot.next_round().await?;
+            sim.apply_live_action(LiveAction::NextRound)?;
         }
         Step::SelectBlind => {
-            *game = bot.select_blind().await?;
+            *live = bot.select_blind().await?;
+            sim.apply_live_action(LiveAction::SelectNextBlind)?;
         }
         Step::SellJoker(index) => {
-            *game = bot.sell_joker(*index).await?;
+            *live = bot.sell_joker(*index).await?;
+            sim.apply_live_action(LiveAction::SellJoker(*index))?;
         }
         Step::UseConsumable(index) => {
-            *game = bot.use_consumable(*index, None).await?;
+            *live = bot.use_consumable(*index, None).await?;
+            sim.apply_live_action(LiveAction::UseConsumable(*index))?;
         }
         Step::Reroll => {
-            *game = bot.reroll().await?;
+            *live = bot.reroll().await?;
+            sim.apply_live_action(LiveAction::Reroll)?;
         }
         Step::SkipPack => {
-            *game = bot.pack_skip().await?;
+            *live = bot.pack_skip().await?;
+            sim.apply_live_action(LiveAction::SkipPack)?;
         }
         Step::Wait(ms) => {
             sleep(Duration::from_millis(*ms)).await;
         }
         Step::Refresh => {
-            *game = bot.get_gamestate().await?;
+            *live = bot.get_gamestate().await?;
         }
     }
     Ok(())
 }
 
+fn card_signature(card: &Card) -> String {
+    format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        card.value, card.suit, card.enhancement, card.edition, card.seal, card.bonus_chips
+    )
+}
+
+fn card_multiset(game: &Game) -> BTreeMap<String, usize> {
+    let mut map = BTreeMap::new();
+    for card in game
+        .available
+        .cards()
+        .into_iter()
+        .chain(game.deck.cards())
+        .chain(game.discarded.iter().copied())
+    {
+        *map.entry(card_signature(&card)).or_insert(0) += 1;
+    }
+    map
+}
+
+fn joker_rarity_counts(game: &Game) -> BTreeMap<String, usize> {
+    let mut map = BTreeMap::new();
+    for joker in &game.jokers {
+        *map.entry(format!("{:?}", joker.rarity())).or_insert(0) += 1;
+    }
+    map
+}
+
+fn consumable_type_counts(game: &Game) -> BTreeMap<String, usize> {
+    let mut map = BTreeMap::new();
+    for consumable in game
+        .consumables
+        .iter()
+        .chain(game.negative_consumables.iter())
+    {
+        *map.entry(consumable.type_label().to_string()).or_insert(0) += 1;
+    }
+    map
+}
+
+fn stone_count(game: &Game) -> usize {
+    game.available
+        .cards()
+        .into_iter()
+        .chain(game.deck.cards())
+        .chain(game.discarded.iter().copied())
+        .filter(|card| card.enhancement == Some(Enhancement::Stone))
+        .count()
+}
+
+fn seal_count(game: &Game) -> usize {
+    game.available
+        .cards()
+        .into_iter()
+        .chain(game.deck.cards())
+        .chain(game.discarded.iter().copied())
+        .filter(|card| card.seal.is_some())
+        .count()
+}
+
+fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
+    let mut out = Vec::new();
+    macro_rules! cmp {
+        ($label:expr, $live:expr, $sim:expr) => {
+            if $live != $sim {
+                out.push(format!("{}: live {:?}, sim {:?}", $label, $live, $sim));
+            }
+        };
+    }
+
+    cmp!("money", live.money, sim.money);
+    cmp!("debt", live.debt, sim.debt);
+    if policy != DiffPolicy::Economy {
+        cmp!("score", live.score, sim.score);
+        cmp!("plays", live.plays, sim.plays);
+        cmp!("discards", live.discards_remaining, sim.discards_remaining);
+        cmp!(
+            "blind",
+            format!("{:?}", live.blind),
+            format!("{:?}", sim.blind)
+        );
+    }
+    cmp!(
+        "stage",
+        format!("{:?}", live.stage),
+        format!("{:?}", sim.stage)
+    );
+    cmp!("round", live.round, sim.round);
+    cmp!(
+        "ante",
+        format!("{:?}", live.ante_current),
+        format!("{:?}", sim.ante_current)
+    );
+    cmp!(
+        "boss",
+        format!("{:?}", live.current_boss),
+        format!("{:?}", sim.current_boss)
+    );
+    cmp!("joker_count", live.jokers.len(), sim.jokers.len());
+    cmp!(
+        "consumable_count",
+        live.consumables.len() + live.negative_consumables.len(),
+        sim.consumables.len() + sim.negative_consumables.len()
+    );
+    cmp!(
+        "hand_count",
+        live.available.cards().len(),
+        sim.available.cards().len()
+    );
+    cmp!(
+        "deck_count",
+        live.deck.cards().len(),
+        sim.deck.cards().len()
+    );
+    cmp!("discard_count", live.discarded.len(), sim.discarded.len());
+
+    for rank in HandRank::iter() {
+        cmp!(
+            format!("hand_level[{rank:?}]"),
+            live.planetarium.level(rank).level,
+            sim.planetarium.level(rank).level
+        );
+    }
+
+    if policy == DiffPolicy::Exact {
+        cmp!("cards", card_multiset(live), card_multiset(sim));
+        for (index, (live_joker, sim_joker)) in
+            live.jokers.iter().zip(sim.jokers.iter()).enumerate()
+        {
+            cmp!(
+                format!("joker[{index}].id"),
+                live_joker.id(),
+                sim_joker.id()
+            );
+            cmp!(
+                format!("joker[{index}].edition"),
+                format!("{:?}", live_joker.edition()),
+                format!("{:?}", sim_joker.edition())
+            );
+            cmp!(
+                format!("joker[{index}].stickers"),
+                format!("{:?}", live_joker.stickers()),
+                format!("{:?}", sim_joker.stickers())
+            );
+            cmp!(
+                format!("joker[{index}].state"),
+                format!("{:?}", live_joker.state()),
+                format!("{:?}", sim_joker.state())
+            );
+            cmp!(
+                format!("joker[{index}].sell"),
+                live_joker.sell_value(),
+                sim_joker.sell_value()
+            );
+        }
+        let live_consumables: Vec<&str> = live
+            .consumables
+            .iter()
+            .chain(live.negative_consumables.iter())
+            .map(|consumable| consumable.id())
+            .collect();
+        let sim_consumables: Vec<&str> = sim
+            .consumables
+            .iter()
+            .chain(sim.negative_consumables.iter())
+            .map(|consumable| consumable.id())
+            .collect();
+        cmp!("consumables", live_consumables, sim_consumables);
+    } else {
+        cmp!(
+            "joker_rarities",
+            joker_rarity_counts(live),
+            joker_rarity_counts(sim)
+        );
+        cmp!(
+            "consumable_types",
+            consumable_type_counts(live),
+            consumable_type_counts(sim)
+        );
+        cmp!("stone_count", stone_count(live), stone_count(sim));
+        cmp!("seal_count", seal_count(live), seal_count(sim));
+    }
+
+    out
+}
+
 async fn run_exotic(
     bot: &BalatroBot,
     scenario: &Scenario,
-    mut game: Game,
+    mut live: Game,
     mut added_ids: Vec<usize>,
 ) -> MatrixResult<Row> {
     let before = Snapshot {
-        money: game.money as i64,
-        score: game.score,
+        money: live.money as i64,
+        score: live.score,
         added_ids: added_ids.clone(),
     };
+    let mut sim = live.clone();
 
-    for step in &scenario.steps {
-        if let Err(error) = execute_step(bot, step, &mut game, &mut added_ids).await {
+    for (index, step) in scenario.steps.iter().enumerate() {
+        if let Err(error) = execute_step(bot, step, &mut live, &mut sim, &mut added_ids).await {
             return Ok(Row {
                 name: scenario.name.clone(),
-                status: format!("ERROR: {error}"),
+                status: format!("ERROR: step {}: {error}", index + 1),
                 prediction: None,
                 actual_score: 0,
                 actual_money: 0,
@@ -2031,15 +2313,15 @@ async fn run_exotic(
         }
     }
 
-    let mut failures = Vec::new();
+    let mut failures = diff_state(&live, &sim, scenario.diff);
     for check in &scenario.checks {
-        if let Err(error) = check.evaluate(&game, &before) {
-            failures.push(error);
+        if let Err(error) = check.evaluate(&live, &before) {
+            failures.push(format!("check: {error}"));
         }
     }
 
     let detail = if failures.is_empty() {
-        format!("{} checks passed", scenario.checks.len())
+        format!("state matches ({:?})", scenario.diff)
     } else {
         failures.join("; ")
     };
@@ -2052,8 +2334,8 @@ async fn run_exotic(
             "FAIL".to_string()
         },
         prediction: None,
-        actual_score: game.score as i64 - before.score as i64,
-        actual_money: game.money as i64 - before.money,
+        actual_score: live.score as i64 - before.score as i64,
+        actual_money: live.money as i64 - before.money,
         detail,
     })
 }
