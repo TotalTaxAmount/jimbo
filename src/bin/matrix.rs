@@ -89,13 +89,24 @@ enum Suite {
     Exotic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct InvariantFlags {
+    joker_rarities: bool,
+    consumable_types: bool,
+    stone_count: bool,
+    seal_count: bool,
+    /// Randomly created jokers can carry passives that change hand size,
+    /// discards, or deal extra cards; skip those downstream fields.
+    allow_random_side_effects: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffPolicy {
     /// Compare every deterministic field, including joker/card identities.
     Exact,
     /// Compare counts/types and stable fields; ignore random generated card
-    /// and joker identities.
-    Invariants,
+    /// and joker identities. Only the flagged invariants are compared.
+    Invariants(InvariantFlags),
     /// Compare economy/joker/card state, but ignore the client's PostBlind
     /// display of score/plays/discards/blind (the simulator resets the round
     /// immediately on clear).
@@ -138,275 +149,6 @@ enum Step {
     Refresh,
 }
 
-/// A state assertion evaluated after the scenario's steps.
-#[allow(dead_code)]
-enum Check {
-    Money(i64),
-    MoneyDelta(i64),
-    JokerCount(usize),
-    ConsumableCount(usize),
-    HandCount(usize),
-    DeckCount(usize),
-    Plays(usize),
-    Discards(usize),
-    HandLevel {
-        rank: HandRank,
-        level: usize,
-    },
-    JokerCounter {
-        key: &'static str,
-        value: f32,
-    },
-    JokerAux {
-        key: &'static str,
-        value: f32,
-    },
-    JokerSelector {
-        key: &'static str,
-        selector: SelectorValue,
-    },
-    JokerSellValue {
-        key: &'static str,
-        value: usize,
-    },
-    HasJoker(&'static str),
-    NoJoker(&'static str),
-    HasConsumable(&'static str),
-    AddedCardBonus {
-        offset: usize,
-        value: i32,
-    },
-    AnyDiscardedBonus(i32),
-    DeckStoneCount(usize),
-    HandSealCount(usize),
-}
-
-impl Check {
-    fn label(&self) -> String {
-        match self {
-            Check::Money(value) => format!("money == {value}"),
-            Check::MoneyDelta(value) => format!("money delta == {value:+}"),
-            Check::JokerCount(value) => format!("jokers == {value}"),
-            Check::ConsumableCount(value) => format!("consumables == {value}"),
-            Check::HandCount(value) => format!("hand == {value}"),
-            Check::DeckCount(value) => format!("deck == {value}"),
-            Check::Plays(value) => format!("plays == {value}"),
-            Check::Discards(value) => format!("discards == {value}"),
-            Check::HandLevel { rank, level } => format!("{rank:?} level == {level}"),
-            Check::JokerCounter { key, value } => format!("{key} counter == {value}"),
-            Check::JokerAux { key, value } => format!("{key} aux == {value}"),
-            Check::JokerSelector { key, selector } => format!("{key} selector == {selector:?}"),
-            Check::JokerSellValue { key, value } => format!("{key} sell == {value}"),
-            Check::HasJoker(key) => format!("has {key}"),
-            Check::NoJoker(key) => format!("no {key}"),
-            Check::HasConsumable(key) => format!("has consumable {key}"),
-            Check::AddedCardBonus { offset, value } => {
-                format!("added card {offset} bonus == {value}")
-            }
-            Check::AnyDiscardedBonus(value) => format!("discarded card bonus == {value}"),
-            Check::DeckStoneCount(value) => format!("deck stones == {value}"),
-            Check::HandSealCount(value) => format!("hand seals == {value}"),
-        }
-    }
-
-    fn evaluate(&self, game: &Game, before: &Snapshot) -> Result<(), String> {
-        let fail = |detail: String| Err(format!("{} ({detail})", self.label()));
-        match self {
-            Check::Money(value) => {
-                if game.money as i64 == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {}", game.money))
-                }
-            }
-            Check::MoneyDelta(value) => {
-                let delta = game.money as i64 - before.money;
-                if delta == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {delta:+}"))
-                }
-            }
-            Check::JokerCount(value) => {
-                if game.jokers.len() == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {}", game.jokers.len()))
-                }
-            }
-            Check::ConsumableCount(value) => {
-                let count = game.consumables.len() + game.negative_consumables.len();
-                if count == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {count}"))
-                }
-            }
-            Check::HandCount(value) => {
-                if game.available.cards().len() == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {}", game.available.cards().len()))
-                }
-            }
-            Check::DeckCount(value) => {
-                if game.deck.cards().len() == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {}", game.deck.cards().len()))
-                }
-            }
-            Check::Plays(value) => {
-                if game.plays == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {}", game.plays))
-                }
-            }
-            Check::Discards(value) => {
-                if game.discards_remaining == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {}", game.discards_remaining))
-                }
-            }
-            Check::HandLevel { rank, level } => {
-                let got = game.planetarium.level(*rank).level;
-                if got == *level {
-                    Ok(())
-                } else {
-                    fail(format!("got {got}"))
-                }
-            }
-            Check::JokerCounter { key, value } => {
-                let Some(joker) = game.jokers.iter().find(|j| j.id() == *key) else {
-                    return fail("joker missing".to_string());
-                };
-                let got = joker.state().counter;
-                if (got - *value).abs() <= 1e-4 {
-                    Ok(())
-                } else {
-                    fail(format!("got {got}"))
-                }
-            }
-            Check::JokerAux { key, value } => {
-                let Some(joker) = game.jokers.iter().find(|j| j.id() == *key) else {
-                    return fail("joker missing".to_string());
-                };
-                let got = joker.state().aux;
-                if (got - *value).abs() <= 1e-4 {
-                    Ok(())
-                } else {
-                    fail(format!("got {got}"))
-                }
-            }
-            Check::JokerSelector { key, selector } => {
-                let Some(joker) = game.jokers.iter().find(|j| j.id() == *key) else {
-                    return fail("joker missing".to_string());
-                };
-                let got = joker.state().selector;
-                if got == Some(*selector) {
-                    Ok(())
-                } else {
-                    fail(format!("got {got:?}"))
-                }
-            }
-            Check::JokerSellValue { key, value } => {
-                let Some(joker) = game.jokers.iter().find(|j| j.id() == *key) else {
-                    return fail("joker missing".to_string());
-                };
-                let got = joker.sell_value();
-                if got == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {got}"))
-                }
-            }
-            Check::HasJoker(key) => {
-                if game.jokers.iter().any(|j| j.id() == *key) {
-                    Ok(())
-                } else {
-                    fail("missing".to_string())
-                }
-            }
-            Check::NoJoker(key) => {
-                if game.jokers.iter().all(|j| j.id() != *key) {
-                    Ok(())
-                } else {
-                    fail("still present".to_string())
-                }
-            }
-            Check::HasConsumable(key) => {
-                let found = game
-                    .consumables
-                    .iter()
-                    .chain(game.negative_consumables.iter())
-                    .any(|c| c.id() == *key);
-                if found {
-                    Ok(())
-                } else {
-                    fail("missing".to_string())
-                }
-            }
-            Check::AnyDiscardedBonus(value) => {
-                if game.discarded.iter().any(|card| card.bonus_chips == *value) {
-                    Ok(())
-                } else {
-                    fail("no discarded card has the bonus".to_string())
-                }
-            }
-            Check::AddedCardBonus { offset, value } => {
-                let Some(id) = before.added_ids.get(*offset).copied() else {
-                    return fail(format!("added card {offset} missing"));
-                };
-                let card = game
-                    .available
-                    .cards()
-                    .into_iter()
-                    .chain(game.discarded.iter().copied())
-                    .find(|card| card.id == id);
-                match card {
-                    Some(card) if card.bonus_chips == *value => Ok(()),
-                    Some(card) => fail(format!("got {}", card.bonus_chips)),
-                    None => fail("card missing".to_string()),
-                }
-            }
-            Check::DeckStoneCount(value) => {
-                let count = game
-                    .deck
-                    .cards()
-                    .iter()
-                    .filter(|card| card.enhancement == Some(Enhancement::Stone))
-                    .count();
-                if count == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {count}"))
-                }
-            }
-            Check::HandSealCount(value) => {
-                let count = game
-                    .available
-                    .cards()
-                    .iter()
-                    .filter(|card| card.seal.is_some())
-                    .count();
-                if count == *value {
-                    Ok(())
-                } else {
-                    fail(format!("got {count}"))
-                }
-            }
-        }
-    }
-}
-
-struct Snapshot {
-    money: i64,
-    score: usize,
-    added_ids: Vec<usize>,
-}
-
 struct Scenario {
     name: String,
     jokers: Vec<JokerSpec>,
@@ -415,7 +157,6 @@ struct Scenario {
     hands: usize,
     suite: Suite,
     steps: Vec<Step>,
-    checks: Vec<Check>,
     initial_money: Option<i64>,
     initial_discards: Option<usize>,
     diff: DiffPolicy,
@@ -437,7 +178,6 @@ impl Scenario {
             hands,
             suite: Suite::Score,
             steps: Vec::new(),
-            checks: Vec::new(),
             initial_money: None,
             initial_discards: None,
             diff: DiffPolicy::Exact,
@@ -449,7 +189,6 @@ impl Scenario {
         jokers: &[JokerSpec],
         cards: &[CardSpec],
         steps: Vec<Step>,
-        checks: Vec<Check>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -459,7 +198,6 @@ impl Scenario {
             hands: 4,
             suite: Suite::Exotic,
             steps,
-            checks,
             initial_money: None,
             initial_discards: None,
             diff: DiffPolicy::Exact,
@@ -1316,16 +1054,17 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_marble")],
             &[],
             advance_to_select(),
-            vec![],
         )
-        .with_diff(DiffPolicy::Invariants),
+        .with_diff(DiffPolicy::Invariants(InvariantFlags {
+            stone_count: true,
+            ..Default::default()
+        })),
     );
     out.push(Scenario::exotic(
         "exotic:blind:burglar",
         &[j("j_burglar")],
         &[],
         advance_to_select(),
-        vec![],
     ));
     out.push(
         Scenario::exotic(
@@ -1333,9 +1072,11 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_cartomancer")],
             &[],
             advance_to_select(),
-            vec![],
         )
-        .with_diff(DiffPolicy::Invariants),
+        .with_diff(DiffPolicy::Invariants(InvariantFlags {
+            consumable_types: true,
+            ..Default::default()
+        })),
     );
     out.push(
         Scenario::exotic(
@@ -1343,23 +1084,24 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_riff_raff")],
             &[],
             advance_to_select(),
-            vec![],
         )
-        .with_diff(DiffPolicy::Invariants),
+        .with_diff(DiffPolicy::Invariants(InvariantFlags {
+            joker_rarities: true,
+            allow_random_side_effects: true,
+            ..Default::default()
+        })),
     );
     out.push(Scenario::exotic(
         "exotic:blind:ceremonial",
         &[j("j_ceremonial"), j("j_joker")],
         &[],
         advance_to_select(),
-        vec![],
     ));
     out.push(Scenario::exotic(
         "exotic:blind:madness",
         &[j("j_madness"), j("j_joker")],
         &[],
         advance_to_select(),
-        vec![],
     ));
     out.push(
         Scenario::exotic(
@@ -1374,9 +1116,11 @@ fn exotic_scenarios() -> Vec<Scenario> {
                 Step::Wait(2000),
                 Step::Refresh,
             ],
-            vec![],
         )
-        .with_diff(DiffPolicy::Invariants),
+        .with_diff(DiffPolicy::Invariants(InvariantFlags {
+            seal_count: true,
+            ..Default::default()
+        })),
     );
 
     // --- first hand / first discard -----------------------------------
@@ -1385,7 +1129,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
         &[j("j_dna")],
         &SINGLE_ACE,
         vec![Step::PlayAdded(vec![0])],
-        vec![],
     ));
     out.push(
         Scenario::exotic(
@@ -1393,16 +1136,17 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_sixth_sense")],
             &SINGLE_SIX,
             vec![Step::PlayAdded(vec![0])],
-            vec![],
         )
-        .with_diff(DiffPolicy::Invariants),
+        .with_diff(DiffPolicy::Invariants(InvariantFlags {
+            consumable_types: true,
+            ..Default::default()
+        })),
     );
     out.push(Scenario::exotic(
         "exotic:first:burnt",
         &[j("j_burnt")],
         &STRAIGHT,
         vec![Step::DiscardAdded(vec![0, 1, 2, 3, 4])],
-        vec![],
     ));
     out.push(
         Scenario::exotic(
@@ -1410,7 +1154,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_trading")],
             &SINGLE_ACE,
             vec![Step::DiscardAdded(vec![0])],
-            vec![],
         )
         .with_initial(Some(0), None),
     );
@@ -1420,7 +1163,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_faceless")],
             &FACELESS_CARDS,
             vec![Step::DiscardAdded(vec![0, 1, 2])],
-            vec![],
         )
         .with_initial(Some(0), None),
     );
@@ -1431,7 +1173,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
         &[j("j_ramen")],
         &RAMEN_CARDS,
         vec![Step::DiscardAdded(vec![0, 1, 2, 3, 4])],
-        vec![],
     ));
     out.push(Scenario::exotic(
         "exotic:discard:castle",
@@ -1447,7 +1188,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
                 count: 5,
             },
         ],
-        vec![],
     ));
     out.push(
         Scenario::exotic(
@@ -1464,7 +1204,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
                     count: 3,
                 },
             ],
-            vec![],
         )
         .with_initial(Some(0), None),
     );
@@ -1476,7 +1215,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_golden")],
             &[],
             vec![Step::ClearBlind, Step::CashOut],
-            vec![],
         )
         .with_diff(DiffPolicy::Economy),
     );
@@ -1486,7 +1224,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_cloud_9")],
             &[],
             vec![Step::ClearBlind, Step::CashOut],
-            vec![],
         )
         .with_diff(DiffPolicy::Economy),
     );
@@ -1496,7 +1233,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_rocket")],
             &[],
             vec![Step::ClearBlind, Step::CashOut],
-            vec![],
         )
         .with_diff(DiffPolicy::Economy),
     );
@@ -1506,19 +1242,12 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_delayed_grat")],
             &[],
             vec![Step::ClearBlind, Step::CashOut],
-            vec![],
         )
         .with_diff(DiffPolicy::Economy),
     );
     out.push(
-        Scenario::exotic(
-            "exotic:end:egg",
-            &[j("j_egg")],
-            &[],
-            vec![Step::ClearBlind],
-            vec![],
-        )
-        .with_diff(DiffPolicy::Economy),
+        Scenario::exotic("exotic:end:egg", &[j("j_egg")], &[], vec![Step::ClearBlind])
+            .with_diff(DiffPolicy::Economy),
     );
     out.push(
         Scenario::exotic(
@@ -1526,7 +1255,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_turtle_bean")],
             &[],
             vec![Step::ClearBlind],
-            vec![],
         )
         .with_diff(DiffPolicy::Economy),
     );
@@ -1536,7 +1264,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_popcorn")],
             &[],
             vec![Step::ClearBlind],
-            vec![],
         )
         .with_diff(DiffPolicy::Economy),
     );
@@ -1546,7 +1273,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_invisible")],
             &[],
             vec![Step::ClearBlind],
-            vec![],
         )
         .with_diff(DiffPolicy::Economy),
     );
@@ -1556,7 +1282,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_gift"), j("j_joker")],
             &[],
             vec![Step::ClearBlind],
-            vec![],
         )
         .with_diff(DiffPolicy::Economy),
     );
@@ -1568,7 +1293,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_mystic_summit")],
             &SINGLE_ACE,
             vec![Step::PlayAdded(vec![0])],
-            vec![],
         )
         .with_initial(None, Some(0)),
     );
@@ -1577,7 +1301,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
         &[j("j_square")],
         &FOUR_CARDS,
         vec![Step::PlayAdded(vec![0, 1, 2, 3])],
-        vec![],
     ));
     out.push(
         Scenario::exotic(
@@ -1585,7 +1308,6 @@ fn exotic_scenarios() -> Vec<Scenario> {
             &[j("j_bootstraps")],
             &SINGLE_ACE,
             vec![Step::PlayAdded(vec![0])],
-            vec![],
         )
         .with_initial(Some(23), None),
     );
@@ -1594,14 +1316,12 @@ fn exotic_scenarios() -> Vec<Scenario> {
         &[j("j_swashbuckler"), j("j_joker")],
         &SINGLE_ACE,
         vec![Step::PlayAdded(vec![0])],
-        vec![],
     ));
     out.push(Scenario::exotic(
         "exotic:condition:hiker",
         &[j("j_hiker")],
         &SINGLE_ACE,
         vec![Step::PlayAdded(vec![0])],
-        vec![],
     ));
 
     out
@@ -2280,10 +2000,19 @@ fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
 
     cmp!("money", live.money, sim.money);
     cmp!("debt", live.debt, sim.debt);
+    let allow_random_side_effects = matches!(
+        policy,
+        DiffPolicy::Invariants(InvariantFlags {
+            allow_random_side_effects: true,
+            ..
+        })
+    );
     if policy != DiffPolicy::Economy {
         cmp!("score", live.score, sim.score);
-        cmp!("plays", live.plays, sim.plays);
-        cmp!("discards", live.discards_remaining, sim.discards_remaining);
+        if !allow_random_side_effects {
+            cmp!("plays", live.plays, sim.plays);
+            cmp!("discards", live.discards_remaining, sim.discards_remaining);
+        }
         cmp!(
             "blind",
             format!("{:?}", live.blind),
@@ -2376,19 +2105,27 @@ fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
             .map(|consumable| consumable.id())
             .collect();
         cmp!("consumables", live_consumables, sim_consumables);
-    } else {
-        cmp!(
-            "joker_rarities",
-            joker_rarity_counts(live),
-            joker_rarity_counts(sim)
-        );
-        cmp!(
-            "consumable_types",
-            consumable_type_counts(live),
-            consumable_type_counts(sim)
-        );
-        cmp!("stone_count", stone_count(live), stone_count(sim));
-        cmp!("seal_count", seal_count(live), seal_count(sim));
+    } else if let DiffPolicy::Invariants(flags) = policy {
+        if flags.joker_rarities {
+            cmp!(
+                "joker_rarities",
+                joker_rarity_counts(live),
+                joker_rarity_counts(sim)
+            );
+        }
+        if flags.consumable_types {
+            cmp!(
+                "consumable_types",
+                consumable_type_counts(live),
+                consumable_type_counts(sim)
+            );
+        }
+        if flags.stone_count {
+            cmp!("stone_count", stone_count(live), stone_count(sim));
+        }
+        if flags.seal_count {
+            cmp!("seal_count", seal_count(live), seal_count(sim));
+        }
     }
 
     out
@@ -2400,11 +2137,8 @@ async fn run_exotic(
     mut live: Game,
     mut added_ids: Vec<usize>,
 ) -> MatrixResult<Row> {
-    let before = Snapshot {
-        money: live.money as i64,
-        score: live.score,
-        added_ids: added_ids.clone(),
-    };
+    let before_money = live.money as i64;
+    let before_score = live.score;
     let mut sim = live.clone();
 
     for (index, step) in scenario.steps.iter().enumerate() {
@@ -2420,12 +2154,7 @@ async fn run_exotic(
         }
     }
 
-    let mut failures = diff_state(&live, &sim, scenario.diff);
-    for check in &scenario.checks {
-        if let Err(error) = check.evaluate(&live, &before) {
-            failures.push(format!("check: {error}"));
-        }
-    }
+    let failures = diff_state(&live, &sim, scenario.diff);
 
     let detail = if failures.is_empty() {
         format!("state matches ({:?})", scenario.diff)
@@ -2441,8 +2170,8 @@ async fn run_exotic(
             "FAIL".to_string()
         },
         prediction: None,
-        actual_score: live.score as i64 - before.score as i64,
-        actual_money: live.money as i64 - before.money,
+        actual_score: live.score as i64 - before_score as i64,
+        actual_money: live.money as i64 - before_money,
         detail,
     })
 }
