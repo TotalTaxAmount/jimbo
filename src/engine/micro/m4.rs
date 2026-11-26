@@ -4,7 +4,7 @@ use std::time::Instant;
 use balatro_rs::{action::Action, card::Card, deck::Deck, game::Game, stage::Stage};
 
 use super::rollout::{self, RootAction, Trial};
-use super::{CandidateGenerator, discard_candidates};
+use super::{discard_candidates, CandidateGenerator};
 
 /// Evaluate a root action with a one-ply recursive expectimax: after the
 /// root's draw, the next decision is chosen by lookahead rather than a fixed
@@ -28,6 +28,10 @@ pub(crate) fn evaluate_root(
             .map(|index| game.jokers[*index].clone())
             .collect();
     }
+    // Blueprint/Brainstorm resolve their copied effects by joker position at
+    // registration time, so a permuted lineup needs a fresh registry. This
+    // also gives each rollout its own effect instances.
+    sim.register_jokers();
 
     if !apply_action(&mut sim, action) {
         return None;
@@ -269,5 +273,47 @@ mod tests {
         assert!(trial.cleared);
         // $3 small-blind base + one unused hand.
         assert_eq!(trial.cash, 4);
+    }
+
+    #[test]
+    fn reordered_jokers_rebuild_cached_effects() {
+        use balatro_rs::joker::{Blueprint, Jokers, Seltzer};
+
+        let mut game = pair_game(4);
+        let mut blueprint = Jokers::Blueprint(Blueprint::default());
+        blueprint.set_instance_id(1);
+        let mut seltzer = Jokers::Seltzer(Seltzer::default());
+        seltzer.set_instance_id(2);
+        let mut state = seltzer.state();
+        state.counter = 1.0;
+        seltzer.set_state(state);
+        game.jokers = vec![blueprint, seltzer];
+        game.register_jokers();
+
+        let card = game.available.cards()[0];
+        let action = RootAction {
+            play: Some(vec![card]),
+            discard: None,
+            joker_order: Some(vec![1, 0]),
+        };
+        let trial = evaluate_root(
+            &game,
+            &action,
+            &[],
+            &CandidateGenerator::new(),
+            0,
+            Instant::now() + std::time::Duration::from_secs(1),
+            0,
+        )
+        .expect("simulation");
+
+        // Ground truth: the permuted lineup registered from scratch. With
+        // Blueprint last it copies nothing, so only Seltzer retriggers.
+        let mut permuted = game.clone();
+        permuted.jokers = vec![game.jokers[1].clone(), game.jokers[0].clone()];
+        permuted.register_jokers();
+        let expected = permuted.calc_score_pure(&[card]).expect("score");
+
+        assert_eq!(trial.progress, expected.score as usize);
     }
 }

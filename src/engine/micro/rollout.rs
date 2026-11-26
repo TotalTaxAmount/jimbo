@@ -37,6 +37,7 @@ pub fn simulate(game: &Game, action: &RootAction, world: &[Card], seed: u64) -> 
             .map(|index| game.jokers[*index].clone())
             .collect();
     }
+    sim.register_jokers();
 
     if let Some(cards) = &action.play {
         select_cards(&mut sim, cards);
