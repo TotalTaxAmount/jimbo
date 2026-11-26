@@ -120,17 +120,40 @@ fn next_actions(game: &Game, generator: &CandidateGenerator) -> Vec<RootAction> 
         return Vec::new();
     }
 
+    let analysis = generator.analyze_plays(game, &hand);
     let mut actions = Vec::new();
     let mut seen: HashSet<(u8, Vec<usize>)> = HashSet::new();
     let mut base: Option<Vec<usize>> = None;
 
-    if let Some(best) = generator.top_play_unordered(game, &hand) {
-        let best = generator.order_candidate(game, &hand, &best);
-        base = Some(best.indices.clone());
-        push_play(&mut actions, &mut seen, &best.indices, &hand);
+    if let Some(stat) = &analysis.best_score {
+        let ordered = generator
+            .order_indices(game, &hand, &stat.indices)
+            .map(|candidate| candidate.indices)
+            .unwrap_or_else(|| stat.indices.clone());
+        base = Some(ordered.clone());
+        push_play(&mut actions, &mut seen, &ordered, &hand);
     }
-    if let Some(money) = generator.money_plays(game, &hand, 1).into_iter().next() {
-        push_play(&mut actions, &mut seen, &money.indices, &hand);
+    if let Some(stat) = &analysis.best_money {
+        let ordered = generator
+            .order_indices(game, &hand, &stat.indices)
+            .map(|candidate| candidate.indices)
+            .unwrap_or_else(|| stat.indices.clone());
+        push_play(&mut actions, &mut seen, &ordered, &hand);
+    }
+
+    // Repeat the previous hand rank, then the best other ranks. These are
+    // deliberate setup actions for history-dependent effects.
+    if let Some(last) = game.last_hand_rank()
+        && let Some((_, stat)) = analysis.by_rank.iter().find(|(rank, _)| *rank == last)
+    {
+        push_play(&mut actions, &mut seen, &stat.indices, &hand);
+    }
+    for (_, stat) in analysis
+        .by_rank
+        .iter()
+        .take(generator.next_rank_actions() + 1)
+    {
+        push_play(&mut actions, &mut seen, &stat.indices, &hand);
     }
 
     if let Some(base) = base
@@ -150,7 +173,7 @@ fn next_actions(game: &Game, generator: &CandidateGenerator) -> Vec<RootAction> 
         }
     }
 
-    actions.truncate(3);
+    actions.truncate(6);
     actions
 }
 
@@ -226,6 +249,8 @@ mod tests {
         available::Available,
         card::{Enhancement, Suit, Value},
         config::Config,
+        hand::SelectHand,
+        rank::HandRank,
         stage::{Blind, Stage},
     };
     use itertools::Itertools;
@@ -367,5 +392,41 @@ mod tests {
             .fold(f64::MIN, f64::max);
 
         assert_eq!(chosen, best_possible);
+    }
+
+    #[test]
+    fn recursive_actions_include_the_last_hand_rank() {
+        let king1 = Card::new(Value::King, Suit::Heart);
+        let king2 = Card::new(Value::King, Suit::Diamond);
+        let mut game = pair_game(4);
+        game.available = Available::from_cards(vec![(king1, false), (king2, false)]);
+        let pair = SelectHand::new(vec![king1, king2]).best_hand().unwrap();
+        game.calc_score(pair);
+        assert_eq!(game.last_hand_rank(), Some(HandRank::OnePair));
+
+        // A flush outscores the pair, but the pair is the repeat action.
+        let cards = [
+            Card::new(Value::King, Suit::Heart),
+            Card::new(Value::King, Suit::Heart),
+            Card::new(Value::Queen, Suit::Heart),
+            Card::new(Value::Jack, Suit::Heart),
+            Card::new(Value::Nine, Suit::Heart),
+        ];
+        game.available = Available::from_cards(cards.iter().map(|card| (*card, false)).collect());
+
+        let actions = next_actions(&game, &CandidateGenerator::new());
+        let hand = game.available.cards();
+        let repeats_pair = actions
+            .iter()
+            .filter_map(|action| action.play.as_ref())
+            .any(|played| {
+                let indices: Vec<usize> = played
+                    .iter()
+                    .filter_map(|card| hand.iter().position(|candidate| candidate.id == card.id))
+                    .collect();
+                super::super::play_rank(&game, &hand, &indices) == Some(HandRank::OnePair)
+            });
+
+        assert!(repeats_pair);
     }
 }

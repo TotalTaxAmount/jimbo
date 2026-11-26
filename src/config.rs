@@ -36,6 +36,20 @@ pub struct MicroConfig {
     pub order_exact_limit: usize,
     /// Wall-clock budget per joker-order search. `null` or `0` disables it.
     pub order_budget_ms: Option<u64>,
+    /// Exact joint card+joker search is used up to this many jokers.
+    pub joint_exact_jokers: usize,
+    /// Coordinate-ascent iterations for larger joint searches.
+    pub joint_iterations: usize,
+    /// Wall-clock budget per joint play-configuration search.
+    pub joint_budget_ms: Option<u64>,
+    /// How many top plays get a joint card+joker search.
+    pub joint_candidates: usize,
+    /// How many made-hand ranks are added as setup candidates.
+    pub rank_candidates: usize,
+    /// Maximum number of play/discard roots evaluated per decision.
+    pub root_candidates: usize,
+    /// How many extra hand ranks the recursive search considers.
+    pub next_rank_actions: usize,
     /// Fixed world-shuffle seed; `null` derives it from the state.
     pub world_seed: Option<u64>,
     /// Evaluate worlds on all available cores. Results are aggregated in
@@ -53,6 +67,13 @@ impl Default for MicroConfig {
             top_plays: 8,
             order_exact_limit: 6,
             order_budget_ms: None,
+            joint_exact_jokers: 5,
+            joint_iterations: 3,
+            joint_budget_ms: Some(1_500),
+            joint_candidates: 4,
+            rank_candidates: 5,
+            root_candidates: 12,
+            next_rank_actions: 2,
             world_seed: None,
             parallel: true,
         }
@@ -68,6 +89,12 @@ impl MicroConfig {
 
     pub fn order_budget(&self) -> Option<Duration> {
         self.order_budget_ms
+            .map(Duration::from_millis)
+            .filter(|budget| !budget.is_zero())
+    }
+
+    pub fn joint_budget(&self) -> Option<Duration> {
+        self.joint_budget_ms
             .map(Duration::from_millis)
             .filter(|budget| !budget.is_zero())
     }
@@ -96,6 +123,27 @@ impl MicroConfig {
                 }
                 "JIMBO_ORDER_BUDGET_MS" => {
                     set_optional(key, value, &mut self.order_budget_ms, &mut warnings)
+                }
+                "JIMBO_JOINT_EXACT_JOKERS" => {
+                    set(key, value, &mut self.joint_exact_jokers, &mut warnings)
+                }
+                "JIMBO_JOINT_ITERATIONS" => {
+                    set(key, value, &mut self.joint_iterations, &mut warnings)
+                }
+                "JIMBO_JOINT_BUDGET_MS" => {
+                    set_optional(key, value, &mut self.joint_budget_ms, &mut warnings)
+                }
+                "JIMBO_JOINT_CANDIDATES" => {
+                    set(key, value, &mut self.joint_candidates, &mut warnings)
+                }
+                "JIMBO_RANK_CANDIDATES" => {
+                    set(key, value, &mut self.rank_candidates, &mut warnings)
+                }
+                "JIMBO_ROOT_CANDIDATES" => {
+                    set(key, value, &mut self.root_candidates, &mut warnings)
+                }
+                "JIMBO_NEXT_RANK_ACTIONS" => {
+                    set(key, value, &mut self.next_rank_actions, &mut warnings)
                 }
                 "JIMBO_WORLD_SEED" => set_optional(key, value, &mut self.world_seed, &mut warnings),
                 "JIMBO_PARALLEL" => set_bool(key, value, &mut self.parallel, &mut warnings),

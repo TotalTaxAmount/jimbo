@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use balatro_rs::{
@@ -6,6 +6,8 @@ use balatro_rs::{
     available::Available as EngineAvailable,
     card::{Card, Enhancement},
     game::{Game, ScoreEvaluation},
+    hand::SelectHand,
+    rank::HandRank,
     stage::Stage as EngineStage,
 };
 use itertools::Itertools;
@@ -29,6 +31,18 @@ struct CandidateGenerator {
     order_exact_limit: usize,
     /// Optional wall-clock cap per order search.
     order_budget: Option<Duration>,
+    /// Exact joint card+joker search up to this many jokers.
+    joint_exact_jokers: usize,
+    /// How many top plays get a joint configuration search.
+    joint_candidates: usize,
+    /// Coordinate-ascent iterations for larger joint searches.
+    joint_iterations: usize,
+    /// Optional wall-clock cap per joint search.
+    joint_budget: Option<Duration>,
+    /// How many made-hand ranks are added as setup candidates.
+    rank_candidates: usize,
+    /// How many extra hand ranks the recursive search considers.
+    next_rank_actions: usize,
 }
 
 impl Default for CandidateGenerator {
@@ -65,6 +79,8 @@ pub(crate) struct Candidate {
     pub(crate) evaluation: ScoreEvaluation,
     /// Joker order this candidate was scored under, when one was chosen.
     pub(crate) joker_order: Option<Vec<usize>>,
+    /// Made-hand rank when this candidate is a deliberate rank setup play.
+    pub(crate) rank: Option<HandRank>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +108,27 @@ struct OrderChoice {
     cash: Option<usize>,
 }
 
+#[derive(Clone)]
+struct PlayStat {
+    indices: Vec<usize>,
+    score: f64,
+    money: f64,
+}
+
+struct PlayAnalysis {
+    best_score: Option<PlayStat>,
+    best_money: Option<PlayStat>,
+    by_rank: Vec<(HandRank, PlayStat)>,
+}
+
+#[derive(Clone)]
+struct JointChoice {
+    indices: Vec<usize>,
+    order: Option<Vec<usize>>,
+    evaluation: ScoreEvaluation,
+    cash: Option<usize>,
+}
+
 struct OrderSearch<'a> {
     game: &'a Game,
     hand: &'a [Card],
@@ -102,23 +139,25 @@ struct OrderSearch<'a> {
 
 impl CandidateGenerator {
     pub fn new() -> Self {
+        Self::from_config(&MicroConfig::default())
+    }
+
+    fn from_config(config: &MicroConfig) -> Self {
         Self {
-            top_plays: 8,
-            order_exact_limit: 6,
-            order_budget: None,
+            top_plays: config.top_plays.max(1),
+            order_exact_limit: config.order_exact_limit,
+            order_budget: config.order_budget(),
+            joint_exact_jokers: config.joint_exact_jokers,
+            joint_candidates: config.joint_candidates.max(1),
+            joint_iterations: config.joint_iterations.max(1),
+            joint_budget: config.joint_budget(),
+            rank_candidates: config.rank_candidates,
+            next_rank_actions: config.next_rank_actions,
         }
     }
 
-    fn with_config(
-        top_plays: usize,
-        order_exact_limit: usize,
-        order_budget: Option<Duration>,
-    ) -> Self {
-        Self {
-            top_plays: top_plays.max(1),
-            order_exact_limit,
-            order_budget,
-        }
+    pub(crate) fn next_rank_actions(&self) -> usize {
+        self.next_rank_actions
     }
 
     pub(crate) fn top_plays(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
@@ -145,6 +184,7 @@ impl CandidateGenerator {
                         indices: selection,
                         evaluation,
                         joker_order: None,
+                        rank: None,
                     });
                 }
             }
@@ -162,6 +202,7 @@ impl CandidateGenerator {
                     indices,
                     evaluation,
                     joker_order: None,
+                    rank: None,
                 }
             })
             .collect()
@@ -194,6 +235,7 @@ impl CandidateGenerator {
             indices,
             evaluation,
             joker_order: None,
+            rank: candidate.rank,
         }
     }
 
@@ -205,6 +247,89 @@ impl CandidateGenerator {
         let mut ordered = self.order_all(game, hand, candidates);
         ordered.sort_by(compare_money);
         ordered
+    }
+
+    /// One enumeration shared by the recursive action set: best score, best
+    /// money, and the best play for every made-hand rank present.
+    fn analyze_plays(&self, game: &Game, hand: &[Card]) -> PlayAnalysis {
+        let mut best_score: Option<PlayStat> = None;
+        let mut best_money: Option<PlayStat> = None;
+        let mut by_rank: Vec<(HandRank, PlayStat)> = Vec::new();
+
+        for candidate in self.enumerate(game, hand) {
+            let stat = PlayStat {
+                indices: candidate.indices.clone(),
+                score: candidate.evaluation.score,
+                money: candidate.evaluation.money_delta,
+            };
+
+            if best_score
+                .as_ref()
+                .is_none_or(|best| stat_better(&stat, best))
+            {
+                best_score = Some(stat.clone());
+            }
+            if best_money.as_ref().is_none_or(|best| {
+                stat.money > best.money + 1e-9
+                    || ((stat.money - best.money).abs() <= 1e-9 && stat.score > best.score + 1e-9)
+            }) {
+                best_money = Some(stat.clone());
+            }
+
+            if let Some(rank) = play_rank(game, hand, &stat.indices) {
+                if let Some(entry) = by_rank.iter_mut().find(|(value, _)| *value == rank) {
+                    if stat_better(&stat, &entry.1) {
+                        entry.1 = stat;
+                    }
+                } else {
+                    by_rank.push((rank, stat));
+                }
+            }
+        }
+
+        by_rank.sort_by(|left, right| {
+            if stat_better(&left.1, &right.1) {
+                std::cmp::Ordering::Less
+            } else if stat_better(&right.1, &left.1) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+
+        PlayAnalysis {
+            best_score,
+            best_money,
+            by_rank,
+        }
+    }
+
+    /// Best play of every made-hand rank, ordered for the current lineup.
+    fn top_plays_by_rank(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
+        self.analyze_plays(game, hand)
+            .by_rank
+            .into_iter()
+            .take(limit)
+            .filter_map(|(rank, stat)| {
+                self.order_indices(game, hand, &stat.indices)
+                    .map(|mut candidate| {
+                        candidate.rank = Some(rank);
+                        candidate
+                    })
+            })
+            .collect()
+    }
+
+    fn order_indices(&self, game: &Game, hand: &[Card], indices: &[usize]) -> Option<Candidate> {
+        let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+        let current = game.calc_score_pure(&cards)?;
+        let (indices, evaluation) = self.best_card_order(game, hand, indices, current);
+        Some(Candidate {
+            indices,
+            evaluation,
+            joker_order: None,
+            rank: None,
+        })
     }
 
     fn best_card_order(
@@ -234,18 +359,6 @@ impl CandidateGenerator {
             }
         }
         (best_indices, best)
-    }
-
-    /// Best joker order for one specific play. Exact permutation search up to
-    /// `order_exact_limit`; larger lineups use local move search.
-    pub(crate) fn best_play_order(
-        &self,
-        game: &Game,
-        hand: &[Card],
-        indices: &[usize],
-        goal: OrderGoal,
-    ) -> Option<OrderChoice> {
-        self.best_play_order_from(game, hand, indices, goal, None)
     }
 
     fn best_play_order_from(
@@ -424,6 +537,180 @@ impl CandidateGenerator {
         best
     }
 
+    /// Jointly choose the card order and joker order for one play subset.
+    /// Exact up to `joint_exact_jokers`; coordinate ascent above that.
+    pub(crate) fn best_play_configuration(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        indices: &[usize],
+        goal: OrderGoal,
+    ) -> Option<JointChoice> {
+        if indices.len() <= 1 {
+            let choice = self.best_play_order_from(game, hand, indices, goal, None)?;
+            return Some(JointChoice {
+                indices: indices.to_vec(),
+                order: choice.order,
+                evaluation: choice.evaluation,
+                cash: choice.cash,
+            });
+        }
+
+        let deadline = self.joint_budget.map(|budget| Instant::now() + budget);
+        if game.jokers.len() <= self.joint_exact_jokers {
+            self.exact_joint_search(game, hand, indices, goal, deadline)
+        } else {
+            self.alternating_joint_search(game, hand, indices, goal, deadline)
+        }
+    }
+
+    fn exact_joint_search(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        indices: &[usize],
+        goal: OrderGoal,
+        deadline: Option<Instant>,
+    ) -> Option<JointChoice> {
+        let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        let count = game.jokers.len();
+        let mut best: Option<(Vec<usize>, Option<Vec<usize>>, OrderSample)> = None;
+
+        if let Some(sample) = self.sample_order(game, hand, indices, None, goal) {
+            best = Some((indices.to_vec(), None, sample));
+        }
+
+        for order in (0..count).permutations(count) {
+            if expired() {
+                break;
+            }
+            if order
+                .iter()
+                .enumerate()
+                .all(|(index, value)| index == *value)
+            {
+                continue;
+            }
+            let mut variant = reordered_game(game, Some(&order));
+            for cards in indices.iter().permutations(indices.len()) {
+                if expired() {
+                    break;
+                }
+                let card_order: Vec<usize> = cards.into_iter().copied().collect();
+                let Some(sample) = self.sample_cards(&mut variant, hand, &card_order, goal) else {
+                    continue;
+                };
+                let better = best
+                    .as_ref()
+                    .is_none_or(|(_, _, current)| sample_better(goal, &sample, current));
+                if better {
+                    best = Some((card_order, Some(order.clone()), sample));
+                }
+            }
+        }
+
+        best.map(|(indices, order, sample)| JointChoice {
+            indices,
+            order,
+            evaluation: sample.evaluation,
+            cash: sample.cash,
+        })
+    }
+
+    fn alternating_joint_search(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        indices: &[usize],
+        goal: OrderGoal,
+        deadline: Option<Instant>,
+    ) -> Option<JointChoice> {
+        let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        let choice = self.best_play_order_from(game, hand, indices, goal, None)?;
+        let mut best_cards = indices.to_vec();
+        let mut best_order = choice.order;
+        let mut best_sample = OrderSample {
+            score: choice.evaluation.score,
+            money: choice.evaluation.money_delta,
+            cash: choice.cash,
+            evaluation: choice.evaluation,
+        };
+        let mut best = JointChoice {
+            indices: best_cards.clone(),
+            order: best_order.clone(),
+            evaluation: best_sample.evaluation.clone(),
+            cash: best_sample.cash,
+        };
+
+        for _ in 0..self.joint_iterations {
+            if expired() {
+                break;
+            }
+            let mut improved = false;
+
+            // Best card order under the current joker order.
+            let mut variant = reordered_game(game, best_order.as_deref());
+            let mut card_best: Option<(Vec<usize>, OrderSample)> = None;
+            for cards in best_cards.iter().permutations(best_cards.len()) {
+                if expired() {
+                    break;
+                }
+                let card_order: Vec<usize> = cards.into_iter().copied().collect();
+                let Some(sample) = self.sample_cards(&mut variant, hand, &card_order, goal) else {
+                    continue;
+                };
+                if card_best
+                    .as_ref()
+                    .is_none_or(|(_, current)| sample_better(goal, &sample, current))
+                {
+                    card_best = Some((card_order, sample));
+                }
+            }
+            if let Some((cards, sample)) = card_best
+                && sample_better(goal, &sample, &best_sample)
+            {
+                best_cards = cards;
+                best_sample = sample;
+                improved = true;
+                best = JointChoice {
+                    indices: best_cards.clone(),
+                    order: best_order.clone(),
+                    evaluation: best_sample.evaluation.clone(),
+                    cash: best_sample.cash,
+                };
+            }
+
+            // Best joker order under the chosen card order.
+            if let Some(choice) =
+                self.best_play_order_from(game, hand, &best_cards, goal, best_order.as_deref())
+            {
+                let sample = OrderSample {
+                    score: choice.evaluation.score,
+                    money: choice.evaluation.money_delta,
+                    cash: choice.cash,
+                    evaluation: choice.evaluation,
+                };
+                if sample_better(goal, &sample, &best_sample) {
+                    best_order = choice.order;
+                    best_sample = sample;
+                    improved = true;
+                    best = JointChoice {
+                        indices: best_cards.clone(),
+                        order: best_order.clone(),
+                        evaluation: best_sample.evaluation.clone(),
+                        cash: best_sample.cash,
+                    };
+                }
+            }
+
+            if !improved || expired() {
+                break;
+            }
+        }
+
+        Some(best)
+    }
+
     fn sample_order(
         &self,
         game: &Game,
@@ -439,24 +726,35 @@ impl CandidateGenerator {
                 .all(|(index, value)| index == *value)
         });
         let order = order.filter(|_| !identity);
+        let mut variant = reordered_game(game, order);
+        self.sample_cards(&mut variant, hand, indices, goal)
+    }
 
-        let mut variant = game.clone();
-        if let Some(order) = order {
-            variant.jokers = order
-                .iter()
-                .map(|index| game.jokers[*index].clone())
-                .collect();
-            // Blueprint/Brainstorm/Mime resolve by position.
-            variant.register_jokers();
-        }
-
+    fn sample_cards(
+        &self,
+        game: &mut Game,
+        hand: &[Card],
+        indices: &[usize],
+        goal: OrderGoal,
+    ) -> Option<OrderSample> {
         let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
-        let evaluation = variant.calc_score_pure(&cards)?;
+        let evaluation = game.calc_score_pure(&cards)?;
+
         let cash = if goal == OrderGoal::Cash {
-            Some(cash_if_clears(&variant, hand, indices)?)
+            let guaranteed = game.score + evaluation.min_score >= game.required_score();
+            if guaranteed {
+                // Expected scoring money plus deterministic held Gold. The
+                // blind reward is constant across orders for the same play.
+                let played_ids: Vec<usize> = indices.iter().map(|index| hand[*index].id).collect();
+                let gold = game.held_gold_money(&played_ids);
+                Some(evaluation.money_delta.max(0.0) as usize + gold)
+            } else {
+                None
+            }
         } else {
             None
         };
+
         Some(OrderSample {
             score: evaluation.score,
             money: evaluation.money_delta,
@@ -560,6 +858,7 @@ pub struct Micro {
     risk_epsilon: f64,
     recursive_depth: usize,
     search_budget: Option<Duration>,
+    root_candidates: usize,
     world_seed: Option<u64>,
     parallel: bool,
 }
@@ -577,15 +876,12 @@ impl Micro {
 
     pub fn with_config(config: MicroConfig) -> Self {
         Self {
-            inner: CandidateGenerator::with_config(
-                config.top_plays,
-                config.order_exact_limit,
-                config.order_budget(),
-            ),
+            inner: CandidateGenerator::from_config(&config),
             worlds: config.worlds,
             risk_epsilon: config.risk_epsilon,
             recursive_depth: config.recursive_depth,
             search_budget: config.search_budget(),
+            root_candidates: config.root_candidates.max(1),
             world_seed: config.world_seed,
             parallel: config.parallel,
         }
@@ -623,15 +919,15 @@ impl Micro {
         // Per-play joker ordering. The first order seeds a second round of
         // candidate generation, so plays that only rank highly under a
         // different joker order are not missed.
-        let mut orders: HashMap<Vec<usize>, OrderChoice> = HashMap::new();
+        let mut configs: BTreeMap<Vec<usize>, JointChoice> = BTreeMap::new();
         let Some(seed_choice) =
             self.inner
-                .best_play_order(game, &hand, &best.indices, OrderGoal::Score)
+                .best_play_configuration(game, &hand, &best.indices, OrderGoal::Score)
         else {
             return self.fallback_plan(game, &hand, &best, None);
         };
         let seed_order = seed_choice.order.clone();
-        orders.insert(best.indices.clone(), seed_choice);
+        configs.insert(sorted_key(&seed_choice.indices), seed_choice);
 
         let mut seeds: Vec<(Option<Vec<usize>>, Game)> = vec![(None, game.clone())];
         if let Some(order) = &seed_order {
@@ -659,28 +955,46 @@ impl Micro {
                 }
             }
         }
+        for mut candidate in self
+            .inner
+            .top_plays_by_rank(game, &hand, self.inner.rank_candidates)
+        {
+            let mut key = candidate.indices.clone();
+            key.sort_unstable();
+            candidate.joker_order = None;
+            match by_key.entry(key) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if compare_scores(&candidate.evaluation, &entry.get().evaluation).is_lt() {
+                        entry.insert(candidate);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(candidate);
+                }
+            }
+        }
         let mut candidates: Vec<Candidate> = by_key.into_values().collect();
         candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
 
-        // Give the strongest plays their own optimal order.
-        for candidate in candidates.iter_mut().take(3) {
-            let key = candidate.indices.clone();
-            let choice = if let Some(choice) = orders.get(&key) {
+        // Give the strongest plays a joint card+joker configuration.
+        for candidate in candidates.iter_mut().take(self.inner.joint_candidates) {
+            let key = sorted_key(&candidate.indices);
+            let choice = if let Some(choice) = configs.get(&key) {
                 Some(choice.clone())
             } else {
-                let choice = self.inner.best_play_order_from(
+                let choice = self.inner.best_play_configuration(
                     game,
                     &hand,
                     &candidate.indices,
                     OrderGoal::Score,
-                    candidate.joker_order.as_deref(),
                 );
                 if let Some(choice) = &choice {
-                    orders.insert(key, choice.clone());
+                    configs.insert(key, choice.clone());
                 }
                 choice
             };
             if let Some(choice) = choice {
+                candidate.indices = choice.indices;
                 candidate.joker_order = choice.order;
                 candidate.evaluation = choice.evaluation;
             }
@@ -692,19 +1006,23 @@ impl Micro {
                 game,
                 &hand,
                 &best,
-                orders
-                    .get(&best.indices)
+                configs
+                    .get(&sorted_key(&best.indices))
                     .and_then(|choice| choice.order.clone()),
             );
         };
 
-        // The money play is ordered for money, not just score.
+        // The money play gets a joint configuration for money, not score.
         let mut money = self.inner.money_plays(game, &hand, 1).into_iter().next();
         if let Some(candidate) = money.as_mut()
-            && let Some(choice) =
-                self.inner
-                    .best_play_order(game, &hand, &candidate.indices, OrderGoal::Money)
+            && let Some(choice) = self.inner.best_play_configuration(
+                game,
+                &hand,
+                &candidate.indices,
+                OrderGoal::Money,
+            )
         {
+            candidate.indices = choice.indices;
             candidate.joker_order = choice.order;
             candidate.evaluation = choice.evaluation;
         }
@@ -737,8 +1055,8 @@ impl Micro {
                 game,
                 &hand,
                 &best,
-                orders
-                    .get(&best.indices)
+                configs
+                    .get(&sorted_key(&best.indices))
                     .and_then(|choice| choice.order.clone()),
             );
         };
@@ -800,7 +1118,7 @@ impl Micro {
 
         let mut viable: Vec<(usize, Candidate)> = Vec::new();
         for candidate in candidates {
-            if !candidate.evaluation.exact || candidate.evaluation.min_score < remaining {
+            if candidate.evaluation.min_score < remaining {
                 continue;
             }
             if let Some(cash) = cash_if_clears_with_order(
@@ -824,23 +1142,32 @@ impl Micro {
         // Re-order the two best clearing plays for cash. This is the last-hand
         // case: score is already sufficient, so money wins.
         for (_, candidate) in viable.into_iter().take(2) {
-            let Some(choice) = self.inner.best_play_order_from(
-                game,
-                hand,
-                &candidate.indices,
-                OrderGoal::Cash,
-                candidate.joker_order.as_deref(),
-            ) else {
+            let Some(choice) =
+                self.inner
+                    .best_play_configuration(game, hand, &candidate.indices, OrderGoal::Cash)
+            else {
                 continue;
             };
-            if !choice.evaluation.exact || choice.evaluation.min_score < remaining {
+            if choice.evaluation.min_score < remaining {
                 continue;
             }
-            let Some(cash) = choice.cash else {
+            let Some(expected_cash) = choice.cash else {
                 continue;
             };
+            // The order proxy omits the blind reward, so confirm the chosen
+            // order with a real play before comparing it to other candidates.
+            let Some(cash) =
+                cash_if_clears_with_order(game, hand, &choice.indices, choice.order.as_deref())
+            else {
+                continue;
+            };
+            debug!(
+                "cash order for {:?}: expected ${} scoring money, actual ${}",
+                candidate.indices, expected_cash, cash
+            );
             if best.as_ref().is_none_or(|(best_cash, _)| cash > *best_cash) {
                 let mut candidate = candidate;
+                candidate.indices = choice.indices;
                 candidate.joker_order = choice.order;
                 candidate.evaluation = choice.evaluation;
                 best = Some((cash, candidate));
@@ -963,6 +1290,24 @@ impl Micro {
             );
         }
 
+        // Deliberate setup plays: one best play per made-hand rank.
+        for (index, candidate) in top
+            .iter()
+            .filter(|candidate| candidate.rank.is_some())
+            .take(self.inner.rank_candidates)
+            .enumerate()
+        {
+            add_play_root(
+                &mut roots,
+                &mut seen,
+                format!("play:rank:{}", index + 1),
+                candidate.indices.clone(),
+                candidate.evaluation.clone(),
+                hand,
+                candidate.joker_order.clone(),
+            );
+        }
+
         if let Some(candidate) = money {
             add_play_root(
                 &mut roots,
@@ -995,17 +1340,11 @@ impl Micro {
             {
                 // Kickers can change the made hand, so re-optimise for the
                 // actual cycle play rather than reusing the base order.
-                let (order, evaluation) = self
+                let (indices, order, evaluation) = self
                     .inner
-                    .best_play_order_from(
-                        game,
-                        hand,
-                        &indices,
-                        OrderGoal::Score,
-                        base.joker_order.as_deref(),
-                    )
-                    .map(|choice| (choice.order, choice.evaluation))
-                    .unwrap_or((base.joker_order.clone(), evaluation));
+                    .best_play_configuration(game, hand, &indices, OrderGoal::Score)
+                    .map(|choice| (choice.indices, choice.order, choice.evaluation))
+                    .unwrap_or((indices, base.joker_order.clone(), evaluation));
                 add_play_root(
                     &mut roots,
                     &mut seen,
@@ -1018,7 +1357,7 @@ impl Micro {
             }
         }
 
-        roots.truncate(8);
+        roots.truncate(self.root_candidates);
         roots
     }
 
@@ -1179,6 +1518,12 @@ fn splitmix64(mut value: u64) -> u64 {
     mixed ^ (mixed >> 31)
 }
 
+fn sorted_key(indices: &[usize]) -> Vec<usize> {
+    let mut key = indices.to_vec();
+    key.sort_unstable();
+    key
+}
+
 fn add_play_root(
     roots: &mut Vec<RootCandidate>,
     seen: &mut HashSet<(u8, Vec<usize>)>,
@@ -1309,6 +1654,19 @@ fn sort_beam(goal: OrderGoal, beam: &mut [(Vec<usize>, OrderSample)]) {
             std::cmp::Ordering::Equal
         }
     });
+}
+
+fn stat_better(candidate: &PlayStat, best: &PlayStat) -> bool {
+    candidate.score > best.score + 1e-9
+        || ((candidate.score - best.score).abs() <= 1e-9 && candidate.money > best.money + 1e-9)
+}
+
+fn play_rank(game: &Game, hand: &[Card], indices: &[usize]) -> Option<HandRank> {
+    let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+    SelectHand::new(cards)
+        .best_hand_with_rules(game.hand_rules())
+        .ok()
+        .map(|hand| hand.rank)
 }
 
 fn sample_better(goal: OrderGoal, candidate: &OrderSample, best: &OrderSample) -> bool {
@@ -1696,6 +2054,7 @@ mod tests {
                         indices: selection,
                         evaluation,
                         joker_order: None,
+                        rank: None,
                     });
                 }
             }
@@ -1719,6 +2078,7 @@ mod tests {
                 indices,
                 evaluation,
                 joker_order: None,
+                rank: None,
             });
         }
         ordered.sort_by(compare);
@@ -1874,7 +2234,7 @@ mod tests {
         let active = game_with_history(&[HandRank::OnePair]);
         let hand = active.available.cards();
         let pair = generator
-            .best_play_order(&active, &hand, &[0, 1], OrderGoal::Score)
+            .best_play_order_from(&active, &hand, &[0, 1], OrderGoal::Score, None)
             .expect("pair order");
         // TheJoker +4 first, then Card Sharp x3: (10 + 20) * (2 + 4) * 3.
         assert_eq!(pair.order, Some(vec![1, 0]));
@@ -1882,7 +2242,7 @@ mod tests {
 
         let inactive = game_with_history(&[]);
         let flat = generator
-            .best_play_order(&inactive, &hand, &[0, 1], OrderGoal::Score)
+            .best_play_order_from(&inactive, &hand, &[0, 1], OrderGoal::Score, None)
             .expect("flat order");
         // Card Sharp does not trigger on the first Pair; order is a tie.
         assert_eq!(flat.order, None);
@@ -1931,7 +2291,7 @@ mod tests {
         let generator = CandidateGenerator::new();
 
         let choice = generator
-            .best_play_order(&game, &hand, &[4], OrderGoal::Score)
+            .best_play_order_from(&game, &hand, &[4], OrderGoal::Score, None)
             .expect("order");
         let best = brute_force_order_score(&game, &hand, &[4], game.jokers.len());
         assert_eq!(choice.evaluation.score, best);
@@ -1944,7 +2304,7 @@ mod tests {
         let generator = CandidateGenerator::new();
 
         let choice = generator
-            .best_play_order(&game, &hand, &[4], OrderGoal::Score)
+            .best_play_order_from(&game, &hand, &[4], OrderGoal::Score, None)
             .expect("order");
         let best = brute_force_order_score(&game, &hand, &[4], game.jokers.len());
         assert_eq!(choice.evaluation.score, best);
@@ -1965,10 +2325,10 @@ mod tests {
             2,
         );
         let hand = game.available.cards();
-        let generator = CandidateGenerator::with_config(8, 6, None);
+        let generator = CandidateGenerator::new();
 
         let choice = generator
-            .best_play_order(&game, &hand, &[4], OrderGoal::Score)
+            .best_play_order_from(&game, &hand, &[4], OrderGoal::Score, None)
             .expect("order");
         let best = brute_force_order_score(&game, &hand, &[4], game.jokers.len());
         assert_eq!(choice.evaluation.score, best);
@@ -2019,5 +2379,117 @@ mod tests {
             .expect("blueprint");
         let mime = order.iter().position(|index| *index == 2).expect("mime");
         assert_eq!(blueprint + 1, mime);
+    }
+    #[test]
+    fn rank_candidates_include_a_dominated_pair() {
+        let game = game_with(
+            vec![
+                Card::new(Value::King, Suit::Heart),
+                Card::new(Value::King, Suit::Heart),
+                Card::new(Value::Queen, Suit::Heart),
+                Card::new(Value::Jack, Suit::Heart),
+                Card::new(Value::Nine, Suit::Heart),
+            ],
+            Vec::new(),
+        );
+        let hand = game.available.cards();
+        let generator = CandidateGenerator::new();
+
+        let top = generator.top_plays(&game, &hand, 1);
+        let ranks = generator.top_plays_by_rank(&game, &hand, 5);
+        let pair = ranks
+            .iter()
+            .find(|candidate| candidate.rank == Some(HandRank::OnePair))
+            .expect("rank candidates keep the pair");
+
+        assert!(top[0].evaluation.score > pair.evaluation.score);
+    }
+
+    fn brute_force_joint_score(game: &Game, hand: &[Card], indices: &[usize]) -> f64 {
+        let mut best = f64::MIN;
+        for order in (0..game.jokers.len()).permutations(game.jokers.len()) {
+            let variant = reordered_game(game, Some(&order));
+            for cards in indices.iter().permutations(indices.len()) {
+                let card_order: Vec<usize> = cards.into_iter().copied().collect();
+                let cards: Vec<Card> = card_order.iter().map(|index| hand[*index]).collect();
+                if let Some(evaluation) = variant.calc_score_pure(&cards) {
+                    best = best.max(evaluation.score);
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn joint_search_matches_brute_force() {
+        use balatro_rs::joker::{Blueprint, Photograph, SmileyFace, TheDuo, TheJoker};
+
+        let mut glass = Card::new(Value::King, Suit::Heart);
+        glass.enhancement = Some(Enhancement::Glass);
+        let mut mult = Card::new(Value::King, Suit::Diamond);
+        mult.enhancement = Some(Enhancement::Mult);
+        let cards = vec![glass, mult, Card::new(Value::Two, Suit::Club)];
+
+        let mut jokers = vec![
+            Jokers::Photograph(Photograph::default()),
+            Jokers::SmileyFace(SmileyFace::default()),
+            Jokers::Blueprint(Blueprint::default()),
+            Jokers::TheDuo(TheDuo::default()),
+            Jokers::TheJoker(TheJoker::default()),
+        ];
+        for (index, joker) in jokers.iter_mut().enumerate() {
+            joker.set_instance_id(index + 1);
+        }
+
+        let mut game = game_with(cards, jokers);
+        game.blind = Some(Blind::Small);
+        game.required_score_override = Some(99_999);
+        let hand = game.available.cards();
+        let generator = CandidateGenerator::new();
+
+        let joint = generator
+            .best_play_configuration(&game, &hand, &[0, 1, 2], OrderGoal::Score)
+            .expect("joint configuration");
+        let brute = brute_force_joint_score(&game, &hand, &[0, 1, 2]);
+        assert_eq!(joint.evaluation.score, brute);
+    }
+
+    #[test]
+    fn cash_order_accepts_stochastic_money() {
+        let mut lucky = Card::new(Value::Ace, Suit::Heart);
+        lucky.enhancement = Some(Enhancement::Lucky);
+        let mut game = game_with(vec![lucky], Vec::new());
+        game.blind = Some(Blind::Small);
+        game.required_score_override = Some(1);
+
+        let hand = game.available.cards();
+        let choice = CandidateGenerator::new()
+            .best_play_configuration(&game, &hand, &[0], OrderGoal::Cash)
+            .expect("stochastic cash configuration");
+
+        assert!(choice.evaluation.triggers > 0);
+        assert!(choice.cash.is_some());
+    }
+
+    #[test]
+    fn local_order_search_matches_brute_force_with_eight_jokers() {
+        use balatro_rs::joker::{Drunkard, Juggler, Troubadour};
+
+        let game = copy_order_game(
+            vec![
+                Jokers::Juggler(Juggler::default()),
+                Jokers::Drunkard(Drunkard::default()),
+                Jokers::Troubadour(Troubadour::default()),
+            ],
+            2,
+        );
+        let hand = game.available.cards();
+        let generator = CandidateGenerator::new();
+
+        let choice = generator
+            .best_play_order_from(&game, &hand, &[4], OrderGoal::Score, None)
+            .expect("order");
+        let best = brute_force_order_score(&game, &hand, &[4], game.jokers.len());
+        assert_eq!(choice.evaluation.score, best);
     }
 }

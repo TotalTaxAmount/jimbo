@@ -33,6 +33,21 @@ micro:
   # unlimited (used by deterministic benchmarks).
   order_budget_ms: 400
 
+  # Joint card+joker search. Exact up to this many jokers; larger lineups use
+  # coordinate ascent (card order then joker order).
+  joint_exact_jokers: 5
+  joint_iterations: 3
+  joint_budget_ms: 1500
+  joint_candidates: 4
+
+  # Number of made-hand ranks kept as setup candidates, and the maximum
+  # number of play/discard roots evaluated per decision.
+  rank_candidates: 5
+  root_candidates: 12
+
+  # Extra hand ranks the recursive search considers, besides the last rank.
+  next_rank_actions: 2
+
   # Fixed world-shuffle seed. null derives it from the game state, which is
   # reproducible for a given state and decision.
   world_seed: null
