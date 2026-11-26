@@ -16,6 +16,7 @@ use balatro_rs::{
     available::Available,
     card::{card_display, Card, Enhancement, Suit, Value},
     game::{Game, LiveAction},
+    hand::SelectHand,
     joker::{JokerEffects, Jokers, SelectorValue},
     rank::HandRank,
     stage::Stage,
@@ -1139,6 +1140,25 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
         4,
     ));
     out.push(Scenario::new(
+        "joker:j_hanging_chad@glass_first",
+        &[
+            je("j_photograph", "FOIL"),
+            je("j_abstract", "HOLO"),
+            je("j_hanging_chad", "FOIL"),
+            j("j_scary_face"),
+            j("j_half"),
+        ],
+        &[
+            c("H_K", "GLASS"),
+            c("D_K", "BONUS"),
+            c("C_9", "BONUS"),
+            c("S_7", "BONUS"),
+            c("H_4", "BONUS"),
+        ],
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
         "joker:j_smiley@full_order",
         &[
             j("j_smiley"),
@@ -1818,6 +1838,42 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
         true
     };
 
+    if !score_ok || !money_ok {
+        eprintln!(
+            "TRACE mismatch {}: predicted {:.1} ({}..{}) actual {}",
+            scenario.name,
+            prediction.score,
+            prediction.min_score,
+            prediction.max_score,
+            actual_score
+        );
+        eprintln!(
+            "  played: {:?}",
+            played.iter().map(card_display).collect::<Vec<_>>()
+        );
+        for joker in &game.jokers {
+            eprintln!(
+                "  joker {} edition={:?} state={:?}",
+                joker.id(),
+                joker.edition(),
+                joker.state()
+            );
+        }
+        if let Ok(made) = SelectHand::new(played.clone()).best_hand_with_rules(game.hand_rules()) {
+            let mut trace_game = game.clone();
+            let (trace_score, trace) = trace_game.calc_score_traced(made);
+            eprintln!("  sim trace score={trace_score}");
+            for step in &trace.0 {
+                eprintln!(
+                    "    {} (chips {} mult {})",
+                    step.describe(),
+                    step.chips_after,
+                    step.mult_value_after()
+                );
+            }
+        }
+    }
+
     let status = if score_ok && money_ok {
         if prediction.triggers == 0 {
             "OK".to_string()
@@ -1998,7 +2054,7 @@ async fn execute_step(
                     .map(|_| format!("{}_{}", suit_key(suit), value_key(value)))
                     .collect(),
                 SelectorValue::HandRank(_) => {
-                    return Err(format!("{key} uses a hand-rank selector").into())
+                    return Err(format!("{key} uses a hand-rank selector").into());
                 }
             };
             for key in keys {
@@ -2417,7 +2473,7 @@ fn format_report(rows: &[Row], skipped: &[String], base_hand: &str) -> String {
     let mut report = String::new();
     report.push_str("# Jimbo differential matrix\n\n");
     report.push_str(
-        "Client: vanilla Balatro (Multiplayer mod disabled), Red deck / White stake, \
+        "Client: vanilla Balatro, Red deck / White stake, \
          ante-8 small blind base save so test hands cannot clear.\n\n",
     );
     report.push_str(&format!("Base hand: {base_hand}\n\n"));
@@ -2540,7 +2596,7 @@ async fn main() -> MatrixResult<()> {
                         return Err(format!(
                             "unknown suite {other}; expected score, exotic, or all"
                         )
-                        .into())
+                        .into());
                     }
                 };
             }
