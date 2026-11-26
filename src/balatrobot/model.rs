@@ -1324,6 +1324,30 @@ mod tests {
     }
 
     #[test]
+    fn imports_multiple_instances_of_the_same_joker() {
+        let mut state = sample_state();
+        let mut first = state["jokers"]["cards"][0].clone();
+        first["key"] = json!("j_green_joker");
+        first["label"] = json!("Green Joker");
+        first["id"] = json!(30);
+        first["state"] = json!({
+            "ability": { "mult": 2.0, "extra": { "hand_add": 1 } }
+        });
+        let mut second = first.clone();
+        second["id"] = json!(31);
+        second["state"] = json!({
+            "ability": { "mult": 5.0, "extra": { "hand_add": 1 } }
+        });
+        state["jokers"]["cards"] = json!([first, second]);
+
+        let game = parse_gamestate(state).expect("two Green Jokers should parse");
+        assert_eq!(game.jokers.len(), 2);
+        assert_eq!(game.jokers[0].state().counter, 2.0);
+        assert_eq!(game.jokers[1].state().counter, 5.0);
+        assert_ne!(game.jokers[0].instance_id(), game.jokers[1].instance_id());
+    }
+
+    #[test]
     fn parses_menu_state_with_empty_maps_as_arrays() {
         let state = json!({
             "state": "MENU",

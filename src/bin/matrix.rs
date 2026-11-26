@@ -879,6 +879,13 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
         4,
     ));
     out.push(Scenario::new(
+        "joker:j_green_joker@x2",
+        &[j("j_green_joker"), j("j_green_joker")],
+        &SINGLE_ACE,
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
         "joker:j_hanging_chad@glass_first",
         &[
             je("j_photograph", "FOIL"),
@@ -1169,6 +1176,12 @@ fn exotic_scenarios() -> Vec<Scenario> {
     );
 
     // --- discard-specific / selectors ---------------------------------
+    out.push(Scenario::exotic(
+        "exotic:green:x2_play_discard",
+        &[j("j_green_joker"), j("j_green_joker")],
+        &[c("H_A", "BONUS"), c("D_K", "BONUS")],
+        vec![Step::PlayAdded(vec![0]), Step::DiscardFirst],
+    ));
     out.push(Scenario::exotic(
         "exotic:green:play_discard",
         &[j("j_green_joker")],
