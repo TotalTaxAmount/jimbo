@@ -60,7 +60,8 @@ fn search(
         if hand.is_empty() {
             return rollout::policy_value(game, seed);
         }
-        let best = generator.best_play(game, &hand)?;
+        let best = generator.top_play_unordered(game, &hand)?;
+        let best = generator.order_candidate(game, &hand, &best);
         let cards: Vec<Card> = best.indices.iter().map(|index| hand[*index]).collect();
         rollout::select_cards(game, &cards);
         game.handle_action(Action::Play()).ok()?;
@@ -104,7 +105,8 @@ fn next_actions(game: &Game, generator: &CandidateGenerator) -> Vec<RootAction> 
     let mut seen: HashSet<(u8, Vec<usize>)> = HashSet::new();
     let mut base: Option<Vec<usize>> = None;
 
-    if let Some(best) = generator.best_play(game, &hand) {
+    if let Some(best) = generator.top_play_unordered(game, &hand) {
+        let best = generator.order_candidate(game, &hand, &best);
         base = Some(best.indices.clone());
         push_play(&mut actions, &mut seen, &best.indices, &hand);
     }
@@ -203,10 +205,11 @@ mod tests {
     use super::*;
     use balatro_rs::{
         available::Available,
-        card::{Suit, Value},
+        card::{Enhancement, Suit, Value},
         config::Config,
         stage::{Blind, Stage},
     };
+    use itertools::Itertools;
 
     fn pair_game(plays: usize) -> Game {
         let king1 = Card::new(Value::King, Suit::Heart);
@@ -315,5 +318,35 @@ mod tests {
         let expected = permuted.calc_score_pure(&[card]).expect("score");
 
         assert_eq!(trial.progress, expected.score as usize);
+    }
+
+    #[test]
+    fn recursive_actions_order_the_chosen_play() {
+        let mut mult = Card::new(Value::King, Suit::Heart);
+        mult.enhancement = Some(Enhancement::Mult);
+        let mut glass = Card::new(Value::King, Suit::Diamond);
+        glass.enhancement = Some(Enhancement::Glass);
+
+        let mut game = pair_game(4);
+        game.available = Available::from_cards(vec![(mult, false), (glass, false)]);
+
+        let actions = next_actions(&game, &CandidateGenerator::new());
+        let play = actions
+            .first()
+            .and_then(|action| action.play.as_ref())
+            .expect("a play action");
+
+        let chosen = game.calc_score_pure(play).expect("score").score;
+        let best_possible = [mult, glass]
+            .iter()
+            .permutations(2)
+            .filter_map(|order| {
+                let cards: Vec<Card> = order.into_iter().copied().collect();
+                game.calc_score_pure(&cards)
+                    .map(|evaluation| evaluation.score)
+            })
+            .fold(f64::MIN, f64::max);
+
+        assert_eq!(chosen, best_possible);
     }
 }

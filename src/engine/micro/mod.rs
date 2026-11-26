@@ -121,6 +121,29 @@ impl CandidateGenerator {
             .next()
     }
 
+    /// Best play by unordered score. Callers that execute the play should
+    /// order it with [`Self::order_candidate`] afterwards; ordering every
+    /// candidate is only worthwhile for the final decision.
+    pub(crate) fn top_play_unordered(&self, game: &Game, hand: &[Card]) -> Option<Candidate> {
+        let mut candidates = self.enumerate(game, hand);
+        candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
+        candidates.into_iter().next()
+    }
+
+    pub(crate) fn order_candidate(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        candidate: &Candidate,
+    ) -> Candidate {
+        let (indices, evaluation) =
+            self.best_card_order(game, hand, &candidate.indices, candidate.evaluation.clone());
+        Candidate {
+            indices,
+            evaluation,
+        }
+    }
+
     pub(crate) fn money_plays(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
         let mut candidates = self.enumerate(game, hand);
         candidates.sort_by(compare_money);
