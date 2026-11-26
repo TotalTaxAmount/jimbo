@@ -51,13 +51,7 @@ Both submodules track the `jimbo` branch on their fork:
 
 - `third_party/balatro-rs` - `TotalTaxAmount/balatro-rs`
 - `third_party/balatrobot` - `TotalTaxAmount/balatrobot`
-
-### Editing a fork
-
-1. Edit and commit inside the submodule, then push `jimbo`.
-2. In the parent repo, stage the new gitlink:
-   `git add third_party/balatro-rs && git commit`.
-
+- 
 ## Running
 
 ```bash
