@@ -89,13 +89,15 @@ impl Engine {
                 }
 
                 info!(
-                    "playing {:?} (predicted {:.1} chips, {:+.2} money)",
+                    "playing {:?} (predicted {:.1} chips, {:+.2} money, p_clear {:.2}, cash {:.1})",
                     indices,
                     plan.predicted.as_ref().map(|p| p.score).unwrap_or(0.0),
                     plan.predicted
                         .as_ref()
                         .map(|p| p.money_delta)
-                        .unwrap_or(0.0)
+                        .unwrap_or(0.0),
+                    plan.p_clear.unwrap_or(0.0),
+                    plan.expected_cash.unwrap_or(0.0)
                 );
                 let after = self.bot.play_hand(&indices).await;
                 if let Ok(after) = &after {
@@ -104,7 +106,12 @@ impl Engine {
                 after
             }
             Action::Discard(indices) => {
-                info!("discarding {:?}", indices);
+                info!(
+                    "discarding {:?} (p_clear {:.2}, expected cash {:.1})",
+                    indices,
+                    plan.p_clear.unwrap_or(0.0),
+                    plan.expected_cash.unwrap_or(0.0)
+                );
                 self.bot.discard_hand(indices).await
             }
         };

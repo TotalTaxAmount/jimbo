@@ -9,14 +9,21 @@ A Balatro bot. The long-term design has two engines:
 
 ## Status
 
-M0: live state parsing and a naive level-0 policy.
+M3: money-aware micro planner.
 
 - `balatrobot` gamestate is parsed into a `balatro-rs::Game`.
 - Jokers are mapped generically with `Jokers::from_id`; unknown and
   unimplemented jokers are reported instead of silently faked.
-- The micro policy currently enumerates every legal 1-5 card play and picks the
-  highest immediate score. Discards, money, joker ordering, and search come
-  next.
+- The pure scorer matches the client on hand types, enhancements, editions,
+  seals, Stone/Gold timing, and the client's Glass multiplier.
+- The planner enumerates plays, optimizes card and joker order, and evaluates
+  discard/play choices with Monte Carlo rollouts over the known draw pile using
+  common random numbers.
+- The objective prefers survival, then cash-out money (blind reward + interest
+  + unused hands + held Gold). Discards are treated as free and are used to
+  preserve hands when that earns more unused-hand money.
+- Every live decision is shadow-validated against the actual score/money;
+  divergences go to `target/fidelity_mismatches.jsonl`.
 
 ## Repository layout
 
@@ -51,7 +58,7 @@ Both submodules track the `jimbo` branch on their fork:
 
 - `third_party/balatro-rs` - `TotalTaxAmount/balatro-rs`
 - `third_party/balatrobot` - `TotalTaxAmount/balatrobot`
-- 
+
 ## Running
 
 ```bash
@@ -80,12 +87,17 @@ scripts/link-mod.sh
 
 ## Current limitations
 
-- The micro policy is naive: no discard search, no money objective, no joker
-  reordering, no rollouts.
+- The rollout policy is greedy (best expected hand) with a discard-the-kickers
+  continuation; full expectimax/endgame solve and money-farming lookahead are
+  still future work.
 - `balatro-rs` does not implement every joker or boss blind. Unimplemented
   jokers are logged and score as if absent.
 - Stateful jokers (Ride the Bus, Green Joker, Obelisk, Spare Trousers, etc.)
   need per-instance state that the gamestate does not expose yet. They are
   logged until the mod patch/state importer lands.
-- The gamestate does not expose the discard pile, so deck composition can be
-  incomplete mid-round. A tracker or a small balatrobot patch is planned.
+- Vanilla Balatro never reshuffles the discard pile, and the remaining draw
+  pile is exposed exactly, so draws are modeled correctly. Full-deck and
+  discard-scaling jokers still need a local discard-pile tracker; those jokers
+  are mostly unimplemented today.
+- The money model covers base blind reward, interest, unused hands/discards,
+  and held Gold. Rental costs and end-of-round joker money are not modeled yet.

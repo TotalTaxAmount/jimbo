@@ -263,13 +263,10 @@ fn build_game(obs: GameState) -> Game {
         .filter_map(parse_playing_card)
         .collect();
 
-    if game.discarded.is_empty() && obs.round.discards_used > 0 {
-        warn!(
-            "discard pile was not exposed by the mod; deck composition may be incomplete \
-             ({} discards already used). Patch balatrobot or track discards locally.",
-            obs.round.discards_used
-        );
-    }
+    // Vanilla Balatro never reshuffles the discard pile. The draw pile
+    // (`cards`) is exact, so it is the only pile needed for draw/search
+    // simulation. The discard pile only matters for full-deck or
+    // discard-scaling jokers, which are modeled separately when available.
 
     if let Some(glass_mult) = detect_glass_mult(&obs) {
         game.glass_x_mult = glass_mult;
