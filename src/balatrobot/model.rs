@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::hash::Hash;
 
 use balatro_rs::{
     ante::Ante,
@@ -20,11 +21,35 @@ use balatro_rs::{
 };
 use balatro_types::BossBlind;
 use log::{debug, warn};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use strum::IntoEnumIterator;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+/// The mod's Lua JSON encoder emits `[]` for an empty table, even when the
+/// field is conceptually a map. Accept either a JSON object or an empty array.
+fn map_or_empty<'de, D, K, V>(deserializer: D) -> std::result::Result<HashMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Eq + Hash,
+    V: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum MapOrSeq<K: Eq + Hash, V> {
+        Map(HashMap<K, V>),
+        Seq(Vec<serde_json::Value>),
+    }
+
+    match MapOrSeq::deserialize(deserializer)? {
+        MapOrSeq::Map(map) => Ok(map),
+        MapOrSeq::Seq(items) if items.is_empty() => Ok(HashMap::new()),
+        MapOrSeq::Seq(_) => Err(<D::Error as serde::de::Error>::custom(
+            "expected a JSON object (or an empty array for an empty map)",
+        )),
+    }
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -37,7 +62,9 @@ pub struct GameState {
     pub stake: Option<String>,
     pub seed: Option<String>,
     pub won: bool,
+    #[serde(default, deserialize_with = "map_or_empty")]
     pub used_vouchers: HashMap<String, String>,
+    #[serde(default, deserialize_with = "map_or_empty")]
     pub hands: HashMap<String, HandInfo>,
     pub round: RoundInfo,
     pub blinds: Blinds,
@@ -630,7 +657,7 @@ mod tests {
             "stake": "WHITE",
             "seed": "TEST",
             "won": false,
-            "used_vouchers": {},
+            "used_vouchers": [],
             "hands": hands,
             "round": {
                 "hands_left": 3,
@@ -727,5 +754,31 @@ mod tests {
         assert_eq!(game.jokers.len(), 1);
         assert_eq!(game.jokers[0].id(), "j_joker");
         assert!(matches!(game.stage, Stage::Blind(Blind::Small)));
+    }
+
+    #[test]
+    fn parses_menu_state_with_empty_maps_as_arrays() {
+        let state = json!({
+            "state": "MENU",
+            "round_num": 0,
+            "ante_num": 1,
+            "money": 0,
+            "won": false,
+            "used_vouchers": [],
+            "hands": [],
+            "round": {
+                "hands_left": 4,
+                "hands_played": 0,
+                "discards_left": 4,
+                "discards_used": 0,
+                "reroll_cost": 5,
+                "chips": 0
+            }
+        });
+
+        let game = parse_gamestate(state).expect("menu state should parse");
+        assert_eq!(game.stage, Stage::PreBlind());
+        assert_eq!(game.money, 0);
+        assert!(game.blind.is_none());
     }
 }

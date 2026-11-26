@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use balatro_rs::card::card_display;
 use balatro_rs::game::Game;
 use balatro_rs::joker::JokerEffects;
 use log::{info, warn};
@@ -89,7 +90,7 @@ fn print_state(game: &Game) {
     let hand = game.available.cards();
     info!("hand ({} cards):", hand.len());
     for (index, card) in hand.iter().enumerate() {
-        info!("  [{index}] {card}");
+        info!("  [{index}] {}", card_display(card));
     }
 
     info!(
