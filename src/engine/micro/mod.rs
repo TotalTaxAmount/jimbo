@@ -2,13 +2,17 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use balatro_rs::{
+    action::Action as EngineAction,
+    available::Available as EngineAvailable,
     card::{Card, Enhancement},
     game::{Game, ScoreEvaluation},
+    stage::Stage as EngineStage,
 };
 use itertools::Itertools;
 use log::{debug, info};
 use rand::seq::SliceRandom;
 
+mod m4;
 mod rollout;
 
 use rollout::{RootAction, Trial};
@@ -48,6 +52,7 @@ pub enum Action {
     Discard(Vec<usize>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Candidate {
     pub(crate) indices: Vec<usize>,
     pub(crate) evaluation: ScoreEvaluation,
@@ -291,6 +296,7 @@ pub struct Micro {
     inner: CandidateGenerator,
     worlds: usize,
     risk_epsilon: f64,
+    recursive_depth: usize,
     search_budget: Duration,
 }
 
@@ -304,9 +310,10 @@ impl Micro {
     pub fn new() -> Self {
         Self {
             inner: CandidateGenerator::new(),
-            worlds: 10,
+            worlds: 8,
             risk_epsilon: 0.02,
-            search_budget: Duration::from_secs(5),
+            recursive_depth: 1,
+            search_budget: Duration::from_secs(8),
         }
     }
 
@@ -352,6 +359,12 @@ impl Micro {
         let Some(base) = top.first() else {
             return self.fallback_plan(&eval_game, &hand, &best, joker_order);
         };
+
+        // If a play is guaranteed to clear, take it. Never spend a discard
+        // (or risk a weaker line) when the blind is already won.
+        if let Some(plan) = self.immediate_clear(&eval_game, &hand, &top, &joker_order) {
+            return plan;
+        }
 
         let roots = self.build_roots(&eval_game, &hand, &top, &joker_order);
         if roots.is_empty() {
@@ -399,7 +412,7 @@ impl Micro {
             RootKind::Discard { .. } => false,
         };
         info!(
-            "m3 chose {}: p_clear {:.2}, expected cash {:.1}, trials {}, took {:.2}s{}",
+            "micro chose {}: p_clear {:.2}, expected cash {:.1}, trials {}, took {:.2}s{}",
             root.label,
             stat.p(),
             stat.mean_cash(),
@@ -409,6 +422,69 @@ impl Micro {
         );
 
         self.plan_from_root(&hand, root, stat)
+    }
+
+    /// If any play is guaranteed to clear the blind, take the best one by
+    /// cash-out money. Discarding when a winning hand exists is never useful.
+    fn immediate_clear(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        top: &[Candidate],
+        joker_order: &Option<Vec<usize>>,
+    ) -> Option<Plan> {
+        let remaining = game.required_score().saturating_sub(game.score);
+        let mut candidates = Vec::new();
+        let mut seen: HashSet<Vec<usize>> = HashSet::new();
+
+        for candidate in top.iter().take(4) {
+            let mut key = candidate.indices.clone();
+            key.sort_unstable();
+            if seen.insert(key) {
+                candidates.push(candidate.clone());
+            }
+        }
+        for candidate in self.inner.money_plays(game, hand, 1) {
+            let mut key = candidate.indices.clone();
+            key.sort_unstable();
+            if seen.insert(key) {
+                candidates.push(candidate);
+            }
+        }
+
+        let mut best: Option<(usize, Candidate)> = None;
+        for candidate in candidates {
+            if !candidate.evaluation.exact || candidate.evaluation.min_score < remaining {
+                continue;
+            }
+            if let Some(cash) = cash_if_clears(game, hand, &candidate.indices) {
+                if best.as_ref().is_none_or(|(best_cash, _)| cash > *best_cash) {
+                    best = Some((cash, candidate));
+                }
+            }
+        }
+
+        let (cash, candidate) = best?;
+        let order = hand_permutation(hand.len(), &candidate.indices);
+        let identity = order
+            .iter()
+            .enumerate()
+            .all(|(index, value)| index == *value);
+        info!(
+            "immediate clear: {:?} for ${} (min score {} vs remaining {})",
+            candidate.indices, cash, candidate.evaluation.min_score, remaining
+        );
+
+        Some(Plan {
+            joker_order: joker_order.clone(),
+            hand_order: if identity { None } else { Some(order) },
+            action: Action::Play,
+            play_count: candidate.indices.len(),
+            fallback_play: candidate.indices,
+            predicted: Some(candidate.evaluation),
+            p_clear: Some(1.0),
+            expected_cash: Some(cash as f64),
+        })
     }
 
     fn fallback_plan(
@@ -610,13 +686,24 @@ impl Micro {
     fn evaluate(&self, game: &Game, roots: &[RootCandidate], worlds: &[Vec<Card>]) -> Vec<Stats> {
         let mut stats = vec![Stats::default(); roots.len()];
         let start = Instant::now();
+        let deadline = start + self.search_budget;
 
         for (trial, world) in worlds.iter().enumerate() {
             for (index, root) in roots.iter().enumerate() {
                 let seed = game
                     .seed
                     .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                match rollout::simulate(game, &root.action, world, seed) {
+                let result = m4::evaluate_root(
+                    game,
+                    &root.action,
+                    world,
+                    &self.inner,
+                    self.recursive_depth,
+                    deadline,
+                    seed,
+                )
+                .or_else(|| rollout::simulate(game, &root.action, world, seed));
+                match result {
                     Some(result) => stats[index].add(result),
                     None => stats[index].add(Trial {
                         cleared: false,
@@ -755,6 +842,26 @@ fn compare_scores(left: &ScoreEvaluation, right: &ScoreEvaluation) -> std::cmp::
         })
 }
 
+fn cash_if_clears(game: &Game, hand: &[Card], indices: &[usize]) -> Option<usize> {
+    let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+    let selected: HashSet<usize> = cards.iter().map(|card| card.id).collect();
+    let mut available: Vec<(Card, bool)> = cards.iter().map(|card| (*card, true)).collect();
+    for card in game.available.cards() {
+        if !selected.contains(&card.id) {
+            available.push((card, false));
+        }
+    }
+
+    let mut sim = game.clone();
+    sim.available = EngineAvailable::from_cards(available);
+    sim.handle_action(EngineAction::Play()).ok()?;
+    if matches!(sim.stage, EngineStage::PostBlind()) {
+        Some(sim.money + sim.reward)
+    } else {
+        None
+    }
+}
+
 fn hand_permutation(hand_len: usize, selected: &[usize]) -> Vec<usize> {
     let selected_set: HashSet<usize> = selected.iter().copied().collect();
     let mut order = selected.to_vec();
@@ -868,5 +975,22 @@ mod tests {
         assert!(plan.p_clear.unwrap_or(0.0) > 0.9);
         assert!(matches!(plan.action, Action::Play));
         assert!(plan.predicted.is_some());
+    }
+
+    #[test]
+    fn immediate_clear_never_discards_a_winning_hand() {
+        let king1 = Card::new(Value::King, Suit::Heart);
+        let king2 = Card::new(Value::King, Suit::Diamond);
+        let mut game = game_with(vec![king1, king2], Vec::new());
+        game.required_score_override = Some(10);
+        game.blind = Some(Blind::Small);
+        game.discards_remaining = 4;
+
+        let plan = Micro::new().decide(&game);
+
+        assert!(matches!(plan.action, Action::Play));
+        assert_eq!(plan.p_clear, Some(1.0));
+        // $3 base + 3 unused hands (the pair clears on this play).
+        assert_eq!(plan.expected_cash, Some(6.0));
     }
 }

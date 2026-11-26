@@ -48,6 +48,17 @@ pub fn simulate(game: &Game, action: &RootAction, world: &[Card], seed: u64) -> 
         return None;
     }
 
+    policy_loop(&mut sim)
+}
+
+/// Evaluate the greedy policy from the current state.
+pub(crate) fn policy_value(game: &Game, seed: u64) -> Option<Trial> {
+    let mut sim = game.clone();
+    sim.reseed(seed);
+    policy_loop(&mut sim)
+}
+
+fn policy_loop(sim: &mut Game) -> Option<Trial> {
     for _ in 0..12 {
         match sim.stage {
             Stage::PostBlind() => {
@@ -88,7 +99,7 @@ pub fn simulate(game: &Game, action: &RootAction, world: &[Card], seed: u64) -> 
                     });
                 }
 
-                let Some((best, best_score)) = best_play(&sim, &hand) else {
+                let Some((best, best_score)) = best_play(sim, &hand) else {
                     return Some(Trial {
                         cleared: false,
                         cash: 0,
@@ -113,7 +124,7 @@ pub fn simulate(game: &Game, action: &RootAction, world: &[Card], seed: u64) -> 
 
                     if !kickers.is_empty() {
                         let cards: Vec<Card> = kickers.iter().map(|index| hand[*index]).collect();
-                        select_cards(&mut sim, &cards);
+                        select_cards(sim, &cards);
                         if sim.handle_action(Action::Discard()).is_err() {
                             return None;
                         }
@@ -121,7 +132,7 @@ pub fn simulate(game: &Game, action: &RootAction, world: &[Card], seed: u64) -> 
                     }
                 }
 
-                select_cards(&mut sim, &best);
+                select_cards(sim, &best);
                 sim.handle_action(Action::Play()).ok()?;
             }
             _ => {
@@ -143,7 +154,7 @@ pub fn simulate(game: &Game, action: &RootAction, world: &[Card], seed: u64) -> 
     })
 }
 
-fn select_cards(game: &mut Game, selected: &[Card]) {
+pub(crate) fn select_cards(game: &mut Game, selected: &[Card]) {
     let selected_ids: HashSet<usize> = selected.iter().map(|card| card.id).collect();
     let mut cards: Vec<(Card, bool)> = selected.iter().map(|card| (*card, true)).collect();
     for card in game.available.cards() {

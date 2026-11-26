@@ -9,7 +9,7 @@ A Balatro bot. The long-term design has two engines:
 
 ## Status
 
-M3: money-aware micro planner.
+M4: recursive one-ply micro planner.
 
 - `balatrobot` gamestate is parsed into a `balatro-rs::Game`.
 - Jokers are mapped generically with `Jokers::from_id`; unknown and
@@ -19,9 +19,14 @@ M3: money-aware micro planner.
 - The planner enumerates plays, optimizes card and joker order, and evaluates
   discard/play choices with Monte Carlo rollouts over the known draw pile using
   common random numbers.
+- M4 adds a one-ply recursive expectimax after the root action: the next hand's
+  play/discard choice is chosen by lookahead rather than a fixed greedy policy,
+  with exact last-hand handling.
+- If a play is guaranteed to clear the blind, it is taken immediately (best
+  clearing play by cash-out money). The planner never discards a winning hand.
 - The objective prefers survival, then cash-out money (blind reward + interest
-  + unused hands + held Gold). Discards are treated as free and are used to
-  preserve hands when that earns more unused-hand money.
+  + unused hands + held Gold). Discards are free and are used to preserve
+  hands when that earns more unused-hand money.
 - Every live decision is shadow-validated against the actual score/money;
   divergences go to `target/fidelity_mismatches.jsonl`.
 
@@ -87,9 +92,8 @@ scripts/link-mod.sh
 
 ## Current limitations
 
-- The rollout policy is greedy (best expected hand) with a discard-the-kickers
-  continuation; full expectimax/endgame solve and money-farming lookahead are
-  still future work.
+- M4 is one-ply recursion plus exact last-hand handling; deeper expectimax,
+  beam search, and richer chance sampling are future work.
 - `balatro-rs` does not implement every joker or boss blind. Unimplemented
   jokers are logged and score as if absent.
 - Stateful jokers (Ride the Bus, Green Joker, Obelisk, Spare Trousers, etc.)

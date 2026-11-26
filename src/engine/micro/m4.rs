@@ -1,0 +1,273 @@
+use std::collections::HashSet;
+use std::time::Instant;
+
+use balatro_rs::{action::Action, card::Card, deck::Deck, game::Game, stage::Stage};
+
+use super::rollout::{self, RootAction, Trial};
+use super::{CandidateGenerator, discard_candidates};
+
+/// Evaluate a root action with a one-ply recursive expectimax: after the
+/// root's draw, the next decision is chosen by lookahead rather than a fixed
+/// greedy policy. Depth 0 falls back to the M3 rollout policy.
+pub(crate) fn evaluate_root(
+    game: &Game,
+    action: &RootAction,
+    world: &[Card],
+    generator: &CandidateGenerator,
+    depth: usize,
+    deadline: Instant,
+    seed: u64,
+) -> Option<Trial> {
+    let mut sim = game.clone();
+    sim.deck = Deck::from_cards(world.to_vec());
+    sim.reseed(seed);
+
+    if let Some(order) = &action.joker_order {
+        sim.jokers = order
+            .iter()
+            .map(|index| game.jokers[*index].clone())
+            .collect();
+    }
+
+    if !apply_action(&mut sim, action) {
+        return None;
+    }
+
+    search(&mut sim, depth, generator, deadline, seed)
+}
+
+fn search(
+    game: &mut Game,
+    depth: usize,
+    generator: &CandidateGenerator,
+    deadline: Instant,
+    seed: u64,
+) -> Option<Trial> {
+    if let Some(trial) = terminal(game) {
+        return Some(trial);
+    }
+    if depth == 0 || Instant::now() >= deadline {
+        return rollout::policy_value(game, seed);
+    }
+
+    // Exact endgame: the last hand, with no discard left to improve it.
+    if game.plays == 1 && game.discards_remaining == 0 {
+        let hand = game.available.cards();
+        if hand.is_empty() {
+            return rollout::policy_value(game, seed);
+        }
+        let best = generator.best_play(game, &hand)?;
+        let cards: Vec<Card> = best.indices.iter().map(|index| hand[*index]).collect();
+        rollout::select_cards(game, &cards);
+        game.handle_action(Action::Play()).ok()?;
+        return search(game, 0, generator, deadline, seed);
+    }
+
+    let actions = next_actions(game, generator);
+    if actions.is_empty() {
+        return rollout::policy_value(game, seed);
+    }
+
+    let mut best: Option<Trial> = None;
+    for action in actions {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut sim = game.clone();
+        if !apply_action(&mut sim, &action) {
+            continue;
+        }
+        let Some(trial) = search(&mut sim, depth - 1, generator, deadline, seed) else {
+            continue;
+        };
+        if better(&trial, best.as_ref()) {
+            best = Some(trial);
+        }
+    }
+
+    best.or_else(|| rollout::policy_value(game, seed))
+}
+
+/// Small decision set at a recursive node: best-score play, best-money play,
+/// and the largest kicker discard.
+fn next_actions(game: &Game, generator: &CandidateGenerator) -> Vec<RootAction> {
+    let hand = game.available.cards();
+    if hand.is_empty() {
+        return Vec::new();
+    }
+
+    let mut actions = Vec::new();
+    let mut seen: HashSet<(u8, Vec<usize>)> = HashSet::new();
+    let mut base: Option<Vec<usize>> = None;
+
+    if let Some(best) = generator.best_play(game, &hand) {
+        base = Some(best.indices.clone());
+        push_play(&mut actions, &mut seen, &best.indices, &hand);
+    }
+    if let Some(money) = generator.money_plays(game, &hand, 1).into_iter().next() {
+        push_play(&mut actions, &mut seen, &money.indices, &hand);
+    }
+
+    if let Some(base) = base {
+        if game.discards_remaining > 0 && !game.deck.cards().is_empty() {
+            if let Some(discard) = discard_candidates(&hand, &base).into_iter().next() {
+                let mut key = discard.clone();
+                key.sort_unstable();
+                if seen.insert((1, key)) {
+                    let cards: Vec<Card> = discard.iter().map(|index| hand[*index]).collect();
+                    actions.push(RootAction {
+                        play: None,
+                        discard: Some(cards),
+                        joker_order: None,
+                    });
+                }
+            }
+        }
+    }
+
+    actions.truncate(3);
+    actions
+}
+
+fn push_play(
+    actions: &mut Vec<RootAction>,
+    seen: &mut HashSet<(u8, Vec<usize>)>,
+    indices: &[usize],
+    hand: &[Card],
+) {
+    let mut key = indices.to_vec();
+    key.sort_unstable();
+    if !seen.insert((0, key)) {
+        return;
+    }
+    let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+    actions.push(RootAction {
+        play: Some(cards),
+        discard: None,
+        joker_order: None,
+    });
+}
+
+fn apply_action(game: &mut Game, action: &RootAction) -> bool {
+    match (&action.play, &action.discard) {
+        (Some(cards), None) => {
+            rollout::select_cards(game, cards);
+            game.handle_action(Action::Play()).is_ok()
+        }
+        (None, Some(cards)) => {
+            rollout::select_cards(game, cards);
+            game.handle_action(Action::Discard()).is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn terminal(game: &Game) -> Option<Trial> {
+    match game.stage {
+        Stage::PostBlind() => Some(Trial {
+            cleared: true,
+            cash: game.money + game.reward,
+            margin: game.last_score.saturating_sub(game.required_score()),
+            progress: game.last_score,
+        }),
+        Stage::End(_) => Some(Trial {
+            cleared: false,
+            cash: 0,
+            margin: 0,
+            progress: game.last_score.max(game.score),
+        }),
+        _ => None,
+    }
+}
+
+fn better(trial: &Trial, best: Option<&Trial>) -> bool {
+    let Some(best) = best else {
+        return true;
+    };
+    if trial.cleared != best.cleared {
+        return trial.cleared;
+    }
+    if trial.cleared {
+        trial.cash > best.cash || (trial.cash == best.cash && trial.margin > best.margin)
+    } else {
+        trial.progress > best.progress
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use balatro_rs::{
+        available::Available,
+        card::{Suit, Value},
+        config::Config,
+        stage::{Blind, Stage},
+    };
+
+    fn pair_game(plays: usize) -> Game {
+        let king1 = Card::new(Value::King, Suit::Heart);
+        let king2 = Card::new(Value::King, Suit::Diamond);
+        let mut game = Game::new(Config::new());
+        game.stage = Stage::Blind(Blind::Small);
+        game.blind = Some(Blind::Small);
+        game.plays = plays;
+        game.required_score_override = Some(10);
+        game.available = Available::from_cards(vec![(king1, false), (king2, false)]);
+        game.deck = Deck::new();
+        game
+    }
+
+    #[test]
+    fn exact_last_hand_pays_its_cash_out() {
+        let game = pair_game(1);
+        let hand = game.available.cards();
+        let generator = CandidateGenerator::new();
+        let action = RootAction {
+            play: Some(hand.clone()),
+            discard: None,
+            joker_order: None,
+        };
+
+        let trial = evaluate_root(
+            &game,
+            &action,
+            &[],
+            &generator,
+            1,
+            Instant::now() + std::time::Duration::from_secs(1),
+            0,
+        )
+        .expect("simulation");
+
+        assert!(trial.cleared);
+        // $3 small-blind base, zero unused hands.
+        assert_eq!(trial.cash, 3);
+    }
+
+    #[test]
+    fn one_unused_hand_adds_a_dollar() {
+        let game = pair_game(2);
+        let hand = game.available.cards();
+        let generator = CandidateGenerator::new();
+        let action = RootAction {
+            play: Some(hand.clone()),
+            discard: None,
+            joker_order: None,
+        };
+
+        let trial = evaluate_root(
+            &game,
+            &action,
+            &[],
+            &generator,
+            1,
+            Instant::now() + std::time::Duration::from_secs(1),
+            0,
+        )
+        .expect("simulation");
+
+        assert!(trial.cleared);
+        // $3 small-blind base + one unused hand.
+        assert_eq!(trial.cash, 4);
+    }
+}
