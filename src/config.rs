@@ -31,6 +31,11 @@ pub struct MicroConfig {
     pub search_budget_ms: Option<u64>,
     /// Top plays kept before card-order optimisation.
     pub top_plays: usize,
+    /// Joker lineups up to this size use exact permutation search; larger
+    /// lineups use local move search.
+    pub order_exact_limit: usize,
+    /// Wall-clock budget per joker-order search. `null` or `0` disables it.
+    pub order_budget_ms: Option<u64>,
     /// Fixed world-shuffle seed; `null` derives it from the state.
     pub world_seed: Option<u64>,
     /// Evaluate worlds on all available cores. Results are aggregated in
@@ -46,6 +51,8 @@ impl Default for MicroConfig {
             recursive_depth: 1,
             search_budget_ms: Some(6_000),
             top_plays: 8,
+            order_exact_limit: 6,
+            order_budget_ms: None,
             world_seed: None,
             parallel: true,
         }
@@ -55,6 +62,12 @@ impl Default for MicroConfig {
 impl MicroConfig {
     pub fn search_budget(&self) -> Option<Duration> {
         self.search_budget_ms
+            .map(Duration::from_millis)
+            .filter(|budget| !budget.is_zero())
+    }
+
+    pub fn order_budget(&self) -> Option<Duration> {
+        self.order_budget_ms
             .map(Duration::from_millis)
             .filter(|budget| !budget.is_zero())
     }
@@ -78,6 +91,12 @@ impl MicroConfig {
                     set_optional(key, value, &mut self.search_budget_ms, &mut warnings)
                 }
                 "JIMBO_TOP_PLAYS" => set(key, value, &mut self.top_plays, &mut warnings),
+                "JIMBO_ORDER_EXACT_LIMIT" => {
+                    set(key, value, &mut self.order_exact_limit, &mut warnings)
+                }
+                "JIMBO_ORDER_BUDGET_MS" => {
+                    set_optional(key, value, &mut self.order_budget_ms, &mut warnings)
+                }
                 "JIMBO_WORLD_SEED" => set_optional(key, value, &mut self.world_seed, &mut warnings),
                 "JIMBO_PARALLEL" => set_bool(key, value, &mut self.parallel, &mut warnings),
                 _ => {}
@@ -251,6 +270,8 @@ mod tests {
             ("JIMBO_DEPTH", "2"),
             ("JIMBO_BUDGET_MS", "0"),
             ("JIMBO_TOP_PLAYS", "6"),
+            ("JIMBO_ORDER_EXACT_LIMIT", "7"),
+            ("JIMBO_ORDER_BUDGET_MS", "0"),
             ("JIMBO_WORLD_SEED", "42"),
             ("JIMBO_PARALLEL", "off"),
             ("UNRELATED", "ignored"),
@@ -262,6 +283,8 @@ mod tests {
         assert_eq!(config.micro.recursive_depth, 2);
         assert_eq!(config.micro.search_budget(), None);
         assert_eq!(config.micro.top_plays, 6);
+        assert_eq!(config.micro.order_exact_limit, 7);
+        assert_eq!(config.micro.order_budget(), None);
         assert_eq!(config.micro.world_seed, Some(42));
         assert!(!config.micro.parallel);
     }

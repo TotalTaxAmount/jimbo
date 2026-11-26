@@ -16,7 +16,7 @@ micro:
   risk_epsilon: 0.03125
 
   # One-ply lookahead after the root action.
-  recursive_depth: 1
+  recursive_depth: 2
 
   # Rollout wall-clock budget in milliseconds. 0 or null means unlimited
   # (used by deterministic benchmarks).
@@ -24,6 +24,14 @@ micro:
 
   # Top plays kept before card-order optimisation.
   top_plays: 8
+
+  # Joker lineups up to this size use exact permutation search. Larger
+  # lineups use a budgeted beam search over single-joker moves.
+  order_exact_limit: 6
+
+  # Wall-clock budget per joker-order search in milliseconds. 0 or null means
+  # unlimited (used by deterministic benchmarks).
+  order_budget_ms: 400
 
   # Fixed world-shuffle seed. null derives it from the game state, which is
   # reproducible for a given state and decision.

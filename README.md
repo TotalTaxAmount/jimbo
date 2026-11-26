@@ -31,14 +31,17 @@ search.
 - The pure scorer matches the client on hand types, enhancements, editions,
   seals, Stone/Gold timing, boss rules, and the client's Glass multiplier. The
   live differential matrix passes with all 150 jokers and no skips.
-- The planner enumerates plays, optimizes card and joker order, and evaluates
+- The planner enumerates plays, gives each play candidate its own joker order
+  (exact permutation search up to six jokers, beam search above), and evaluates
   discard/play choices with Monte Carlo rollouts over the remaining draw pile
   using common random numbers.
 - After the root action, a one-ply recursive expectimax chooses the next hand's
   play/discard by lookahead rather than a fixed greedy policy, with exact
   last-hand handling.
-- If a play is guaranteed to clear the blind, it is taken immediately (best
-  clearing play by cash-out money). The planner never discards a winning hand.
+- If a play is guaranteed to clear the blind, it is taken immediately. Among
+  clearing plays and joker orders, cash wins: the order is re-optimised for
+  money (including held Gold), and the exact last hand prefers cash over score.
+  The planner never discards a winning hand.
 - The objective prefers survival, then cash-out money (blind reward + interest
   + unused hands + held Gold). Discards are free and are used to preserve
   hands when that earns more unused-hand money.
@@ -119,7 +122,10 @@ runs both; `--filter` and `--limit` still apply.
 ## Current limitations
 
 - The planner is one-ply recursion plus exact last-hand handling; deeper
-  expectimax, beam search, and richer chance sampling are future work.
+  expectimax and richer chance sampling are future work.
+- Joker order is optimised per play, but card order and joker order are not
+  searched jointly. Above six jokers the order search is a budgeted beam
+  search, not an exhaustive one.
 - All 150 vanilla jokers are implemented, but some boss blinds and tag effects
   are still simplified.
 - Stateful jokers import their live counters/selectors from the mod. A few

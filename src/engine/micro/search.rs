@@ -4,7 +4,7 @@ use std::time::Instant;
 use balatro_rs::{action::Action, card::Card, deck::Deck, game::Game, stage::Stage};
 
 use super::rollout::{self, RootAction, Trial};
-use super::{CandidateGenerator, discard_candidates};
+use super::{Candidate, CandidateGenerator, discard_candidates};
 
 /// Evaluate a root action with a one-ply recursive expectimax: after the
 /// root's draw, the next decision is chosen by lookahead rather than a fixed
@@ -62,7 +62,26 @@ fn search(
         }
         let best = generator.top_play_unordered(game, &hand)?;
         let best = generator.order_candidate(game, &hand, &best);
-        let cards: Vec<Card> = best.indices.iter().map(|index| hand[*index]).collect();
+        let mut chosen = best.clone();
+
+        // Once a clear is reachable, prefer the play that pays the most cash.
+        if game.score as f64 + best.evaluation.score >= game.required_score() as f64 {
+            let mut cash_best: Option<(usize, Candidate)> = None;
+            for candidate in generator.top_plays(game, &hand, 2) {
+                if let Some(cash) = super::cash_if_clears(game, &hand, &candidate.indices)
+                    && cash_best
+                        .as_ref()
+                        .is_none_or(|(best_cash, _)| cash > *best_cash)
+                {
+                    cash_best = Some((cash, candidate));
+                }
+            }
+            if let Some((_, candidate)) = cash_best {
+                chosen = candidate;
+            }
+        }
+
+        let cards: Vec<Card> = chosen.indices.iter().map(|index| hand[*index]).collect();
         rollout::select_cards(game, &cards);
         game.handle_action(Action::Play()).ok()?;
         return search(game, 0, generator, deadline, seed);
