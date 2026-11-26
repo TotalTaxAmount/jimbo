@@ -1,6 +1,4 @@
-use std::collections::HashSet;
-
-use balatro_rs::{available::Available, card::Card, game::Game, hand::SelectHand};
+use balatro_rs::{card::Card, game::Game};
 use itertools::Itertools;
 use log::debug;
 
@@ -11,16 +9,23 @@ pub enum Decision {
     Discard(Vec<usize>),
 }
 
+impl Default for Micro {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Micro {
     pub fn new() -> Self {
         Self {}
     }
 
     /// Naive level-0 policy: enumerate every legal 1..=5 card play, score it
-    /// with the simulator, and return the highest-scoring selection.
+    /// with the pure expected-value evaluator, and return the highest-scoring
+    /// selection.
     ///
     /// This is deliberately simple scaffolding; it is replaced by the
-    /// money-aware search once the scorer and differential harness exist.
+    /// money-aware search once the money model and rollouts exist.
     pub fn decide(&self, game: &Game) -> Decision {
         let hand = game.available.cards();
         if hand.is_empty() {
@@ -28,7 +33,7 @@ impl Micro {
         }
 
         let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
-        let mut best: Option<(usize, Vec<usize>)> = None;
+        let mut best: Option<(f64, Vec<usize>)> = None;
 
         for count in 1..=max_cards {
             for selection in (0..hand.len()).combinations(count) {
@@ -47,7 +52,7 @@ impl Micro {
         match best {
             Some((score, selection)) => {
                 debug!(
-                    "micro chose {:?} for {} chips (hand size {})",
+                    "micro chose {:?} for {:.1} expected chips (hand size {})",
                     selection,
                     score,
                     hand.len()
@@ -59,17 +64,8 @@ impl Micro {
     }
 }
 
-fn score_play(game: &Game, hand: &[Card], selection: &[usize]) -> Option<usize> {
+fn score_play(game: &Game, hand: &[Card], selection: &[usize]) -> Option<f64> {
     let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
-    let made = SelectHand::new(cards).best_hand().ok()?;
-
-    let selected_ids: HashSet<usize> = selection.iter().map(|index| hand[*index].id).collect();
-    let mut scratch = game.clone();
-    scratch.available = Available::from_cards(
-        hand.iter()
-            .map(|card| (*card, selected_ids.contains(&card.id)))
-            .collect(),
-    );
-
-    Some(scratch.calc_score(made))
+    game.calc_score_pure(&cards)
+        .map(|evaluation| evaluation.score)
 }

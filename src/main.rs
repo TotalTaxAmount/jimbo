@@ -3,13 +3,8 @@ use std::sync::Arc;
 use balatro_rs::card::card_display;
 use balatro_rs::game::Game;
 use balatro_rs::joker::JokerEffects;
+use jimbo::{balatrobot::BalatroBot, engine::Engine, get_input};
 use log::{info, warn};
-
-use crate::{balatrobot::BalatroBot, engine::Engine, lib::get_input};
-
-mod balatrobot;
-mod engine;
-mod lib;
 
 const IP: &str = "127.0.0.1";
 const PORT: u16 = 12346;

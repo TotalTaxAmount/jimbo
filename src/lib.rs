@@ -1,5 +1,8 @@
 use std::io::{self, Write};
 
+pub mod balatrobot;
+pub mod engine;
+
 pub fn get_input() -> String {
     print!("> ");
     let _ = io::stdout().flush();

@@ -271,6 +271,13 @@ fn build_game(obs: GameState) -> Game {
         );
     }
 
+    if let Some(glass_mult) = detect_glass_mult(&obs) {
+        game.glass_x_mult = glass_mult;
+        if (glass_mult - 2.0).abs() > f64::EPSILON {
+            warn!("client reports Glass as X{glass_mult} Mult; applying the client value");
+        }
+    }
+
     debug!(
         "parsed state={} blind={:?} target={:?} hand={} deck={} jokers={}",
         obs.state,
@@ -466,6 +473,43 @@ fn parse_vouchers(used: &HashMap<String, String>) -> Vouchers {
         }
     }
     Vouchers::from_owned(owned)
+}
+
+/// The client's effect text is the authoritative description of its ruleset.
+/// Glass has been X2 in vanilla Balatro but some versions/modpacks use X1.5,
+/// so read the multiplier from any Glass card we can see.
+fn detect_glass_mult(obs: &GameState) -> Option<f64> {
+    let areas = [
+        &obs.hand,
+        &obs.cards,
+        &obs.discard,
+        &obs.jokers,
+        &obs.consumables,
+        &obs.shop,
+        &obs.pack,
+    ];
+
+    for area in areas {
+        for card in &area.cards {
+            if card.modifier.enhancement.as_deref() != Some("GLASS") {
+                continue;
+            }
+            let effect = card
+                .value
+                .effect
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if effect.contains("x1.5 mult") {
+                return Some(1.5);
+            }
+            if effect.contains("x2 mult") {
+                return Some(2.0);
+            }
+        }
+    }
+
+    None
 }
 
 fn parse_enhancement(raw: &str) -> Option<Enhancement> {
@@ -780,5 +824,30 @@ mod tests {
         assert_eq!(game.stage, Stage::PreBlind());
         assert_eq!(game.money, 0);
         assert!(game.blind.is_none());
+    }
+
+    #[test]
+    fn calibrates_glass_multiplier_from_client_effect_text() {
+        let mut state = sample_state();
+        state["hand"]["cards"]
+            .as_array_mut()
+            .expect("hand cards")
+            .push(json!({
+                "id": 30,
+                "key": "S_K",
+                "set": "ENHANCED",
+                "label": "Glass Card",
+                "value": {
+                    "rank": "K",
+                    "suit": "S",
+                    "effect": "+10 chips X1.5 Mult 1 in 4 chance to destroy card"
+                },
+                "modifier": { "enhancement": "GLASS" },
+                "state": {},
+                "cost": { "sell": 1, "buy": 1 }
+            }));
+
+        let game = parse_gamestate(state).expect("state with Glass should parse");
+        assert!((game.glass_x_mult - 1.5).abs() < 1e-9);
     }
 }
