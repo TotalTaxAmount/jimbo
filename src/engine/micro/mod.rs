@@ -11,6 +11,7 @@ use balatro_rs::{
 use itertools::Itertools;
 use log::{debug, info};
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+use rayon::prelude::*;
 
 use crate::config::MicroConfig;
 
@@ -326,6 +327,7 @@ pub struct Micro {
     recursive_depth: usize,
     search_budget: Option<Duration>,
     world_seed: Option<u64>,
+    parallel: bool,
 }
 
 impl Default for Micro {
@@ -347,6 +349,7 @@ impl Micro {
             recursive_depth: config.recursive_depth,
             search_budget: config.search_budget(),
             world_seed: config.world_seed,
+            parallel: config.parallel,
         }
     }
 
@@ -722,41 +725,72 @@ impl Micro {
             .collect()
     }
 
-    fn evaluate(&self, game: &Game, roots: &[RootCandidate], worlds: &[Vec<Card>]) -> Vec<Stats> {
-        let mut stats = vec![Stats::default(); roots.len()];
-        let start = Instant::now();
-        let deadline = self.search_budget.map(|budget| start + budget);
+    fn evaluate_world(
+        &self,
+        game: &Game,
+        roots: &[RootCandidate],
+        world: &[Card],
+        trial: usize,
+        deadline: Option<Instant>,
+    ) -> Option<Vec<Trial>> {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return None;
+        }
+        let seed = game
+            .seed
+            .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
 
-        for (trial, world) in worlds.iter().enumerate() {
-            for (index, root) in roots.iter().enumerate() {
-                let seed = game
-                    .seed
-                    .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                let result = m4::evaluate_root(
-                    game,
-                    &root.action,
-                    world,
-                    &self.inner,
-                    self.recursive_depth,
-                    deadline,
-                    seed,
-                )
-                .or_else(|| rollout::simulate(game, &root.action, world, seed));
-                match result {
-                    Some(result) => stats[index].add(result),
-                    None => stats[index].add(Trial {
+        Some(
+            roots
+                .iter()
+                .map(|root| {
+                    m4::evaluate_root(
+                        game,
+                        &root.action,
+                        world,
+                        &self.inner,
+                        self.recursive_depth,
+                        deadline,
+                        seed,
+                    )
+                    .or_else(|| rollout::simulate(game, &root.action, world, seed))
+                    .unwrap_or(Trial {
                         cleared: false,
                         cash: 0,
                         margin: 0,
                         progress: game.score,
-                    }),
-                }
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break;
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn evaluate(&self, game: &Game, roots: &[RootCandidate], worlds: &[Vec<Card>]) -> Vec<Stats> {
+        let start = Instant::now();
+        let deadline = self.search_budget.map(|budget| start + budget);
+
+        // A world is evaluated completely or skipped, never partially; the
+        // ordered collection keeps aggregation deterministic.
+        let outcomes: Vec<Option<Vec<Trial>>> = if self.parallel {
+            worlds
+                .par_iter()
+                .enumerate()
+                .map(|(trial, world)| self.evaluate_world(game, roots, world, trial, deadline))
+                .collect()
+        } else {
+            worlds
+                .iter()
+                .enumerate()
+                .map(|(trial, world)| self.evaluate_world(game, roots, world, trial, deadline))
+                .collect()
+        };
+
+        let mut stats = vec![Stats::default(); roots.len()];
+        for trials in outcomes.into_iter().flatten() {
+            for (index, trial) in trials.into_iter().enumerate() {
+                stats[index].add(trial);
             }
         }
-
         stats
     }
 }
@@ -1152,6 +1186,41 @@ mod tests {
         }
     }
 
+    fn plan_signature(plan: &Plan) -> (String, Vec<usize>, usize, Option<u64>, Option<u64>) {
+        let action = match &plan.action {
+            Action::Play => "play".to_string(),
+            Action::Discard(indices) => format!("discard:{indices:?}"),
+        };
+        (
+            action,
+            plan.fallback_play.clone(),
+            plan.play_count,
+            plan.p_clear.map(f64::to_bits),
+            plan.expected_cash.map(f64::to_bits),
+        )
+    }
+
+    #[test]
+    fn parallel_worlds_match_serial_results() {
+        let mut serial = MicroConfig::default();
+        serial.parallel = false;
+        serial.search_budget_ms = Some(0);
+        serial.worlds = 4;
+        let mut parallel = serial.clone();
+        parallel.parallel = true;
+
+        let mut game = deterministic_game();
+        game.required_score_override = Some(40);
+        game.discards_remaining = 2;
+
+        let serial_plan = Micro::with_config(serial).decide(&game);
+        let parallel_plan = Micro::with_config(parallel.clone()).decide(&game);
+        let repeated = Micro::with_config(parallel).decide(&game);
+
+        assert_eq!(plan_signature(&serial_plan), plan_signature(&parallel_plan));
+        assert_eq!(plan_signature(&parallel_plan), plan_signature(&repeated));
+    }
+
     fn fingerprint(candidates: &[Candidate]) -> Vec<(Vec<usize>, u64, u64)> {
         candidates
             .iter()
@@ -1208,6 +1277,81 @@ mod tests {
         }
         ordered.sort_by(compare);
         ordered
+    }
+
+    fn timing_game() -> Game {
+        use balatro_rs::joker::{GreenJoker, Photograph, Runner, TheDuo, TheJoker};
+
+        let suits = [Suit::Spade, Suit::Heart, Suit::Diamond, Suit::Club];
+        let values = [
+            Value::Two,
+            Value::Three,
+            Value::Four,
+            Value::Five,
+            Value::Six,
+            Value::Seven,
+            Value::Eight,
+            Value::Nine,
+            Value::Ten,
+            Value::Jack,
+            Value::Queen,
+            Value::King,
+            Value::Ace,
+        ];
+        let mut cards = Vec::new();
+        'outer: for value in values {
+            for suit in suits {
+                cards.push(Card::new(value, suit));
+                if cards.len() >= 38 {
+                    break 'outer;
+                }
+            }
+        }
+        let deck = cards.split_off(8);
+
+        let jokers = vec![
+            Jokers::TheJoker(TheJoker::default()),
+            Jokers::TheDuo(TheDuo::default()),
+            Jokers::Photograph(Photograph::default()),
+            Jokers::GreenJoker(GreenJoker::default()),
+            Jokers::Runner(Runner::default()),
+        ];
+        let mut game = game_with(cards, jokers);
+        for (index, joker) in game.jokers.iter_mut().enumerate() {
+            joker.set_instance_id(index + 1);
+        }
+        game.effect_registry
+            .register_jokers(game.jokers.clone(), &game.clone());
+        game.deck = Deck::from_cards(deck);
+        game.blind = Some(Blind::Big);
+        game.required_score_override = Some(50_000);
+        game.plays = 4;
+        game.discards_remaining = 3;
+        game.seed = 0x5EED;
+        game
+    }
+
+    #[test]
+    #[ignore = "timing fixture; run with --release --ignored --nocapture"]
+    fn timing_fixture() {
+        let game = timing_game();
+        for worlds in [8, 16, 32] {
+            let config = MicroConfig {
+                worlds,
+                search_budget_ms: Some(0),
+                ..MicroConfig::default()
+            };
+            let micro = Micro::with_config(config);
+            let start = Instant::now();
+            let plan = micro.decide(&game);
+            println!(
+                "worlds={worlds} took={:?} p_clear={:?} cash={:?} play_count={}",
+                start.elapsed(),
+                plan.p_clear,
+                plan.expected_cash,
+                plan.play_count
+            );
+        }
     }
 
     #[test]

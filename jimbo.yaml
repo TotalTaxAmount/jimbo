@@ -27,3 +27,8 @@ micro:
   # Fixed world-shuffle seed. null derives it from the game state, which is
   # reproducible for a given state and decision.
   world_seed: null
+
+  # Evaluate worlds on all available cores (RAYON_NUM_THREADS overrides the
+  # thread count). Results are aggregated in world order, so unlimited-budget
+  # runs are deterministic.
+  parallel: true

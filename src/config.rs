@@ -33,6 +33,9 @@ pub struct MicroConfig {
     pub top_plays: usize,
     /// Fixed world-shuffle seed; `null` derives it from the state.
     pub world_seed: Option<u64>,
+    /// Evaluate worlds on all available cores. Results are aggregated in
+    /// world order, so unlimited-budget runs stay deterministic.
+    pub parallel: bool,
 }
 
 impl Default for MicroConfig {
@@ -44,6 +47,7 @@ impl Default for MicroConfig {
             search_budget_ms: Some(8_000),
             top_plays: 8,
             world_seed: None,
+            parallel: true,
         }
     }
 }
@@ -75,6 +79,7 @@ impl MicroConfig {
                 }
                 "JIMBO_TOP_PLAYS" => set(key, value, &mut self.top_plays, &mut warnings),
                 "JIMBO_WORLD_SEED" => set_optional(key, value, &mut self.world_seed, &mut warnings),
+                "JIMBO_PARALLEL" => set_bool(key, value, &mut self.parallel, &mut warnings),
                 _ => {}
             }
         }
@@ -118,6 +123,16 @@ fn set_optional(key: &str, value: &str, slot: &mut Option<u64>, warnings: &mut V
         Ok(parsed) => *slot = Some(parsed),
         Err(error) => warnings.push(format!(
             "{key}={value:?} is invalid ({error}); keeping the previous value"
+        )),
+    }
+}
+
+fn set_bool(key: &str, value: &str, slot: &mut bool, warnings: &mut Vec<String>) {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => *slot = true,
+        "0" | "false" | "no" | "off" => *slot = false,
+        _ => warnings.push(format!(
+            "{key}={value:?} is invalid; expected true or false"
         )),
     }
 }
@@ -234,6 +249,7 @@ mod tests {
             ("JIMBO_BUDGET_MS", "0"),
             ("JIMBO_TOP_PLAYS", "6"),
             ("JIMBO_WORLD_SEED", "42"),
+            ("JIMBO_PARALLEL", "off"),
             ("UNRELATED", "ignored"),
         ]);
 
@@ -244,6 +260,7 @@ mod tests {
         assert_eq!(config.micro.search_budget(), None);
         assert_eq!(config.micro.top_plays, 6);
         assert_eq!(config.micro.world_seed, Some(42));
+        assert!(!config.micro.parallel);
     }
 
     #[test]
