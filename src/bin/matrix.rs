@@ -801,7 +801,7 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
     ));
     out.push(Scenario::new(
         "rule:smeared_lusty",
-        &[j("j_smeared"), j("j_lusty")],
+        &[j("j_smeared"), j("j_lusty_joker")],
         &TOOLBOX,
         &[],
         4,
