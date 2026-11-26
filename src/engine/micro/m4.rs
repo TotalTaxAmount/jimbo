@@ -15,7 +15,7 @@ pub(crate) fn evaluate_root(
     world: &[Card],
     generator: &CandidateGenerator,
     depth: usize,
-    deadline: Instant,
+    deadline: Option<Instant>,
     seed: u64,
 ) -> Option<Trial> {
     let mut sim = game.clone();
@@ -44,13 +44,13 @@ fn search(
     game: &mut Game,
     depth: usize,
     generator: &CandidateGenerator,
-    deadline: Instant,
+    deadline: Option<Instant>,
     seed: u64,
 ) -> Option<Trial> {
     if let Some(trial) = terminal(game) {
         return Some(trial);
     }
-    if depth == 0 || Instant::now() >= deadline {
+    if depth == 0 || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return rollout::policy_value(game, seed);
     }
 
@@ -74,7 +74,7 @@ fn search(
 
     let mut best: Option<Trial> = None;
     for action in actions {
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
         let mut sim = game.clone();
@@ -238,7 +238,7 @@ mod tests {
             &[],
             &generator,
             1,
-            Instant::now() + std::time::Duration::from_secs(1),
+            Some(Instant::now() + std::time::Duration::from_secs(1)),
             0,
         )
         .expect("simulation");
@@ -265,7 +265,7 @@ mod tests {
             &[],
             &generator,
             1,
-            Instant::now() + std::time::Duration::from_secs(1),
+            Some(Instant::now() + std::time::Duration::from_secs(1)),
             0,
         )
         .expect("simulation");
@@ -302,7 +302,7 @@ mod tests {
             &[],
             &CandidateGenerator::new(),
             0,
-            Instant::now() + std::time::Duration::from_secs(1),
+            Some(Instant::now() + std::time::Duration::from_secs(1)),
             0,
         )
         .expect("simulation");

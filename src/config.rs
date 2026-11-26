@@ -1,0 +1,287 @@
+//! Runtime configuration, loaded from `jimbo.yaml`.
+//!
+//! Environmental overrides exist for experiments and benchmarking; the file is
+//! the source of truth for live play.
+
+use std::{env, fmt, fs, io, path::PathBuf, str::FromStr, time::Duration};
+
+use serde::Deserialize;
+
+pub const CONFIG_PATH_ENV: &str = "JIMBO_CONFIG";
+pub const DEFAULT_CONFIG_PATH: &str = "jimbo.yaml";
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub micro: MicroConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MicroConfig {
+    /// Sampled draw-pile worlds per decision. A ceiling: the budget can stop
+    /// the trial loop early.
+    pub worlds: usize,
+    /// How much clear probability a line may give up for more cash. With `n`
+    /// trials, one clear is worth `1 / n`.
+    pub risk_epsilon: f64,
+    /// One-ply lookahead after the root action.
+    pub recursive_depth: usize,
+    /// Rollout wall-clock budget in milliseconds. `null` or `0` disables it.
+    pub search_budget_ms: Option<u64>,
+    /// Top plays kept before card-order optimisation.
+    pub top_plays: usize,
+    /// Fixed world-shuffle seed; `null` derives it from the state.
+    pub world_seed: Option<u64>,
+}
+
+impl Default for MicroConfig {
+    fn default() -> Self {
+        Self {
+            worlds: 8,
+            risk_epsilon: 0.02,
+            recursive_depth: 1,
+            search_budget_ms: Some(8_000),
+            top_plays: 8,
+            world_seed: None,
+        }
+    }
+}
+
+impl MicroConfig {
+    pub fn search_budget(&self) -> Option<Duration> {
+        self.search_budget_ms
+            .map(Duration::from_millis)
+            .filter(|budget| !budget.is_zero())
+    }
+
+    /// Apply `JIMBO_*` pairs, returning human-readable warnings for bad values.
+    pub fn apply_env_pairs<I, K, V>(&mut self, pairs: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let mut warnings = Vec::new();
+        for (key, value) in pairs {
+            let key = key.as_ref();
+            let value = value.as_ref();
+            match key {
+                "JIMBO_WORLDS" => set(key, value, &mut self.worlds, &mut warnings),
+                "JIMBO_EPSILON" => set(key, value, &mut self.risk_epsilon, &mut warnings),
+                "JIMBO_DEPTH" => set(key, value, &mut self.recursive_depth, &mut warnings),
+                "JIMBO_BUDGET_MS" => {
+                    set_optional(key, value, &mut self.search_budget_ms, &mut warnings)
+                }
+                "JIMBO_TOP_PLAYS" => set(key, value, &mut self.top_plays, &mut warnings),
+                "JIMBO_WORLD_SEED" => set_optional(key, value, &mut self.world_seed, &mut warnings),
+                _ => {}
+            }
+        }
+        warnings
+    }
+
+    fn sanitize(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !(0.0..=1.0).contains(&self.risk_epsilon) {
+            warnings.push(format!(
+                "risk_epsilon {} is outside 0..=1; clamping",
+                self.risk_epsilon
+            ));
+            self.risk_epsilon = self.risk_epsilon.clamp(0.0, 1.0);
+        }
+        warnings
+    }
+}
+
+fn set<T>(key: &str, value: &str, slot: &mut T, warnings: &mut Vec<String>)
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    match value.parse() {
+        Ok(parsed) => *slot = parsed,
+        Err(error) => warnings.push(format!(
+            "{key}={value:?} is invalid ({error}); keeping the previous value"
+        )),
+    }
+}
+
+/// Optional values accept an empty string, `none`, or `null` to clear.
+fn set_optional(key: &str, value: &str, slot: &mut Option<u64>, warnings: &mut Vec<String>) {
+    if value.is_empty() || value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("null")
+    {
+        *slot = None;
+        return;
+    }
+    match value.parse::<u64>() {
+        Ok(parsed) => *slot = Some(parsed),
+        Err(error) => warnings.push(format!(
+            "{key}={value:?} is invalid ({error}); keeping the previous value"
+        )),
+    }
+}
+
+impl Config {
+    pub fn from_yaml(source: &str) -> Result<Self, serde_yaml_ng::Error> {
+        serde_yaml_ng::from_str(source)
+    }
+
+    /// Load `jimbo.yaml` (or `JIMBO_CONFIG`), apply env overrides, and
+    /// sanitize. A missing default file means built-in defaults; a missing
+    /// explicitly configured file is an error.
+    pub fn load() -> Result<Self, ConfigError> {
+        let explicit = env::var(CONFIG_PATH_ENV).ok();
+        let path = PathBuf::from(
+            explicit
+                .clone()
+                .unwrap_or_else(|| DEFAULT_CONFIG_PATH.into()),
+        );
+        let mut config = match fs::read_to_string(&path) {
+            Ok(source) => Self::from_yaml(&source).map_err(|source| ConfigError::Parse {
+                path: path.display().to_string(),
+                source,
+            })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && explicit.is_none() => {
+                log::warn!(
+                    "config file {} not found; using built-in defaults",
+                    path.display()
+                );
+                Self::default()
+            }
+            Err(source) => {
+                return Err(ConfigError::Read {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
+        };
+
+        for warning in config.micro.apply_env_pairs(env::vars()) {
+            log::warn!("{warning}");
+        }
+        for warning in config.micro.sanitize() {
+            log::warn!("{warning}");
+        }
+        Ok(config)
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Read {
+        path: String,
+        source: io::Error,
+    },
+    Parse {
+        path: String,
+        source: serde_yaml_ng::Error,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => {
+                write!(formatter, "failed to read config {path}: {source}")
+            }
+            Self::Parse { path, source } => {
+                write!(formatter, "failed to parse config {path}: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            Self::Parse { source, .. } => Some(source),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_file_matches_code_defaults() {
+        let config = Config::from_yaml(include_str!("../jimbo.yaml")).expect("jimbo.yaml parses");
+        assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn partial_config_uses_defaults() {
+        let config = Config::from_yaml("micro:\n  worlds: 16\n").expect("partial config");
+        assert_eq!(config.micro.worlds, 16);
+        assert_eq!(config.micro.top_plays, MicroConfig::default().top_plays);
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        assert!(Config::from_yaml("micro:\n  worldz: 4\n").is_err());
+        assert!(Config::from_yaml("macro:\n  buy: true\n").is_err());
+    }
+
+    #[test]
+    fn environment_overrides_values() {
+        let mut config = Config::default();
+        let warnings = config.micro.apply_env_pairs([
+            ("JIMBO_WORLDS", "12"),
+            ("JIMBO_EPSILON", "0.25"),
+            ("JIMBO_DEPTH", "2"),
+            ("JIMBO_BUDGET_MS", "0"),
+            ("JIMBO_TOP_PLAYS", "6"),
+            ("JIMBO_WORLD_SEED", "42"),
+            ("UNRELATED", "ignored"),
+        ]);
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.micro.worlds, 12);
+        assert_eq!(config.micro.risk_epsilon, 0.25);
+        assert_eq!(config.micro.recursive_depth, 2);
+        assert_eq!(config.micro.search_budget(), None);
+        assert_eq!(config.micro.top_plays, 6);
+        assert_eq!(config.micro.world_seed, Some(42));
+    }
+
+    #[test]
+    fn invalid_environment_value_warns_and_keeps_value() {
+        let mut config = Config::default();
+        let before = config.micro.worlds;
+        let warnings = config.micro.apply_env_pairs([("JIMBO_WORLDS", "many")]);
+
+        assert_eq!(config.micro.worlds, before);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("JIMBO_WORLDS"));
+    }
+
+    #[test]
+    fn null_and_zero_budget_mean_unlimited() {
+        let mut config = Config::default();
+        config.micro.search_budget_ms = Some(0);
+        assert_eq!(config.micro.search_budget(), None);
+
+        config.micro.search_budget_ms = None;
+        assert_eq!(config.micro.search_budget(), None);
+
+        config.micro.search_budget_ms = Some(250);
+        assert_eq!(
+            config.micro.search_budget(),
+            Some(Duration::from_millis(250))
+        );
+    }
+
+    #[test]
+    fn optional_seed_accepts_none() {
+        let mut config = MicroConfig {
+            world_seed: Some(7),
+            ..MicroConfig::default()
+        };
+        let warnings = config.apply_env_pairs([("JIMBO_WORLD_SEED", "none")]);
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.world_seed, None);
+    }
+}

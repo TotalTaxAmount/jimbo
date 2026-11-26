@@ -9,6 +9,7 @@ use tokio::time::sleep;
 
 use crate::{
     balatrobot::BalatroBot,
+    config::Config,
     engine::micro::{Action, Micro, Plan},
 };
 
@@ -23,8 +24,10 @@ type EngineResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 impl Engine {
     pub fn new(bot: Arc<BalatroBot>) -> Self {
+        let config = Config::load().expect("load jimbo.yaml");
+        info!("micro config: {:?}", config.micro);
         Self {
-            micro: Micro::new(),
+            micro: Micro::with_config(config.micro),
             bot,
         }
     }

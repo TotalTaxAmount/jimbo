@@ -10,7 +10,9 @@ use balatro_rs::{
 };
 use itertools::Itertools;
 use log::{debug, info};
-use rand::seq::SliceRandom;
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+
+use crate::config::MicroConfig;
 
 mod m4;
 mod rollout;
@@ -61,6 +63,12 @@ pub(crate) struct Candidate {
 impl CandidateGenerator {
     pub fn new() -> Self {
         Self { top_plays: 8 }
+    }
+
+    fn with_top_plays(top_plays: usize) -> Self {
+        Self {
+            top_plays: top_plays.max(1),
+        }
     }
 
     pub(crate) fn top_plays(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
@@ -303,7 +311,8 @@ pub struct Micro {
     worlds: usize,
     risk_epsilon: f64,
     recursive_depth: usize,
-    search_budget: Duration,
+    search_budget: Option<Duration>,
+    world_seed: Option<u64>,
 }
 
 impl Default for Micro {
@@ -314,12 +323,17 @@ impl Default for Micro {
 
 impl Micro {
     pub fn new() -> Self {
+        Self::with_config(MicroConfig::default())
+    }
+
+    pub fn with_config(config: MicroConfig) -> Self {
         Self {
-            inner: CandidateGenerator::new(),
-            worlds: 8,
-            risk_epsilon: 0.02,
-            recursive_depth: 1,
-            search_budget: Duration::from_secs(8),
+            inner: CandidateGenerator::with_top_plays(config.top_plays),
+            worlds: config.worlds,
+            risk_epsilon: config.risk_epsilon,
+            recursive_depth: config.recursive_depth,
+            search_budget: config.search_budget(),
+            world_seed: config.world_seed,
         }
     }
 
@@ -417,8 +431,9 @@ impl Micro {
             }
             RootKind::Discard { .. } => false,
         };
+        let seed = self.world_base_seed(game);
         info!(
-            "micro chose {}: p_clear {:.2}, expected cash {:.1}, trials {}, took {:.2}s{}",
+            "micro chose {}: p_clear {:.2}, expected cash {:.1}, trials {}, took {:.2}s, seed {seed:#x}{}",
             root.label,
             stat.p(),
             stat.mean_cash(),
@@ -677,22 +692,27 @@ impl Micro {
         }
     }
 
+    fn world_base_seed(&self, game: &Game) -> u64 {
+        self.world_seed.unwrap_or_else(|| state_seed(game))
+    }
+
     fn worlds(&self, game: &Game) -> Vec<Vec<Card>> {
         let deck = game.deck.cards();
-        let mut rng = rand::rng();
-        let mut worlds = Vec::with_capacity(self.worlds);
-        for _ in 0..self.worlds {
-            let mut world = deck.clone();
-            world.shuffle(&mut rng);
-            worlds.push(world);
-        }
-        worlds
+        let base = self.world_base_seed(game);
+        (0..self.worlds)
+            .map(|trial| {
+                let mut rng = StdRng::seed_from_u64(splitmix64(base ^ WORLD_DOMAIN ^ trial as u64));
+                let mut world = deck.clone();
+                world.shuffle(&mut rng);
+                world
+            })
+            .collect()
     }
 
     fn evaluate(&self, game: &Game, roots: &[RootCandidate], worlds: &[Vec<Card>]) -> Vec<Stats> {
         let mut stats = vec![Stats::default(); roots.len()];
         let start = Instant::now();
-        let deadline = start + self.search_budget;
+        let deadline = self.search_budget.map(|budget| start + budget);
 
         for (trial, world) in worlds.iter().enumerate() {
             for (index, root) in roots.iter().enumerate() {
@@ -719,13 +739,44 @@ impl Micro {
                     }),
                 }
             }
-            if start.elapsed() >= self.search_budget {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 break;
             }
         }
 
         stats
     }
+}
+
+/// Distinguishes world shuffles from scoring RNG derived from the same seed.
+const WORLD_DOMAIN: u64 = 0x5DEE_CE66_D1CE_4E5B;
+
+/// Stable per-state seed, so a decision is reproducible and different states
+/// do not reuse the same shuffle pattern.
+fn state_seed(game: &Game) -> u64 {
+    let mix = |hash: u64, value: u64| (hash ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = mix(hash, game.seed);
+    hash = mix(hash, game.ante_current as u64);
+    hash = mix(hash, game.round as u64);
+    hash = mix(hash, game.score as u64);
+    hash = mix(hash, game.required_score() as u64);
+    hash = mix(hash, game.plays as u64);
+    hash = mix(hash, game.discards_remaining as u64);
+    let mut hand: Vec<usize> = game.available.cards().iter().map(|card| card.id).collect();
+    hand.sort_unstable();
+    for id in hand {
+        hash = mix(hash, id as u64);
+    }
+    hash
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut mixed = value;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^ (mixed >> 31)
 }
 
 fn add_play_root(
@@ -1014,5 +1065,77 @@ mod tests {
         assert_eq!(plan.p_clear, Some(1.0));
         // $3 base + 3 unused hands (the pair clears on this play).
         assert_eq!(plan.expected_cash, Some(6.0));
+    }
+
+    fn deterministic_game() -> Game {
+        let mut game = game_with(
+            vec![
+                Card::new(Value::King, Suit::Heart),
+                Card::new(Value::Queen, Suit::Diamond),
+            ],
+            Vec::new(),
+        );
+        game.deck = Deck::from_cards(vec![
+            Card::new(Value::Two, Suit::Spade),
+            Card::new(Value::Three, Suit::Spade),
+            Card::new(Value::Four, Suit::Spade),
+            Card::new(Value::Five, Suit::Spade),
+            Card::new(Value::Six, Suit::Spade),
+            Card::new(Value::Seven, Suit::Spade),
+            Card::new(Value::Eight, Suit::Spade),
+            Card::new(Value::Nine, Suit::Spade),
+        ]);
+        game.seed = 12_345;
+        game.blind = Some(Blind::Small);
+        game
+    }
+
+    fn world_ids(worlds: &[Vec<Card>]) -> Vec<Vec<usize>> {
+        worlds
+            .iter()
+            .map(|world| world.iter().map(|card| card.id).collect())
+            .collect()
+    }
+
+    #[test]
+    fn world_shuffles_are_deterministic_per_state() {
+        let micro = Micro::new();
+        let game = deterministic_game();
+
+        let first = world_ids(&micro.worlds(&game));
+        let second = world_ids(&micro.worlds(&game));
+        assert_eq!(first, second);
+        assert_eq!(first.len(), micro.worlds);
+
+        let mut other = game.clone();
+        other.score += 1;
+        assert_ne!(first, world_ids(&micro.worlds(&other)));
+
+        let mut shuffled = first[0].clone();
+        shuffled.sort_unstable();
+        let mut deck: Vec<usize> = game.deck.cards().iter().map(|card| card.id).collect();
+        deck.sort_unstable();
+        assert_eq!(shuffled, deck);
+    }
+
+    #[test]
+    fn decide_is_reproducible_for_a_fixed_seed() {
+        let micro = Micro::new();
+        let mut game = deterministic_game();
+        game.required_score_override = Some(40);
+        game.discards_remaining = 2;
+
+        let first = micro.decide(&game);
+        let second = micro.decide(&game);
+
+        assert_eq!(first.play_count, second.play_count);
+        assert_eq!(first.fallback_play, second.fallback_play);
+        assert_eq!(first.p_clear, second.p_clear);
+        assert_eq!(first.expected_cash, second.expected_cash);
+        match (&first.action, &second.action) {
+            (Action::Play, Action::Play) => {}
+            (Action::Discard(left), Action::Discard(right)) => assert_eq!(left, right),
+            _ => panic!("action kind changed between runs"),
+        }
     }
 }
