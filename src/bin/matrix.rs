@@ -1138,6 +1138,30 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
         &[],
         4,
     ));
+    out.push(Scenario::new(
+        "joker:j_photograph@additive_order",
+        &[
+            j("j_popcorn"),
+            j("j_abstract"),
+            j("j_photograph"),
+            j("j_mime"),
+            j("j_steel_joker"),
+        ],
+        &[c("H_J", "BONUS")],
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_photograph@holo_foil",
+        &[
+            j("j_popcorn"),
+            je("j_abstract", "HOLO"),
+            je("j_photograph", "FOIL"),
+        ],
+        &[c("H_J", "BONUS")],
+        &[],
+        4,
+    ));
 
     // --- Wave 1 structural jokers / hand rules ----------------------
     out.push(Scenario::new(

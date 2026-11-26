@@ -97,9 +97,12 @@ fn print_state(game: &Game) {
 
     for (index, joker) in game.jokers.iter().enumerate() {
         info!(
-            "  joker[{index}] {} ({}){}",
+            "  joker[{index}] {} ({}) edition={:?} stickers={:?} state={:?}{}",
             joker.name(),
             joker.id(),
+            joker.edition(),
+            joker.stickers(),
+            joker.state(),
             if joker.is_implemented() {
                 ""
             } else {
