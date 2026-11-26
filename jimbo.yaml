@@ -6,20 +6,21 @@
 micro:
   # Sampled draw-pile worlds per decision. This is a ceiling: the rollout
   # budget can stop the trial loop early, so `trials` in the log can be
-  # smaller than this.
-  worlds: 8
+  # smaller than this. Builds should use `cargo run --release`; a debug build
+  # is roughly an order of magnitude slower.
+  worlds: 32
 
   # How much clear probability a line may give up for more cash. With `n`
-  # trials one clear is worth `1 / n`, so 0.02 at 8 worlds only admits exact
-  # ties.
-  risk_epsilon: 0.02
+  # trials one clear is worth `1 / n`, so this admits one clear behind at 32
+  # worlds.
+  risk_epsilon: 0.03125
 
   # One-ply lookahead after the root action.
   recursive_depth: 1
 
   # Rollout wall-clock budget in milliseconds. 0 or null means unlimited
   # (used by deterministic benchmarks).
-  search_budget_ms: 8000
+  search_budget_ms: 6000
 
   # Top plays kept before card-order optimisation.
   top_plays: 8

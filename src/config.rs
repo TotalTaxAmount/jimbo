@@ -41,10 +41,10 @@ pub struct MicroConfig {
 impl Default for MicroConfig {
     fn default() -> Self {
         Self {
-            worlds: 8,
-            risk_epsilon: 0.02,
+            worlds: 32,
+            risk_epsilon: 1.0 / 32.0,
             recursive_depth: 1,
-            search_budget_ms: Some(8_000),
+            search_budget_ms: Some(6_000),
             top_plays: 8,
             world_seed: None,
             parallel: true,
