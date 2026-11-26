@@ -15,7 +15,10 @@ const PORT: u16 = 12346;
 
 #[tokio::main]
 async fn main() {
-    pretty_env_logger::init();
+    pretty_env_logger::formatted_builder()
+        .filter_level(log::LevelFilter::Info)
+        .parse_default_env()
+        .init();
     let bot = Arc::new(BalatroBot::new(IP, PORT));
     let engine = Engine::new(bot.clone());
 
