@@ -3,7 +3,11 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use balatro_rs::{card::Card, game::Game, stage::Stage};
+use balatro_rs::{
+    card::{Card, card_display},
+    game::Game,
+    stage::Stage,
+};
 use log::{debug, info, warn};
 use tokio::time::sleep;
 
@@ -81,6 +85,12 @@ impl Engine {
             plan.predicted.as_ref().map(|prediction| prediction.score)
         );
 
+        let raw_before = if matches!(&plan.action, Action::Play) {
+            self.bot.get_raw_gamestate().await.ok()
+        } else {
+            None
+        };
+
         if let Some(order) = &plan.joker_order {
             match self.bot.rearrange_jokers(order).await {
                 Ok(_) => info!("reordered jokers: {order:?}"),
@@ -113,7 +123,7 @@ impl Engine {
                 );
                 let after = self.bot.play_hand(&indices).await;
                 if let Ok(after) = &after {
-                    self.validate_play(game, &plan, after);
+                    self.validate_play(game, &plan, after, raw_before.as_ref());
                 }
                 after
             }
@@ -149,7 +159,13 @@ impl Engine {
 
     /// Compare the predicted result with the live result and append any
     /// divergence to `target/fidelity_mismatches.jsonl`.
-    fn validate_play(&self, before: &Game, plan: &Plan, after: &Game) {
+    fn validate_play(
+        &self,
+        before: &Game,
+        plan: &Plan,
+        after: &Game,
+        raw_before: Option<&serde_json::Value>,
+    ) {
         if matches!(after.stage, Stage::PostBlind()) {
             // The client resets the round score when the blind is cleared.
             return;
@@ -177,9 +193,20 @@ impl Engine {
             return;
         }
 
+        let jokers: Vec<String> = before
+            .jokers
+            .iter()
+            .map(|joker| format!("{}#{} {:?}", joker.id(), joker.instance_id(), joker.state()))
+            .collect();
         warn!(
-            "shadow mismatch: predicted {:.2} ({}..{}) / {:+.2}$, actual {actual_score} / {actual_money:+}$",
-            prediction.score, prediction.min_score, prediction.max_score, prediction.money_delta
+            "shadow mismatch: predicted {:.2} ({}..{}) / {:+.2}$, actual {actual_score} / {actual_money:+}$; jokers={jokers:?}; order={:?}; fallback={:?}; hand_order={:?}",
+            prediction.score,
+            prediction.min_score,
+            prediction.max_score,
+            prediction.money_delta,
+            plan.joker_order,
+            plan.fallback_play,
+            plan.hand_order
         );
 
         let entry = serde_json::json!({
@@ -191,6 +218,31 @@ impl Engine {
             "actual_money": actual_money,
             "triggers": prediction.triggers,
             "stage": format!("{:?}", after.stage),
+            "jokers": before.jokers.iter().map(|joker| serde_json::json!({
+                "key": joker.id(),
+                "instance_id": joker.instance_id(),
+                "edition": format!("{:?}", joker.edition()),
+                "state": format!("{:?}", joker.state()),
+            })).collect::<Vec<_>>(),
+            "hand_before": before.available.cards().iter().map(|card| serde_json::json!({
+                "id": card.id,
+                "card": card_display(card),
+                "enhancement": format!("{:?}", card.enhancement),
+                "seal": format!("{:?}", card.seal),
+                "edition": format!("{:?}", card.edition),
+            })).collect::<Vec<_>>(),
+            "plan": {
+                "joker_order": plan.joker_order,
+                "hand_order": plan.hand_order,
+                "fallback": plan.fallback_play,
+                "play_count": plan.play_count,
+                "predicted": prediction.score,
+                "predicted_min": prediction.min_score,
+                "predicted_max": prediction.max_score,
+                "predicted_money": prediction.money_delta,
+                "triggers": prediction.triggers,
+            },
+            "raw_before": raw_before,
             "hole": format!("{:?}", after.available.cards().iter().map(Card::to_owned).collect::<Vec<_>>()),
         });
         if let Ok(mut file) = OpenOptions::new()
@@ -199,6 +251,15 @@ impl Engine {
             .open("target/fidelity_mismatches.jsonl")
         {
             let _ = writeln!(file, "{entry}");
+        }
+        if let Ok(mut latest) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open("target/fidelity_mismatch_latest.json")
+            && let Ok(pretty) = serde_json::to_string_pretty(&entry)
+        {
+            let _ = writeln!(latest, "{pretty}");
         }
     }
 
