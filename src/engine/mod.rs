@@ -199,11 +199,17 @@ impl Engine {
             .map(|joker| format!("{}#{} {:?}", joker.id(), joker.instance_id(), joker.state()))
             .collect();
         warn!(
-            "shadow mismatch: predicted {:.2} ({}..{}) / {:+.2}$, actual {actual_score} / {actual_money:+}$; jokers={jokers:?}; order={:?}; fallback={:?}; hand_order={:?}",
+            "shadow mismatch: predicted {:.2} ({}..{}) / {:+.2}$, actual {actual_score} / {actual_money:+}$; blind={:?}; boss={:?}; target={}; score={}; ante={:?}; round={}; jokers={jokers:?}; order={:?}; fallback={:?}; hand_order={:?}",
             prediction.score,
             prediction.min_score,
             prediction.max_score,
             prediction.money_delta,
+            before.blind,
+            before.current_boss,
+            before.required_score(),
+            before.score,
+            before.ante_current,
+            before.round,
             plan.joker_order,
             plan.fallback_play,
             plan.hand_order
@@ -218,6 +224,12 @@ impl Engine {
             "actual_money": actual_money,
             "triggers": prediction.triggers,
             "stage": format!("{:?}", after.stage),
+            "blind": format!("{:?}", before.blind),
+            "boss": format!("{:?}", before.current_boss),
+            "target": before.required_score(),
+            "score_before": before.score,
+            "ante": format!("{:?}", before.ante_current),
+            "round": before.round,
             "jokers": before.jokers.iter().map(|joker| serde_json::json!({
                 "key": joker.id(),
                 "instance_id": joker.instance_id(),
