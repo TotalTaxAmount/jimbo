@@ -434,6 +434,18 @@ fn planner_scenarios() -> Vec<Scenario> {
             &[c("S_K", "STEEL"), c("H_K", "BONUS"), c("S_2", "BONUS")],
         ),
         Scenario::planner(
+            "planner:baron_duo",
+            &[
+                j("j_mime"),
+                j("j_joker"),
+                j("j_blueprint"),
+                j("j_baron"),
+                j("j_duo"),
+            ],
+            &[c("H_2", "BONUS"), c("D_2", "BONUS")],
+        )
+        .with_initial(None, Some(0)),
+        Scenario::planner(
             "planner:cash_order",
             &[j("j_blueprint"), j("j_baron"), j("j_mime"), j("j_joker")],
             &[
@@ -748,6 +760,53 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
         "joker:j_baron@held_kings",
         &[j("j_baron")],
         &FLUSH_FIVE,
+        &[0, 1],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_vampire@stone",
+        &[j("j_vampire")],
+        &[c("H_A", "BONUS"), c("H_2", "STONE")],
+        &[0, 1],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_blueprint@baron_mime",
+        &[j("j_blueprint"), j("j_baron"), j("j_mime")],
+        &FLUSH_FIVE,
+        &[0, 1],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_blueprint@mime_baron",
+        &[j("j_blueprint"), j("j_mime"), j("j_baron")],
+        &FLUSH_FIVE,
+        &[0, 1],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_blueprint@baron_mime_duo",
+        &[
+            j("j_blueprint"),
+            j("j_baron"),
+            j("j_mime"),
+            j("j_joker"),
+            j("j_duo"),
+        ],
+        &FLUSH_FIVE,
+        &[0, 1],
+        4,
+    ));
+    out.push(Scenario::new(
+        "joker:j_blueprint@baron_mime_duo_small",
+        &[
+            j("j_blueprint"),
+            j("j_baron"),
+            j("j_mime"),
+            j("j_joker"),
+            j("j_duo"),
+        ],
+        &[c("H_2", "BONUS"), c("D_2", "BONUS")],
         &[0, 1],
         4,
     ));

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use balatro_rs::{card::Card, game::Game, stage::Stage};
-use log::{info, warn};
+use log::{debug, info, warn};
 use tokio::time::sleep;
 
 use crate::{
@@ -71,6 +71,15 @@ impl Engine {
 
     async fn play_micro(&self, game: &Game) -> EngineResult {
         let plan = self.micro.decide(game);
+        debug!(
+            "plan: joker_order={:?} hand_order={:?} fallback={:?} play_count={} p_clear={:?} predicted={:?}",
+            plan.joker_order,
+            plan.hand_order,
+            plan.fallback_play,
+            plan.play_count,
+            plan.p_clear,
+            plan.predicted.as_ref().map(|prediction| prediction.score)
+        );
 
         if let Some(order) = &plan.joker_order {
             match self.bot.rearrange_jokers(order).await {
