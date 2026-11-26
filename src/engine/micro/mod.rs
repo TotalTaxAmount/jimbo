@@ -1114,6 +1114,33 @@ mod tests {
         assert_eq!(plan.expected_cash, Some(6.0));
     }
 
+    #[test]
+    fn psychic_boss_prefers_a_five_card_play() {
+        use balatro_types::BossBlind;
+
+        let mut game = game_with(
+            vec![
+                Card::new(Value::King, Suit::Heart),
+                Card::new(Value::King, Suit::Diamond),
+                Card::new(Value::King, Suit::Club),
+                Card::new(Value::Two, Suit::Spade),
+                Card::new(Value::Three, Suit::Heart),
+            ],
+            Vec::new(),
+        );
+        game.stage = Stage::Blind(Blind::Boss);
+        game.blind = Some(Blind::Boss);
+        game.current_boss = Some(BossBlind::Psychic);
+        game.required_score_override = Some(10);
+
+        let plan = Micro::new().decide(&game);
+
+        // A four-card three-of-a-kind would clear under the old model; The
+        // Psychic zeroes it, so the planner must play all five cards.
+        assert_eq!(plan.play_count, 5);
+        assert_eq!(plan.p_clear, Some(1.0));
+    }
+
     fn deterministic_game() -> Game {
         let mut game = game_with(
             vec![
