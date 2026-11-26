@@ -9,11 +9,18 @@ A Balatro bot. The long-term design has two engines:
 
 ## Status
 
-M4: recursive one-ply micro planner.
+M4: recursive one-ply micro planner. Wave 1 structural jokers are in.
 
 - `balatrobot` gamestate is parsed into a `balatro-rs::Game`.
 - Jokers are mapped generically with `Jokers::from_id`; unknown and
   unimplemented jokers are reported instead of silently faked.
+- Wave 1 adds Four Fingers, Shortcut, Smeared Joker, Splash, Blueprint,
+  Brainstorm, and Seltzer. Rule-flag jokers feed hand classification; Splash
+  makes every played card score, including for card-counting jokers; Blueprint
+  and Brainstorm copy the neighboring joker's effects; Seltzer retriggers and
+  tracks its remaining hands.
+- The mod exposes sanitized per-card ability state (joker counters such as
+  Seltzer's remaining hands), stable blind keys, and the discard pile.
 - The pure scorer matches the client on hand types, enhancements, editions,
   seals, Stone/Gold timing, and the client's Glass multiplier.
 - The planner enumerates plays, optimizes card and joker order, and evaluates

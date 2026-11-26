@@ -748,6 +748,86 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
         4,
     ));
 
+    // --- Wave 1 structural jokers / hand rules ----------------------
+    out.push(Scenario::new(
+        "rule:four_fingers_flush4",
+        &[j("j_four_fingers")],
+        &[
+            c("H_A", "BONUS"),
+            c("H_K", "BONUS"),
+            c("H_Q", "BONUS"),
+            c("H_9", "BONUS"),
+        ],
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "rule:four_fingers_straight4",
+        &[j("j_four_fingers")],
+        &[
+            c("H_2", "BONUS"),
+            c("D_3", "BONUS"),
+            c("C_4", "BONUS"),
+            c("S_5", "BONUS"),
+        ],
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "rule:shortcut_gapped_straight",
+        &[j("j_shortcut")],
+        &[
+            c("H_2", "BONUS"),
+            c("D_3", "BONUS"),
+            c("C_5", "BONUS"),
+            c("S_6", "BONUS"),
+            c("H_7", "BONUS"),
+        ],
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "rule:smeared_red_flush",
+        &[j("j_smeared")],
+        &[
+            c("H_A", "BONUS"),
+            c("D_K", "BONUS"),
+            c("H_Q", "BONUS"),
+            c("D_J", "BONUS"),
+            c("H_9", "BONUS"),
+        ],
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "rule:smeared_lusty",
+        &[j("j_smeared"), j("j_lusty")],
+        &TOOLBOX,
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "rule:splash_pair_kickers",
+        &[j("j_splash")],
+        &PAIR,
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "rule:blueprint_copies_right",
+        &[j("j_blueprint"), j("j_joker")],
+        &TOOLBOX,
+        &[],
+        4,
+    ));
+    out.push(Scenario::new(
+        "rule:brainstorm_copies_left",
+        &[j("j_joker"), j("j_brainstorm")],
+        &TOOLBOX,
+        &[],
+        4,
+    ));
+
     (out, skipped)
 }
 

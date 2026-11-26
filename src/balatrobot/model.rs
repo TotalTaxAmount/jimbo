@@ -126,6 +126,9 @@ pub struct CardState {
     pub debuff: bool,
     pub hidden: bool,
     pub highlight: bool,
+    /// Sanitized `card.ability` scalar fields (joker counters, permanent card
+    /// buffs, etc.).
+    pub ability: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -172,6 +175,7 @@ pub struct BlindInfo {
     pub blind_type: String,
     pub status: String,
     pub name: String,
+    pub key: Option<String>,
     pub effect: String,
     pub score: usize,
     pub tag_name: String,
@@ -205,7 +209,8 @@ fn build_game(obs: GameState) -> Game {
     let mut game = Game::new(config);
 
     let blind = current_blind(&obs.blinds);
-    let boss = boss_from_name(&obs.blinds.boss.name);
+    let boss =
+        boss_from_key(&obs.blinds.boss.key).or_else(|| boss_from_name(&obs.blinds.boss.name));
 
     game.money = obs.money.max(0) as usize;
     game.round = obs.round_num;
@@ -341,6 +346,10 @@ fn ante(value: u8) -> Ante {
     }
 }
 
+fn boss_from_key(key: &Option<String>) -> Option<BossBlind> {
+    key.as_deref().and_then(BossBlind::from_id)
+}
+
 fn boss_from_name(name: &str) -> Option<BossBlind> {
     if name.is_empty() || name == "Boss Blind" {
         return None;
@@ -396,6 +405,20 @@ fn parse_playing_card(info: &CardInfo) -> Option<Card> {
     Some(card)
 }
 
+fn joker_counter(key: &str, ability: &serde_json::Value) -> Option<f32> {
+    match key {
+        // Seltzer: `extra` is the number of hands left with the retrigger.
+        "j_selzer" => ability_number(ability, &["extra", "counter"]),
+        _ => None,
+    }
+}
+
+fn ability_number(ability: &serde_json::Value, keys: &[&str]) -> Option<f32> {
+    keys.iter()
+        .find_map(|key| ability.get(*key).and_then(serde_json::Value::as_f64))
+        .map(|value| value as f32)
+}
+
 fn parse_joker(info: &CardInfo) -> Option<Jokers> {
     let Some(mut joker) = Jokers::from_id(&info.key) else {
         warn!("unknown joker key {}", info.key);
@@ -412,6 +435,12 @@ fn parse_joker(info: &CardInfo) -> Option<Jokers> {
     });
     // Use the client's stable id so joker state lookups stay consistent.
     joker.set_instance_id(info.id + 1);
+
+    if let Some(counter) = joker_counter(&info.key, &info.state.ability) {
+        let mut state = joker.state();
+        state.counter = counter;
+        joker.set_state(state);
+    }
 
     if !joker.is_implemented() {
         warn!(
@@ -432,9 +461,8 @@ fn parse_joker(info: &CardInfo) -> Option<Jokers> {
 }
 
 /// Jokers whose balatro-rs behavior depends on mutable per-instance state
-/// (counters/selectors) that the current gamestate does not expose in a
-/// structured form. Tracked here so the adapter warns instead of silently
-/// producing wrong scores.
+/// (counters/selectors) that this adapter does not import yet. Tracked here
+/// so the adapter warns instead of silently producing wrong scores.
 const STATEFUL_JOKERS: &[&str] = &[
     "j_ride_the_bus",
     "j_green_joker",
@@ -798,6 +826,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_boss_from_key_when_name_is_generic() {
+        let mut state = sample_state();
+        state["blinds"]["boss"]["key"] = json!("bl_wall");
+        state["blinds"]["boss"]["name"] = json!("Boss Blind");
+
+        let game = parse_gamestate(state).expect("state with boss key should parse");
+        assert_eq!(game.current_boss, Some(BossBlind::Wall));
+    }
+
+    #[test]
+    fn parses_discard_pile() {
+        let mut state = sample_state();
+        state["discard"]["cards"] = json!([card(40, "S_2"), card(41, "H_3")]);
+
+        let game = parse_gamestate(state).expect("state with discard should parse");
+        assert_eq!(game.discarded.len(), 2);
+        assert_eq!(game.discarded[0].value, Value::Two);
+        assert_eq!(game.discarded[1].suit, Suit::Heart);
+    }
+
+    #[test]
     fn parses_menu_state_with_empty_maps_as_arrays() {
         let state = json!({
             "state": "MENU",
@@ -846,5 +895,19 @@ mod tests {
 
         let game = parse_gamestate(state).expect("state with Glass should parse");
         assert!((game.glass_x_mult - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn imports_joker_ability_state() {
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_selzer");
+        state["jokers"]["cards"][0]["label"] = json!("Seltzer");
+        state["jokers"]["cards"][0]["state"] = json!({
+            "ability": { "extra": 10.0 }
+        });
+
+        let game = parse_gamestate(state).expect("state with Seltzer should parse");
+        assert_eq!(game.jokers.len(), 1);
+        assert_eq!(game.jokers[0].state().counter, 10.0);
     }
 }

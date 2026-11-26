@@ -192,6 +192,12 @@ impl CandidateGenerator {
                 .iter()
                 .map(|index| game.jokers[*index].clone())
                 .collect();
+            // Blueprint/Brainstorm/Seltzer effects depend on joker order, so
+            // rebuild the cached effect registry for the permuted layout.
+            let jokers = variant.jokers.clone();
+            variant
+                .effect_registry
+                .register_jokers(jokers, &variant.clone());
             if let Some(evaluation) = variant.calc_score_pure(&cards) {
                 if compare_scores(&evaluation, &best_evaluation).is_lt() {
                     best_evaluation = evaluation;
@@ -396,7 +402,7 @@ impl Micro {
 
         for (candidate, candidate_stats) in roots.iter().zip(stats.iter()) {
             debug!(
-                "m3 {}: p={:.2} cash={:.1} trials={} progress={:.1}",
+                "{}: p={:.2} cash={:.1} trials={} progress={:.1}",
                 candidate.label,
                 candidate_stats.p(),
                 candidate_stats.mean_cash(),
@@ -963,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn m3_clears_when_pair_can_clear() {
+    fn clears_when_pair_can_clear() {
         let king1 = Card::new(Value::King, Suit::Heart);
         let king2 = Card::new(Value::King, Suit::Diamond);
         let mut game = game_with(vec![king1, king2], Vec::new());
