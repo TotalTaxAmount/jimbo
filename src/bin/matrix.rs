@@ -11,13 +11,13 @@ use std::error::Error;
 use std::fs;
 
 use balatro_rs::{
-    card::{Card, Enhancement, Suit, Value, card_display},
+    card::{card_display, Card, Enhancement, Suit, Value},
     game::Game,
     joker::{JokerEffects, Jokers},
     stage::Stage,
 };
 use jimbo::balatrobot::BalatroBot;
-use serde_json::{Value as JsonValue, json};
+use serde_json::{json, Value as JsonValue};
 use strum::IntoEnumIterator;
 
 const BASE_SAVE: &str = "C:/users/steamuser/AppData/Roaming/Balatro/jimbo_matrix_base.save";
@@ -937,11 +937,13 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
         .set(json!({ "chips": 0, "hands": scenario.hands, "discards": 4 }))
         .await?;
 
-    for joker in &scenario.jokers {
-        game = bot.add(joker_json(joker)).await?;
-    }
+    // Add cards before jokers: hand-size jokers (Turtle Bean) make the client
+    // try to refill the hand to the new limit, which can stall the add call.
     for card in &scenario.cards {
         game = bot.add(card_json(card)).await?;
+    }
+    for joker in &scenario.jokers {
+        game = bot.add(joker_json(joker)).await?;
     }
 
     let hand = game.available.cards();

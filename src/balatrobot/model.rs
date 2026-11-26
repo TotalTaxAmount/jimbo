@@ -19,6 +19,7 @@ use balatro_rs::{
     stage::{Blind, End, Stage},
     voucher::{Voucher, Vouchers},
 };
+use balatro_types::joker::{JokerState, SelectorValue};
 use balatro_types::BossBlind;
 use log::{debug, warn};
 use serde::{Deserialize, Deserializer};
@@ -57,6 +58,8 @@ pub struct GameState {
     pub state: String,
     pub round_num: usize,
     pub ante_num: u8,
+    #[serde(default)]
+    pub skips: usize,
     pub money: i64,
     pub deck: Option<String>,
     pub stake: Option<String>,
@@ -213,6 +216,8 @@ fn build_game(obs: GameState) -> Game {
         boss_from_key(&obs.blinds.boss.key).or_else(|| boss_from_name(&obs.blinds.boss.name));
 
     game.money = obs.money.max(0) as usize;
+    game.debt = (-obs.money).max(0) as usize;
+    game.skips = obs.skips;
     game.round = obs.round_num;
     game.score = obs.round.chips;
     game.plays = obs.round.hands_left;
@@ -242,7 +247,44 @@ fn build_game(obs: GameState) -> Game {
     // config base, so keep the base at 5 here.
     game.config.interest_max = 5;
 
+    // `Game::{hand_size, plays_per_round, discards_per_round}` add joker and
+    // voucher modifiers. The client reports effective totals, so derive the
+    // base values by subtracting the known modifiers.
+    let manacle =
+        if game.blind == Some(Blind::Boss) && game.current_boss == Some(BossBlind::Manacle) {
+            1
+        } else {
+            0
+        };
+    let hand_base = (obs.hand.limit as isize + manacle)
+        - game.vouchers.hand_size_bonus() as isize
+        - game.joker_hand_delta();
+    game.config.available = hand_base.max(0) as usize;
+    let plays_observed = (obs.round.hands_left + obs.round.hands_played) as isize;
+    let plays_base = plays_observed - game.vouchers.hands_delta() - game.joker_play_delta();
+    game.config.plays = plays_base.max(1) as usize;
+    let discards_observed = (obs.round.discards_left + obs.round.discards_used) as isize;
+    let discards_base =
+        discards_observed - game.vouchers.discards_delta() - game.joker_discard_delta();
+    game.config.discards = discards_base.max(0) as usize;
+    game.free_rerolls = if game
+        .jokers
+        .iter()
+        .any(|joker| matches!(joker, Jokers::ChaosTheClown(_)))
+        && obs.round.reroll_cost <= game.base_reroll_cost()
+    {
+        1
+    } else {
+        0
+    };
+
     game.planetarium = planetarium(&obs.hands);
+    game.planets_used = balatro_rs::planet::Planets::iter()
+        .filter(|planet| game.planetarium.level(planet.hand_rank()).level > 1)
+        .collect();
+    game.planets_used = balatro_rs::planet::Planets::iter()
+        .filter(|planet| game.planetarium.level(planet.hand_rank()).level > 1)
+        .collect();
     game.set_hand_ranks_played_this_round(played_this_round(&obs.hands));
 
     let hand: Vec<(Card, bool)> = obs
@@ -402,21 +444,265 @@ fn parse_playing_card(info: &CardInfo) -> Option<Card> {
         .map(parse_edition)
         .unwrap_or(Edition::Base);
     card.seal = info.modifier.seal.as_deref().and_then(parse_seal);
+    if let Some(bonus) = info
+        .state
+        .ability
+        .get("perma_bonus")
+        .and_then(serde_json::Value::as_i64)
+    {
+        card.bonus_chips = bonus as i32;
+    }
     Some(card)
 }
 
-fn joker_counter(key: &str, ability: &serde_json::Value) -> Option<f32> {
-    match key {
-        // Seltzer: `extra` is the number of hands left with the retrigger.
-        "j_selzer" => ability_number(ability, &["extra", "counter"]),
+/// Reads a scalar from either a nested path (`["extra", "chips"]`) or the
+/// first matching top-level alternative (`["x_mult", "Xmult"]`).
+fn ability_number(ability: &serde_json::Value, path: &[&str]) -> Option<f32> {
+    let mut value = ability;
+    let mut nested = true;
+    for key in path {
+        match value.get(*key) {
+            Some(next) => value = next,
+            None => {
+                nested = false;
+                break;
+            }
+        }
+    }
+    if nested {
+        if let Some(number) = value.as_f64() {
+            return Some(number as f32);
+        }
+    }
+    if path.len() > 1 {
+        for key in path {
+            if let Some(number) = ability.get(*key).and_then(serde_json::Value::as_f64) {
+                return Some(number as f32);
+            }
+        }
+    }
+    None
+}
+
+fn hand_rank_from_name(name: &str) -> Option<HandRank> {
+    HandRank::iter().find(|rank| match rank {
+        HandRank::HighCard => name == "High Card",
+        HandRank::OnePair => name == "Pair",
+        HandRank::TwoPair => name == "Two Pair",
+        HandRank::ThreeOfAKind => name == "Three of a Kind",
+        HandRank::Straight => name == "Straight",
+        HandRank::Flush => name == "Flush",
+        HandRank::FullHouse => name == "Full House",
+        HandRank::FourOfAKind => name == "Four of a Kind",
+        HandRank::StraightFlush => name == "Straight Flush",
+        HandRank::RoyalFlush => name == "Royal Flush",
+        HandRank::FiveOfAKind => name == "Five of a Kind",
+        HandRank::FlushHouse => name == "Flush House",
+        HandRank::FlushFive => name == "Flush Five",
+    })
+}
+
+fn suit_from_name(name: &str) -> Option<Suit> {
+    match name {
+        "Spade" | "Spades" => Some(Suit::Spade),
+        "Heart" | "Hearts" => Some(Suit::Heart),
+        "Club" | "Clubs" => Some(Suit::Club),
+        "Diamond" | "Diamonds" => Some(Suit::Diamond),
         _ => None,
     }
 }
 
-fn ability_number(ability: &serde_json::Value, keys: &[&str]) -> Option<f32> {
-    keys.iter()
-        .find_map(|key| ability.get(*key).and_then(serde_json::Value::as_f64))
-        .map(|value| value as f32)
+fn value_from_name(name: &str) -> Option<Value> {
+    match name {
+        "2" => Some(Value::Two),
+        "3" => Some(Value::Three),
+        "4" => Some(Value::Four),
+        "5" => Some(Value::Five),
+        "6" => Some(Value::Six),
+        "7" => Some(Value::Seven),
+        "8" => Some(Value::Eight),
+        "9" => Some(Value::Nine),
+        "10" => Some(Value::Ten),
+        "Jack" => Some(Value::Jack),
+        "Queen" => Some(Value::Queen),
+        "King" => Some(Value::King),
+        "Ace" => Some(Value::Ace),
+        _ => None,
+    }
+}
+
+fn selector_from_effect(effect: &str) -> Option<SelectorValue> {
+    let suit = ["Spade", "Heart", "Club", "Diamond"]
+        .into_iter()
+        .find(|name| effect.contains(name))
+        .and_then(suit_from_name)?;
+    // The Idol text is "Each played <rank> of <suit> ..."; Ancient only
+    // mentions a suit.
+    for token in effect.split_whitespace() {
+        if let Some(value) = value_from_name(token) {
+            return Some(SelectorValue::RankSuit(value, suit));
+        }
+    }
+    Some(SelectorValue::Suit(suit))
+}
+
+fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
+    let ability = &info.state.ability;
+    let mut state: JokerState = joker.state();
+
+    match info.key.as_str() {
+        "j_selzer" => {
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.counter = value;
+            }
+        }
+        "j_loyalty_card" => {
+            if let Some(value) = ability_number(ability, &["loyalty_remaining"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra", "every"]) {
+                state.aux = value;
+            }
+        }
+        "j_runner" | "j_ice_cream" | "j_square" => {
+            if let Some(value) = ability_number(ability, &["extra", "chips"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra", "chip_mod"]) {
+                state.aux = value;
+            }
+        }
+        "j_popcorn" | "j_flash" | "j_red_card" | "j_fortune_teller" => {
+            if let Some(value) = ability_number(ability, &["mult"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_constellation" | "j_vampire" | "j_hologram" | "j_lucky_cat" | "j_glass" | "j_ramen" => {
+            // `x_mult` is the live accumulated value; `Xmult` is the stale
+            // display/base field in the client data.
+            if let Some(value) = ability_number(ability, &["x_mult", "Xmult"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_campfire" => {
+            if let Some(value) = ability_number(ability, &["x_mult"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_caino" => {
+            if let Some(value) = ability_number(ability, &["caino_xmult", "x_mult", "Xmult"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_turtle_bean" => {
+            if let Some(value) = ability_number(ability, &["extra", "h_size"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra", "h_mod"]) {
+                state.aux = value;
+            }
+        }
+        "j_todo_list" => {
+            if let Some(value) = ability_number(ability, &["extra", "dollars"]) {
+                state.counter = value;
+            }
+            if let Some(name) = ability.get("to_do_poker_hand").and_then(|v| v.as_str()) {
+                state.selector = hand_rank_from_name(name).map(SelectorValue::HandRank);
+            }
+        }
+        "j_ancient" | "j_idol" => {
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+            if let Some(effect) = info.value.effect.as_deref() {
+                state.selector = selector_from_effect(effect);
+            }
+        }
+        "j_throwback" => {
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_egg" | "j_gift" | "j_cloud_9" | "j_to_the_moon" | "j_delayed_grat" | "j_satellite" => {
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_golden" => {
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_rocket" => {
+            if let Some(value) = ability_number(ability, &["extra", "dollars"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra", "increase"]) {
+                state.aux = value;
+            }
+        }
+        "j_gros_michel" => {
+            if let Some(value) = ability_number(ability, &["extra", "mult"]) {
+                state.aux = value;
+            }
+        }
+        "j_cavendish" => {
+            if let Some(value) = ability_number(ability, &["extra", "Xmult"]) {
+                state.aux = value;
+            }
+        }
+        "j_invisible" => {
+            if let Some(value) = ability_number(ability, &["invis_rounds"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_ceremonial" => {
+            if let Some(value) = ability_number(ability, &["mult"]) {
+                state.counter = value;
+            }
+        }
+        "j_marble" | "j_burglar" | "j_riff_raff" | "j_8_ball" | "j_space" | "j_vagabond"
+        | "j_burnt" | "j_hiker" => {
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_madness" => {
+            if let Some(value) = ability_number(ability, &["x_mult", "Xmult"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        "j_hallucination" => {
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
+        _ => {}
+    }
+
+    // The client is authoritative on current sell value.
+    let base_sell = std::cmp::max(1, joker.cost() / 2);
+    state.sell_bonus = (info.cost.sell.max(0) as usize).saturating_sub(base_sell);
+
+    joker.set_state(state);
 }
 
 fn parse_joker(info: &CardInfo) -> Option<Jokers> {
@@ -436,11 +722,7 @@ fn parse_joker(info: &CardInfo) -> Option<Jokers> {
     // Use the client's stable id so joker state lookups stay consistent.
     joker.set_instance_id(info.id + 1);
 
-    if let Some(counter) = joker_counter(&info.key, &info.state.ability) {
-        let mut state = joker.state();
-        state.counter = counter;
-        joker.set_state(state);
-    }
+    apply_joker_state(&mut joker, info);
 
     if !joker.is_implemented() {
         warn!(
@@ -844,6 +1126,118 @@ mod tests {
         assert_eq!(game.discarded.len(), 2);
         assert_eq!(game.discarded[0].value, Value::Two);
         assert_eq!(game.discarded[1].suit, Suit::Heart);
+    }
+
+    #[test]
+    fn parses_negative_money_as_debt() {
+        let mut state = sample_state();
+        state["money"] = json!(-7);
+        let game = parse_gamestate(state).expect("negative money should parse");
+        assert_eq!(game.money, 0);
+        assert_eq!(game.debt, 7);
+    }
+
+    #[test]
+    fn derives_base_hand_size_from_juggler() {
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_juggler");
+        state["jokers"]["cards"][0]["label"] = json!("Juggler");
+        state["jokers"]["cards"][0]["cost"] = json!({ "sell": 2, "buy": 4 });
+        state["hand"]["limit"] = json!(9);
+
+        let game = parse_gamestate(state).expect("Juggler state should parse");
+        assert_eq!(game.config.available, 8);
+        assert_eq!(game.hand_size(), 9);
+    }
+
+    #[test]
+    fn imports_ancient_and_idol_selectors() {
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_ancient");
+        state["jokers"]["cards"][0]["label"] = json!("Ancient Joker");
+        state["jokers"]["cards"][0]["value"] = json!({
+            "effect": "Each played card with Spade suit gives X1.5 Mult when scored"
+        });
+        state["jokers"]["cards"][0]["state"] = json!({ "ability": { "extra": 1.5 } });
+
+        let game = parse_gamestate(state).expect("Ancient state should parse");
+        assert_eq!(
+            game.jokers[0].state().selector,
+            Some(SelectorValue::Suit(Suit::Spade))
+        );
+        assert!((game.jokers[0].state().aux - 1.5).abs() < 1e-6);
+
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_idol");
+        state["jokers"]["cards"][0]["label"] = json!("The Idol");
+        state["jokers"]["cards"][0]["value"] = json!({
+            "effect": "Each played 6 of Clubs gives X2 Mult when scored"
+        });
+        state["jokers"]["cards"][0]["state"] = json!({ "ability": { "extra": 2.0 } });
+
+        let game = parse_gamestate(state).expect("Idol state should parse");
+        assert_eq!(
+            game.jokers[0].state().selector,
+            Some(SelectorValue::RankSuit(Value::Six, Suit::Club))
+        );
+    }
+
+    #[test]
+    fn imports_todo_list_selector() {
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_todo_list");
+        state["jokers"]["cards"][0]["label"] = json!("To Do List");
+        state["jokers"]["cards"][0]["state"] = json!({
+            "ability": { "extra": { "dollars": 4 }, "to_do_poker_hand": "Full House" }
+        });
+
+        let game = parse_gamestate(state).expect("To Do List state should parse");
+        assert_eq!(
+            game.jokers[0].state().selector,
+            Some(SelectorValue::HandRank(HandRank::FullHouse))
+        );
+        assert!((game.jokers[0].state().counter - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn imports_permanent_card_bonus_and_rocket_payout() {
+        let mut state = sample_state();
+        state["hand"]["cards"][0]["state"] = json!({ "ability": { "perma_bonus": 5 } });
+        state["jokers"]["cards"][0]["key"] = json!("j_rocket");
+        state["jokers"]["cards"][0]["label"] = json!("Rocket");
+        state["jokers"]["cards"][0]["state"] = json!({
+            "ability": { "extra": { "dollars": 3, "increase": 2 } }
+        });
+
+        let game = parse_gamestate(state).expect("Rocket state should parse");
+        assert_eq!(game.available.cards()[0].bonus_chips, 5);
+        assert!((game.jokers[0].state().counter - 3.0).abs() < 1e-6);
+        assert!((game.jokers[0].state().aux - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn imports_alternative_ability_fields() {
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_madness");
+        state["jokers"]["cards"][0]["label"] = json!("Madness");
+        state["jokers"]["cards"][0]["state"] = json!({
+            "ability": { "x_mult": 1.0, "extra": 0.5 }
+        });
+        let game = parse_gamestate(state).expect("Madness state should parse");
+        assert!((game.jokers[0].state().counter - 1.0).abs() < 1e-6);
+        assert!((game.jokers[0].state().aux - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prefers_live_x_mult_over_stale_display_field() {
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_ramen");
+        state["jokers"]["cards"][0]["label"] = json!("Ramen");
+        state["jokers"]["cards"][0]["state"] = json!({
+            "ability": { "Xmult": 2.0, "x_mult": 1.95, "extra": 0.01 }
+        });
+        let game = parse_gamestate(state).expect("Ramen state should parse");
+        assert!((game.jokers[0].state().counter - 1.95).abs() < 1e-6);
     }
 
     #[test]
