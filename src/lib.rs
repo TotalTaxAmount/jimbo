@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 
 pub fn get_input() -> String {
     print!("> ");

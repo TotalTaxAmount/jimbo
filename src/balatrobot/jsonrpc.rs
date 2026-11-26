@@ -1,7 +1,4 @@
-use std::{
-    env::set_current_dir,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};

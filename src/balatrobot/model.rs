@@ -1,0 +1,731 @@
+//! Typed subset of the BalatroBot gamestate, plus conversion into the
+//! balatro-rs `Game` used for simulation and scoring.
+
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+
+use balatro_rs::{
+    ante::Ante,
+    available::Available,
+    card::{Card, Edition, Enhancement, Seal, Suit, Value},
+    config::Config,
+    consumable::Consumable,
+    deck::Deck,
+    game::Game,
+    joker::{JokerEffects, Jokers, Stickers},
+    planet::Planetarium,
+    rank::HandRank,
+    stage::{Blind, End, Stage},
+    voucher::{Voucher, Vouchers},
+};
+use balatro_types::BossBlind;
+use log::{debug, warn};
+use serde::Deserialize;
+use serde_json::json;
+use strum::IntoEnumIterator;
+
+pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct GameState {
+    pub state: String,
+    pub round_num: usize,
+    pub ante_num: u8,
+    pub money: i64,
+    pub deck: Option<String>,
+    pub stake: Option<String>,
+    pub seed: Option<String>,
+    pub won: bool,
+    pub used_vouchers: HashMap<String, String>,
+    pub hands: HashMap<String, HandInfo>,
+    pub round: RoundInfo,
+    pub blinds: Blinds,
+    pub jokers: Area,
+    pub consumables: Area,
+    pub hand: Area,
+    pub cards: Area,
+    pub discard: Area,
+    pub shop: Area,
+    pub vouchers: Area,
+    pub packs: Area,
+    pub pack: Area,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Area {
+    pub count: usize,
+    pub limit: usize,
+    pub highlighted_limit: usize,
+    pub cards: Vec<CardInfo>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CardInfo {
+    pub id: usize,
+    pub key: String,
+    pub set: String,
+    pub label: String,
+    pub value: CardValue,
+    pub modifier: Modifier,
+    pub state: CardState,
+    pub cost: CardCost,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CardValue {
+    pub suit: Option<String>,
+    pub rank: Option<String>,
+    pub effect: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Modifier {
+    pub seal: Option<String>,
+    pub edition: Option<String>,
+    pub enhancement: Option<String>,
+    pub eternal: Option<bool>,
+    pub perishable: Option<usize>,
+    pub rental: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CardState {
+    pub debuff: bool,
+    pub hidden: bool,
+    pub highlight: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CardCost {
+    pub sell: i64,
+    pub buy: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RoundInfo {
+    pub hands_left: usize,
+    pub hands_played: usize,
+    pub discards_left: usize,
+    pub discards_used: usize,
+    pub reroll_cost: usize,
+    pub chips: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HandInfo {
+    pub order: usize,
+    pub level: usize,
+    pub chips: usize,
+    pub mult: usize,
+    pub played: usize,
+    pub played_this_round: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Blinds {
+    pub small: BlindInfo,
+    pub big: BlindInfo,
+    pub boss: BlindInfo,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct BlindInfo {
+    #[serde(rename = "type")]
+    pub blind_type: String,
+    pub status: String,
+    pub name: String,
+    pub effect: String,
+    pub score: usize,
+    pub tag_name: String,
+    pub tag_effect: String,
+}
+
+/// Parse a raw gamestate response into a simulator `Game`.
+pub fn parse_gamestate(raw: serde_json::Value) -> Result<Game> {
+    let observation: GameState = serde_json::from_value(raw)?;
+    Ok(build_game(observation))
+}
+
+fn build_game(obs: GameState) -> Game {
+    let is_green = obs.deck.as_deref() == Some("GREEN");
+
+    let mut config = Config::new();
+    config.seed_str = obs.seed.clone();
+    config.ante_start = obs.ante_num.max(1) as usize;
+    config.round_start = obs.round_num;
+    config.plays = (obs.round.hands_left + obs.round.hands_played).max(1);
+    config.discards = obs.round.discards_left + obs.round.discards_used;
+    config.available = obs.hand.limit.max(8);
+    config.selected_max = obs.hand.highlighted_limit.max(5);
+    config.joker_slots = obs.jokers.limit.max(5);
+    config.consumable_slots = obs.consumables.limit.max(2);
+    config.money_start = obs.money.max(0) as usize;
+    config.money_per_hand = if is_green { 2 } else { 1 };
+    config.interest_rate = if is_green { 0.0 } else { 0.2 };
+    config.interest_max = 5;
+
+    let mut game = Game::new(config);
+
+    let blind = current_blind(&obs.blinds);
+    let boss = boss_from_name(&obs.blinds.boss.name);
+
+    game.money = obs.money.max(0) as usize;
+    game.round = obs.round_num;
+    game.score = obs.round.chips;
+    game.plays = obs.round.hands_left;
+    game.discards_remaining = obs.round.discards_left;
+    game.reroll_cost = obs.round.reroll_cost;
+    game.ante_current = ante(obs.ante_num);
+    game.blind = blind;
+    game.stage = stage_for(&obs.state, blind, obs.won);
+    game.required_score_override = current_target(&obs.blinds);
+    game.current_boss = boss;
+
+    game.jokers = obs.jokers.cards.iter().filter_map(parse_joker).collect();
+    game.config.joker_slots = obs.jokers.limit.max(game.jokers.len()).max(5);
+    game.effect_registry
+        .register_jokers(game.jokers.clone(), &game.clone());
+
+    game.consumables = obs
+        .consumables
+        .cards
+        .iter()
+        .filter_map(parse_consumable)
+        .collect();
+    game.config.consumable_slots = obs.consumables.limit.max(2);
+
+    game.vouchers = parse_vouchers(&obs.used_vouchers);
+    // `Game::interest_max()` already adds the voucher bonus on top of the
+    // config base, so keep the base at 5 here.
+    game.config.interest_max = 5;
+
+    game.planetarium = planetarium(&obs.hands);
+    game.set_hand_ranks_played_this_round(played_this_round(&obs.hands));
+
+    let hand: Vec<(Card, bool)> = obs
+        .hand
+        .cards
+        .iter()
+        .filter_map(|card| parse_playing_card(card).map(|parsed| (parsed, card.state.highlight)))
+        .collect();
+    game.available = Available::from_cards(hand);
+
+    game.deck = Deck::from_cards(
+        obs.cards
+            .cards
+            .iter()
+            .filter_map(parse_playing_card)
+            .collect(),
+    );
+
+    game.discarded = obs
+        .discard
+        .cards
+        .iter()
+        .filter_map(parse_playing_card)
+        .collect();
+
+    if game.discarded.is_empty() && obs.round.discards_used > 0 {
+        warn!(
+            "discard pile was not exposed by the mod; deck composition may be incomplete \
+             ({} discards already used). Patch balatrobot or track discards locally.",
+            obs.round.discards_used
+        );
+    }
+
+    debug!(
+        "parsed state={} blind={:?} target={:?} hand={} deck={} jokers={}",
+        obs.state,
+        blind,
+        game.required_score_override,
+        game.available.cards().len(),
+        game.deck.cards().len(),
+        game.jokers.len()
+    );
+
+    game
+}
+
+fn current_blind(blinds: &Blinds) -> Option<Blind> {
+    if blinds.small.status == "CURRENT" {
+        Some(Blind::Small)
+    } else if blinds.big.status == "CURRENT" {
+        Some(Blind::Big)
+    } else if blinds.boss.status == "CURRENT" {
+        Some(Blind::Boss)
+    } else {
+        None
+    }
+}
+
+fn current_target(blinds: &Blinds) -> Option<usize> {
+    let all = [&blinds.small, &blinds.big, &blinds.boss];
+    all.iter()
+        .find(|blind| blind.status == "CURRENT")
+        .or_else(|| all.iter().find(|blind| blind.status == "SELECT"))
+        .map(|blind| blind.score)
+}
+
+fn stage_for(state: &str, blind: Option<Blind>, won: bool) -> Stage {
+    match state {
+        "MENU" | "BLIND_SELECT" => Stage::PreBlind(),
+        "SELECTING_HAND" => blind.map(Stage::Blind).unwrap_or(Stage::PreBlind()),
+        "ROUND_EVAL" => Stage::PostBlind(),
+        "SHOP" => Stage::Shop(),
+        "SMODS_BOOSTER_OPENED" => Stage::PackOpen(),
+        "GAME_OVER" => Stage::End(if won { End::Win } else { End::Lose }),
+        other => {
+            warn!("unhandled game state {other}; treating as blind");
+            blind.map(Stage::Blind).unwrap_or(Stage::PreBlind())
+        }
+    }
+}
+
+fn ante(value: u8) -> Ante {
+    match value {
+        0 => Ante::Zero,
+        1 => Ante::One,
+        2 => Ante::Two,
+        3 => Ante::Three,
+        4 => Ante::Four,
+        5 => Ante::Five,
+        6 => Ante::Six,
+        7 => Ante::Seven,
+        8 => Ante::Eight,
+        other => {
+            warn!("invalid ante {other}; clamping to Eight");
+            Ante::Eight
+        }
+    }
+}
+
+fn boss_from_name(name: &str) -> Option<BossBlind> {
+    if name.is_empty() || name == "Boss Blind" {
+        return None;
+    }
+    BossBlind::iter().find(|boss| boss.name() == name)
+}
+
+fn parse_playing_card(info: &CardInfo) -> Option<Card> {
+    let (raw_suit, raw_value) = info.key.split_once('_')?;
+    let suit = match raw_suit {
+        "S" => Suit::Spade,
+        "C" => Suit::Club,
+        "H" => Suit::Heart,
+        "D" => Suit::Diamond,
+        other => {
+            warn!("unknown card suit {other} in key {}", info.key);
+            return None;
+        }
+    };
+    let value = match raw_value {
+        "2" => Value::Two,
+        "3" => Value::Three,
+        "4" => Value::Four,
+        "5" => Value::Five,
+        "6" => Value::Six,
+        "7" => Value::Seven,
+        "8" => Value::Eight,
+        "9" => Value::Nine,
+        "T" => Value::Ten,
+        "J" => Value::Jack,
+        "Q" => Value::Queen,
+        "K" => Value::King,
+        "A" => Value::Ace,
+        other => {
+            warn!("unknown card value {other} in key {}", info.key);
+            return None;
+        }
+    };
+
+    let mut card = Card::new(value, suit);
+    card.enhancement = info
+        .modifier
+        .enhancement
+        .as_deref()
+        .and_then(parse_enhancement);
+    card.edition = info
+        .modifier
+        .edition
+        .as_deref()
+        .map(parse_edition)
+        .unwrap_or(Edition::Base);
+    card.seal = info.modifier.seal.as_deref().and_then(parse_seal);
+    Some(card)
+}
+
+fn parse_joker(info: &CardInfo) -> Option<Jokers> {
+    let Some(mut joker) = Jokers::from_id(&info.key) else {
+        warn!("unknown joker key {}", info.key);
+        return None;
+    };
+
+    joker.set_edition(parse_edition(
+        info.modifier.edition.as_deref().unwrap_or("BASE"),
+    ));
+    joker.set_stickers(Stickers {
+        eternal: info.modifier.eternal.unwrap_or(false),
+        perishable: info.modifier.perishable.unwrap_or(0) > 0,
+        rental: info.modifier.rental.unwrap_or(false),
+    });
+    // Use the client's stable id so joker state lookups stay consistent.
+    joker.set_instance_id(info.id + 1);
+
+    if !joker.is_implemented() {
+        warn!(
+            "joker {} ({}) is not implemented by balatro-rs; it will score as if absent",
+            info.key, info.label
+        );
+    }
+
+    if STATEFUL_JOKERS.contains(&info.key.as_str()) {
+        warn!(
+            "joker {} ({}) has per-instance state that is not imported from the client yet; \
+             predictions may drift",
+            info.key, info.label
+        );
+    }
+
+    Some(joker)
+}
+
+/// Jokers whose balatro-rs behavior depends on mutable per-instance state
+/// (counters/selectors) that the current gamestate does not expose in a
+/// structured form. Tracked here so the adapter warns instead of silently
+/// producing wrong scores.
+const STATEFUL_JOKERS: &[&str] = &[
+    "j_ride_the_bus",
+    "j_green_joker",
+    "j_obelisk",
+    "j_spare_trousers",
+    "j_wee",
+    "j_square",
+    "j_castle",
+    "j_mail",
+    "j_hit_the_road",
+    "j_yorick",
+];
+
+fn parse_consumable(info: &CardInfo) -> Option<Consumable> {
+    Consumable::from_id(&info.key).or_else(|| {
+        warn!("unknown consumable key {}", info.key);
+        None
+    })
+}
+
+fn parse_vouchers(used: &HashMap<String, String>) -> Vouchers {
+    let mut owned = Vec::new();
+    for key in used.keys() {
+        let voucher =
+            Voucher::from_id(key).or_else(|| Voucher::iter().find(|voucher| voucher.name() == key));
+        match voucher {
+            Some(voucher) => {
+                if !owned.contains(&voucher) {
+                    owned.push(voucher);
+                }
+            }
+            None => warn!("unknown voucher key {key}"),
+        }
+    }
+    Vouchers::from_owned(owned)
+}
+
+fn parse_enhancement(raw: &str) -> Option<Enhancement> {
+    match raw {
+        "BONUS" => Some(Enhancement::Bonus),
+        "MULT" => Some(Enhancement::Mult),
+        "WILD" => Some(Enhancement::Wild),
+        "GLASS" => Some(Enhancement::Glass),
+        "STEEL" => Some(Enhancement::Steel),
+        "STONE" => Some(Enhancement::Stone),
+        "GOLD" => Some(Enhancement::Gold),
+        "LUCKY" => Some(Enhancement::Lucky),
+        "" => None,
+        other => {
+            warn!("unknown enhancement {other}");
+            None
+        }
+    }
+}
+
+fn parse_edition(raw: &str) -> Edition {
+    match raw {
+        "" | "BASE" => Edition::Base,
+        "FOIL" => Edition::Foil,
+        "HOLO" | "HOLOGRAPHIC" => Edition::Holographic,
+        "POLY" | "POLYCHROME" => Edition::Polychrome,
+        "NEGATIVE" => Edition::Negative,
+        other => {
+            warn!("unknown edition {other}");
+            Edition::Base
+        }
+    }
+}
+
+fn parse_seal(raw: &str) -> Option<Seal> {
+    match raw {
+        "RED" => Some(Seal::Red),
+        "BLUE" => Some(Seal::Blue),
+        "GOLD" => Some(Seal::Gold),
+        "PURPLE" => Some(Seal::Purple),
+        "" => None,
+        other => {
+            warn!("unknown seal {other}");
+            None
+        }
+    }
+}
+
+fn planetarium(hands: &HashMap<String, HandInfo>) -> Planetarium {
+    const HAND_NAMES: [&str; 12] = [
+        "High Card",
+        "Pair",
+        "Two Pair",
+        "Three of a Kind",
+        "Straight",
+        "Flush",
+        "Full House",
+        "Four of a Kind",
+        "Straight Flush",
+        "Five of a Kind",
+        "Flush House",
+        "Flush Five",
+    ];
+
+    if hands.is_empty() {
+        return Planetarium::new();
+    }
+    if let Some(missing) = HAND_NAMES.iter().find(|name| !hands.contains_key(**name)) {
+        warn!("client hands object is missing {missing}; using default hand levels");
+        return Planetarium::new();
+    }
+
+    let level = |name: &str| {
+        let hand = hands.get(name);
+        json!({
+            "level": hand.map(|h| h.level).unwrap_or(1),
+            "chips": hand.map(|h| h.chips).unwrap_or(0),
+            "mult": hand.map(|h| h.mult).unwrap_or(0),
+            "plays": hand.map(|h| h.played).unwrap_or(0),
+        })
+    };
+
+    let value = json!({
+        "highcard": level("High Card"),
+        "onepair": level("Pair"),
+        "twopair": level("Two Pair"),
+        "threeofkind": level("Three of a Kind"),
+        "straight": level("Straight"),
+        "flush": level("Flush"),
+        "fullhouse": level("Full House"),
+        "fourofkind": level("Four of a Kind"),
+        "straightflush": level("Straight Flush"),
+        "fiveofkind": level("Five of a Kind"),
+        "flushhouse": level("Flush House"),
+        "flushfive": level("Flush Five"),
+    });
+
+    match serde_json::from_value(value) {
+        Ok(planetarium) => planetarium,
+        Err(error) => {
+            warn!("failed to build planetarium from client hands: {error}");
+            Planetarium::new()
+        }
+    }
+}
+
+fn played_this_round(hands: &HashMap<String, HandInfo>) -> HashSet<HandRank> {
+    hands
+        .iter()
+        .filter(|(_, info)| info.played_this_round > 0)
+        .filter_map(|(name, _)| hand_rank(name))
+        .collect()
+}
+
+fn hand_rank(name: &str) -> Option<HandRank> {
+    Some(match name {
+        "High Card" => HandRank::HighCard,
+        "Pair" => HandRank::OnePair,
+        "Two Pair" => HandRank::TwoPair,
+        "Three of a Kind" => HandRank::ThreeOfAKind,
+        "Straight" => HandRank::Straight,
+        "Flush" => HandRank::Flush,
+        "Full House" => HandRank::FullHouse,
+        "Four of a Kind" => HandRank::FourOfAKind,
+        "Straight Flush" => HandRank::StraightFlush,
+        "Royal Flush" => HandRank::RoyalFlush,
+        "Five of a Kind" => HandRank::FiveOfAKind,
+        "Flush House" => HandRank::FlushHouse,
+        "Flush Five" => HandRank::FlushFive,
+        other => {
+            warn!("unknown hand name {other}");
+            return None;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(id: usize, key: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "key": key,
+            "set": "DEFAULT",
+            "label": "",
+            "value": { "effect": "" },
+            "modifier": {},
+            "state": {},
+            "cost": { "sell": 0, "buy": 0 }
+        })
+    }
+
+    fn sample_state() -> serde_json::Value {
+        let mut hands = serde_json::Map::new();
+        for name in [
+            "High Card",
+            "Pair",
+            "Two Pair",
+            "Three of a Kind",
+            "Straight",
+            "Flush",
+            "Full House",
+            "Four of a Kind",
+            "Straight Flush",
+            "Five of a Kind",
+            "Flush House",
+            "Flush Five",
+        ] {
+            hands.insert(
+                name.to_string(),
+                json!({
+                    "order": 1,
+                    "level": 1,
+                    "chips": 5,
+                    "mult": 1,
+                    "played": 0,
+                    "played_this_round": 0
+                }),
+            );
+        }
+
+        json!({
+            "state": "SELECTING_HAND",
+            "round_num": 3,
+            "ante_num": 2,
+            "money": 12,
+            "deck": "RED",
+            "stake": "WHITE",
+            "seed": "TEST",
+            "won": false,
+            "used_vouchers": {},
+            "hands": hands,
+            "round": {
+                "hands_left": 3,
+                "hands_played": 1,
+                "discards_left": 3,
+                "discards_used": 1,
+                "reroll_cost": 5,
+                "chips": 120
+            },
+            "blinds": {
+                "small": {
+                    "type": "SMALL",
+                    "status": "CURRENT",
+                    "name": "Small Blind",
+                    "effect": "",
+                    "score": 300,
+                    "tag_name": "",
+                    "tag_effect": ""
+                },
+                "big": {
+                    "type": "BIG",
+                    "status": "UPCOMING",
+                    "name": "Big Blind",
+                    "effect": "",
+                    "score": 450,
+                    "tag_name": "",
+                    "tag_effect": ""
+                },
+                "boss": {
+                    "type": "BOSS",
+                    "status": "UPCOMING",
+                    "name": "The Wall",
+                    "effect": "",
+                    "score": 600,
+                    "tag_name": "",
+                    "tag_effect": ""
+                }
+            },
+            "jokers": {
+                "count": 1,
+                "limit": 5,
+                "cards": [{
+                    "id": 3,
+                    "key": "j_joker",
+                    "set": "JOKER",
+                    "label": "Joker",
+                    "value": { "effect": "+4 Mult" },
+                    "modifier": { "edition": "BASE" },
+                    "state": {},
+                    "cost": { "sell": 1, "buy": 2 }
+                }]
+            },
+            "consumables": { "count": 0, "limit": 2, "cards": [] },
+            "hand": {
+                "count": 8,
+                "limit": 8,
+                "highlighted_limit": 5,
+                "cards": [
+                    card(10, "S_A"),
+                    card(11, "H_K"),
+                    card(12, "D_Q"),
+                    card(13, "C_J"),
+                    card(14, "S_T"),
+                    card(15, "H_9"),
+                    card(16, "D_8"),
+                    card(17, "C_7")
+                ]
+            },
+            "cards": {
+                "count": 3,
+                "limit": 52,
+                "cards": [
+                    card(20, "S_2"),
+                    card(21, "H_3"),
+                    card(22, "D_4")
+                ]
+            },
+            "discard": { "count": 0, "limit": 52, "cards": [] }
+        })
+    }
+
+    #[test]
+    fn parses_selecting_hand_state() {
+        let game = parse_gamestate(sample_state()).expect("sample state should parse");
+
+        assert_eq!(game.score, 120);
+        assert_eq!(game.required_score(), 300);
+        assert_eq!(game.plays, 3);
+        assert_eq!(game.discards_remaining, 3);
+        assert_eq!(game.money, 12);
+        assert_eq!(game.round, 3);
+        assert_eq!(game.available.cards().len(), 8);
+        assert_eq!(game.deck.cards().len(), 3);
+        assert_eq!(game.jokers.len(), 1);
+        assert_eq!(game.jokers[0].id(), "j_joker");
+        assert!(matches!(game.stage, Stage::Blind(Blind::Small)));
+    }
+}

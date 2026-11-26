@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use log::{debug, info};
+use balatro_rs::game::Game;
+use balatro_rs::joker::JokerEffects;
+use log::{info, warn};
 
 use crate::{balatrobot::BalatroBot, engine::Engine, lib::get_input};
 
@@ -21,18 +23,89 @@ async fn main() {
 
     loop {
         let input = get_input();
-        let args: Vec<&str> = input.split(" ").collect();
-        let command: &str = args.first().unwrap_or(&"");
+        let args: Vec<&str> = input.split_whitespace().collect();
+        let command: &str = args.first().copied().unwrap_or("");
 
         match command {
-            "state" => {
-                let state = bot.get_gamestate().await;
-                debug!("{:?}", state);
+            "" => {}
+            "state" => match bot.get_gamestate().await {
+                Ok(game) => print_state(&game),
+                Err(error) => warn!("failed to read state: {error}"),
+            },
+            "raw" => match bot.get_raw_gamestate().await {
+                Ok(raw) => println!("{}", serde_json::to_string_pretty(&raw).unwrap_or_default()),
+                Err(error) => warn!("failed to read raw state: {error}"),
+            },
+            "health" => match bot.health().await {
+                Ok(response) => info!("health: {response}"),
+                Err(error) => warn!("health check failed: {error}"),
+            },
+            "start" => {
+                let stake = args.get(1).copied().unwrap_or("WHITE");
+                let deck = args.get(2).copied().unwrap_or("RED");
+                match bot.start_run(stake, deck).await {
+                    Ok(game) => {
+                        info!("started run on {deck} / {stake}");
+                        print_state(&game);
+                    }
+                    Err(error) => warn!("failed to start run: {error}"),
+                }
             }
             "play" => {
-                engine.slove_blind().await;
+                if let Err(error) = engine.step().await {
+                    warn!("play failed: {error}");
+                }
             }
-            _ => {}
+            "auto" => {
+                let steps = args
+                    .get(1)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(100);
+                if let Err(error) = engine.run(steps).await {
+                    warn!("auto run failed: {error}");
+                }
+            }
+            "quit" | "exit" | "q" => break,
+            other => warn!("unknown command: {other}"),
         }
+    }
+}
+
+fn print_state(game: &Game) {
+    info!(
+        "stage={:?} blind={:?} score={} target={} hands={} discards={} money={}",
+        game.stage,
+        game.blind,
+        game.score,
+        game.required_score(),
+        game.plays,
+        game.discards_remaining,
+        game.money
+    );
+
+    let hand = game.available.cards();
+    info!("hand ({} cards):", hand.len());
+    for (index, card) in hand.iter().enumerate() {
+        info!("  [{index}] {card}");
+    }
+
+    info!(
+        "deck: {} cards remaining, discard: {} cards, jokers: {}",
+        game.deck.cards().len(),
+        game.discarded.len(),
+        game.jokers.len()
+    );
+
+    for (index, joker) in game.jokers.iter().enumerate() {
+        info!(
+            "  joker[{index}] {} ({}){}",
+            joker.name(),
+            joker.id(),
+            if joker.is_implemented() {
+                ""
+            } else {
+                " [UNIMPLEMENTED]"
+            }
+        );
     }
 }
