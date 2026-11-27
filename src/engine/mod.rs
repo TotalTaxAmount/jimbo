@@ -291,10 +291,20 @@ impl Engine {
         self.run_until_shop(200, "auto blind").await
     }
 
-    /// Drive the game for up to `max_steps` macro/micro steps, stopping at
-    /// the shop. Does not start the next blind after cashing out.
+    /// Drive the game for up to `max_steps` macro/micro steps. This walks
+    /// through the shop and into following blinds; use `run_blind` to stop at
+    /// the shop.
     pub async fn run(&self, max_steps: usize) -> EngineResult {
-        self.run_until_shop(max_steps, "auto").await
+        for step in 0..max_steps {
+            let game = self.bot.get_gamestate().await?;
+            if game.is_over() {
+                info!("game over after {step} steps");
+                break;
+            }
+            self.step().await?;
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
     }
 
     async fn run_until_shop(&self, max_steps: usize, label: &str) -> EngineResult {
