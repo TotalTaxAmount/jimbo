@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::Instant;
 
 use balatro_rs::{
     action::Action,
@@ -26,7 +27,13 @@ pub struct Trial {
 
 /// Simulate one root action in one sampled draw-pile order, then continue
 /// with a greedy "play the best expected hand" policy until the blind ends.
-pub fn simulate(game: &Game, action: &RootAction, world: &[Card], seed: u64) -> Option<Trial> {
+pub fn simulate(
+    game: &Game,
+    action: &RootAction,
+    world: &[Card],
+    seed: u64,
+    deadline: Option<Instant>,
+) -> Option<Trial> {
     let mut sim = game.clone();
     sim.deck = Deck::from_cards(world.to_vec());
     sim.reseed(seed);
@@ -49,18 +56,21 @@ pub fn simulate(game: &Game, action: &RootAction, world: &[Card], seed: u64) -> 
         return None;
     }
 
-    policy_loop(&mut sim)
+    policy_loop(&mut sim, deadline)
 }
 
 /// Evaluate the greedy policy from the current state.
-pub(crate) fn policy_value(game: &Game, seed: u64) -> Option<Trial> {
+pub(crate) fn policy_value(game: &Game, seed: u64, deadline: Option<Instant>) -> Option<Trial> {
     let mut sim = game.clone();
     sim.reseed(seed);
-    policy_loop(&mut sim)
+    policy_loop(&mut sim, deadline)
 }
 
-fn policy_loop(sim: &mut Game) -> Option<Trial> {
+fn policy_loop(sim: &mut Game, deadline: Option<Instant>) -> Option<Trial> {
     for _ in 0..12 {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return None;
+        }
         match sim.stage {
             Stage::PostBlind() => {
                 let cash = sim.money + sim.reward;
@@ -100,6 +110,9 @@ fn policy_loop(sim: &mut Game) -> Option<Trial> {
                     });
                 }
 
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return None;
+                }
                 let Some((best, best_score)) = best_play(sim, &hand) else {
                     return Some(Trial {
                         cleared: false,
@@ -174,7 +187,7 @@ fn best_play(game: &Game, hand: &[Card]) -> Option<(Vec<Card>, f64)> {
     for count in 1..=max_cards {
         for selection in (0..hand.len()).combinations(count) {
             let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
-            if let Some(evaluation) = game.calc_score_pure(&cards)
+            if let Some(evaluation) = game.calc_score_pure_summary(&cards)
                 && best
                     .as_ref()
                     .is_none_or(|(score, _)| evaluation.score > *score)
@@ -211,7 +224,7 @@ mod tests {
             discard: None,
             joker_order: None,
         };
-        let trial = simulate(&game, &action, &[], 0).expect("simulation");
+        let trial = simulate(&game, &action, &[], 0, None).expect("simulation");
 
         assert!(trial.cleared);
         // $3 small-blind base + 3 unused hands * $1.

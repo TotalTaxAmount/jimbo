@@ -45,10 +45,14 @@ struct CandidateGenerator {
     joint_polish_passes: usize,
     /// Optional wall-clock cap per joint search.
     joint_budget: Option<Duration>,
+    /// Deterministic cap on exact joint configurations when time is off.
+    joint_max_evals: Option<usize>,
     /// How many made-hand ranks are added as setup candidates.
     rank_candidates: usize,
     /// How many extra hand ranks the recursive search considers.
     next_rank_actions: usize,
+    /// Parallelise independent top-level scoring work.
+    parallel: bool,
 }
 
 impl Default for CandidateGenerator {
@@ -89,6 +93,12 @@ pub(crate) struct Candidate {
     pub(crate) rank: Option<HandRank>,
     /// Joint-search metadata for the final play configuration.
     pub(crate) joint: Option<JointStats>,
+}
+
+/// One scored enumeration of every legal play subset for a fixed game state.
+/// Rankings share this instead of re-scoring the same subsets.
+struct CandidateSet {
+    candidates: Vec<Candidate>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,9 +191,18 @@ impl CandidateGenerator {
             joint_starts: config.joint_starts.max(1),
             joint_polish_passes: config.joint_polish_passes,
             joint_budget: config.joint_budget(),
+            joint_max_evals: config.joint_max_evals(),
             rank_candidates: config.rank_candidates,
             next_rank_actions: config.next_rank_actions,
+            parallel: config.parallel,
         }
+    }
+
+    /// Run independent scoring work in parallel only when this is top-level
+    /// work. Inside a Rayon rollout the world/root scheduler already fills the
+    /// pool, so nested parallelism only adds overhead.
+    fn can_parallelize(&self, work: usize) -> bool {
+        self.parallel && work >= 8 && rayon::current_thread_index().is_none()
     }
 
     pub(crate) fn next_rank_actions(&self) -> usize {
@@ -191,44 +210,83 @@ impl CandidateGenerator {
     }
 
     pub(crate) fn top_plays(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
-        let mut candidates = self.enumerate(game, hand);
-        candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
-        candidates.truncate(limit);
+        let set = self.enumerate_set(game, hand);
+        self.top_plays_from(game, hand, &set, limit)
+    }
 
+    fn top_plays_from(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        set: &CandidateSet,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        let mut ranked: Vec<&Candidate> = set.candidates.iter().collect();
+        ranked.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
+        ranked.truncate(limit);
+
+        let candidates: Vec<Candidate> = ranked.into_iter().cloned().collect();
         let mut ordered = self.order_all(game, hand, candidates);
         ordered.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
         ordered
     }
 
-    /// Score every legal play subset once. `top_plays` and `money_plays` rank
-    /// this same result by different keys.
-    fn enumerate(&self, game: &Game, hand: &[Card]) -> Vec<Candidate> {
+    /// Score every legal play subset once. Rankings and the recursive search
+    /// share this result instead of re-enumerating the same hand.
+    fn enumerate_set(&self, game: &Game, hand: &[Card]) -> CandidateSet {
         let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
-        let mut candidates = Vec::new();
-
+        let mut selections: Vec<Vec<usize>> = Vec::new();
         for count in 1..=max_cards {
-            for selection in (0..hand.len()).combinations(count) {
-                let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
-                // The Mouth zeroes any hand type other than the one locked in
-                // for the round. Do not spend search budget on them.
-                if let Ok(made) =
-                    SelectHand::new(cards.clone()).best_hand_with_rules(game.hand_rules())
-                    && game.hand_debuffs(made.rank)
-                {
-                    continue;
-                }
-                if let Some(evaluation) = game.calc_score_pure(&cards) {
-                    candidates.push(Candidate {
-                        indices: selection,
-                        evaluation,
-                        joker_order: None,
-                        rank: None,
-                        joint: None,
-                    });
-                }
-            }
+            selections.extend((0..hand.len()).combinations(count));
         }
-        candidates
+
+        let candidates: Vec<Candidate> = if self.can_parallelize(selections.len()) {
+            selections
+                .par_iter()
+                .map(|selection| self.score_selection(game, hand, selection))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            selections
+                .iter()
+                .filter_map(|selection| self.score_selection(game, hand, selection))
+                .collect()
+        };
+
+        CandidateSet { candidates }
+    }
+
+    fn score_selection(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        selection: &[usize],
+    ) -> Option<Candidate> {
+        let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
+        // The Mouth zeroes any hand type other than the one locked in for the
+        // round. Do not spend search budget on them.
+        let made = SelectHand::new(cards.clone())
+            .best_hand_with_rules(game.hand_rules())
+            .ok()?;
+        if game.hand_debuffs(made.rank) {
+            return None;
+        }
+        let rank = made.rank;
+        let evaluation = game.calc_score_pure_made_summary(&cards, made)?;
+        Some(Candidate {
+            indices: selection.to_vec(),
+            evaluation,
+            joker_order: None,
+            rank: Some(rank),
+            joint: None,
+        })
+    }
+
+    /// Compatibility helper for callers that only need the scored subsets.
+    fn enumerate(&self, game: &Game, hand: &[Card]) -> Vec<Candidate> {
+        self.enumerate_set(game, hand).candidates
     }
 
     /// Enumerate every legal subset, including hands The Mouth would debuff.
@@ -240,7 +298,7 @@ impl CandidateGenerator {
         for count in 1..=max_cards {
             for selection in (0..hand.len()).combinations(count) {
                 let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
-                if let Some(evaluation) = game.calc_score_pure(&cards) {
+                if let Some(evaluation) = game.calc_score_pure_summary(&cards) {
                     candidates.push(Candidate {
                         indices: selection,
                         evaluation,
@@ -255,26 +313,23 @@ impl CandidateGenerator {
     }
 
     fn order_all(&self, game: &Game, hand: &[Card], candidates: Vec<Candidate>) -> Vec<Candidate> {
-        candidates
-            .into_iter()
-            .map(|candidate| {
-                let (indices, evaluation) =
-                    self.best_card_order(game, hand, &candidate.indices, candidate.evaluation);
-                Candidate {
-                    indices,
-                    evaluation,
-                    joker_order: None,
-                    rank: None,
-                    joint: None,
-                }
-            })
-            .collect()
-    }
+        let order_one = |candidate: Candidate| {
+            let (indices, evaluation) =
+                self.best_card_order(game, hand, &candidate.indices, candidate.evaluation);
+            Candidate {
+                indices,
+                evaluation,
+                joker_order: None,
+                rank: None,
+                joint: None,
+            }
+        };
 
-    pub(crate) fn best_play(&self, game: &Game, hand: &[Card]) -> Option<Candidate> {
-        self.top_plays(game, hand, self.top_plays)
-            .into_iter()
-            .next()
+        if self.can_parallelize(candidates.len()) {
+            candidates.into_par_iter().map(order_one).collect()
+        } else {
+            candidates.into_iter().map(order_one).collect()
+        }
     }
 
     /// Best play by unordered score. Callers that execute the play should
@@ -311,38 +366,53 @@ impl CandidateGenerator {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn money_plays(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
-        let mut candidates = self.enumerate(game, hand);
-        candidates.sort_by(compare_money);
-        candidates.truncate(limit);
+        let set = self.enumerate_set(game, hand);
+        self.money_plays_from(game, hand, &set, limit)
+    }
 
+    fn money_plays_from(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        set: &CandidateSet,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        let mut ranked: Vec<&Candidate> = set.candidates.iter().collect();
+        ranked.sort_by(|a, b| compare_money(a, b));
+        ranked.truncate(limit);
+
+        let candidates: Vec<Candidate> = ranked.into_iter().cloned().collect();
         let mut ordered = self.order_all(game, hand, candidates);
         ordered.sort_by(compare_money);
         ordered
     }
 
-    /// Money plays that stay strictly below the blind target and avoid the
-    /// reserved finisher cards. Filtering happens before truncation so a pure
-    /// Gold-card farm hand is not crowded out by higher-scoring plays that use
-    /// the finisher.
-    pub(crate) fn money_plays_below(
+    fn money_plays_below_from(
         &self,
         game: &Game,
         hand: &[Card],
+        set: &CandidateSet,
         required: usize,
         reserve: &HashSet<usize>,
         limit: usize,
     ) -> Vec<Candidate> {
-        let mut candidates = self.enumerate(game, hand);
-        candidates.retain(|candidate| {
-            game.score + candidate.evaluation.max_score < required
-                && !candidate
-                    .indices
-                    .iter()
-                    .any(|index| reserve.contains(&hand[*index].id))
-        });
-        candidates.sort_by(compare_money);
-        candidates.truncate(limit);
+        let mut ranked: Vec<&Candidate> = set
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                game.score + candidate.evaluation.max_score < required
+                    && !candidate
+                        .indices
+                        .iter()
+                        .any(|index| reserve.contains(&hand[*index].id))
+            })
+            .collect();
+        ranked.sort_by(|a, b| compare_money(a, b));
+        ranked.truncate(limit);
+
+        let candidates: Vec<Candidate> = ranked.into_iter().cloned().collect();
         let mut ordered = self.order_all(game, hand, candidates);
         ordered.sort_by(compare_money);
         ordered
@@ -351,11 +421,16 @@ impl CandidateGenerator {
     /// One enumeration shared by the recursive action set: best score, best
     /// money, and the best play for every made-hand rank present.
     fn analyze_plays(&self, game: &Game, hand: &[Card]) -> PlayAnalysis {
+        let set = self.enumerate_set(game, hand);
+        self.analyze_plays_from(&set)
+    }
+
+    fn analyze_plays_from(&self, set: &CandidateSet) -> PlayAnalysis {
         let mut best_score: Option<PlayStat> = None;
         let mut best_money: Option<PlayStat> = None;
         let mut by_rank: Vec<(HandRank, PlayStat)> = Vec::new();
 
-        for candidate in self.enumerate(game, hand) {
+        for candidate in &set.candidates {
             let stat = PlayStat {
                 indices: candidate.indices.clone(),
                 score: candidate.evaluation.score,
@@ -375,7 +450,7 @@ impl CandidateGenerator {
                 best_money = Some(stat.clone());
             }
 
-            if let Some(rank) = play_rank(game, hand, &stat.indices) {
+            if let Some(rank) = candidate.rank {
                 if let Some(entry) = by_rank.iter_mut().find(|(value, _)| *value == rank) {
                     if stat_better(&stat, &entry.1) {
                         entry.1 = stat;
@@ -404,24 +479,41 @@ impl CandidateGenerator {
     }
 
     /// Best play of every made-hand rank, ordered for the current lineup.
+    #[cfg(test)]
     fn top_plays_by_rank(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
-        self.analyze_plays(game, hand)
-            .by_rank
-            .into_iter()
-            .take(limit)
-            .filter_map(|(rank, stat)| {
-                self.order_indices(game, hand, &stat.indices)
-                    .map(|mut candidate| {
-                        candidate.rank = Some(rank);
-                        candidate
-                    })
-            })
-            .collect()
+        let set = self.enumerate_set(game, hand);
+        self.top_plays_by_rank_from(game, hand, &set, limit)
+    }
+
+    fn top_plays_by_rank_from(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        set: &CandidateSet,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        let analysis = self.analyze_plays_from(set);
+        let stats: Vec<(HandRank, PlayStat)> = analysis.by_rank.into_iter().take(limit).collect();
+
+        let order_one = |(rank, stat): (HandRank, PlayStat)| {
+            self.order_indices(game, hand, &stat.indices)
+                .map(|mut candidate| {
+                    candidate.rank = Some(rank);
+                    candidate
+                })
+        };
+
+        let ordered: Vec<Option<Candidate>> = if self.can_parallelize(stats.len()) {
+            stats.into_par_iter().map(order_one).collect::<Vec<_>>()
+        } else {
+            stats.into_iter().map(order_one).collect()
+        };
+        ordered.into_iter().flatten().collect()
     }
 
     fn order_indices(&self, game: &Game, hand: &[Card], indices: &[usize]) -> Option<Candidate> {
         let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
-        let current = game.calc_score_pure(&cards)?;
+        let current = game.calc_score_pure_summary(&cards)?;
         let (indices, evaluation) = self.best_card_order(game, hand, indices, current);
         Some(Candidate {
             indices,
@@ -451,7 +543,7 @@ impl CandidateGenerator {
                 continue;
             }
             let cards: Vec<Card> = ordered.iter().map(|index| hand[*index]).collect();
-            if let Some(evaluation) = game.calc_score_pure(&cards)
+            if let Some(evaluation) = game.calc_score_pure_summary(&cards)
                 && compare_scores(&evaluation, &best).is_lt()
             {
                 best = evaluation;
@@ -461,6 +553,7 @@ impl CandidateGenerator {
         (best_indices, best)
     }
 
+    #[cfg(test)]
     fn best_play_order_from(
         &self,
         game: &Game,
@@ -508,24 +601,35 @@ impl CandidateGenerator {
 
         if count > 1 {
             if count <= self.order_exact_limit {
-                for permutation in (0..count).permutations(count) {
+                let permutations: Vec<Vec<usize>> = (0..count)
+                    .permutations(count)
+                    .filter(|permutation| {
+                        !permutation
+                            .iter()
+                            .enumerate()
+                            .all(|(index, value)| index == *value)
+                    })
+                    .collect();
+                let evaluate = |permutation: &Vec<usize>| {
                     if expired() {
-                        break;
+                        return None;
                     }
-                    if permutation
-                        .iter()
-                        .enumerate()
-                        .all(|(index, value)| index == *value)
-                    {
-                        continue;
-                    }
-                    let Some(sample) = self.sample_order(
+                    self.sample_order(
                         search.game,
                         search.hand,
                         search.indices,
-                        Some(&permutation),
+                        Some(permutation),
                         search.goal,
-                    ) else {
+                    )
+                };
+                let samples: Vec<Option<OrderSample>> = if self.can_parallelize(permutations.len())
+                {
+                    permutations.par_iter().map(evaluate).collect()
+                } else {
+                    permutations.iter().map(evaluate).collect()
+                };
+                for (permutation, sample) in permutations.into_iter().zip(samples) {
+                    let Some(sample) = sample else {
                         continue;
                     };
                     if best
@@ -607,42 +711,57 @@ impl CandidateGenerator {
             if expired() {
                 break;
             }
-            let mut next: Vec<(Vec<usize>, OrderSample)> = Vec::new();
+            let mut neighbors: Vec<Vec<usize>> = Vec::new();
             let mut next_seen: HashSet<Vec<usize>> = HashSet::new();
-
-            'orders: for (order, _) in &beam {
+            for (order, _) in &beam {
                 for from in 0..count {
                     for to in 0..count {
                         if from == to {
                             continue;
                         }
-                        if expired() {
-                            break 'orders;
-                        }
                         let mut neighbor = order.clone();
                         let joker = neighbor.remove(from);
                         neighbor.insert(to, joker);
-                        if !next_seen.insert(neighbor.clone()) {
-                            continue;
+                        if next_seen.insert(neighbor.clone()) {
+                            neighbors.push(neighbor);
                         }
-                        let Some(sample) = self.sample_order(
-                            search.game,
-                            search.hand,
-                            search.indices,
-                            Some(&neighbor),
-                            search.goal,
-                        ) else {
-                            continue;
-                        };
-                        if best
-                            .as_ref()
-                            .is_none_or(|(_, current)| sample_better(search.goal, &sample, current))
-                        {
-                            best = Some((Some(neighbor.clone()), sample.clone()));
-                        }
-                        next.push((neighbor, sample));
                     }
                 }
+            }
+            if neighbors.is_empty() {
+                break;
+            }
+
+            let evaluate = |order: &Vec<usize>| {
+                if expired() {
+                    return None;
+                }
+                self.sample_order(
+                    search.game,
+                    search.hand,
+                    search.indices,
+                    Some(order),
+                    search.goal,
+                )
+            };
+            let samples: Vec<Option<OrderSample>> = if self.can_parallelize(neighbors.len()) {
+                neighbors.par_iter().map(evaluate).collect()
+            } else {
+                neighbors.iter().map(evaluate).collect()
+            };
+
+            let mut next: Vec<(Vec<usize>, OrderSample)> = Vec::new();
+            for (neighbor, sample) in neighbors.into_iter().zip(samples) {
+                let Some(sample) = sample else {
+                    continue;
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, current)| sample_better(search.goal, &sample, current))
+                {
+                    best = Some((Some(neighbor.clone()), sample.clone()));
+                }
+                next.push((neighbor, sample));
             }
 
             if next.is_empty() {
@@ -659,6 +778,7 @@ impl CandidateGenerator {
     /// Jointly choose the card order and joker order for one play subset.
     /// Exact up to `joint_exact_jokers`; multi-start coordinate ascent plus a
     /// joint neighbourhood polish above that.
+    #[cfg(test)]
     pub(crate) fn best_play_configuration(
         &self,
         game: &Game,
@@ -667,9 +787,43 @@ impl CandidateGenerator {
         goal: OrderGoal,
         seed: Option<&[usize]>,
     ) -> Option<JointChoice> {
+        self.best_play_configuration_until(
+            game,
+            hand,
+            indices,
+            goal,
+            seed,
+            None,
+            self.joint_max_evals,
+        )
+    }
+
+    /// [`best_play_configuration`] with a decision-level deadline. Live play
+    /// passes one shared deadline so joint searches across the decision cannot
+    /// each spend a full `joint_budget`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn best_play_configuration_until(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        indices: &[usize],
+        goal: OrderGoal,
+        seed: Option<&[usize]>,
+        outer_deadline: Option<Instant>,
+        max_evals: Option<usize>,
+    ) -> Option<JointChoice> {
         let jokers = game.jokers.len();
+        let deadline = match (
+            self.joint_budget.map(|budget| Instant::now() + budget),
+            outer_deadline,
+        ) {
+            (Some(inner), Some(outer)) => Some(inner.min(outer)),
+            (Some(inner), None) => Some(inner),
+            (None, Some(outer)) => Some(outer),
+            (None, None) => None,
+        };
         if indices.len() <= 1 {
-            let choice = self.best_play_order_from(game, hand, indices, goal, seed)?;
+            let choice = self.best_play_order_until(game, hand, indices, goal, seed, deadline)?;
             let stats = JointStats {
                 jokers,
                 cards: 1,
@@ -688,10 +842,9 @@ impl CandidateGenerator {
             });
         }
 
-        let deadline = self.joint_budget.map(|budget| Instant::now() + budget);
         let exact = jokers <= self.joint_exact_jokers;
         let result = if exact {
-            self.exact_joint_search(game, hand, indices, goal, deadline)
+            self.exact_joint_search(game, hand, indices, goal, deadline, max_evals)
         } else {
             self.alternating_joint_search(game, hand, indices, goal, deadline, seed)
         };
@@ -717,48 +870,91 @@ impl CandidateGenerator {
         indices: &[usize],
         goal: OrderGoal,
         deadline: Option<Instant>,
+        max_evals: Option<usize>,
     ) -> Option<JointChoice> {
         let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let count = game.jokers.len();
         let cards_len = indices.len();
-        let mut evals = 0usize;
+
+        // The live joker order is the baseline. Each other joker order is an
+        // independent task; per-order bests are reduced in permutation order
+        // so parallel and serial runs pick the same winner.
+        let baseline = self.sample_order(game, hand, indices, None, goal);
+        let mut best: Option<(Vec<usize>, Option<Vec<usize>>, OrderSample)> =
+            baseline.map(|sample| (indices.to_vec(), None, sample));
+        let mut evals = usize::from(best.is_some());
         let mut budget_hit = false;
-        let mut best: Option<(Vec<usize>, Option<Vec<usize>>, OrderSample)> = None;
 
-        if let Some(sample) = self.sample_order(game, hand, indices, None, goal) {
-            evals += 1;
-            best = Some((indices.to_vec(), None, sample));
+        let mut orders: Vec<Vec<usize>> = (0..count)
+            .permutations(count)
+            .filter(|order| {
+                !order
+                    .iter()
+                    .enumerate()
+                    .all(|(index, value)| index == *value)
+            })
+            .collect();
+
+        // Deterministic work cap for bench/replay. Truncating joker orders
+        // keeps the prefix stable across runs and thread counts.
+        let mut capped = false;
+        if let Some(max_evals) = max_evals {
+            let per_order: usize = (1..=cards_len).product();
+            let baseline_evals = usize::from(best.is_some());
+            let remaining = max_evals.saturating_sub(baseline_evals);
+            let max_orders = (remaining / per_order.max(1)).max(usize::from(remaining > 0));
+            if orders.len() > max_orders {
+                orders.truncate(max_orders);
+                capped = true;
+            }
         }
+        budget_hit |= capped;
 
-        'orders: for order in (0..count).permutations(count) {
+        let evaluate_order = |order: &Vec<usize>| {
             if expired() {
-                budget_hit = true;
-                break;
+                return (None, 0usize, true);
             }
-            if order
-                .iter()
-                .enumerate()
-                .all(|(index, value)| index == *value)
-            {
-                continue;
-            }
-            let mut variant = reordered_game(game, Some(&order));
+            let mut variant = reordered_game(game, Some(order));
+            let mut local_best: Option<(Vec<usize>, OrderSample)> = None;
+            let mut local_evals = 0usize;
+            let mut local_budget_hit = false;
             for cards in indices.iter().permutations(cards_len) {
                 if expired() {
-                    budget_hit = true;
-                    break 'orders;
+                    local_budget_hit = true;
+                    break;
                 }
                 let card_order: Vec<usize> = cards.into_iter().copied().collect();
                 let Some(sample) = self.sample_cards(&mut variant, hand, &card_order, goal) else {
                     continue;
                 };
-                evals += 1;
-                let better = best
+                local_evals += 1;
+                if local_best
                     .as_ref()
-                    .is_none_or(|(_, _, current)| sample_better(goal, &sample, current));
-                if better {
-                    best = Some((card_order, Some(order.clone()), sample));
+                    .is_none_or(|(_, current)| sample_better(goal, &sample, current))
+                {
+                    local_best = Some((card_order, sample));
                 }
+            }
+            (local_best, local_evals, local_budget_hit)
+        };
+
+        let results: Vec<_> = if self.can_parallelize(orders.len()) {
+            orders.par_iter().map(evaluate_order).collect()
+        } else {
+            orders.iter().map(evaluate_order).collect()
+        };
+
+        for (order, (local_best, local_evals, local_budget_hit)) in orders.iter().zip(results) {
+            evals += local_evals;
+            budget_hit |= local_budget_hit;
+            let Some((card_order, sample)) = local_best else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(_, _, current)| sample_better(goal, &sample, current))
+            {
+                best = Some((card_order, Some(order.clone()), sample));
             }
         }
 
@@ -1065,7 +1261,7 @@ impl CandidateGenerator {
         goal: OrderGoal,
     ) -> Option<OrderSample> {
         let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
-        let evaluation = game.calc_score_pure(&cards)?;
+        let evaluation = game.calc_score_pure_summary(&cards)?;
 
         let cash = if goal == OrderGoal::Cash {
             let guaranteed = game.score + evaluation.min_score >= game.required_score();
@@ -1328,6 +1524,10 @@ impl Micro {
 
     pub fn decide(&self, game: &Game) -> Plan {
         let start = Instant::now();
+        // One joint-search budget for the whole decision. Per-call budgets
+        // used to stack (3 calls could spend 3x the configured budget).
+        let joint_deadline = self.inner.joint_budget.map(|budget| start + budget);
+        let joint_evals = self.inner.joint_max_evals;
         let hand = game.available.cards();
         if hand.is_empty() {
             return Plan {
@@ -1342,7 +1542,14 @@ impl Micro {
             };
         }
 
-        let best = match self.inner.best_play(game, &hand) {
+        // All rankings below share one scored enumeration of this hand.
+        let base_set = self.inner.enumerate_set(game, &hand);
+        let best = match self
+            .inner
+            .top_plays_from(game, &hand, &base_set, self.inner.top_plays)
+            .into_iter()
+            .next()
+        {
             Some(best) => best,
             // No allowed hand type under The Mouth. Prefer a discard while
             // one remains; only take the zero-score raw hand when the round
@@ -1384,10 +1591,15 @@ impl Micro {
         // candidate generation, so plays that only rank highly under a
         // different joker order are not missed.
         let mut configs: BTreeMap<Vec<usize>, JointChoice> = BTreeMap::new();
-        let Some(seed_choice) =
-            self.inner
-                .best_play_configuration(game, &hand, &best.indices, OrderGoal::Score, None)
-        else {
+        let Some(seed_choice) = self.inner.best_play_configuration_until(
+            game,
+            &hand,
+            &best.indices,
+            OrderGoal::Score,
+            None,
+            joint_deadline,
+            joint_evals,
+        ) else {
             return self.fallback_plan(game, &hand, &best, None);
         };
         let seed_order = seed_choice.order.clone();
@@ -1403,7 +1615,14 @@ impl Micro {
 
         let mut by_key: BTreeMap<Vec<usize>, Candidate> = BTreeMap::new();
         for (order, seed_game) in &seeds {
-            for mut candidate in self.inner.top_plays(seed_game, &hand, 4) {
+            // The first seed is the live lineup: reuse its scored enumeration.
+            let seed_set = if order.is_none() {
+                None
+            } else {
+                Some(self.inner.enumerate_set(seed_game, &hand))
+            };
+            let set = seed_set.as_ref().unwrap_or(&base_set);
+            for mut candidate in self.inner.top_plays_from(seed_game, &hand, set, 4) {
                 let mut key = candidate.indices.clone();
                 key.sort_unstable();
                 candidate.joker_order = order.clone();
@@ -1419,9 +1638,9 @@ impl Micro {
                 }
             }
         }
-        for mut candidate in self
-            .inner
-            .top_plays_by_rank(game, &hand, self.inner.rank_candidates)
+        for mut candidate in
+            self.inner
+                .top_plays_by_rank_from(game, &hand, &base_set, self.inner.rank_candidates)
         {
             let mut key = candidate.indices.clone();
             key.sort_unstable();
@@ -1452,12 +1671,14 @@ impl Micro {
             let choice = if let Some(choice) = configs.get(&key) {
                 Some(choice.clone())
             } else {
-                let choice = self.inner.best_play_configuration(
+                let choice = self.inner.best_play_configuration_until(
                     game,
                     &hand,
                     &candidate.indices,
                     OrderGoal::Score,
                     candidate.joker_order.as_deref(),
+                    joint_deadline,
+                    joint_evals,
                 );
                 if let Some(choice) = &choice {
                     configs.insert(key, choice.clone());
@@ -1485,14 +1706,20 @@ impl Micro {
         };
 
         // The money play gets a joint configuration for money, not score.
-        let mut money = self.inner.money_plays(game, &hand, 1).into_iter().next();
+        let mut money = self
+            .inner
+            .money_plays_from(game, &hand, &base_set, 1)
+            .into_iter()
+            .next();
         if let Some(candidate) = money.as_mut()
-            && let Some(choice) = self.inner.best_play_configuration(
+            && let Some(choice) = self.inner.best_play_configuration_until(
                 game,
                 &hand,
                 &candidate.indices,
                 OrderGoal::Money,
                 candidate.joker_order.as_deref(),
+                joint_deadline,
+                joint_evals,
             )
         {
             candidate.indices = choice.indices;
@@ -1504,17 +1731,39 @@ impl Micro {
         // If a play is guaranteed to clear, compare it with one safe money
         // hand / economical discard before taking it. The comparison is greedy
         // and repeated after every action.
-        if let Some(rush) = self.immediate_clear(game, &hand, &candidates, money.as_ref()) {
+        if let Some(rush) = self.immediate_clear(
+            game,
+            &hand,
+            &candidates,
+            money.as_ref(),
+            joint_deadline,
+            joint_evals,
+        ) {
             if (self.allow_farming || self.econ_discards)
-                && let Some(economy) =
-                    self.greedy_economy(game, &hand, &rush, money.as_ref(), start)
+                && let Some(economy) = self.greedy_economy(
+                    game,
+                    &hand,
+                    &base_set,
+                    &rush,
+                    money.as_ref(),
+                    start,
+                    joint_deadline,
+                    joint_evals,
+                )
             {
                 return economy;
             }
             return rush;
         }
 
-        let roots = self.build_roots(game, &hand, &candidates, money.as_ref());
+        let roots = self.build_roots(
+            game,
+            &hand,
+            &candidates,
+            money.as_ref(),
+            joint_deadline,
+            joint_evals,
+        );
         if roots.is_empty() {
             let mut plan = self.plan_from_root(&hand, &roots_placeholder(base), &Stats::default());
             plan.p_clear = None;
@@ -1530,6 +1779,13 @@ impl Micro {
             return plan;
         }
 
+        debug!(
+            "pre-rollout: {:.2}s candidates={} roots={} worlds={}",
+            start.elapsed().as_secs_f64(),
+            candidates.len(),
+            roots.len(),
+            worlds.len()
+        );
         let stats = self.evaluate(game, &roots, &worlds);
         let chosen = choose(&stats, &roots, self.risk_epsilon);
         log_top_lines(&roots, &stats, chosen);
@@ -1578,6 +1834,8 @@ impl Micro {
         hand: &[Card],
         top: &[Candidate],
         money: Option<&Candidate>,
+        joint_deadline: Option<Instant>,
+        joint_evals: Option<usize>,
     ) -> Option<Plan> {
         let remaining = game.required_score().saturating_sub(game.score);
         let mut candidates = Vec::new();
@@ -1637,12 +1895,14 @@ impl Micro {
         // Re-order the two best clearing plays for cash. This is the last-hand
         // case: score is already sufficient, so money wins.
         for (_, candidate) in viable.into_iter().take(2) {
-            let Some(choice) = self.inner.best_play_configuration(
+            let Some(choice) = self.inner.best_play_configuration_until(
                 game,
                 hand,
                 &candidate.indices,
                 OrderGoal::Cash,
                 candidate.joker_order.as_deref(),
+                joint_deadline,
+                joint_evals,
             ) else {
                 continue;
             };
@@ -1706,15 +1966,14 @@ impl Micro {
         worlds: &[Vec<Card>],
         deadline: Option<Instant>,
     ) -> Option<Stats> {
-        let mut stats = Stats::default();
-        for (trial, world) in worlds.iter().enumerate() {
+        let evaluate = |(trial, world): (usize, &Vec<Card>)| {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break;
+                return None;
             }
             let seed = game
                 .seed
                 .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            if let Some(trial) = search::evaluate_root(
+            search::evaluate_root(
                 game,
                 action,
                 world,
@@ -1722,9 +1981,18 @@ impl Micro {
                 self.recursive_depth,
                 deadline,
                 seed,
-            ) {
-                stats.add(trial);
-            }
+            )
+        };
+
+        let outcomes: Vec<Option<Trial>> = if self.inner.can_parallelize(worlds.len()) {
+            worlds.par_iter().enumerate().map(evaluate).collect()
+        } else {
+            worlds.iter().enumerate().map(evaluate).collect()
+        };
+
+        let mut stats = Stats::default();
+        for trial in outcomes.into_iter().flatten() {
+            stats.add(trial);
         }
         if stats.trials == 0 { None } else { Some(stats) }
     }
@@ -1740,10 +2008,9 @@ impl Micro {
         worlds: &[Vec<Card>],
         deadline: Option<Instant>,
     ) -> Option<Stats> {
-        let mut stats = Stats::default();
-        for (trial, world) in worlds.iter().enumerate() {
+        let evaluate = |(trial, world): (usize, &Vec<Card>)| {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break;
+                return None;
             }
             let seed = game
                 .seed
@@ -1762,16 +2029,16 @@ impl Micro {
                 (Some(cards), None) => {
                     rollout::select_cards(&mut sim, cards);
                     if sim.handle_action(EngineAction::Play()).is_err() {
-                        continue;
+                        return None;
                     }
                 }
                 (None, Some(cards)) => {
                     rollout::select_cards(&mut sim, cards);
                     if sim.handle_action(EngineAction::Discard()).is_err() {
-                        continue;
+                        return None;
                     }
                 }
-                _ => continue,
+                _ => return None,
             }
             match finisher_order {
                 Some(order) => {
@@ -1783,9 +2050,18 @@ impl Micro {
                 None => sim.jokers = game.jokers.clone(),
             }
             sim.register_jokers();
-            if let Some(trial) = rollout::policy_value(&sim, seed) {
-                stats.add(trial);
-            }
+            rollout::policy_value(&sim, seed, deadline)
+        };
+
+        let outcomes: Vec<Option<Trial>> = if self.inner.can_parallelize(worlds.len()) {
+            worlds.par_iter().enumerate().map(evaluate).collect()
+        } else {
+            worlds.iter().enumerate().map(evaluate).collect()
+        };
+
+        let mut stats = Stats::default();
+        for trial in outcomes.into_iter().flatten() {
+            stats.add(trial);
         }
         if stats.trials == 0 { None } else { Some(stats) }
     }
@@ -1793,13 +2069,17 @@ impl Micro {
     /// Greedy blind economy: when clearing is already guaranteed, compare the
     /// rush plan against one deliberately low-scoring money hand and against
     /// economical discards. Re-evaluated after every action by `decide`.
+    #[allow(clippy::too_many_arguments)]
     fn greedy_economy(
         &self,
         game: &Game,
         hand: &[Card],
+        base_set: &CandidateSet,
         rush: &Plan,
         money: Option<&Candidate>,
         start: Instant,
+        joint_deadline: Option<Instant>,
+        joint_evals: Option<usize>,
     ) -> Option<Plan> {
         if !self.allow_farming && !self.econ_discards {
             return None;
@@ -1847,7 +2127,7 @@ impl Micro {
             }
             candidates.extend(
                 self.inner
-                    .money_plays_below(game, hand, required, &reserve, 8),
+                    .money_plays_below_from(game, hand, base_set, required, &reserve, 8),
             );
             let mut seen = HashSet::new();
             candidates.retain(|candidate| {
@@ -1878,12 +2158,14 @@ impl Micro {
                     continue;
                 }
 
-                let Some(choice) = self.inner.best_play_configuration(
+                let Some(choice) = self.inner.best_play_configuration_until(
                     game,
                     hand,
                     &candidate.indices,
                     OrderGoal::Money,
                     candidate.joker_order.as_deref(),
+                    joint_deadline,
+                    joint_evals,
                 ) else {
                     continue;
                 };
@@ -2028,7 +2310,7 @@ impl Micro {
                     .collect();
                 let cards: Vec<Card> = best.indices.iter().map(|index| hand[*index]).collect();
                 variant
-                    .calc_score_pure(&cards)
+                    .calc_score_pure_summary(&cards)
                     .unwrap_or_else(|| best.evaluation.clone())
             }
             None => best.evaluation.clone(),
@@ -2058,6 +2340,8 @@ impl Micro {
         hand: &[Card],
         top: &[Candidate],
         money: Option<&Candidate>,
+        joint_deadline: Option<Instant>,
+        joint_evals: Option<usize>,
     ) -> Vec<RootCandidate> {
         let mut roots = Vec::new();
         let mut seen: HashSet<(u8, Vec<usize>)> = HashSet::new();
@@ -2145,7 +2429,7 @@ impl Micro {
             indices.extend(kickers);
             let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
             let base_game = reordered_game(game, base.joker_order.as_deref());
-            if let Some(evaluation) = base_game.calc_score_pure(&cards)
+            if let Some(evaluation) = base_game.calc_score_pure_summary(&cards)
                 && evaluation.score + 1e-6 >= base.evaluation.score
                 && evaluation.money_delta + 1e-6 >= base.evaluation.money_delta
             {
@@ -2153,12 +2437,14 @@ impl Micro {
                 // actual cycle play rather than reusing the base order.
                 let (indices, order, evaluation, joint) = self
                     .inner
-                    .best_play_configuration(
+                    .best_play_configuration_until(
                         game,
                         hand,
                         &indices,
                         OrderGoal::Score,
                         base.joker_order.as_deref(),
+                        joint_deadline,
+                        joint_evals,
                     )
                     .map(|choice| {
                         (
@@ -2251,6 +2537,50 @@ impl Micro {
             .collect()
     }
 
+    fn evaluate_root_task(
+        &self,
+        game: &Game,
+        root: &RootCandidate,
+        world: &[Card],
+        trial: usize,
+        deadline: Option<Instant>,
+    ) -> Option<Trial> {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return None;
+        }
+        let seed = game
+            .seed
+            .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+
+        let result = search::evaluate_root(
+            game,
+            &root.action,
+            world,
+            &self.inner,
+            self.recursive_depth,
+            deadline,
+            seed,
+        );
+        // If the budget expired inside the recursive search, skip this task
+        // instead of scoring a default failure.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return None;
+        }
+        Some(
+            result
+                .or_else(|| rollout::simulate(game, &root.action, world, seed, deadline))
+                .unwrap_or(Trial {
+                    cleared: false,
+                    cash: 0,
+                    margin: 0,
+                    progress: game.score,
+                }),
+        )
+    }
+
+    /// Evaluate one complete world. Once a world starts it runs to the end,
+    /// so every root keeps the same paired sample count; the budget only
+    /// decides whether another world starts.
     fn evaluate_world(
         &self,
         game: &Game,
@@ -2262,41 +2592,19 @@ impl Micro {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return None;
         }
-        let seed = game
-            .seed
-            .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-
-        Some(
-            roots
-                .iter()
-                .map(|root| {
-                    search::evaluate_root(
-                        game,
-                        &root.action,
-                        world,
-                        &self.inner,
-                        self.recursive_depth,
-                        deadline,
-                        seed,
-                    )
-                    .or_else(|| rollout::simulate(game, &root.action, world, seed))
-                    .unwrap_or(Trial {
-                        cleared: false,
-                        cash: 0,
-                        margin: 0,
-                        progress: game.score,
-                    })
-                })
-                .collect(),
-        )
+        // Once a world starts, finish it. The deadline only gates new worlds;
+        // cutting inside a world loses paired samples and wastes the work
+        // already done for the other roots.
+        roots
+            .iter()
+            .map(|root| self.evaluate_root_task(game, root, world, trial, None))
+            .collect()
     }
 
     fn evaluate(&self, game: &Game, roots: &[RootCandidate], worlds: &[Vec<Card>]) -> Vec<Stats> {
         let start = Instant::now();
         let deadline = self.search_budget.map(|budget| start + budget);
 
-        // A world is evaluated completely or skipped, never partially; the
-        // ordered collection keeps aggregation deterministic.
         let outcomes: Vec<Option<Vec<Trial>>> = if self.parallel {
             worlds
                 .par_iter()
@@ -2317,6 +2625,13 @@ impl Micro {
                 stats[index].add(trial);
             }
         }
+        debug!(
+            "evaluate: worlds={} roots={} trials={} took {:.2}s",
+            worlds.len(),
+            roots.len(),
+            stats.first().map_or(0, |stats| stats.trials),
+            start.elapsed().as_secs_f64()
+        );
         stats
     }
 }
@@ -2588,6 +2903,7 @@ fn stat_better(candidate: &PlayStat, best: &PlayStat) -> bool {
         || ((candidate.score - best.score).abs() <= 1e-9 && candidate.money > best.money + 1e-9)
 }
 
+#[cfg(test)]
 fn play_rank(game: &Game, hand: &[Card], indices: &[usize]) -> Option<HandRank> {
     let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
     SelectHand::new(cards)
@@ -3113,7 +3429,10 @@ mod tests {
     fn parallel_worlds_match_serial_results() {
         let serial = MicroConfig {
             parallel: false,
-            search_budget_ms: Some(0),
+            search_budget_ms: None,
+            joint_budget_ms: None,
+            order_budget_ms: None,
+            joint_max_evals: Some(200),
             worlds: 4,
             ..MicroConfig::default()
         };
@@ -3125,6 +3444,69 @@ mod tests {
         let mut game = deterministic_game();
         game.required_score_override = Some(40);
         game.discards_remaining = 2;
+
+        let serial_plan = Micro::with_config(serial).decide(&game);
+        let parallel_plan = Micro::with_config(parallel.clone()).decide(&game);
+        let repeated = Micro::with_config(parallel).decide(&game);
+
+        assert_eq!(plan_signature(&serial_plan), plan_signature(&parallel_plan));
+        assert_eq!(plan_signature(&parallel_plan), plan_signature(&repeated));
+    }
+
+    #[test]
+    fn parallel_candidate_and_joint_search_match_serial() {
+        use balatro_rs::joker::{JollyJoker, Photograph, SmileyFace, TheDuo, TheJoker};
+
+        let cards = vec![
+            Card::new(Value::Ace, Suit::Heart),
+            Card::new(Value::King, Suit::Heart),
+            Card::new(Value::Queen, Suit::Heart),
+            Card::new(Value::Jack, Suit::Heart),
+            Card::new(Value::Ten, Suit::Heart),
+            Card::new(Value::Nine, Suit::Diamond),
+            Card::new(Value::Eight, Suit::Club),
+        ];
+        let jokers = vec![
+            Jokers::TheJoker(TheJoker::default()),
+            Jokers::TheDuo(TheDuo::default()),
+            Jokers::SmileyFace(SmileyFace::default()),
+            Jokers::Photograph(Photograph::default()),
+            Jokers::JollyJoker(JollyJoker::default()),
+        ];
+        let mut game = game_with(cards, jokers);
+        game.deck = Deck::from_cards(vec![
+            Card::new(Value::Two, Suit::Spade),
+            Card::new(Value::Three, Suit::Spade),
+            Card::new(Value::Four, Suit::Spade),
+            Card::new(Value::Five, Suit::Spade),
+            Card::new(Value::Six, Suit::Spade),
+            Card::new(Value::Seven, Suit::Spade),
+            Card::new(Value::Eight, Suit::Spade),
+            Card::new(Value::Nine, Suit::Spade),
+        ]);
+        game.blind = Some(Blind::Small);
+        game.required_score_override = Some(50_000);
+        game.discards_remaining = 1;
+
+        let serial = MicroConfig {
+            parallel: false,
+            worlds: 2,
+            recursive_depth: 0,
+            search_budget_ms: None,
+            joint_budget_ms: None,
+            order_budget_ms: None,
+            joint_max_evals: Some(200),
+            top_plays: 4,
+            joint_candidates: 2,
+            rank_candidates: 2,
+            root_candidates: 4,
+            next_rank_actions: 1,
+            ..MicroConfig::default()
+        };
+        let parallel = MicroConfig {
+            parallel: true,
+            ..serial.clone()
+        };
 
         let serial_plan = Micro::with_config(serial).decide(&game);
         let parallel_plan = Micro::with_config(parallel.clone()).decide(&game);

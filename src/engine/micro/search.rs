@@ -51,14 +51,14 @@ fn search(
         return Some(trial);
     }
     if depth == 0 || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-        return rollout::policy_value(game, seed);
+        return rollout::policy_value(game, seed, deadline);
     }
 
     // Exact endgame: the last hand, with no discard left to improve it.
     if game.plays == 1 && game.discards_remaining == 0 {
         let hand = game.available.cards();
         if hand.is_empty() {
-            return rollout::policy_value(game, seed);
+            return rollout::policy_value(game, seed, deadline);
         }
         let best = generator.top_play_unordered(game, &hand)?;
         let best = generator.order_candidate(game, &hand, &best);
@@ -89,7 +89,7 @@ fn search(
 
     let actions = next_actions(game, generator);
     if actions.is_empty() {
-        return rollout::policy_value(game, seed);
+        return rollout::policy_value(game, seed, deadline);
     }
 
     let mut best: Option<Trial> = None;
@@ -109,7 +109,13 @@ fn search(
         }
     }
 
-    best.or_else(|| rollout::policy_value(game, seed))
+    best.or_else(|| {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            None
+        } else {
+            rollout::policy_value(game, seed, deadline)
+        }
+    })
 }
 
 /// Small decision set at a recursive node: best-score play, best-money play,
@@ -126,19 +132,17 @@ fn next_actions(game: &Game, generator: &CandidateGenerator) -> Vec<RootAction> 
     let mut base: Option<Vec<usize>> = None;
 
     if let Some(stat) = &analysis.best_score {
-        let ordered = generator
-            .order_indices(game, &hand, &stat.indices)
-            .map(|candidate| candidate.indices)
-            .unwrap_or_else(|| stat.indices.clone());
-        base = Some(ordered.clone());
-        push_play(&mut actions, &mut seen, &ordered, &hand);
+        // Recursive nodes use hand order. Exact card ordering belongs to the
+        // final decision; doing a full permutation search at every rollout
+        // node dominated depth-2 cost.
+        base = Some(stat.indices.clone());
+        push_play(&mut actions, &mut seen, &stat.indices, &hand);
     }
     if let Some(stat) = &analysis.best_money {
-        let ordered = generator
-            .order_indices(game, &hand, &stat.indices)
-            .map(|candidate| candidate.indices)
-            .unwrap_or_else(|| stat.indices.clone());
-        push_play(&mut actions, &mut seen, &ordered, &hand);
+        // The score action above gets an exact card order. The money action
+        // is a recursive rollout candidate, so hand order is enough; ordering
+        // it here cost another full permutation search at every node.
+        push_play(&mut actions, &mut seen, &stat.indices, &hand);
     }
 
     // Repeat the previous hand rank, then the best other ranks. These are

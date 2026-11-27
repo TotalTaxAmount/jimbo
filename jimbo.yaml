@@ -20,7 +20,9 @@ micro:
 
   # Rollout wall-clock budget in milliseconds. 0 or null means unlimited
   # (used by deterministic benchmarks).
-  search_budget_ms: 6000
+  # Safety cap only. With 32 fixed worlds the normal decision completes
+  # without hitting it, so replay/bench results do not depend on the clock.
+  search_budget_ms: 15000
 
   # Top plays kept before card-order optimisation.
   top_plays: 8
@@ -41,7 +43,13 @@ micro:
   # coordinate ascent. The budget is shared by all of them.
   joint_starts: 3
   joint_polish_passes: 2
-  joint_budget_ms: 2000
+  # Total wall-clock safety cap across every joint call in one decision.
+  joint_budget_ms: 8000
+  # Deterministic work cap per joint call (5 or fewer jokers). It binds
+  # before the wall-clock safety cap on normal states, so bench/replay are
+  # stable; the total wall-clock cap still bounds many-call clear/economy
+  # decisions.
+  joint_max_evals: 4000
   joint_candidates: 4
 
   # Number of made-hand ranks kept as setup candidates, and the maximum

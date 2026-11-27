@@ -44,8 +44,12 @@ pub struct MicroConfig {
     pub joint_starts: usize,
     /// Joint neighbourhood polish passes after coordinate ascent.
     pub joint_polish_passes: usize,
-    /// Wall-clock budget per joint play-configuration search.
+    /// Wall-clock budget per joint play-configuration search. In live play
+    /// this is now a total per decision, shared by every joint call.
     pub joint_budget_ms: Option<u64>,
+    /// Deterministic cap on exact joint configurations when wall-clock
+    /// budgets are disabled (bench/replay). 0 or null means unlimited.
+    pub joint_max_evals: Option<usize>,
     /// How many top plays get a joint card+joker search.
     pub joint_candidates: usize,
     /// How many made-hand ranks are added as setup candidates.
@@ -90,6 +94,7 @@ impl Default for MicroConfig {
             joint_starts: 3,
             joint_polish_passes: 2,
             joint_budget_ms: Some(1_500),
+            joint_max_evals: Some(6_000),
             joint_candidates: 4,
             rank_candidates: 5,
             root_candidates: 12,
@@ -123,6 +128,10 @@ impl MicroConfig {
         self.joint_budget_ms
             .map(Duration::from_millis)
             .filter(|budget| !budget.is_zero())
+    }
+
+    pub fn joint_max_evals(&self) -> Option<usize> {
+        self.joint_max_evals.filter(|evals| *evals > 0)
     }
 
     /// Apply `JIMBO_*` pairs, returning human-readable warnings for bad values.
@@ -162,6 +171,9 @@ impl MicroConfig {
                 }
                 "JIMBO_JOINT_BUDGET_MS" => {
                     set_optional(key, value, &mut self.joint_budget_ms, &mut warnings)
+                }
+                "JIMBO_JOINT_MAX_EVALS" => {
+                    set_optional(key, value, &mut self.joint_max_evals, &mut warnings)
                 }
                 "JIMBO_JOINT_CANDIDATES" => {
                     set(key, value, &mut self.joint_candidates, &mut warnings)
@@ -237,13 +249,17 @@ where
 }
 
 /// Optional values accept an empty string, `none`, or `null` to clear.
-fn set_optional(key: &str, value: &str, slot: &mut Option<u64>, warnings: &mut Vec<String>) {
+fn set_optional<T>(key: &str, value: &str, slot: &mut Option<T>, warnings: &mut Vec<String>)
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
     if value.is_empty() || value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("null")
     {
         *slot = None;
         return;
     }
-    match value.parse::<u64>() {
+    match value.parse::<T>() {
         Ok(parsed) => *slot = Some(parsed),
         Err(error) => warnings.push(format!(
             "{key}={value:?} is invalid ({error}); keeping the previous value"
@@ -419,6 +435,25 @@ mod tests {
             config.micro.search_budget(),
             Some(Duration::from_millis(250))
         );
+    }
+
+    #[test]
+    fn joint_eval_cap_parses_and_zero_is_unlimited() {
+        let config =
+            Config::from_yaml("micro:\n  joint_max_evals: 2500\n").expect("joint cap config");
+        assert_eq!(config.micro.joint_max_evals(), Some(2500));
+
+        let mut config = MicroConfig::default();
+        let warnings = config.apply_env_pairs([
+            ("JIMBO_JOINT_MAX_EVALS", "1500"),
+            ("JIMBO_JOINT_BUDGET_MS", "0"),
+        ]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.joint_max_evals(), Some(1500));
+        assert_eq!(config.joint_budget(), None);
+
+        config.joint_max_evals = Some(0);
+        assert_eq!(config.joint_max_evals(), None);
     }
 
     #[test]
