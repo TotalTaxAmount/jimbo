@@ -211,7 +211,7 @@ impl CandidateGenerator {
                 // for the round. Do not spend search budget on them.
                 if let Ok(made) =
                     SelectHand::new(cards.clone()).best_hand_with_rules(game.hand_rules())
-                    && game.mouth_debuffs(made.rank)
+                    && game.hand_debuffs(made.rank)
                 {
                     continue;
                 }
@@ -1873,7 +1873,7 @@ fn state_seed(game: &Game) -> u64 {
     let mix = |hash: u64, value: u64| (hash ^ value).wrapping_mul(0x0000_0100_0000_01b3);
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     hash = mix(hash, game.seed);
-    hash = mix(hash, game.ante_current as u64);
+    hash = mix(hash, game.ante_current.value() as u64);
     hash = mix(hash, game.round as u64);
     hash = mix(hash, game.score as u64);
     hash = mix(hash, game.required_score() as u64);
@@ -2319,7 +2319,36 @@ mod tests {
             let made = SelectHand::new(cards)
                 .best_hand_with_rules(game.hand_rules())
                 .expect("legal selection");
-            assert!(!game.mouth_debuffs(made.rank));
+            assert!(!game.hand_debuffs(made.rank));
+        }
+    }
+
+    #[test]
+    fn eye_excludes_repeated_hand_types_from_search() {
+        use balatro_types::BossBlind;
+
+        let hand = vec![
+            Card::new(Value::Ace, Suit::Heart),
+            Card::new(Value::Ace, Suit::Diamond),
+            Card::new(Value::Eight, Suit::Club),
+            Card::new(Value::Eight, Suit::Spade),
+            Card::new(Value::Three, Suit::Heart),
+        ];
+        let mut game = game_with(hand.clone(), Vec::new());
+        game.blind = Some(Blind::Boss);
+        game.current_boss = Some(BossBlind::Eye);
+        game.set_hand_ranks_played_this_round([HandRank::TwoPair].into_iter().collect());
+
+        let generator = CandidateGenerator::new();
+        let candidates = generator.enumerate(&game, &hand);
+        assert!(!candidates.is_empty());
+        for candidate in &candidates {
+            let cards: Vec<Card> = candidate.indices.iter().map(|index| hand[*index]).collect();
+            let made = SelectHand::new(cards)
+                .best_hand_with_rules(game.hand_rules())
+                .expect("legal selection");
+            assert!(!game.hand_debuffs(made.rank));
+            assert_ne!(made.rank.scoring_rank(), HandRank::TwoPair);
         }
     }
 

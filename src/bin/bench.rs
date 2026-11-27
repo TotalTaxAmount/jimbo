@@ -188,10 +188,13 @@ impl BenchConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.ante_min == 0 || self.ante_max > 12 || self.ante_min > self.ante_max {
+        if self.ante_min == 0 || self.ante_max > u32::MAX as usize || self.ante_min > self.ante_max
+        {
             return Err(format!(
-                "ante range must be within 1..=12 (got {}..={})",
-                self.ante_min, self.ante_max
+                "ante range must be within 1..={} (got {}..={})",
+                u32::MAX,
+                self.ante_min,
+                self.ante_max
             ));
         }
         if self.jokers_min > self.jokers_max || self.jokers_max > 10 {
@@ -419,6 +422,7 @@ struct RestoreSpec {
     deck: Vec<RestoreCard>,
     discard: Vec<RestoreCard>,
     only_hand: Option<String>,
+    blind_hands: Vec<String>,
     hands_played: usize,
     hand_levels: JsonValue,
 }
@@ -470,20 +474,24 @@ fn generate_case(
     let target = target_for(virtual_ante, blind, boss);
     let round = rng.random_range(1..=36usize);
 
-    let ante_enum = Ante::try_from(virtual_ante.min(8))
-        .map_err(|_| format!("invalid virtual ante {virtual_ante}"))?;
+    let ante_enum = Ante::new(u32::try_from(virtual_ante).unwrap_or(u32::MAX));
+    let ante_end = if virtual_ante > 8 {
+        Ante::new(u32::MAX)
+    } else {
+        Ante::Eight
+    };
 
     let mut game_config = GameConfig::new();
     game_config.seed = Some(seed);
     game_config.seed_str = None;
-    game_config.ante_start = virtual_ante.min(8);
-    game_config.ante_end = 8;
+    game_config.ante_start = virtual_ante;
+    game_config.ante_end = ante_end.as_usize();
     game_config.round_start = round;
     let mut game = Game::new(game_config);
 
     game.ante_start = ante_enum;
     game.ante_current = ante_enum;
-    game.ante_end = Ante::Eight;
+    game.ante_end = ante_end;
     game.round = round;
     game.blind = Some(blind);
     game.current_boss = Some(boss);
@@ -584,22 +592,7 @@ fn target_for(virtual_ante: usize, blind: Blind, boss: BossBlind) -> usize {
 }
 
 fn ante_base(ante: usize) -> usize {
-    match ante {
-        0 => 100,
-        1 => 300,
-        2 => 800,
-        3 => 2_000,
-        4 => 5_000,
-        5 => 11_000,
-        6 => 20_000,
-        7 => 35_000,
-        8 => 50_000,
-        9 => 110_000,
-        10 => 560_000,
-        11 => 7_200_000,
-        12 => 300_000_000,
-        _ => 300_000_000,
-    }
+    Ante::new(u32::try_from(ante).unwrap_or(u32::MAX)).base()
 }
 
 fn boss_multiplier(boss: BossBlind) -> usize {
@@ -1094,6 +1087,15 @@ fn build_restore_spec(game: &Game) -> Result<RestoreSpec, String> {
     let only_hand = game
         .mouth_only_hand
         .map(|rank| hand_rank_live_name(rank.scoring_rank()).to_string());
+    let eye_hands = game
+        .eye_hands()
+        .unwrap_or_else(|| game.hand_ranks_played_this_round());
+    let mut blind_hands: Vec<String> = eye_hands
+        .iter()
+        .map(|rank| hand_rank_live_name(rank.scoring_rank()).to_string())
+        .collect();
+    blind_hands.sort();
+    blind_hands.dedup();
     let jokers: Vec<RestoreJoker> = game
         .jokers
         .iter()
@@ -1123,7 +1125,7 @@ fn build_restore_spec(game: &Game) -> Result<RestoreSpec, String> {
         .collect();
 
     Ok(RestoreSpec {
-        ante: game.ante_current as usize,
+        ante: game.ante_current.as_usize(),
         round: game.round,
         blind,
         boss,
@@ -1140,6 +1142,7 @@ fn build_restore_spec(game: &Game) -> Result<RestoreSpec, String> {
         deck,
         discard,
         only_hand,
+        blind_hands,
         hands_played: game.hands_played_this_round,
         hand_levels: hand_levels_json(game)?,
     })
@@ -2309,6 +2312,7 @@ fn restore_json(spec: &RestoreSpec) -> JsonValue {
         "deck": spec.deck.iter().map(restore_card_json).collect::<Vec<_>>(),
         "discard": spec.discard.iter().map(restore_card_json).collect::<Vec<_>>(),
         "only_hand": spec.only_hand,
+        "blind_hands": spec.blind_hands,
         "hands_played": spec.hands_played,
         "hand_levels": spec.hand_levels.clone(),
     })
@@ -2550,6 +2554,41 @@ fn diff_restore(expected: &Game, actual: &Game) -> Vec<String> {
             "hands played this round: expected {}, live {}",
             expected.hands_played_this_round, actual.hands_played_this_round
         ));
+    }
+    let expected_played: HashSet<HandRank> = expected
+        .hand_ranks_played_this_round()
+        .iter()
+        .map(|rank| rank.scoring_rank())
+        .collect();
+    let actual_played: HashSet<HandRank> = actual
+        .hand_ranks_played_this_round()
+        .iter()
+        .map(|rank| rank.scoring_rank())
+        .collect();
+    if expected_played != actual_played {
+        diffs.push(format!(
+            "hand types played this round: expected {expected_played:?}, live {actual_played:?}"
+        ));
+    }
+    if expected.current_boss == Some(BossBlind::Eye) || actual.current_boss == Some(BossBlind::Eye)
+    {
+        let expected_eye: HashSet<HandRank> = expected
+            .eye_hands()
+            .unwrap_or_else(|| expected.hand_ranks_played_this_round())
+            .iter()
+            .map(|rank| rank.scoring_rank())
+            .collect();
+        let actual_eye: HashSet<HandRank> = actual
+            .eye_hands()
+            .unwrap_or_else(|| actual.hand_ranks_played_this_round())
+            .iter()
+            .map(|rank| rank.scoring_rank())
+            .collect();
+        if expected_eye != actual_eye {
+            diffs.push(format!(
+                "The Eye hands: expected {expected_eye:?}, live {actual_eye:?}"
+            ));
+        }
     }
     for (index, (expected_card, actual_card)) in expected
         .available
@@ -3350,7 +3389,7 @@ mod tests {
         let case = generate_case(&config, 7, 1).expect("case");
         let spec = build_restore_spec(&case.game).expect("spec");
 
-        assert_eq!(spec.ante, case.game.ante_current as usize);
+        assert_eq!(spec.ante, case.game.ante_current.as_usize());
         assert_eq!(spec.target, case.game.required_score());
         assert_eq!(spec.cards.len(), case.game.available.cards().len());
         assert_eq!(spec.deck.len(), case.game.deck.cards().len());
@@ -3373,11 +3412,22 @@ mod tests {
         assert!(json.get("cards").expect("cards").is_array());
         assert!(json.get("deck").expect("deck").is_array());
         assert!(json.get("discard").expect("discard").is_array());
+        assert!(json.get("blind_hands").expect("blind hands").is_array());
         assert_eq!(
             json["cards"][0]["id"].as_u64(),
             Some(case.game.available.cards()[0].id as u64)
         );
         assert_eq!(edition_name(Edition::Polychrome), "POLYCHROME");
+    }
+
+    #[test]
+    fn ante_base_uses_the_endless_formula() {
+        assert_eq!(ante_base(8), 50_000);
+        assert_eq!(ante_base(9), 110_000);
+        assert_eq!(ante_base(10), 560_000);
+        assert_eq!(ante_base(11), 7_200_000);
+        assert_eq!(ante_base(12), 300_000_000);
+        assert_eq!(ante_base(13), 47_000_000_000);
     }
 
     #[test]

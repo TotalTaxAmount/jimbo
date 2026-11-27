@@ -64,6 +64,9 @@ pub struct ActiveBlind {
     /// The Mouth's locked-in hand type, when the client exposes it.
     #[serde(default)]
     pub only_hand: Option<String>,
+    /// The Eye's already-played hand types, when the client exposes them.
+    #[serde(default)]
+    pub hands: Option<HashMap<String, bool>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -71,7 +74,7 @@ pub struct ActiveBlind {
 pub struct GameState {
     pub state: String,
     pub round_num: usize,
-    pub ante_num: u8,
+    pub ante_num: usize,
     #[serde(default)]
     pub skips: usize,
     pub money: i64,
@@ -212,7 +215,13 @@ fn build_game(obs: GameState) -> Game {
 
     let mut config = Config::new();
     config.seed_str = obs.seed.clone();
-    config.ante_start = obs.ante_num.max(1) as usize;
+    config.ante_start = obs.ante_num.max(1);
+    // Endless runs continue past ante 8; let the simulator advance too.
+    config.ante_end = if obs.ante_num > 8 {
+        u32::MAX as usize
+    } else {
+        8
+    };
     config.round_start = obs.round_num;
     config.plays = (obs.round.hands_left + obs.round.hands_played).max(1);
     config.discards = obs.round.discards_left + obs.round.discards_used;
@@ -349,6 +358,20 @@ fn build_game(obs: GameState) -> Game {
         .filter(|planet| game.planetarium.level(planet.hand_rank()).level > 1)
         .collect();
     game.set_hand_ranks_played_this_round(played_this_round(&obs.hands));
+    // The Eye's own `hands` set is authoritative (a boss reroll can make it
+    // differ from the global played-this-round counters), while Card Sharp /
+    // Obelisk still use the global counters.
+    if boss == Some(BossBlind::Eye)
+        && let Some(hands) = active.and_then(|blind| blind.hands.as_ref())
+    {
+        let ranks: HashSet<HandRank> = hands
+            .iter()
+            .filter(|(_, played)| **played)
+            .filter_map(|(name, _)| hand_rank(name))
+            .map(|rank| rank.scoring_rank())
+            .collect();
+        game.set_eye_hands(Some(ranks));
+    }
 
     let hand: Vec<(Card, bool)> = obs
         .hand
@@ -463,22 +486,8 @@ fn stage_for(state: &str, blind: Option<Blind>, won: bool) -> Stage {
     }
 }
 
-fn ante(value: u8) -> Ante {
-    match value {
-        0 => Ante::Zero,
-        1 => Ante::One,
-        2 => Ante::Two,
-        3 => Ante::Three,
-        4 => Ante::Four,
-        5 => Ante::Five,
-        6 => Ante::Six,
-        7 => Ante::Seven,
-        8 => Ante::Eight,
-        other => {
-            warn!("invalid ante {other}; clamping to Eight");
-            Ante::Eight
-        }
-    }
+fn ante(value: usize) -> Ante {
+    Ante::new(u32::try_from(value).unwrap_or(u32::MAX))
 }
 
 fn boss_from_key(key: &Option<String>) -> Option<BossBlind> {
@@ -1276,6 +1285,56 @@ mod tests {
         assert_eq!(game.current_boss, Some(BossBlind::Mouth));
         assert_eq!(game.mouth_only_hand, Some(HandRank::FullHouse));
         assert_eq!(game.hands_played_this_round, 2);
+    }
+
+    #[test]
+    fn parses_endless_ante_without_clamping() {
+        let mut state = sample_state();
+        state["ante_num"] = json!(9);
+        state["active_blind"] = json!({
+            "key": "bl_big",
+            "name": "Big Blind",
+            "chips": 165000,
+            "mult": 1.5,
+            "effect": ""
+        });
+
+        let game = parse_gamestate(state).expect("endless state should parse");
+        assert_eq!(game.ante_current.as_usize(), 9);
+        assert_eq!(game.ante_end.as_usize(), u32::MAX as usize);
+        assert_eq!(game.required_score(), 165000);
+    }
+
+    #[test]
+    fn parses_eye_blind_hands_as_the_authoritative_set() {
+        let mut state = sample_state();
+        state["active_blind"] = json!({
+            "key": "bl_eye",
+            "name": "The Eye",
+            "chips": 14400000,
+            "mult": 2,
+            "effect": "",
+            "hands": { "Two Pair": true }
+        });
+        state["round"]["hands_played"] = json!(3);
+        state["hands"]["Pair"]["played_this_round"] = json!(1);
+        state["hands"]["Full House"]["played_this_round"] = json!(2);
+
+        let game = parse_gamestate(state).expect("eye state should parse");
+        assert_eq!(game.current_boss, Some(BossBlind::Eye));
+        let eye_hands = game.eye_hands().expect("eye hands");
+        assert!(eye_hands.contains(&HandRank::TwoPair));
+        assert!(!eye_hands.contains(&HandRank::OnePair));
+        assert!(!eye_hands.contains(&HandRank::FullHouse));
+        // Global counters still feed Card Sharp / Obelisk.
+        assert!(
+            game.hand_ranks_played_this_round()
+                .contains(&HandRank::OnePair)
+        );
+        assert!(
+            game.hand_ranks_played_this_round()
+                .contains(&HandRank::FullHouse)
+        );
     }
 
     #[test]
