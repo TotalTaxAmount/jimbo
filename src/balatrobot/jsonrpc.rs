@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -26,8 +29,12 @@ pub struct RpcClient {
 
 impl RpcClient {
     pub fn new(ip: &str, port: u16) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("build reqwest client");
         Self {
-            client: Client::new(),
+            client,
             url: Url::parse(&format!("http://{}:{}", ip, port)).unwrap(),
             request_id: AtomicU64::new(1),
         }

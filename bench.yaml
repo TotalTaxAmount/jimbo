@@ -1,0 +1,59 @@
+# Seeded fuzzing bench for the micro planner.
+#
+# The bench is sim-only. `--live` (with --replay or --replay-mismatch)
+# restores one saved decision into the running BalatroBot client and plays it
+# back; there is no live fuzzing loop.
+#
+# A campaign is fully reproducible from `seed` + this file + `cases`.
+seed: null              # null = random; always printed and stored in failures
+cases: 1000
+mode: states            # states | blind | run
+# 
+ante_min: 1
+ante_max: 12
+
+jokers_min: 0
+jokers_max: 8
+allow_duplicates: true
+
+hand_min: 5             # final hand size, including joker modifiers
+hand_max: 10
+deck_min: 10
+deck_max: 30
+discard_min: 0
+discard_max: 10
+
+deep: false             # use jimbo.yaml's live micro budgets
+quick: false            # cap search budgets for a faster campaign
+determinism_every: 10   # rerun decide on every Nth case (0 disables)
+
+failures: target/bench_failures
+
+micro:
+  worlds: 8
+  risk_epsilon: 0.125
+  recursive_depth: 1
+  search_budget_ms: 0   # unlimited: failures replay deterministically
+  top_plays: 8
+  order_exact_limit: 6
+  order_budget_ms: 0
+  joint_exact_jokers: 5
+  joint_iterations: 3
+  joint_starts: 3
+  joint_polish_passes: 2
+  joint_budget_ms: 0
+  joint_candidates: 4
+  rank_candidates: 5
+  root_candidates: 12
+  next_rank_actions: 2
+  world_seed: null
+  parallel: true
+
+# Only used by `--live`, which restores one saved failure into the live game.
+# There is no live fuzzing loop.
+live:
+  host: 127.0.0.1
+  port: 12346
+  # Save/load once after setting the ante/boss so the blind-select UI is
+  # rebuilt with the correct boss and target.
+  temp_save: C:/users/steamuser/AppData/Roaming/Balatro/jimbo_bench_replay.jkr

@@ -54,9 +54,22 @@ impl BalatroBot {
     }
 
     pub async fn start_run(&self, stake: &str, deck: &str) -> BotResult<Game> {
+        self.start_run_seeded(stake, deck, None).await
+    }
+
+    /// Start a run with an explicit Balatro seed string, when provided.
+    pub async fn start_run_seeded(
+        &self,
+        stake: &str,
+        deck: &str,
+        seed: Option<&str>,
+    ) -> BotResult<Game> {
         self.return_to_menu().await?;
-        self.game_call("start", serde_json::json!({ "stake": stake, "deck": deck }))
-            .await
+        let mut params = serde_json::json!({ "stake": stake, "deck": deck });
+        if let Some(seed) = seed {
+            params["seed"] = serde_json::json!(seed);
+        }
+        self.game_call("start", params).await
     }
 
     // --- blind selection -------------------------------------------------

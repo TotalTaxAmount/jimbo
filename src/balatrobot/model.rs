@@ -54,6 +54,17 @@ where
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct ActiveBlind {
+    pub key: Option<String>,
+    pub name: String,
+    pub chips: usize,
+    pub mult: f32,
+    #[serde(default)]
+    pub effect: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct GameState {
     pub state: String,
     pub round_num: usize,
@@ -71,6 +82,8 @@ pub struct GameState {
     pub hands: HashMap<String, HandInfo>,
     pub round: RoundInfo,
     pub blinds: Blinds,
+    #[serde(default)]
+    pub active_blind: Option<ActiveBlind>,
     pub jokers: Area,
     pub consumables: Area,
     pub hand: Area,
@@ -211,9 +224,21 @@ fn build_game(obs: GameState) -> Game {
 
     let mut game = Game::new(config);
 
-    let blind = current_blind(&obs.blinds);
-    let boss =
-        boss_from_key(&obs.blinds.boss.key).or_else(|| boss_from_name(&obs.blinds.boss.name));
+    let active = obs.active_blind.as_ref();
+    let blind = current_blind(&obs.blinds).or_else(|| {
+        active.and_then(|blind| match blind.key.as_deref() {
+            Some("bl_small") => Some(Blind::Small),
+            Some("bl_big") => Some(Blind::Big),
+            Some(_) => Some(Blind::Boss),
+            None => None,
+        })
+    });
+    let boss = active
+        .and_then(|blind| blind.key.as_deref())
+        .and_then(BossBlind::from_id)
+        .or_else(|| boss_from_key(&obs.blinds.boss.key))
+        .or_else(|| active.and_then(|blind| boss_from_name(&blind.name)))
+        .or_else(|| boss_from_name(&obs.blinds.boss.name));
 
     game.money = obs.money.max(0) as usize;
     game.debt = (-obs.money).max(0) as usize;
@@ -226,7 +251,10 @@ fn build_game(obs: GameState) -> Game {
     game.ante_current = ante(obs.ante_num);
     game.blind = blind;
     game.stage = stage_for(&obs.state, blind, obs.won);
-    game.required_score_override = current_target(&obs.blinds);
+    game.required_score_override = active
+        .map(|blind| blind.chips)
+        .filter(|chips| *chips > 0)
+        .or_else(|| current_target(&obs.blinds));
     game.current_boss = boss;
 
     game.jokers = obs.jokers.cards.iter().filter_map(parse_joker).collect();
@@ -309,6 +337,32 @@ fn build_game(obs: GameState) -> Game {
         .iter()
         .filter_map(parse_playing_card)
         .collect();
+
+    // The client exposes the final per-card debuff state. This is the only
+    // way to model bosses whose debuff depends on history (The Pillar) or on
+    // modded rules.
+    let debuffed_cards: HashSet<usize> = obs
+        .hand
+        .cards
+        .iter()
+        .chain(obs.cards.cards.iter())
+        .chain(obs.discard.cards.iter())
+        .filter(|card| card.state.debuff)
+        .map(|card| card.id)
+        .collect();
+    game.set_debuffed_cards(debuffed_cards);
+
+    if let Some(max_id) = obs
+        .hand
+        .cards
+        .iter()
+        .chain(obs.cards.cards.iter())
+        .chain(obs.discard.cards.iter())
+        .map(|card| card.id)
+        .max()
+    {
+        balatro_rs::card::ensure_id_counter_past(max_id);
+    }
 
     // Vanilla Balatro never reshuffles the discard pile. The draw pile
     // (`cards`) is exact, so it is the only pile needed for draw/search
@@ -432,6 +486,11 @@ fn parse_playing_card(info: &CardInfo) -> Option<Card> {
     };
 
     let mut card = Card::new(value, suit);
+    // Keep the client's card identity so per-card state (debuffs, selections,
+    // live action replay) can be mapped back to the simulator.
+    if info.id > 0 {
+        card.id = info.id;
+    }
     card.enhancement = info
         .modifier
         .enhancement
