@@ -166,8 +166,15 @@ impl Engine {
         after: &Game,
         raw_before: Option<&serde_json::Value>,
     ) {
-        if matches!(after.stage, Stage::PostBlind()) {
-            // The client resets the round score when the blind is cleared.
+        // Only validate a play that stayed in the same blind. A cleared
+        // blind moves through ROUND_EVAL/SHOP (or straight to the next
+        // blind if the user advanced manually), where the score is reset and
+        // the state is not the play result.
+        if !matches!(after.stage, Stage::Blind(_))
+            || after.blind != before.blind
+            || after.round != before.round
+            || after.ante_current != before.ante_current
+        {
             return;
         }
         let Some(prediction) = &plan.predicted else {
@@ -281,42 +288,71 @@ impl Engine {
     /// Play the current blind through cash-out and stop when the shop is
     /// reached. If already in the shop, returns immediately.
     pub async fn run_blind(&self) -> EngineResult {
-        const MAX_STEPS: usize = 200;
-        for step in 0..MAX_STEPS {
+        self.run_until_shop(200, "auto blind").await
+    }
+
+    /// Drive the game for up to `max_steps` macro/micro steps, stopping at
+    /// the shop. Does not start the next blind after cashing out.
+    pub async fn run(&self, max_steps: usize) -> EngineResult {
+        self.run_until_shop(max_steps, "auto").await
+    }
+
+    async fn run_until_shop(&self, max_steps: usize, label: &str) -> EngineResult {
+        let mut state = self.bot.get_gamestate().await?;
+        if matches!(state.stage, Stage::Shop()) {
+            info!("{label}: already in shop; waiting");
+            return Ok(());
+        }
+        if matches!(state.stage, Stage::End(_)) {
+            info!("{label}: run over");
+            return Ok(());
+        }
+        if matches!(state.stage, Stage::PreBlind()) {
+            self.step().await?;
+            state = self.bot.get_gamestate().await?;
+        }
+        let blind = state.blind;
+        let round = state.round;
+        let ante = state.ante_current;
+
+        for step in 0..max_steps {
             let game = self.bot.get_gamestate().await?;
             match game.stage {
                 Stage::Shop() => {
-                    info!("auto blind: reached shop after {step} steps");
+                    info!("{label}: reached shop after {step} steps; waiting");
                     return Ok(());
                 }
                 Stage::End(end) => {
-                    info!("auto blind: run over: {end:?}");
+                    info!("{label}: run over: {end:?}");
                     return Ok(());
                 }
-                Stage::PreBlind() | Stage::Blind(_) | Stage::PostBlind() => {}
+                Stage::PostBlind() => {
+                    // Cash out, then return regardless of whether the client
+                    // already advanced to the next blind or shop.
+                    self.step().await?;
+                    info!("{label}: cashed out; waiting");
+                    return Ok(());
+                }
+                Stage::Blind(_) => {}
+                Stage::PreBlind() => {
+                    info!("{label}: blind selection changed; stopping");
+                    return Ok(());
+                }
                 other => {
-                    warn!("auto blind: stopping at unsupported stage {other:?}");
+                    warn!("{label}: stopping at unsupported stage {other:?}");
                     return Ok(());
                 }
             }
-            self.step().await?;
-            sleep(Duration::from_millis(50)).await;
-        }
-        warn!("auto blind: step limit reached without reaching the shop");
-        Ok(())
-    }
-
-    /// Drive the game for up to `max_steps` macro/micro steps.
-    pub async fn run(&self, max_steps: usize) -> EngineResult {
-        for step in 0..max_steps {
-            let game = self.bot.get_gamestate().await?;
-            if game.is_over() {
-                info!("game over after {step} steps");
-                break;
+            if let Some(blind) = blind
+                && (game.blind != Some(blind) || game.round != round || game.ante_current != ante)
+            {
+                info!("{label}: blind changed before cash-out; stopping");
+                return Ok(());
             }
             self.step().await?;
             sleep(Duration::from_millis(50)).await;
         }
+        warn!("{label}: step limit reached without reaching the shop");
         Ok(())
     }
 }
