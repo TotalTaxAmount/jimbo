@@ -28,6 +28,92 @@ use strum::IntoEnumIterator;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+/// The Lua JSON encoder sends some integer-valued fields as JSON floats
+/// (especially high-ante scores, which exceed the encoder's integer
+/// preference). Parse either an integer or an integral/truncatable float.
+mod number {
+    use serde::de::{self, Visitor};
+    use std::fmt;
+
+    struct UsizeVisitor;
+
+    impl Visitor<'_> for UsizeVisitor {
+        type Value = usize;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a non-negative integer or integral float")
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<usize, E> {
+            usize::try_from(value).map_err(|_| E::custom("value does not fit in usize"))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<usize, E> {
+            usize::try_from(value).map_err(|_| E::custom("value is negative or too large"))
+        }
+
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<usize, E> {
+            if !value.is_finite() || value < 0.0 {
+                return Err(E::custom("value is not a non-negative finite number"));
+            }
+            Ok(value as usize)
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<usize, E> {
+            let parsed = value
+                .parse::<f64>()
+                .map_err(|_| E::custom("value is not a number"))?;
+            self.visit_f64(parsed)
+        }
+    }
+
+    pub fn usize<'de, D>(deserializer: D) -> Result<usize, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(UsizeVisitor)
+    }
+
+    struct I64Visitor;
+
+    impl Visitor<'_> for I64Visitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an integer or integral float")
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<i64, E> {
+            i64::try_from(value).map_err(|_| E::custom("value does not fit in i64"))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<i64, E> {
+            Ok(value)
+        }
+
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<i64, E> {
+            if !value.is_finite() {
+                return Err(E::custom("value is not finite"));
+            }
+            Ok(value as i64)
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<i64, E> {
+            let parsed = value
+                .parse::<f64>()
+                .map_err(|_| E::custom("value is not a number"))?;
+            self.visit_f64(parsed)
+        }
+    }
+
+    pub fn i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(I64Visitor)
+    }
+}
+
 /// The mod's Lua JSON encoder emits `[]` for an empty table, even when the
 /// field is conceptually a map. Accept either a JSON object or an empty array.
 fn map_or_empty<'de, D, K, V>(deserializer: D) -> std::result::Result<HashMap<K, V>, D::Error>
@@ -57,6 +143,7 @@ where
 pub struct ActiveBlind {
     pub key: Option<String>,
     pub name: String,
+    #[serde(deserialize_with = "number::usize")]
     pub chips: usize,
     pub mult: f32,
     #[serde(default)]
@@ -77,6 +164,7 @@ pub struct GameState {
     pub ante_num: usize,
     #[serde(default)]
     pub skips: usize,
+    #[serde(deserialize_with = "number::i64")]
     pub money: i64,
     pub deck: Option<String>,
     pub stake: Option<String>,
@@ -168,6 +256,7 @@ pub struct RoundInfo {
     pub discards_left: usize,
     pub discards_used: usize,
     pub reroll_cost: usize,
+    #[serde(deserialize_with = "number::usize")]
     pub chips: usize,
 }
 
@@ -199,6 +288,7 @@ pub struct BlindInfo {
     pub name: String,
     pub key: Option<String>,
     pub effect: String,
+    #[serde(deserialize_with = "number::usize")]
     pub score: usize,
     pub tag_name: String,
     pub tag_effect: String,
@@ -1285,6 +1375,26 @@ mod tests {
         assert_eq!(game.current_boss, Some(BossBlind::Mouth));
         assert_eq!(game.mouth_only_hand, Some(HandRank::FullHouse));
         assert_eq!(game.hands_played_this_round, 2);
+    }
+
+    #[test]
+    fn parses_high_ante_scores_sent_as_floats() {
+        let mut state = sample_state();
+        state["active_blind"] = json!({
+            "key": "bl_big",
+            "name": "Big Blind",
+            "chips": 667953313873920.0,
+            "mult": 1.5,
+            "effect": ""
+        });
+        state["round"]["chips"] = json!(115500000000000000.0);
+        state["blinds"]["boss"]["score"] = json!(77000000000000000.0);
+        state["money"] = json!(123.0);
+
+        let game = parse_gamestate(state).expect("high-ante state should parse");
+        assert_eq!(game.required_score(), 667953313873920);
+        assert_eq!(game.score, 115500000000000000);
+        assert_eq!(game.money, 123);
     }
 
     #[test]

@@ -2180,6 +2180,13 @@ fn replay_mismatch(path: &Path, micro: &Micro) -> Result<(), Box<dyn Error + Sen
             .join(" ")
     );
     println!("  captured plan: {}", plan_signature(&plan));
+    let current_evaluation = evaluate_plan(&before, &plan);
+    if let Some(evaluation) = &current_evaluation {
+        println!(
+            "  current evaluation: score {:.2} ({}..{}) / {:+.2}$",
+            evaluation.score, evaluation.min_score, evaluation.max_score, evaluation.money_delta
+        );
+    }
 
     let sim = catch_unwind(AssertUnwindSafe(|| apply_plan_only(&before, &plan)));
     let mut sim_prediction_error = None;
@@ -2252,9 +2259,20 @@ fn replay_mismatch(path: &Path, micro: &Micro) -> Result<(), Box<dyn Error + Sen
             );
         }
         (Some(sim), Some(live)) => {
-            println!(
-                "  verdict: simulator scored {sim}, live scored {live}; neither matches cleanly"
-            );
+            let live_in_current_range = current_evaluation.as_ref().is_some_and(|evaluation| {
+                evaluation.triggers > 0
+                    && live >= evaluation.min_score as i64
+                    && live <= evaluation.max_score as i64
+            });
+            if live_in_current_range {
+                println!(
+                    "  verdict: live {live} is within the current plan range (probabilistic outcome)"
+                );
+            } else {
+                println!(
+                    "  verdict: simulator scored {sim}, live scored {live}; neither matches cleanly"
+                );
+            }
         }
         (None, _) => {
             println!(
