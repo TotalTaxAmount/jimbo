@@ -416,6 +416,10 @@ struct RestoreSpec {
     hand_size: usize,
     jokers: Vec<RestoreJoker>,
     cards: Vec<RestoreCard>,
+    deck: Vec<RestoreCard>,
+    discard: Vec<RestoreCard>,
+    only_hand: Option<String>,
+    hands_played: usize,
     hand_levels: JsonValue,
 }
 
@@ -429,6 +433,7 @@ struct RestoreJoker {
 }
 
 struct RestoreCard {
+    id: usize,
     key: String,
     enhancement: Option<Enhancement>,
     edition: Edition,
@@ -976,7 +981,7 @@ fn seal_name(seal: Seal) -> &'static str {
 }
 
 fn restore_card_json(card: &RestoreCard) -> JsonValue {
-    let mut value = json!({ "key": card.key });
+    let mut value = json!({ "key": card.key, "id": card.id });
     if let Some(enhancement) = card.enhancement {
         value["enhancement"] = json!(enhancement_name(enhancement));
     }
@@ -1074,19 +1079,21 @@ fn build_restore_spec(game: &Game) -> Result<RestoreSpec, String> {
     let boss = game
         .current_boss
         .ok_or_else(|| "state has no boss blind".to_string())?;
-    let cards: Vec<RestoreCard> = game
-        .available
-        .cards()
-        .iter()
-        .map(|card| RestoreCard {
-            key: card_key(card.value, card.suit),
-            enhancement: card.enhancement,
-            edition: card.edition,
-            seal: card.seal,
-            perma_bonus: card.bonus_chips,
-            debuff: game.is_card_debuffed(card),
-        })
-        .collect();
+    let to_restore_card = |card: &Card| RestoreCard {
+        id: card.id,
+        key: card_key(card.value, card.suit),
+        enhancement: card.enhancement,
+        edition: card.edition,
+        seal: card.seal,
+        perma_bonus: card.bonus_chips,
+        debuff: game.is_card_debuffed(card),
+    };
+    let cards: Vec<RestoreCard> = game.available.cards().iter().map(to_restore_card).collect();
+    let deck: Vec<RestoreCard> = game.deck.cards().iter().map(to_restore_card).collect();
+    let discard: Vec<RestoreCard> = game.discarded.iter().map(to_restore_card).collect();
+    let only_hand = game
+        .mouth_only_hand
+        .map(|rank| hand_rank_live_name(rank.scoring_rank()).to_string());
     let jokers: Vec<RestoreJoker> = game
         .jokers
         .iter()
@@ -1130,6 +1137,10 @@ fn build_restore_spec(game: &Game) -> Result<RestoreSpec, String> {
         hand_size: game.hand_size().max(cards.len()).max(8),
         jokers,
         cards,
+        deck,
+        discard,
+        only_hand,
+        hands_played: game.hands_played_this_round,
         hand_levels: hand_levels_json(game)?,
     })
 }
@@ -2295,8 +2306,103 @@ fn restore_json(spec: &RestoreSpec) -> JsonValue {
         "hand_size": spec.hand_size,
         "jokers": spec.jokers.iter().map(restore_joker_json).collect::<Vec<_>>(),
         "cards": spec.cards.iter().map(restore_card_json).collect::<Vec<_>>(),
+        "deck": spec.deck.iter().map(restore_card_json).collect::<Vec<_>>(),
+        "discard": spec.discard.iter().map(restore_card_json).collect::<Vec<_>>(),
+        "only_hand": spec.only_hand,
+        "hands_played": spec.hands_played,
         "hand_levels": spec.hand_levels.clone(),
     })
+}
+
+/// Translate plan indices from the captured hand to the restored live hand.
+/// Card ids are preserved by restore; the fingerprint fallback covers older
+/// clients that assign fresh ids.
+fn map_hand_indices(
+    source: &[Card],
+    live: &[Card],
+    indices: &[usize],
+    label: &str,
+) -> Result<Vec<usize>, String> {
+    let mut used = vec![false; live.len()];
+    let mut mapped = Vec::with_capacity(indices.len());
+    for &index in indices {
+        let card = source
+            .get(index)
+            .ok_or_else(|| format!("{label}: index {index} is outside the captured hand"))?;
+        let mut found = live
+            .iter()
+            .enumerate()
+            .find(|(position, candidate)| !used[*position] && candidate.id == card.id)
+            .map(|(position, _)| position);
+        if found.is_none() {
+            found = live
+                .iter()
+                .enumerate()
+                .find(|(position, candidate)| {
+                    !used[*position]
+                        && restore_card_fingerprint(candidate) == restore_card_fingerprint(card)
+                })
+                .map(|(position, _)| position);
+        }
+        let position = found.ok_or_else(|| {
+            format!(
+                "{label}: card {} (id {}) is missing from the restored hand",
+                card_display(card),
+                card.id
+            )
+        })?;
+        used[position] = true;
+        mapped.push(position);
+    }
+    Ok(mapped)
+}
+
+/// Older mismatch records lack the full `before` state. Their plan indices
+/// refer to `hand_before`, which can be ordered differently from the parsed
+/// `raw_before` hand used for restore. Translate the indices by card id.
+fn remap_plan_to_hand_before(plan: &mut Plan, hand_before: &JsonValue, game: &Game) {
+    let Some(entries) = hand_before.as_array() else {
+        return;
+    };
+    let mut old_ids = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(id) = entry.get("id").and_then(JsonValue::as_u64) else {
+            return;
+        };
+        old_ids.push(id as usize);
+    }
+    let new_ids: Vec<usize> = game.available.cards().iter().map(|card| card.id).collect();
+    if old_ids == new_ids {
+        return;
+    }
+    let mut mapping = Vec::with_capacity(old_ids.len());
+    for id in &old_ids {
+        let Some(position) = new_ids.iter().position(|new_id| new_id == id) else {
+            eprintln!(
+                "live replay: captured hand id {id} is missing from the replay state; keeping plan indices"
+            );
+            return;
+        };
+        mapping.push(position);
+    }
+    let remap = |indices: &[usize]| -> Option<Vec<usize>> {
+        indices
+            .iter()
+            .map(|index| mapping.get(*index).copied())
+            .collect()
+    };
+    if let Some(fallback) = remap(&plan.fallback_play) {
+        plan.fallback_play = fallback;
+    }
+    if let Some(order) = &plan.hand_order
+        && let Some(mapped) = remap(order)
+    {
+        plan.hand_order = Some(mapped);
+    }
+}
+
+fn same_card_identity(left: &Card, right: &Card) -> bool {
+    restore_card_fingerprint(left) == restore_card_fingerprint(right)
 }
 
 fn restore_card_fingerprint(card: &Card) -> String {
@@ -2395,6 +2501,56 @@ fn diff_restore(expected: &Game, actual: &Game) -> Vec<String> {
             "hand: expected {expected_hand:?}, live {actual_hand:?}"
         ));
     }
+    let expected_deck: Vec<String> = expected
+        .deck
+        .cards()
+        .iter()
+        .map(restore_card_fingerprint)
+        .collect();
+    let actual_deck: Vec<String> = actual
+        .deck
+        .cards()
+        .iter()
+        .map(restore_card_fingerprint)
+        .collect();
+    if expected_deck != actual_deck {
+        diffs.push(format!(
+            "deck: expected {} cards {expected_deck:?}, live {} cards {actual_deck:?}",
+            expected_deck.len(),
+            actual_deck.len()
+        ));
+    }
+    let expected_discard: Vec<String> = expected
+        .discarded
+        .iter()
+        .map(restore_card_fingerprint)
+        .collect();
+    let actual_discard: Vec<String> = actual
+        .discarded
+        .iter()
+        .map(restore_card_fingerprint)
+        .collect();
+    if expected_discard != actual_discard {
+        diffs.push(format!(
+            "discard: expected {} cards {expected_discard:?}, live {} cards {actual_discard:?}",
+            expected_discard.len(),
+            actual_discard.len()
+        ));
+    }
+    if expected.mouth_only_hand.map(|rank| rank.scoring_rank())
+        != actual.mouth_only_hand.map(|rank| rank.scoring_rank())
+    {
+        diffs.push(format!(
+            "mouth only_hand: expected {:?}, live {:?}",
+            expected.mouth_only_hand, actual.mouth_only_hand
+        ));
+    }
+    if expected.hands_played_this_round != actual.hands_played_this_round {
+        diffs.push(format!(
+            "hands played this round: expected {}, live {}",
+            expected.hands_played_this_round, actual.hands_played_this_round
+        ));
+    }
     for (index, (expected_card, actual_card)) in expected
         .available
         .cards()
@@ -2460,6 +2616,18 @@ async fn live_replay(
     plan: Option<Plan>,
     source: &str,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    if game.score >= game.required_score() {
+        return Err(boxed(format!(
+            "state is already cleared (score {} >= target {}); restore would race round evaluation",
+            game.score,
+            game.required_score()
+        )));
+    }
+    if game.plays == 0 {
+        return Err(boxed(
+            "state has no hands left; restore would race round evaluation".to_string(),
+        ));
+    }
     let spec = build_restore_spec(game).map_err(boxed)?;
     let plan = match plan {
         Some(plan) => plan,
@@ -2598,12 +2766,56 @@ async fn live_replay(
             .await
             .map_err(|error| format!("rearrange live jokers {order:?}: {error}"))?;
     }
+
+    // The plan's indices refer to the captured hand. Restore preserves that
+    // order and the card ids, but map explicitly so a reordered restore can
+    // never play different cards from the plan.
+    let source_hand = game.available.cards();
+    let live_hand = before.available.cards();
+    let mapped_fallback = map_hand_indices(&source_hand, &live_hand, &plan.fallback_play, "play")?;
+    let mapped_hand_order = match &plan.hand_order {
+        Some(order) => Some(map_hand_indices(
+            &source_hand,
+            &live_hand,
+            order,
+            "hand order",
+        )?),
+        None => None,
+    };
+
     let mut hand_rearranged = false;
-    if let Some(order) = &plan.hand_order {
+    if let Some(order) = &mapped_hand_order {
+        if order.len() != live_hand.len() {
+            return Err(boxed(format!(
+                "hand order has {} entries for a {}-card restored hand",
+                order.len(),
+                live_hand.len()
+            )));
+        }
         match bot.rearrange_hand(order).await {
-            Ok(_) => hand_rearranged = true,
+            Ok(_) => {
+                // Confirm the live hand now starts with the planned cards
+                // before committing to the play.
+                let checked = bot
+                    .get_gamestate()
+                    .await
+                    .map_err(|error| format!("parse rearranged live hand: {error}"))?;
+                let checked_hand = checked.available.cards();
+                let expected: Vec<usize> = order.iter().take(plan.play_count).copied().collect();
+                for (position, &source_index) in expected.iter().enumerate() {
+                    if position >= checked_hand.len()
+                        || !same_card_identity(&source_hand[source_index], &checked_hand[position])
+                    {
+                        return Err(boxed(format!(
+                            "live hand rearrange did not put {} at position {position}",
+                            card_display(&source_hand[source_index])
+                        )));
+                    }
+                }
+                hand_rearranged = true;
+            }
             Err(error) => {
-                eprintln!("live replay: hand rearrange failed: {error}; using original indices");
+                eprintln!("live replay: hand rearrange failed: {error}; using mapped indices");
             }
         }
     }
@@ -2615,7 +2827,7 @@ async fn live_replay(
             let indices: Vec<usize> = if hand_rearranged {
                 (0..plan.play_count).collect()
             } else {
-                plan.fallback_play.clone()
+                mapped_fallback.clone()
             };
             println!("  live action: play {indices:?}");
             bot.play_hand(&indices)
@@ -2623,8 +2835,9 @@ async fn live_replay(
                 .map_err(|error| format!("live play {indices:?}: {error}"))?
         }
         MicroAction::Discard(indices) => {
+            let indices = map_hand_indices(&source_hand, &live_hand, indices, "discard")?;
             println!("  live action: discard {indices:?}");
-            bot.discard_hand(indices)
+            bot.discard_hand(&indices)
                 .await
                 .map_err(|error| format!("live discard {indices:?}: {error}"))?
         }
@@ -2794,12 +3007,21 @@ fn load_bench_replay(
     let record: JsonValue = serde_json::from_str(&source)
         .map_err(|error| format!("parse {}: {error}", path.display()))?;
     let game = load_replay_state(&record).map_err(boxed)?;
-    let plan = record
+    let mut plan = record
         .get("plan")
         .filter(|value| !value.is_null())
         .map(plan_from_json)
         .transpose()
         .map_err(boxed)?;
+    if record
+        .get("before")
+        .filter(|value| !value.is_null())
+        .is_none()
+        && let Some(hand_before) = record.get("hand_before")
+        && let Some(plan) = &mut plan
+    {
+        remap_plan_to_hand_before(plan, hand_before, &game);
+    }
     Ok((game, plan, record))
 }
 
@@ -3131,7 +3353,10 @@ mod tests {
         assert_eq!(spec.ante, case.game.ante_current as usize);
         assert_eq!(spec.target, case.game.required_score());
         assert_eq!(spec.cards.len(), case.game.available.cards().len());
+        assert_eq!(spec.deck.len(), case.game.deck.cards().len());
+        assert_eq!(spec.discard.len(), case.game.discarded.len());
         assert_eq!(spec.jokers.len(), case.game.jokers.len());
+        assert_eq!(spec.cards[0].id, case.game.available.cards()[0].id);
         assert_eq!(spec.hand_levels.as_object().expect("hand levels").len(), 12);
 
         let scaling = live_ante_scaling(&spec);
@@ -3146,7 +3371,25 @@ mod tests {
         let json = restore_json(&spec);
         assert!(json.get("jokers").expect("jokers").is_array());
         assert!(json.get("cards").expect("cards").is_array());
+        assert!(json.get("deck").expect("deck").is_array());
+        assert!(json.get("discard").expect("discard").is_array());
+        assert_eq!(
+            json["cards"][0]["id"].as_u64(),
+            Some(case.game.available.cards()[0].id as u64)
+        );
         assert_eq!(edition_name(Edition::Polychrome), "POLYCHROME");
+    }
+
+    #[test]
+    fn plan_indices_remap_by_card_id() {
+        let ace = Card::new(Value::Ace, Suit::Heart);
+        let king = Card::new(Value::King, Suit::Spade);
+        let source = vec![ace, king];
+        let live = vec![king, ace];
+        assert_eq!(
+            map_hand_indices(&source, &live, &[0, 1], "play").expect("map"),
+            vec![1, 0]
+        );
     }
 
     #[test]

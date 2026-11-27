@@ -236,6 +236,9 @@ impl Engine {
                 "edition": format!("{:?}", joker.edition()),
                 "state": format!("{:?}", joker.state()),
             })).collect::<Vec<_>>(),
+            // The exact state the plan indices refer to. `raw_before` is
+            // fetched after planning and may not match it.
+            "before": serde_json::to_value(before).ok(),
             "hand_before": before.available.cards().iter().map(|card| serde_json::json!({
                 "id": card.id,
                 "card": card_display(card),

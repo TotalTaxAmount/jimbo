@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use balatro_rs::{
     action::Action as EngineAction,
     available::Available as EngineAvailable,
-    card::{Card, Enhancement},
+    card::{Card, Enhancement, card_display},
     game::{Game, ScoreEvaluation},
     hand::SelectHand,
     rank::HandRank,
@@ -207,6 +207,37 @@ impl CandidateGenerator {
         for count in 1..=max_cards {
             for selection in (0..hand.len()).combinations(count) {
                 let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
+                // The Mouth zeroes any hand type other than the one locked in
+                // for the round. Do not spend search budget on them.
+                if let Ok(made) =
+                    SelectHand::new(cards.clone()).best_hand_with_rules(game.hand_rules())
+                    && game.mouth_debuffs(made.rank)
+                {
+                    continue;
+                }
+                if let Some(evaluation) = game.calc_score_pure(&cards) {
+                    candidates.push(Candidate {
+                        indices: selection,
+                        evaluation,
+                        joker_order: None,
+                        rank: None,
+                        joint: None,
+                    });
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Enumerate every legal subset, including hands The Mouth would debuff.
+    /// Only used to recover when no allowed hand type exists in the current
+    /// hand (the planner still prefers discards when it can draw one).
+    fn enumerate_any(&self, game: &Game, hand: &[Card]) -> Vec<Candidate> {
+        let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
+        let mut candidates = Vec::new();
+        for count in 1..=max_cards {
+            for selection in (0..hand.len()).combinations(count) {
+                let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
                 if let Some(evaluation) = game.calc_score_pure(&cards) {
                     candidates.push(Candidate {
                         indices: selection,
@@ -249,6 +280,14 @@ impl CandidateGenerator {
     /// candidate is only worthwhile for the final decision.
     pub(crate) fn top_play_unordered(&self, game: &Game, hand: &[Card]) -> Option<Candidate> {
         let mut candidates = self.enumerate(game, hand);
+        candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
+        candidates.into_iter().next()
+    }
+
+    /// Best play ignoring The Mouth's restriction. Used only when the hand
+    /// cannot make the locked-in type at all.
+    pub(crate) fn best_play_any(&self, game: &Game, hand: &[Card]) -> Option<Candidate> {
+        let mut candidates = self.enumerate_any(game, hand);
         candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
         candidates.into_iter().next()
     }
@@ -1163,17 +1202,42 @@ impl Micro {
             };
         }
 
-        let Some(best) = self.inner.best_play(game, &hand) else {
-            return Plan {
-                joker_order: None,
-                hand_order: None,
-                action: Action::Play,
-                play_count: 0,
-                fallback_play: Vec::new(),
-                predicted: None,
-                p_clear: Some(0.0),
-                expected_cash: Some(0.0),
-            };
+        let best = match self.inner.best_play(game, &hand) {
+            Some(best) => best,
+            // No allowed hand type under The Mouth. Prefer a discard while
+            // one remains; only take the zero-score raw hand when the round
+            // has no discards left.
+            None => match self.inner.best_play_any(game, &hand) {
+                Some(raw) => {
+                    if game.discards() > 0
+                        && let Some(indices) = mouth_fallback_discard(&hand)
+                    {
+                        return Plan {
+                            joker_order: None,
+                            hand_order: None,
+                            action: Action::Discard(indices),
+                            play_count: 0,
+                            fallback_play: Vec::new(),
+                            predicted: None,
+                            p_clear: None,
+                            expected_cash: None,
+                        };
+                    }
+                    raw
+                }
+                None => {
+                    return Plan {
+                        joker_order: None,
+                        hand_order: None,
+                        action: Action::Play,
+                        play_count: 0,
+                        fallback_play: Vec::new(),
+                        predicted: None,
+                        p_clear: Some(0.0),
+                        expected_cash: Some(0.0),
+                    };
+                }
+            },
         };
 
         // Per-play joker ordering. The first order seeds a second round of
@@ -1235,6 +1299,12 @@ impl Micro {
         }
         let mut candidates: Vec<Candidate> = by_key.into_values().collect();
         candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
+        if candidates.is_empty() {
+            // Only reachable when the current hand cannot make the hand type
+            // The Mouth locked in. Keep the raw play as a last-resort root so
+            // discard roots still get evaluated.
+            candidates.push(best.clone());
+        }
 
         // Give the strongest plays a joint card+joker configuration.
         for candidate in candidates.iter_mut().take(self.inner.joint_candidates) {
@@ -1314,7 +1384,9 @@ impl Micro {
         }
 
         let stats = self.evaluate(game, &roots, &worlds);
-        let Some(chosen) = choose(&stats, &roots, self.risk_epsilon) else {
+        let chosen = choose(&stats, &roots, self.risk_epsilon);
+        log_top_lines(&roots, &stats, chosen);
+        let Some(chosen) = chosen else {
             return self.fallback_plan(
                 game,
                 &hand,
@@ -1329,17 +1401,6 @@ impl Micro {
         let stat = &stats[chosen];
         if let Some(joint) = &root.joint {
             log_joint("micro joint (chosen)", joint);
-        }
-
-        for (candidate, candidate_stats) in roots.iter().zip(stats.iter()) {
-            debug!(
-                "{}: p={:.2} cash={:.1} trials={} progress={:.1}",
-                candidate.label,
-                candidate_stats.p(),
-                candidate_stats.mean_cash(),
-                candidate_stats.trials,
-                candidate_stats.mean_progress()
-            );
         }
 
         let immediate = match &root.kind {
@@ -1404,6 +1465,26 @@ impl Micro {
                 .cmp(&left.0)
                 .then_with(|| compare_scores(&left.1.evaluation, &right.1.evaluation))
         });
+        if !viable.is_empty() {
+            debug!("top clear lines ({} viable):", viable.len());
+        }
+        for (rank, (cash, candidate)) in viable.iter().take(TOP_LINE_LOG_LIMIT).enumerate() {
+            let cards = candidate
+                .indices
+                .iter()
+                .map(|index| card_display(&hand[*index]))
+                .collect::<Vec<_>>()
+                .join(" ");
+            debug!(
+                "  #{} play cards={} score~{:.0} ({}..{}) cash=${}",
+                rank + 1,
+                cards,
+                candidate.evaluation.score,
+                candidate.evaluation.min_score,
+                candidate.evaluation.max_score,
+                cash
+            );
+        }
         let mut best = viable.first().cloned();
 
         // Re-order the two best clearing plays for cash. This is the last-hand
@@ -1783,6 +1864,9 @@ impl Micro {
 /// Distinguishes world shuffles from scoring RNG derived from the same seed.
 const WORLD_DOMAIN: u64 = 0x5DEE_CE66_D1CE_4E5B;
 
+/// How many candidate roots the debug breakdown prints per decision.
+const TOP_LINE_LOG_LIMIT: usize = 8;
+
 /// Stable per-state seed, so a decision is reproducible and different states
 /// do not reuse the same shuffle pattern.
 fn state_seed(game: &Game) -> u64 {
@@ -1936,6 +2020,83 @@ fn choose(stats: &[Stats], roots: &[RootCandidate], epsilon: f64) -> Option<usiz
     })
 }
 
+/// Print the candidate lines the planner found this decision, ranked by the
+/// same survival-first objective the chooser uses. Each line shows the action,
+/// the actual cards, the score estimate, and the rollout stats.
+fn log_top_lines(roots: &[RootCandidate], stats: &[Stats], chosen: Option<usize>) {
+    let mut ranked: Vec<usize> = (0..roots.len())
+        .filter(|index| stats[*index].trials > 0)
+        .collect();
+    ranked.sort_by(|left, right| {
+        stats[*right]
+            .p()
+            .total_cmp(&stats[*left].p())
+            .then_with(|| {
+                stats[*right]
+                    .mean_progress()
+                    .total_cmp(&stats[*left].mean_progress())
+            })
+            .then_with(|| {
+                stats[*right]
+                    .mean_cash()
+                    .total_cmp(&stats[*left].mean_cash())
+            })
+    });
+
+    let chosen_label = chosen
+        .and_then(|index| roots.get(index))
+        .map(|root| root.label.as_str())
+        .unwrap_or("none");
+    if ranked.is_empty() {
+        debug!(
+            "top lines: no completed trials ({} roots, chosen {chosen_label})",
+            roots.len()
+        );
+        return;
+    }
+
+    debug!(
+        "top lines ({} of {} roots, chosen {chosen_label}):",
+        ranked.len().min(TOP_LINE_LOG_LIMIT),
+        roots.len()
+    );
+    for (rank, index) in ranked.into_iter().take(TOP_LINE_LOG_LIMIT).enumerate() {
+        let root = &roots[index];
+        let stat = &stats[index];
+        let cards = match (&root.action.play, &root.action.discard) {
+            (Some(cards), _) | (_, Some(cards)) => {
+                cards.iter().map(card_display).collect::<Vec<_>>().join(" ")
+            }
+            _ => String::new(),
+        };
+        let score = match &root.kind {
+            RootKind::Play { evaluation, .. } => format!(
+                " score~{:.0} ({}..{})",
+                evaluation.score, evaluation.min_score, evaluation.max_score
+            ),
+            RootKind::Discard { .. } => String::new(),
+        };
+        let marker = if Some(index) == chosen {
+            " <- chosen"
+        } else {
+            ""
+        };
+        debug!(
+            "  #{} {} cards={}{} p={:.2} cash={:.1} progress={:.0} margin={:.0} trials={}{}",
+            rank + 1,
+            root.label,
+            cards,
+            score,
+            stat.p(),
+            stat.mean_cash(),
+            stat.mean_progress(),
+            stat.mean_margin(),
+            stat.trials,
+            marker
+        );
+    }
+}
+
 /// Higher score is better; break exact ties on money.
 fn compare_scores(left: &ScoreEvaluation, right: &ScoreEvaluation) -> std::cmp::Ordering {
     right
@@ -2056,6 +2217,30 @@ fn hand_permutation(hand_len: usize, selected: &[usize]) -> Vec<usize> {
 
 /// Discard candidates are the cards not used in the current best play. If the
 /// best play uses the whole hand, try discarding the two lowest cards instead.
+/// Fallback discard when The Mouth makes every hand in the current hand
+/// illegal: keep duplicate ranks (they can become the locked pair/trips) and
+/// throw away the lowest singletons.
+fn mouth_fallback_discard(hand: &[Card]) -> Option<Vec<usize>> {
+    if hand.is_empty() {
+        return None;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for card in hand {
+        *counts.entry(card.value).or_insert(0) += 1;
+    }
+    let mut singles: Vec<usize> = (0..hand.len())
+        .filter(|index| counts.get(&hand[*index].value).copied().unwrap_or(0) == 1)
+        .collect();
+    if singles.is_empty() {
+        let mut all: Vec<usize> = (0..hand.len()).collect();
+        all.sort_by_key(|index| hand[*index].value);
+        return Some(all.into_iter().take(5).collect());
+    }
+    singles.sort_by_key(|index| hand[*index].value);
+    singles.truncate(5);
+    Some(singles)
+}
+
 fn discard_candidates(hand: &[Card], best_indices: &[usize]) -> Vec<Vec<usize>> {
     let used: HashSet<usize> = best_indices.iter().copied().collect();
     let mut pool: Vec<usize> = (0..hand.len())
@@ -2108,6 +2293,34 @@ mod tests {
         game.effect_registry
             .register_jokers(game.jokers.clone(), &game.clone());
         game
+    }
+
+    #[test]
+    fn mouth_excludes_disallowed_hand_types_from_search() {
+        use balatro_types::BossBlind;
+
+        let hand = vec![
+            Card::new(Value::Ace, Suit::Heart),
+            Card::new(Value::Ace, Suit::Diamond),
+            Card::new(Value::Ace, Suit::Club),
+            Card::new(Value::Two, Suit::Spade),
+            Card::new(Value::Two, Suit::Heart),
+        ];
+        let mut game = game_with(hand.clone(), Vec::new());
+        game.blind = Some(Blind::Boss);
+        game.current_boss = Some(BossBlind::Mouth);
+        game.mouth_only_hand = Some(HandRank::OnePair);
+
+        let generator = CandidateGenerator::new();
+        let candidates = generator.enumerate(&game, &hand);
+        assert!(!candidates.is_empty());
+        for candidate in &candidates {
+            let cards: Vec<Card> = candidate.indices.iter().map(|index| hand[*index]).collect();
+            let made = SelectHand::new(cards)
+                .best_hand_with_rules(game.hand_rules())
+                .expect("legal selection");
+            assert!(!game.mouth_debuffs(made.rank));
+        }
     }
 
     #[test]

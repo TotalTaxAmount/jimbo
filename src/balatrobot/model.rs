@@ -61,6 +61,9 @@ pub struct ActiveBlind {
     pub mult: f32,
     #[serde(default)]
     pub effect: serde_json::Value,
+    /// The Mouth's locked-in hand type, when the client exposes it.
+    #[serde(default)]
+    pub only_hand: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -247,6 +250,7 @@ fn build_game(obs: GameState) -> Game {
     game.score = obs.round.chips;
     game.plays = obs.round.hands_left;
     game.discards_remaining = obs.round.discards_left;
+    game.hands_played_this_round = obs.round.hands_played;
     game.reroll_cost = obs.round.reroll_cost;
     game.ante_current = ante(obs.ante_num);
     game.blind = blind;
@@ -256,6 +260,37 @@ fn build_game(obs: GameState) -> Game {
         .filter(|chips| *chips > 0)
         .or_else(|| current_target(&obs.blinds));
     game.current_boss = boss;
+
+    // The Mouth locks the round to its first played hand type. Prefer the
+    // client's `only_hand`; fall back to inference only when unambiguous.
+    let mouth_only_hand = active
+        .and_then(|blind| blind.only_hand.as_deref())
+        .and_then(hand_rank_from_name)
+        .map(|rank| rank.scoring_rank())
+        .or_else(|| {
+            if boss != Some(BossBlind::Mouth) || obs.round.hands_played == 0 {
+                return None;
+            }
+            let played = played_this_round(&obs.hands);
+            if played.len() == 1 {
+                played.iter().next().copied().map(|rank| rank.scoring_rank())
+            } else if let Some(rank) = most_played_this_round(&obs.hands) {
+                debug!(
+                    "The Mouth: client does not expose only_hand; inferring {:?} from played_this_round counts",
+                    rank
+                );
+                Some(rank.scoring_rank())
+            } else {
+                warn!(
+                    "The Mouth: client does not expose only_hand and {} hand types were played this round without a clear majority; the restriction cannot be inferred",
+                    played.len()
+                );
+                None
+            }
+        });
+    if boss == Some(BossBlind::Mouth) {
+        game.mouth_only_hand = mouth_only_hand;
+    }
 
     game.jokers = obs.jokers.cards.iter().filter_map(parse_joker).collect();
     game.config.joker_slots = obs.jokers.limit.max(game.jokers.len()).max(5);
@@ -323,13 +358,17 @@ fn build_game(obs: GameState) -> Game {
         .collect();
     game.available = Available::from_cards(hand);
 
-    game.deck = Deck::from_cards(
-        obs.cards
-            .cards
-            .iter()
-            .filter_map(parse_playing_card)
-            .collect(),
-    );
+    // Balatro stores the draw pile bottom-first: the last card in
+    // `G.deck.cards` is drawn next (`CardArea:draw_card_from` removes the
+    // tail). `Deck` draws from the front, so reverse the reported order.
+    let mut deck_cards: Vec<Card> = obs
+        .cards
+        .cards
+        .iter()
+        .filter_map(parse_playing_card)
+        .collect();
+    deck_cards.reverse();
+    game.deck = Deck::from_cards(deck_cards);
 
     game.discarded = obs
         .discard
@@ -636,7 +675,7 @@ fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
                 state.aux = value;
             }
         }
-        "j_runner" | "j_ice_cream" | "j_square" => {
+        "j_runner" | "j_ice_cream" | "j_square" | "j_wee" => {
             if let Some(value) = ability_number(ability, &["extra", "chips"]) {
                 state.counter = value;
             }
@@ -770,6 +809,14 @@ fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
                 state.aux = value;
             }
         }
+        "j_spare_trousers" => {
+            if let Some(value) = ability_number(ability, &["mult"]) {
+                state.counter = value;
+            }
+            if let Some(value) = ability_number(ability, &["extra"]) {
+                state.aux = value;
+            }
+        }
         "j_hallucination" => {
             if let Some(value) = ability_number(ability, &["extra"]) {
                 state.aux = value;
@@ -844,14 +891,7 @@ fn parse_joker(info: &CardInfo) -> Option<Jokers> {
 /// Jokers whose balatro-rs behavior depends on mutable per-instance state
 /// (counters/selectors) that this adapter does not import yet. Tracked here
 /// so the adapter warns instead of silently producing wrong scores.
-const STATEFUL_JOKERS: &[&str] = &[
-    "j_ride_the_bus",
-    "j_obelisk",
-    "j_spare_trousers",
-    "j_wee",
-    "j_hit_the_road",
-    "j_yorick",
-];
+const STATEFUL_JOKERS: &[&str] = &["j_ride_the_bus", "j_obelisk", "j_hit_the_road", "j_yorick"];
 
 fn parse_consumable(info: &CardInfo) -> Option<Consumable> {
     Consumable::from_id(&info.key).or_else(|| {
@@ -1026,6 +1066,40 @@ fn played_this_round(hands: &HashMap<String, HandInfo>) -> HashSet<HandRank> {
         .collect()
 }
 
+/// Old clients do not expose The Mouth's `only_hand`. When one hand type was
+/// played strictly more often than every other type this round, it is almost
+/// certainly the locked-in type (subsequent legal repeats add to its count,
+/// while disallowed types still increment their own). Ambiguous counts return
+/// `None` rather than guessing.
+fn most_played_this_round(hands: &HashMap<String, HandInfo>) -> Option<HandRank> {
+    let mut best: Option<(HandRank, usize)> = None;
+    let mut tied = false;
+    for (name, info) in hands {
+        if info.played_this_round == 0 {
+            continue;
+        }
+        let Some(rank) = hand_rank(name) else {
+            continue;
+        };
+        match best {
+            None => best = Some((rank, info.played_this_round)),
+            Some((best_rank, best_count)) => {
+                if info.played_this_round > best_count {
+                    best = Some((rank, info.played_this_round));
+                    tied = false;
+                } else if info.played_this_round == best_count && rank != best_rank {
+                    tied = true;
+                }
+            }
+        }
+    }
+    if tied {
+        None
+    } else {
+        best.map(|(rank, _)| rank)
+    }
+}
+
 fn hand_rank(name: &str) -> Option<HandRank> {
     Some(match name {
         "High Card" => HandRank::HighCard,
@@ -1186,6 +1260,60 @@ mod tests {
     }
 
     #[test]
+    fn parses_mouth_only_hand_and_hands_played() {
+        let mut state = sample_state();
+        state["active_blind"] = json!({
+            "key": "bl_mouth",
+            "name": "The Mouth",
+            "chips": 70000,
+            "mult": 2,
+            "effect": "",
+            "only_hand": "Full House"
+        });
+        state["round"]["hands_played"] = json!(2);
+
+        let game = parse_gamestate(state).expect("mouth state should parse");
+        assert_eq!(game.current_boss, Some(BossBlind::Mouth));
+        assert_eq!(game.mouth_only_hand, Some(HandRank::FullHouse));
+        assert_eq!(game.hands_played_this_round, 2);
+    }
+
+    #[test]
+    fn infers_mouth_only_hand_from_a_played_majority() {
+        let mut state = sample_state();
+        state["active_blind"] = json!({
+            "key": "bl_mouth",
+            "name": "The Mouth",
+            "chips": 70000,
+            "mult": 2,
+            "effect": ""
+        });
+        state["round"]["hands_played"] = json!(3);
+        state["hands"]["Two Pair"]["played_this_round"] = json!(2);
+        state["hands"]["Full House"]["played_this_round"] = json!(1);
+
+        let game = parse_gamestate(state).expect("mouth state should parse");
+        assert_eq!(game.mouth_only_hand, Some(HandRank::TwoPair));
+    }
+
+    #[test]
+    fn parses_mouth_royal_flush_as_straight_flush() {
+        let mut state = sample_state();
+        state["active_blind"] = json!({
+            "key": "bl_mouth",
+            "name": "The Mouth",
+            "chips": 70000,
+            "mult": 2,
+            "effect": "",
+            "only_hand": "Royal Flush"
+        });
+        state["round"]["hands_played"] = json!(1);
+
+        let game = parse_gamestate(state).expect("mouth state should parse");
+        assert_eq!(game.mouth_only_hand, Some(HandRank::StraightFlush));
+    }
+
+    #[test]
     fn parses_selecting_hand_state() {
         let game = parse_gamestate(sample_state()).expect("sample state should parse");
 
@@ -1197,6 +1325,9 @@ mod tests {
         assert_eq!(game.round, 3);
         assert_eq!(game.available.cards().len(), 8);
         assert_eq!(game.deck.cards().len(), 3);
+        // Live deck arrays are bottom-first; D_4 is the top and draws first.
+        assert_eq!(game.deck.cards()[0].value, Value::Four);
+        assert_eq!(game.deck.cards()[0].suit, Suit::Diamond);
         assert_eq!(game.jokers.len(), 1);
         assert_eq!(game.jokers[0].id(), "j_joker");
         assert!(matches!(game.stage, Stage::Blind(Blind::Small)));
