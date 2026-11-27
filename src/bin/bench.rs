@@ -770,6 +770,7 @@ fn randomize_joker_state(joker: &mut Jokers, rng: &mut StdRng, ante: usize) {
         "j_wee" | "j_castle" | "j_runner" | "j_square" => rng.random_range(0.0..=chips_cap).round(),
         "j_ice_cream" => rng.random_range(30.0..=300.0f32).round(),
         "j_spare_trousers" | "j_green_joker" => rng.random_range(0.0..=additive_cap).round(),
+        "j_hit_the_road" => rng.random_range(0.0..=(ante_scale * 2.0).max(2.0)).round(),
         "j_popcorn" => rng
             .random_range(0.0..=(20.0 - ante_scale * 2.0).max(0.0))
             .round(),
@@ -825,11 +826,6 @@ fn randomize_global_state(game: &mut Game, rng: &mut StdRng) {
         }
     }
     game.set_hand_ranks_played_this_round(played_this_round);
-
-    let discarded_this_round: Vec<Card> = (0..rng.random_range(0..=5usize))
-        .map(|_| random_card(rng))
-        .collect();
-    game.set_discarded_this_round(discarded_this_round);
 
     for _ in 0..rng.random_range(0..=12usize) {
         if let Some(rank) = ranks.choose(rng) {

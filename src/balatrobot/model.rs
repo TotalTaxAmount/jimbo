@@ -393,6 +393,10 @@ fn build_game(obs: GameState) -> Game {
 
     game.jokers = obs.jokers.cards.iter().filter_map(parse_joker).collect();
     game.config.joker_slots = obs.jokers.limit.max(game.jokers.len()).max(5);
+    // Global (game-level) counters that `balatro-rs` keeps outside
+    // `JokerState`. They must be seeded before the effect registry is built so
+    // imported state scores correctly.
+    seed_global_joker_counters(&mut game, &obs);
     game.effect_registry
         .register_jokers(game.jokers.clone(), &game.clone());
 
@@ -679,6 +683,71 @@ fn ability_number(ability: &serde_json::Value, path: &[&str]) -> Option<f32> {
     None
 }
 
+/// Recovers a step count from a live accumulated value, e.g. Ride the Bus
+/// `mult` (base 0, step 1) or Obelisk `x_mult` (base 1, step 0.2). The client
+/// only exposes the resulting number, so invert the accumulation.
+fn derived_steps(value: f32, base: f32, step: f32) -> usize {
+    if !value.is_finite() || !step.is_finite() || step <= 0.0 {
+        return 0;
+    }
+    (((value - base) / step).round().max(0.0)) as usize
+}
+
+/// Total cards discarded for a Yorick at `levels` completed cycles with
+/// `remaining` cards left on the current countdown. The in-progress part
+/// matters because future discards must complete the cycle.
+fn yorick_discard_total(levels: usize, cycle: usize, remaining: usize) -> usize {
+    levels * cycle + cycle.saturating_sub(remaining)
+}
+
+/// Seeds the simulator's game-level joker counters from the client's live
+/// ability values. `balatro-rs` keeps these outside `JokerState` because they
+/// are shared run/round state, while the client exposes only the resulting
+/// numbers (not the counters), so they must be inverted back out.
+fn seed_global_joker_counters(game: &mut Game, obs: &GameState) {
+    for joker in &obs.jokers.cards {
+        let ability = &joker.state.ability;
+        match joker.key.as_str() {
+            // Ride the Bus: `mult` grows +1 per consecutive non-face hand.
+            "j_ride_the_bus" => {
+                if let Some(mult) = ability_number(ability, &["mult"]) {
+                    let step = ability_number(ability, &["extra"]).unwrap_or(1.0);
+                    game.set_consecutive_hands_without_face_card(derived_steps(mult, 0.0, step));
+                }
+            }
+            // Obelisk: `x_mult` grows +0.2 per hand not matching the most
+            // played type.
+            "j_obelisk" => {
+                if let Some(x_mult) = ability_number(ability, &["x_mult", "Xmult"]) {
+                    let step = ability_number(ability, &["extra"]).unwrap_or(0.2);
+                    game.set_consecutive_hands_not_most_played_type(derived_steps(
+                        x_mult, 1.0, step,
+                    ));
+                }
+            }
+            // Yorick: `x_mult` grows +1 every 23 cards discarded, and
+            // `yorick_discards` is the remaining countdown (1..=23).
+            "j_yorick" => {
+                let cycle = ability_number(ability, &["extra", "discards"]).unwrap_or(23.0);
+                let step = ability_number(ability, &["extra", "xmult"]).unwrap_or(1.0);
+                let levels = ability_number(ability, &["x_mult", "Xmult"])
+                    .map(|x_mult| derived_steps(x_mult, 1.0, step))
+                    .unwrap_or(0);
+                let cycle_count = cycle.max(1.0) as usize;
+                let remaining = ability_number(ability, &["yorick_discards"])
+                    .map(|value| value.max(0.0) as usize)
+                    .unwrap_or(cycle_count);
+                game.set_total_cards_discarded(yorick_discard_total(
+                    levels,
+                    cycle_count,
+                    remaining,
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
 fn hand_rank_from_name(name: &str) -> Option<HandRank> {
     HandRank::iter().find(|rank| match rank {
         HandRank::HighCard => name == "High Card",
@@ -798,6 +867,14 @@ fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
             }
             if let Some(value) = ability_number(ability, &["extra"]) {
                 state.aux = value;
+            }
+        }
+        "j_hit_the_road" => {
+            // `x_mult` = 1 + 0.5 * Jacks discarded this round; the simulator
+            // keeps the Jack count in `counter` and resets it at round end.
+            if let Some(x_mult) = ability_number(ability, &["x_mult", "Xmult"]) {
+                let step = ability_number(ability, &["extra"]).unwrap_or(0.5);
+                state.counter = derived_steps(x_mult, 1.0, step) as f32;
             }
         }
         "j_campfire" => {
@@ -976,21 +1053,8 @@ fn parse_joker(info: &CardInfo) -> Option<Jokers> {
         );
     }
 
-    if STATEFUL_JOKERS.contains(&info.key.as_str()) {
-        warn!(
-            "joker {} ({}) has per-instance state that is not imported from the client yet; \
-             predictions may drift",
-            info.key, info.label
-        );
-    }
-
     Some(joker)
 }
-
-/// Jokers whose balatro-rs behavior depends on mutable per-instance state
-/// (counters/selectors) that this adapter does not import yet. Tracked here
-/// so the adapter warns instead of silently producing wrong scores.
-const STATEFUL_JOKERS: &[&str] = &["j_ride_the_bus", "j_obelisk", "j_hit_the_road", "j_yorick"];
 
 fn parse_consumable(info: &CardInfo) -> Option<Consumable> {
     Consumable::from_id(&info.key).or_else(|| {
@@ -1767,5 +1831,109 @@ mod tests {
         let game = parse_gamestate(state).expect("state with Seltzer should parse");
         assert_eq!(game.jokers.len(), 1);
         assert_eq!(game.jokers[0].state().counter, 10.0);
+    }
+
+    fn joker_card(
+        id: usize,
+        key: &str,
+        label: &str,
+        ability: serde_json::Value,
+    ) -> serde_json::Value {
+        json!({
+            "id": id,
+            "key": key,
+            "set": "JOKER",
+            "label": label,
+            "value": { "effect": "" },
+            "modifier": { "edition": "BASE" },
+            "state": { "ability": ability },
+            "cost": { "sell": 1, "buy": 2 }
+        })
+    }
+
+    /// Parses `state` and scores a lone Ace high card, returning the final
+    /// score. `calc_score` resets mult afterwards, so the score is the
+    /// observable for game-level counters. Base: (5 + 11) * 1 = 16.
+    fn ace_high_score(state: serde_json::Value) -> usize {
+        let mut game = parse_gamestate(state).expect("state should parse");
+        let hand = balatro_rs::hand::SelectHand::new(vec![Card::new(Value::Ace, Suit::Heart)])
+            .best_hand()
+            .expect("ace high hand");
+        game.calc_score(hand)
+    }
+
+    #[test]
+    fn seeds_ride_the_bus_streak_from_live_mult() {
+        let mut state = sample_state();
+        state["jokers"]["cards"] = json!([joker_card(
+            3,
+            "j_ride_the_bus",
+            "Ride the Bus",
+            json!({ "extra": 1, "mult": 3 })
+        )]);
+        // 3 prior face-free hands -> this hand makes 4 -> mult = 1 + 4.
+        assert_eq!(ace_high_score(state), 16 * 5);
+    }
+
+    #[test]
+    fn seeds_obelisk_streak_from_live_x_mult() {
+        let mut state = sample_state();
+        state["jokers"]["cards"] = json!([joker_card(
+            3,
+            "j_obelisk",
+            "Obelisk",
+            json!({ "extra": 0.2, "Xmult": 1, "x_mult": 1.6 })
+        )]);
+        // Make the most-played type unambiguous and not High Card so the
+        // Obelisk streak advances instead of resetting.
+        state["hands"]["Flush Five"]["played"] = json!(9);
+        // 3 prior hands -> this one makes 4 -> X(1 + 0.2 * 4) = 1.8.
+        assert_eq!(ace_high_score(state), (16.0_f64 * 1.8).floor() as usize);
+    }
+
+    #[test]
+    fn seeds_hit_the_road_jack_count_from_live_x_mult() {
+        let state = || {
+            let mut state = sample_state();
+            state["jokers"]["cards"] = json!([joker_card(
+                3,
+                "j_hit_the_road",
+                "Hit the Road",
+                json!({ "extra": 0.5, "x_mult": 2.5 })
+            )]);
+            state
+        };
+
+        let game = parse_gamestate(state()).expect("state with Hit the Road should parse");
+        // 2.5 = 1 + 0.5 * 3 Jacks.
+        assert_eq!(game.jokers[0].state().counter, 3.0);
+
+        // X2.5: 16 * 2.5 = 40.
+        assert_eq!(ace_high_score(state()), 40);
+    }
+
+    #[test]
+    fn seeds_yorick_discard_total_from_live_x_mult() {
+        let mut state = sample_state();
+        state["jokers"]["cards"] = json!([joker_card(
+            3,
+            "j_yorick",
+            "Yorick",
+            json!({
+                "extra": { "xmult": 1, "discards": 23 },
+                "x_mult": 3,
+                "yorick_discards": 23
+            })
+        )]);
+        // 2 completed cycles -> X3: 16 * 3 = 48.
+        assert_eq!(ace_high_score(state), 48);
+    }
+
+    #[test]
+    fn yorick_total_includes_the_in_progress_cycle() {
+        // 1 completed cycle, 5 cards left -> 23 + 18 = 41 discarded.
+        assert_eq!(yorick_discard_total(1, 23, 5), 41);
+        assert_eq!(yorick_discard_total(0, 23, 23), 0);
+        assert_eq!(yorick_discard_total(2, 23, 1), 68);
     }
 }
