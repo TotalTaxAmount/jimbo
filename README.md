@@ -111,6 +111,8 @@ scripts/link-mod.sh
 | `start [STAKE] [DECK]` | Start a run (defaults: `WHITE RED`) |
 | `play` | Advance one step (select blind, play a hand, cash out, leave shop) |
 | `auto [STEPS]` | Advance up to STEPS steps (default 100) |
+| `auto blind` / `autoblind` | Play the current blind through cash-out and stop at the shop |
+| `help` | Show the command list |
 | `quit` | Exit |
 
 ### Differential matrix

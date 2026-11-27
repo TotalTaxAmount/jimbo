@@ -278,6 +278,34 @@ impl Engine {
         }
     }
 
+    /// Play the current blind through cash-out and stop when the shop is
+    /// reached. If already in the shop, returns immediately.
+    pub async fn run_blind(&self) -> EngineResult {
+        const MAX_STEPS: usize = 200;
+        for step in 0..MAX_STEPS {
+            let game = self.bot.get_gamestate().await?;
+            match game.stage {
+                Stage::Shop() => {
+                    info!("auto blind: reached shop after {step} steps");
+                    return Ok(());
+                }
+                Stage::End(end) => {
+                    info!("auto blind: run over: {end:?}");
+                    return Ok(());
+                }
+                Stage::PreBlind() | Stage::Blind(_) | Stage::PostBlind() => {}
+                other => {
+                    warn!("auto blind: stopping at unsupported stage {other:?}");
+                    return Ok(());
+                }
+            }
+            self.step().await?;
+            sleep(Duration::from_millis(50)).await;
+        }
+        warn!("auto blind: step limit reached without reaching the shop");
+        Ok(())
+    }
+
     /// Drive the game for up to `max_steps` macro/micro steps.
     pub async fn run(&self, max_steps: usize) -> EngineResult {
         for step in 0..max_steps {

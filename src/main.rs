@@ -57,14 +57,28 @@ async fn main() {
                 }
             }
             "auto" => {
-                let steps = args
-                    .get(1)
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(100);
-                if let Err(error) = engine.run(steps).await {
-                    warn!("auto run failed: {error}");
+                if args.get(1).copied() == Some("blind") {
+                    if let Err(error) = engine.run_blind().await {
+                        warn!("auto blind failed: {error}");
+                    }
+                } else {
+                    let steps = args
+                        .get(1)
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(100);
+                    if let Err(error) = engine.run(steps).await {
+                        warn!("auto run failed: {error}");
+                    }
                 }
             }
+            "autoblind" => {
+                if let Err(error) = engine.run_blind().await {
+                    warn!("auto blind failed: {error}");
+                }
+            }
+            "help" | "?" => info!(
+                "commands: state, raw, health, start [stake] [deck], play, auto [steps], auto blind (alias autoblind), quit"
+            ),
             "quit" | "exit" | "q" => break,
             other => warn!("unknown command: {other}"),
         }
