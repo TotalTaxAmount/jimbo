@@ -59,6 +59,20 @@ pub struct MicroConfig {
     /// Evaluate worlds on all available cores. Results are aggregated in
     /// world order, so unlimited-budget runs stay deterministic.
     pub parallel: bool,
+    /// Allow deliberately low-scoring money hands before the finisher.
+    pub allow_farming: bool,
+    /// Clear probability a farm / econ-discard line may give up.
+    pub farm_risk: f64,
+    /// Minimum extra expected cash before a farm hand replaces clearing now.
+    pub farm_min_gain: f64,
+    /// Multiplier applied to cash-out money when comparing lines. 1.0 keeps
+    /// the current micro value; macro tuning can raise it later.
+    pub money_weight: f64,
+    /// Use spare discards for economy when the finisher stays safe.
+    pub econ_discards: bool,
+    /// Keep the current finisher's cards (and Eye hand type) out of farm
+    /// hands and econ discards.
+    pub reserve_finisher: bool,
 }
 
 impl Default for MicroConfig {
@@ -82,6 +96,12 @@ impl Default for MicroConfig {
             next_rank_actions: 2,
             world_seed: None,
             parallel: true,
+            allow_farming: true,
+            farm_risk: 0.0,
+            farm_min_gain: 1.0,
+            money_weight: 1.0,
+            econ_discards: true,
+            reserve_finisher: true,
         }
     }
 }
@@ -157,6 +177,18 @@ impl MicroConfig {
                 }
                 "JIMBO_WORLD_SEED" => set_optional(key, value, &mut self.world_seed, &mut warnings),
                 "JIMBO_PARALLEL" => set_bool(key, value, &mut self.parallel, &mut warnings),
+                "JIMBO_ALLOW_FARMING" => {
+                    set_bool(key, value, &mut self.allow_farming, &mut warnings)
+                }
+                "JIMBO_FARM_RISK" => set(key, value, &mut self.farm_risk, &mut warnings),
+                "JIMBO_FARM_MIN_GAIN" => set(key, value, &mut self.farm_min_gain, &mut warnings),
+                "JIMBO_MONEY_WEIGHT" => set(key, value, &mut self.money_weight, &mut warnings),
+                "JIMBO_ECON_DISCARDS" => {
+                    set_bool(key, value, &mut self.econ_discards, &mut warnings)
+                }
+                "JIMBO_RESERVE_FINISHER" => {
+                    set_bool(key, value, &mut self.reserve_finisher, &mut warnings)
+                }
                 _ => {}
             }
         }
@@ -171,6 +203,21 @@ impl MicroConfig {
                 self.risk_epsilon
             ));
             self.risk_epsilon = self.risk_epsilon.clamp(0.0, 1.0);
+        }
+        if !(0.0..=1.0).contains(&self.farm_risk) {
+            warnings.push(format!(
+                "farm_risk {} is outside 0..=1; clamping",
+                self.farm_risk
+            ));
+            self.farm_risk = self.farm_risk.clamp(0.0, 1.0);
+        }
+        if self.farm_min_gain < 0.0 {
+            warnings.push("farm_min_gain is negative; clamping to 0".to_string());
+            self.farm_min_gain = 0.0;
+        }
+        if self.money_weight < 0.0 {
+            warnings.push("money_weight is negative; clamping to 0".to_string());
+            self.money_weight = 0.0;
         }
         warnings
     }
@@ -372,6 +419,52 @@ mod tests {
             config.micro.search_budget(),
             Some(Duration::from_millis(250))
         );
+    }
+
+    #[test]
+    fn economy_settings_parse_from_yaml() {
+        let config = Config::from_yaml(
+            "micro:\n  allow_farming: false\n  farm_risk: 0.01\n  farm_min_gain: 2.5\n  money_weight: 1.5\n  econ_discards: false\n  reserve_finisher: false\n",
+        )
+        .expect("economy config");
+        assert!(!config.micro.allow_farming);
+        assert!((config.micro.farm_risk - 0.01).abs() < 1e-9);
+        assert!((config.micro.farm_min_gain - 2.5).abs() < 1e-9);
+        assert!((config.micro.money_weight - 1.5).abs() < 1e-9);
+        assert!(!config.micro.econ_discards);
+        assert!(!config.micro.reserve_finisher);
+    }
+
+    #[test]
+    fn economy_environment_and_sanitize() {
+        let mut config = MicroConfig::default();
+        let warnings = config.apply_env_pairs([
+            ("JIMBO_ALLOW_FARMING", "false"),
+            ("JIMBO_FARM_RISK", "0.05"),
+            ("JIMBO_FARM_MIN_GAIN", "2.5"),
+            ("JIMBO_MONEY_WEIGHT", "1.5"),
+            ("JIMBO_ECON_DISCARDS", "false"),
+            ("JIMBO_RESERVE_FINISHER", "false"),
+        ]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!config.allow_farming);
+        assert!((config.farm_risk - 0.05).abs() < 1e-9);
+        assert!((config.farm_min_gain - 2.5).abs() < 1e-9);
+        assert!((config.money_weight - 1.5).abs() < 1e-9);
+        assert!(!config.econ_discards);
+        assert!(!config.reserve_finisher);
+
+        let mut invalid = MicroConfig {
+            farm_risk: 2.0,
+            farm_min_gain: -1.0,
+            money_weight: -2.0,
+            ..MicroConfig::default()
+        };
+        let warnings = invalid.sanitize();
+        assert_eq!(warnings.len(), 3);
+        assert_eq!(invalid.farm_risk, 1.0);
+        assert_eq!(invalid.farm_min_gain, 0.0);
+        assert_eq!(invalid.money_weight, 0.0);
     }
 
     #[test]

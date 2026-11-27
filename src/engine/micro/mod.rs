@@ -7,9 +7,11 @@ use balatro_rs::{
     card::{Card, Enhancement, card_display},
     game::{Game, ScoreEvaluation},
     hand::SelectHand,
+    joker::{Jokers, SelectorValue},
     rank::HandRank,
     stage::Stage as EngineStage,
 };
+use balatro_types::BossBlind;
 use itertools::Itertools;
 use log::{debug, info};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
@@ -314,6 +316,33 @@ impl CandidateGenerator {
         candidates.sort_by(compare_money);
         candidates.truncate(limit);
 
+        let mut ordered = self.order_all(game, hand, candidates);
+        ordered.sort_by(compare_money);
+        ordered
+    }
+
+    /// Money plays that stay strictly below the blind target and avoid the
+    /// reserved finisher cards. Filtering happens before truncation so a pure
+    /// Gold-card farm hand is not crowded out by higher-scoring plays that use
+    /// the finisher.
+    pub(crate) fn money_plays_below(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        required: usize,
+        reserve: &HashSet<usize>,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        let mut candidates = self.enumerate(game, hand);
+        candidates.retain(|candidate| {
+            game.score + candidate.evaluation.max_score < required
+                && !candidate
+                    .indices
+                    .iter()
+                    .any(|index| reserve.contains(&hand[*index].id))
+        });
+        candidates.sort_by(compare_money);
+        candidates.truncate(limit);
         let mut ordered = self.order_all(game, hand, candidates);
         ordered.sort_by(compare_money);
         ordered
@@ -1148,6 +1177,105 @@ enum RootKind {
     },
 }
 
+/// Cards actually played by a plan, in play order.
+fn plan_played_cards(hand: &[Card], plan: &Plan) -> Vec<Card> {
+    let indices: Vec<usize> = match &plan.hand_order {
+        Some(order) => order.iter().take(plan.play_count).copied().collect(),
+        None => plan.fallback_play.clone(),
+    };
+    indices
+        .into_iter()
+        .filter_map(|index| hand.get(index).copied())
+        .collect()
+}
+
+/// Discards that could plausibly improve economy while the finisher is safe:
+/// non-reserved, non-Gold cards, plus face/rank/single-card variants for the
+/// relevant discard jokers. The Monte Carlo comparison rejects ones that do
+/// not actually pay.
+fn econ_discard_candidates(
+    game: &Game,
+    hand: &[Card],
+    reserve: &HashSet<usize>,
+) -> Vec<Vec<usize>> {
+    let gold_in_deck = game
+        .deck
+        .cards()
+        .iter()
+        .any(|card| card.enhancement == Some(Enhancement::Gold));
+    let faceless = game
+        .jokers
+        .iter()
+        .any(|joker| matches!(joker, Jokers::FacelessJoker(_)));
+    let trading = game
+        .jokers
+        .iter()
+        .any(|joker| matches!(joker, Jokers::TradingCard(_)));
+    let mail_value = game.jokers.iter().find_map(|joker| match joker {
+        Jokers::MailInRebate(mail) => match mail.state.selector {
+            Some(SelectorValue::Value(value)) => Some(value),
+            _ => None,
+        },
+        _ => None,
+    });
+    if !gold_in_deck && !faceless && !trading && mail_value.is_none() {
+        return Vec::new();
+    }
+
+    let mut pool: Vec<usize> = (0..hand.len())
+        .filter(|index| {
+            !reserve.contains(&hand[*index].id)
+                && hand[*index].enhancement != Some(Enhancement::Gold)
+        })
+        .collect();
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    pool.sort_by_key(|index| hand[*index].value);
+
+    let max_discard = game.discards().min(5).min(pool.len());
+    let mut candidates: Vec<Vec<usize>> = Vec::new();
+    if max_discard > 0 {
+        for count in (1..=max_discard).rev() {
+            candidates.push(pool.iter().copied().take(count).collect());
+        }
+    }
+
+    if faceless {
+        let faces: Vec<usize> = pool
+            .iter()
+            .copied()
+            .filter(|index| hand[*index].is_face_card())
+            .take(5)
+            .collect();
+        if faces.len() >= 3 {
+            candidates.push(faces);
+        }
+    }
+    if let Some(value) = mail_value {
+        let matching: Vec<usize> = pool
+            .iter()
+            .copied()
+            .filter(|index| hand[*index].value == value)
+            .take(5)
+            .collect();
+        if !matching.is_empty() {
+            candidates.push(matching);
+        }
+    }
+    if trading && game.discards_remaining == game.config.discards {
+        candidates.push(vec![pool[0]]);
+    }
+
+    let mut seen = HashSet::new();
+    candidates.retain(|candidate| {
+        let mut key = candidate.clone();
+        key.sort_unstable();
+        seen.insert(key)
+    });
+    candidates
+}
+
 /// Level-1 planner: roll the remaining blind out under sampled draw-pile
 /// orders, then prefer survival with a small risk tolerance and cash-out money
 /// as the tie-breaker.
@@ -1160,6 +1288,12 @@ pub struct Micro {
     root_candidates: usize,
     world_seed: Option<u64>,
     parallel: bool,
+    allow_farming: bool,
+    farm_risk: f64,
+    farm_min_gain: f64,
+    money_weight: f64,
+    econ_discards: bool,
+    reserve_finisher: bool,
 }
 
 impl Default for Micro {
@@ -1183,6 +1317,12 @@ impl Micro {
             root_candidates: config.root_candidates.max(1),
             world_seed: config.world_seed,
             parallel: config.parallel,
+            allow_farming: config.allow_farming,
+            farm_risk: config.farm_risk,
+            farm_min_gain: config.farm_min_gain,
+            money_weight: config.money_weight,
+            econ_discards: config.econ_discards,
+            reserve_finisher: config.reserve_finisher,
         }
     }
 
@@ -1361,10 +1501,17 @@ impl Micro {
             candidate.joint = Some(choice.stats);
         }
 
-        // If a play is guaranteed to clear, take it. Never spend a discard
-        // (or risk a weaker line) when the blind is already won.
-        if let Some(plan) = self.immediate_clear(game, &hand, &candidates, money.as_ref()) {
-            return plan;
+        // If a play is guaranteed to clear, compare it with one safe money
+        // hand / economical discard before taking it. The comparison is greedy
+        // and repeated after every action.
+        if let Some(rush) = self.immediate_clear(game, &hand, &candidates, money.as_ref()) {
+            if (self.allow_farming || self.econ_discards)
+                && let Some(economy) =
+                    self.greedy_economy(game, &hand, &rush, money.as_ref(), start)
+            {
+                return economy;
+            }
+            return rush;
         }
 
         let roots = self.build_roots(game, &hand, &candidates, money.as_ref());
@@ -1550,6 +1697,319 @@ impl Micro {
             p_clear: Some(1.0),
             expected_cash: Some(cash as f64),
         })
+    }
+
+    fn action_stats(
+        &self,
+        game: &Game,
+        action: &RootAction,
+        worlds: &[Vec<Card>],
+        deadline: Option<Instant>,
+    ) -> Option<Stats> {
+        let mut stats = Stats::default();
+        for (trial, world) in worlds.iter().enumerate() {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
+            let seed = game
+                .seed
+                .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            if let Some(trial) = search::evaluate_root(
+                game,
+                action,
+                world,
+                &self.inner,
+                self.recursive_depth,
+                deadline,
+                seed,
+            ) {
+                stats.add(trial);
+            }
+        }
+        if stats.trials == 0 { None } else { Some(stats) }
+    }
+
+    /// Evaluate an economy action and then restore the finisher's joker order
+    /// before rolling the rest of the blind. A money joker order is only for
+    /// the farm/discard hand; the finisher is ordered for score again.
+    fn economy_action_stats(
+        &self,
+        game: &Game,
+        action: &RootAction,
+        finisher_order: Option<&Vec<usize>>,
+        worlds: &[Vec<Card>],
+        deadline: Option<Instant>,
+    ) -> Option<Stats> {
+        let mut stats = Stats::default();
+        for (trial, world) in worlds.iter().enumerate() {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
+            let seed = game
+                .seed
+                .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut sim = game.clone();
+            sim.deck = balatro_rs::deck::Deck::from_cards(world.to_vec());
+            sim.reseed(seed);
+            if let Some(order) = &action.joker_order {
+                sim.jokers = order
+                    .iter()
+                    .map(|index| game.jokers[*index].clone())
+                    .collect();
+                sim.register_jokers();
+            }
+            match (&action.play, &action.discard) {
+                (Some(cards), None) => {
+                    rollout::select_cards(&mut sim, cards);
+                    if sim.handle_action(EngineAction::Play()).is_err() {
+                        continue;
+                    }
+                }
+                (None, Some(cards)) => {
+                    rollout::select_cards(&mut sim, cards);
+                    if sim.handle_action(EngineAction::Discard()).is_err() {
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
+            match finisher_order {
+                Some(order) => {
+                    sim.jokers = order
+                        .iter()
+                        .map(|index| game.jokers[*index].clone())
+                        .collect();
+                }
+                None => sim.jokers = game.jokers.clone(),
+            }
+            sim.register_jokers();
+            if let Some(trial) = rollout::policy_value(&sim, seed) {
+                stats.add(trial);
+            }
+        }
+        if stats.trials == 0 { None } else { Some(stats) }
+    }
+
+    /// Greedy blind economy: when clearing is already guaranteed, compare the
+    /// rush plan against one deliberately low-scoring money hand and against
+    /// economical discards. Re-evaluated after every action by `decide`.
+    fn greedy_economy(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        rush: &Plan,
+        money: Option<&Candidate>,
+        start: Instant,
+    ) -> Option<Plan> {
+        if !self.allow_farming && !self.econ_discards {
+            return None;
+        }
+        let rush_cards = plan_played_cards(hand, rush);
+        if rush_cards.is_empty() {
+            return None;
+        }
+        let rush_rank = SelectHand::new(rush_cards.clone())
+            .best_hand_with_rules(game.hand_rules())
+            .ok()
+            .map(|made| made.rank.scoring_rank());
+        let reserve: HashSet<usize> = if self.reserve_finisher {
+            rush_cards.iter().map(|card| card.id).collect()
+        } else {
+            HashSet::new()
+        };
+        let eye_reserve = self.reserve_finisher && game.active_boss() == Some(BossBlind::Eye);
+
+        // Economy lines are re-evaluated every action; eight worlds keeps the
+        // comparison cheap while still exercising the known deck composition.
+        let mut worlds = self.worlds(game);
+        worlds.truncate(8);
+        if worlds.is_empty() {
+            return None;
+        }
+        let deadline = self.search_budget.map(|budget| start + budget);
+        let rush_action = RootAction {
+            play: Some(rush_cards.clone()),
+            discard: None,
+            joker_order: rush.joker_order.clone(),
+        };
+        let rush_stats = self.action_stats(game, &rush_action, &worlds, deadline)?;
+        if rush_stats.trials != worlds.len() || rush_stats.p() < 1.0 - self.farm_risk {
+            return None;
+        }
+        let rush_cash = rush_stats.mean_cash() * self.money_weight;
+        let required = game.required_score();
+        let mut best: Option<(f64, Plan, String)> = None;
+
+        if self.allow_farming {
+            let mut candidates: Vec<Candidate> = Vec::new();
+            if let Some(money) = money {
+                candidates.push(money.clone());
+            }
+            candidates.extend(
+                self.inner
+                    .money_plays_below(game, hand, required, &reserve, 8),
+            );
+            let mut seen = HashSet::new();
+            candidates.retain(|candidate| {
+                let mut key = candidate.indices.clone();
+                key.sort_unstable();
+                seen.insert(key)
+            });
+            candidates.truncate(4);
+
+            for candidate in candidates {
+                if candidate.evaluation.max_score + game.score >= required {
+                    continue;
+                }
+                if candidate
+                    .indices
+                    .iter()
+                    .any(|index| reserve.contains(&hand[*index].id))
+                {
+                    continue;
+                }
+                let candidate_cards: Vec<Card> =
+                    candidate.indices.iter().map(|index| hand[*index]).collect();
+                let candidate_rank = SelectHand::new(candidate_cards)
+                    .best_hand_with_rules(game.hand_rules())
+                    .ok()
+                    .map(|made| made.rank.scoring_rank());
+                if eye_reserve && rush_rank.is_some() && candidate_rank == rush_rank {
+                    continue;
+                }
+
+                let Some(choice) = self.inner.best_play_configuration(
+                    game,
+                    hand,
+                    &candidate.indices,
+                    OrderGoal::Money,
+                    candidate.joker_order.as_deref(),
+                ) else {
+                    continue;
+                };
+                if choice.evaluation.max_score + game.score >= required {
+                    continue;
+                }
+                if choice
+                    .indices
+                    .iter()
+                    .any(|index| reserve.contains(&hand[*index].id))
+                {
+                    continue;
+                }
+                let choice_cards: Vec<Card> =
+                    choice.indices.iter().map(|index| hand[*index]).collect();
+                let choice_rank = SelectHand::new(choice_cards.clone())
+                    .best_hand_with_rules(game.hand_rules())
+                    .ok()
+                    .map(|made| made.rank.scoring_rank());
+                if eye_reserve && rush_rank.is_some() && choice_rank == rush_rank {
+                    continue;
+                }
+
+                let action = RootAction {
+                    play: Some(choice_cards),
+                    discard: None,
+                    joker_order: choice.order.clone(),
+                };
+                let Some(stats) = self.economy_action_stats(
+                    game,
+                    &action,
+                    rush.joker_order.as_ref(),
+                    &worlds,
+                    deadline,
+                ) else {
+                    continue;
+                };
+                if stats.trials != worlds.len() || stats.p() + 1e-9 < 1.0 - self.farm_risk {
+                    continue;
+                }
+                let cash = stats.mean_cash() * self.money_weight;
+                if cash <= rush_cash + self.farm_min_gain {
+                    continue;
+                }
+                let order = hand_permutation(hand.len(), &choice.indices);
+                let identity = order
+                    .iter()
+                    .enumerate()
+                    .all(|(index, value)| index == *value);
+                let plan = Plan {
+                    joker_order: choice.order,
+                    hand_order: if identity { None } else { Some(order) },
+                    action: Action::Play,
+                    play_count: choice.indices.len(),
+                    fallback_play: choice.indices,
+                    predicted: Some(choice.evaluation),
+                    p_clear: Some(stats.p()),
+                    expected_cash: Some(stats.mean_cash()),
+                };
+                let label = format!(
+                    "farm {:?} score {}",
+                    plan.fallback_play,
+                    plan.predicted.as_ref().map(|p| p.score).unwrap_or(0.0)
+                );
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_cash, _, _)| cash > *best_cash)
+                {
+                    best = Some((cash, plan, label));
+                }
+            }
+        }
+
+        if self.econ_discards && game.discards() > 0 {
+            for indices in econ_discard_candidates(game, hand, &reserve) {
+                let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+                let action = RootAction {
+                    play: None,
+                    discard: Some(cards),
+                    joker_order: None,
+                };
+                let Some(stats) = self.economy_action_stats(
+                    game,
+                    &action,
+                    rush.joker_order.as_ref(),
+                    &worlds,
+                    deadline,
+                ) else {
+                    continue;
+                };
+                if stats.trials != worlds.len() || stats.p() + 1e-9 < 1.0 - self.farm_risk {
+                    continue;
+                }
+                let cash = stats.mean_cash() * self.money_weight;
+                if cash <= rush_cash + self.farm_min_gain {
+                    continue;
+                }
+                let plan = Plan {
+                    joker_order: None,
+                    hand_order: None,
+                    action: Action::Discard(indices.clone()),
+                    play_count: 0,
+                    fallback_play: Vec::new(),
+                    predicted: None,
+                    p_clear: Some(stats.p()),
+                    expected_cash: Some(stats.mean_cash()),
+                };
+                let label = format!("econ discard {indices:?}");
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_cash, _, _)| cash > *best_cash)
+                {
+                    best = Some((cash, plan, label));
+                }
+            }
+        }
+
+        if let Some((cash, plan, label)) = &best {
+            info!(
+                "micro economy: {label} cash {:.1} vs rush {:.1} (p {:.2})",
+                cash,
+                rush_cash,
+                plan.p_clear.unwrap_or(0.0)
+            );
+        }
+        best.map(|(_, plan, _)| plan)
     }
 
     fn fallback_plan(
@@ -2350,6 +2810,109 @@ mod tests {
             assert!(!game.hand_debuffs(made.rank));
             assert_ne!(made.rank.scoring_rank(), HandRank::TwoPair);
         }
+    }
+
+    #[test]
+    fn farms_money_hands_before_clearing() {
+        use balatro_rs::joker::GoldenTicket;
+
+        let mut cards = vec![
+            Card::new(Value::Ace, Suit::Spade),
+            Card::new(Value::King, Suit::Spade),
+            Card::new(Value::Queen, Suit::Spade),
+            Card::new(Value::Jack, Suit::Spade),
+            Card::new(Value::Ten, Suit::Spade),
+        ];
+        for (value, suit) in [
+            (Value::Two, Suit::Heart),
+            (Value::Three, Suit::Club),
+            (Value::Four, Suit::Diamond),
+        ] {
+            let mut card = Card::new(value, suit);
+            card.enhancement = Some(Enhancement::Gold);
+            cards.push(card);
+        }
+        let mut game = game_with(
+            cards,
+            vec![
+                Jokers::GoldenTicket(GoldenTicket::default()),
+                Jokers::Splash(balatro_rs::joker::Splash::default()),
+            ],
+        );
+        game.required_score_override = Some(100);
+        game.plays = 5;
+        game.blind = Some(Blind::Small);
+
+        let plan = Micro::new().decide(&game);
+        assert!(matches!(plan.action, Action::Play));
+        assert_eq!(plan.play_count, 3, "play the three Gold cards");
+        assert!(
+            plan.predicted.as_ref().unwrap().score < 100.0,
+            "farm hand must stay below the blind target"
+        );
+        assert_eq!(plan.p_clear, Some(1.0));
+    }
+
+    #[test]
+    fn discards_for_gold_only_when_it_pays() {
+        let mut cards = vec![
+            Card::new(Value::Ace, Suit::Spade),
+            Card::new(Value::King, Suit::Spade),
+            Card::new(Value::Queen, Suit::Spade),
+            Card::new(Value::Jack, Suit::Spade),
+            Card::new(Value::Ten, Suit::Spade),
+        ];
+        let mut held_gold = Card::new(Value::Two, Suit::Heart);
+        held_gold.enhancement = Some(Enhancement::Gold);
+        cards.push(held_gold);
+        cards.push(Card::new(Value::Five, Suit::Club));
+        cards.push(Card::new(Value::Six, Suit::Diamond));
+        let mut game = game_with(cards, Vec::new());
+        game.required_score_override = Some(100);
+        game.plays = 5;
+        game.blind = Some(Blind::Small);
+        game.config.discards = 4;
+        game.discards_remaining = 4;
+        let mut drawn_gold = Card::new(Value::Nine, Suit::Spade);
+        drawn_gold.enhancement = Some(Enhancement::Gold);
+        game.deck = Deck::from_cards(vec![drawn_gold, Card::new(Value::Seven, Suit::Club)]);
+
+        let plan = Micro::new().decide(&game);
+        assert!(
+            matches!(plan.action, Action::Discard(_)),
+            "dig for the Gold card when the finisher is safe"
+        );
+        assert_eq!(plan.p_clear, Some(1.0));
+    }
+
+    #[test]
+    fn does_not_discard_without_an_economy_source() {
+        let cards = vec![
+            Card::new(Value::Ace, Suit::Spade),
+            Card::new(Value::King, Suit::Spade),
+            Card::new(Value::Queen, Suit::Spade),
+            Card::new(Value::Jack, Suit::Spade),
+            Card::new(Value::Ten, Suit::Spade),
+            Card::new(Value::Two, Suit::Heart),
+            Card::new(Value::Five, Suit::Club),
+            Card::new(Value::Six, Suit::Diamond),
+        ];
+        let mut game = game_with(cards, Vec::new());
+        game.required_score_override = Some(100);
+        game.plays = 5;
+        game.blind = Some(Blind::Small);
+        game.config.discards = 4;
+        game.discards_remaining = 4;
+        game.deck = Deck::from_cards(vec![
+            Card::new(Value::Nine, Suit::Spade),
+            Card::new(Value::Seven, Suit::Club),
+        ]);
+
+        let plan = Micro::new().decide(&game);
+        assert!(
+            matches!(plan.action, Action::Play) && plan.play_count == 5,
+            "no random discard without a Gold/discard-economy source"
+        );
     }
 
     #[test]

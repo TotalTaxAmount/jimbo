@@ -60,3 +60,23 @@ micro:
   # thread count). Results are aggregated in world order, so unlimited-budget
   # runs are deterministic.
   parallel: true
+
+  # Blind economy. When a hand is already guaranteed to clear the blind,
+  # compare clearing now against one deliberately low-scoring money hand (and
+  # against spending a spare discard to draw economy cards). Greedy: the
+  # decision is re-evaluated after every action.
+  allow_farming: true
+  # Clear probability a farm or econ-discard line may give up. 0 = only take
+  # economy lines that still clear in every sampled world.
+  farm_risk: 0.0
+  # A farm/discard line must beat clearing now by this much expected cash.
+  farm_min_gain: 1.0
+  # Value multiplier on cash-out money when comparing lines. Keep 1.0 until
+  # the macro/shop value model exists.
+  money_weight: 1.0
+  # Spend spare discards for economy (Gold cards in the deck, Faceless,
+  # Mail-In Rebate, Trading Card) when the finisher remains safe.
+  econ_discards: true
+  # Keep the current finisher's cards (and, for The Eye, its hand type) out of
+  # farm hands and econ discards.
+  reserve_finisher: true
