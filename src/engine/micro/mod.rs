@@ -1484,6 +1484,7 @@ pub struct Micro {
     root_candidates: usize,
     world_seed: Option<u64>,
     parallel: bool,
+    fast_scoring: bool,
     allow_farming: bool,
     farm_risk: f64,
     farm_min_gain: f64,
@@ -1513,6 +1514,7 @@ impl Micro {
             root_candidates: config.root_candidates.max(1),
             world_seed: config.world_seed,
             parallel: config.parallel,
+            fast_scoring: config.fast_scoring,
             allow_farming: config.allow_farming,
             farm_risk: config.farm_risk,
             farm_min_gain: config.farm_min_gain,
@@ -1524,6 +1526,16 @@ impl Micro {
 
     pub fn decide(&self, game: &Game) -> Plan {
         let start = Instant::now();
+        // A/B switch: force the exact branch enumeration for internal
+        // ranking. Full predictions are exact either way.
+        let exact_game = if self.fast_scoring {
+            None
+        } else {
+            let mut exact = game.clone();
+            exact.fast_prob_scoring = false;
+            Some(exact)
+        };
+        let game = exact_game.as_ref().unwrap_or(game);
         // One joint-search budget for the whole decision. Per-call budgets
         // used to stack (3 calls could spend 3x the configured budget).
         let joint_deadline = self.inner.joint_budget.map(|budget| start + budget);
@@ -1765,7 +1777,8 @@ impl Micro {
             joint_evals,
         );
         if roots.is_empty() {
-            let mut plan = self.plan_from_root(&hand, &roots_placeholder(base), &Stats::default());
+            let mut plan =
+                self.plan_from_root(game, &hand, &roots_placeholder(base), &Stats::default());
             plan.p_clear = None;
             plan.expected_cash = None;
             return plan;
@@ -1773,7 +1786,7 @@ impl Micro {
 
         let worlds = self.worlds(game);
         if worlds.is_empty() {
-            let mut plan = self.plan_from_root(&hand, &roots[0], &Stats::default());
+            let mut plan = self.plan_from_root(game, &hand, &roots[0], &Stats::default());
             plan.p_clear = None;
             plan.expected_cash = None;
             return plan;
@@ -1823,7 +1836,7 @@ impl Micro {
             if immediate { "" } else { " (non-clearing)" }
         );
 
-        self.plan_from_root(&hand, root, stat)
+        self.plan_from_root(game, &hand, root, stat)
     }
 
     /// If any play is guaranteed to clear the blind, take the best one by
@@ -1947,13 +1960,16 @@ impl Micro {
             candidate.indices, cash, candidate.evaluation.min_score, remaining
         );
 
+        let played_cards: Vec<Card> = candidate.indices.iter().map(|index| hand[*index]).collect();
+        let predicted =
+            reordered_game(game, candidate.joker_order.as_deref()).calc_score_pure(&played_cards);
         Some(Plan {
-            joker_order: candidate.joker_order.clone(),
+            joker_order: candidate.joker_order,
             hand_order: if identity { None } else { Some(order) },
             action: Action::Play,
             play_count: candidate.indices.len(),
             fallback_play: candidate.indices,
-            predicted: Some(candidate.evaluation),
+            predicted: predicted.or(Some(candidate.evaluation)),
             p_clear: Some(1.0),
             expected_cash: Some(cash as f64),
         })
@@ -2190,7 +2206,7 @@ impl Micro {
                 }
 
                 let action = RootAction {
-                    play: Some(choice_cards),
+                    play: Some(choice_cards.clone()),
                     discard: None,
                     joker_order: choice.order.clone(),
                 };
@@ -2215,13 +2231,15 @@ impl Micro {
                     .iter()
                     .enumerate()
                     .all(|(index, value)| index == *value);
+                let predicted =
+                    reordered_game(game, choice.order.as_deref()).calc_score_pure(&choice_cards);
                 let plan = Plan {
                     joker_order: choice.order,
                     hand_order: if identity { None } else { Some(order) },
                     action: Action::Play,
                     play_count: choice.indices.len(),
                     fallback_play: choice.indices,
-                    predicted: Some(choice.evaluation),
+                    predicted: predicted.or(Some(choice.evaluation)),
                     p_clear: Some(stats.p()),
                     expected_cash: Some(stats.mean_cash()),
                 };
@@ -2328,7 +2346,7 @@ impl Micro {
             },
             joint: best.joint.clone(),
         };
-        let mut plan = self.plan_from_root(hand, &root, &Stats::default());
+        let mut plan = self.plan_from_root(game, hand, &root, &Stats::default());
         plan.p_clear = None;
         plan.expected_cash = None;
         plan
@@ -2481,7 +2499,13 @@ impl Micro {
         roots
     }
 
-    fn plan_from_root(&self, hand: &[Card], root: &RootCandidate, stats: &Stats) -> Plan {
+    fn plan_from_root(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        root: &RootCandidate,
+        stats: &Stats,
+    ) -> Plan {
         let p_clear = Some(stats.p());
         let expected_cash = Some(stats.mean_cash());
         let joker_order = root.action.joker_order.clone();
@@ -2496,13 +2520,19 @@ impl Micro {
                     .iter()
                     .enumerate()
                     .all(|(index, value)| index == *value);
+                // Rankings use the cheap summary score; the reported
+                // prediction is always the bit-exact full evaluation.
+                let predicted = root.action.play.as_ref().and_then(|cards| {
+                    let variant = reordered_game(game, root.action.joker_order.as_deref());
+                    variant.calc_score_pure(cards)
+                });
                 Plan {
                     joker_order,
                     hand_order: if identity { None } else { Some(order) },
                     action: Action::Play,
                     play_count: indices.len(),
                     fallback_play: indices.clone(),
-                    predicted: Some(evaluation.clone()),
+                    predicted: predicted.or(Some(evaluation.clone())),
                     p_clear,
                     expected_cash,
                 }
@@ -3451,6 +3481,66 @@ mod tests {
 
         assert_eq!(plan_signature(&serial_plan), plan_signature(&parallel_plan));
         assert_eq!(plan_signature(&parallel_plan), plan_signature(&repeated));
+    }
+
+    #[test]
+    fn fast_scoring_preserves_the_plan_on_independent_probabilities() {
+        use balatro_rs::joker::{Bloodstone, Misprint};
+
+        let mut first = Card::new(Value::King, Suit::Heart);
+        first.enhancement = Some(Enhancement::Lucky);
+        let mut second = Card::new(Value::King, Suit::Diamond);
+        second.enhancement = Some(Enhancement::Lucky);
+        let hand = vec![
+            first,
+            second,
+            Card::new(Value::Queen, Suit::Club),
+            Card::new(Value::Jack, Suit::Diamond),
+            Card::new(Value::Nine, Suit::Spade),
+        ];
+        let mut game = game_with(
+            hand,
+            vec![
+                Jokers::Bloodstone(Bloodstone::default()),
+                Jokers::Misprint(Misprint::default()),
+            ],
+        );
+        game.blind = Some(Blind::Small);
+        game.required_score_override = Some(50_000);
+        game.discards_remaining = 1;
+        game.deck = Deck::from_cards(vec![
+            Card::new(Value::Two, Suit::Spade),
+            Card::new(Value::Three, Suit::Spade),
+            Card::new(Value::Four, Suit::Spade),
+            Card::new(Value::Five, Suit::Spade),
+            Card::new(Value::Six, Suit::Spade),
+            Card::new(Value::Seven, Suit::Spade),
+        ]);
+
+        let base = MicroConfig {
+            parallel: false,
+            worlds: 2,
+            recursive_depth: 0,
+            search_budget_ms: None,
+            joint_budget_ms: None,
+            order_budget_ms: None,
+            joint_max_evals: Some(200),
+            top_plays: 4,
+            joint_candidates: 2,
+            rank_candidates: 1,
+            root_candidates: 3,
+            next_rank_actions: 0,
+            fast_scoring: true,
+            ..MicroConfig::default()
+        };
+        let fast = Micro::with_config(base.clone()).decide(&game);
+        let exact = Micro::with_config(MicroConfig {
+            fast_scoring: false,
+            ..base
+        })
+        .decide(&game);
+
+        assert_eq!(plan_signature(&fast), plan_signature(&exact));
     }
 
     #[test]

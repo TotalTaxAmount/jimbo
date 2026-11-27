@@ -63,6 +63,9 @@ pub struct MicroConfig {
     /// Evaluate worlds on all available cores. Results are aggregated in
     /// world order, so unlimited-budget runs stay deterministic.
     pub parallel: bool,
+    /// Use analytic expected scoring for internal ranking. Full predictions
+    /// remain bit-exact. Disable to A/B the exact branch enumeration.
+    pub fast_scoring: bool,
     /// Allow deliberately low-scoring money hands before the finisher.
     pub allow_farming: bool,
     /// Clear probability a farm / econ-discard line may give up.
@@ -101,6 +104,7 @@ impl Default for MicroConfig {
             next_rank_actions: 2,
             world_seed: None,
             parallel: true,
+            fast_scoring: true,
             allow_farming: true,
             farm_risk: 0.0,
             farm_min_gain: 1.0,
@@ -189,6 +193,7 @@ impl MicroConfig {
                 }
                 "JIMBO_WORLD_SEED" => set_optional(key, value, &mut self.world_seed, &mut warnings),
                 "JIMBO_PARALLEL" => set_bool(key, value, &mut self.parallel, &mut warnings),
+                "JIMBO_FAST_SCORING" => set_bool(key, value, &mut self.fast_scoring, &mut warnings),
                 "JIMBO_ALLOW_FARMING" => {
                     set_bool(key, value, &mut self.allow_farming, &mut warnings)
                 }
@@ -447,10 +452,12 @@ mod tests {
         let warnings = config.apply_env_pairs([
             ("JIMBO_JOINT_MAX_EVALS", "1500"),
             ("JIMBO_JOINT_BUDGET_MS", "0"),
+            ("JIMBO_FAST_SCORING", "false"),
         ]);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(config.joint_max_evals(), Some(1500));
         assert_eq!(config.joint_budget(), None);
+        assert!(!config.fast_scoring);
 
         config.joint_max_evals = Some(0);
         assert_eq!(config.joint_max_evals(), None);

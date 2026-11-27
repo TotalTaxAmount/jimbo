@@ -8,19 +8,20 @@ micro:
   # budget can stop the trial loop early, so `trials` in the log can be
   # smaller than this. Builds should use `cargo run --release`; a debug build
   # is roughly an order of magnitude slower.
-  worlds: 32
+  worlds: 128
 
   # How much clear probability a line may give up for more cash. With `n`
-  # trials one clear is worth `1 / n`, so this admits one clear behind at 32
+  # trials one clear is worth `1 / n`, so this admits one clear behind at 128
   # worlds.
-  risk_epsilon: 0.03125
+  risk_epsilon: 0.0078125
 
-  # One-ply lookahead after the root action.
-  recursive_depth: 2
+  # Three plies of lookahead after the root action. Fast expected scoring
+  # made this cheaper than the old one-ply budget.
+  recursive_depth: 3
 
   # Rollout wall-clock budget in milliseconds. 0 or null means unlimited
   # (used by deterministic benchmarks).
-  # Safety cap only. With 32 fixed worlds the normal decision completes
+  # Safety cap only. With 128 fixed worlds the normal decision completes
   # without hitting it, so replay/bench results do not depend on the clock.
   search_budget_ms: 15000
 
@@ -49,7 +50,7 @@ micro:
   # before the wall-clock safety cap on normal states, so bench/replay are
   # stable; the total wall-clock cap still bounds many-call clear/economy
   # decisions.
-  joint_max_evals: 4000
+  joint_max_evals: 20000
   joint_candidates: 4
 
   # Number of made-hand ranks kept as setup candidates, and the maximum
@@ -68,6 +69,12 @@ micro:
   # thread count). Results are aggregated in world order, so unlimited-budget
   # runs are deterministic.
   parallel: true
+
+  # Analytic expected scoring for internal ranking. It is exact for independent
+  # scoring procs and falls back to branch enumeration for Lucky Cat, Space
+  # Joker, and probabilistic money with Bull/Bootstraps. Full predictions stay
+  # bit-exact; set false to force the old exact search everywhere.
+  fast_scoring: true
 
   # Blind economy. When a hand is already guaranteed to clear the blind,
   # compare clearing now against one deliberately low-scoring money hand (and
