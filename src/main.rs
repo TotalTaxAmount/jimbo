@@ -71,13 +71,13 @@ async fn main() {
                     }
                 }
             }
-            "autoblind" => {
+            "n" => {
                 if let Err(error) = engine.run_blind().await {
                     warn!("auto blind failed: {error}");
                 }
             }
             "help" | "?" => info!(
-                "commands: state, raw, health, start [stake] [deck], play, auto [steps], auto blind (alias autoblind), quit"
+                "commands: state, raw, health, start [stake] [deck], play, auto [steps], auto blind (alias n), quit"
             ),
             "quit" | "exit" | "q" => break,
             other => warn!("unknown command: {other}"),
