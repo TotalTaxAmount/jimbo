@@ -151,6 +151,9 @@ enum Step {
     ClearBlind,
     /// Play cards by their absolute index in the live hand.
     PlayIndices(Vec<usize>),
+    /// Play the given indices plus the live Cerulean Bell forced card. An
+    /// empty list means the forced card and one other card.
+    PlayForcedPlus(Vec<usize>),
     /// Sell the joker at an absolute index in the live joker area.
     SellJoker(usize),
     CashOut,
@@ -576,6 +579,13 @@ fn boss_scenarios() -> Vec<Scenario> {
         BossBlind::Pillar,
         "boss:pillar:play_first",
         vec![Step::PlayIndices(vec![0])],
+    ));
+    // Cerulean Bell forces one card into every play. The client adds it even
+    // when the requested indices omit it.
+    out.push(Scenario::boss_steps(
+        BossBlind::CeruleanBell,
+        "boss:cerulean:play_forced",
+        vec![Step::PlayForcedPlus(Vec::new())],
     ));
     // The Hook discards two held cards before scoring but must leave the
     // score, money, and discard count matching the client.
@@ -1745,6 +1755,9 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     if sim.active_boss() == Some(BossBlind::Water) {
         sim.discards_remaining = 0;
     }
+    // The client picks Cerulean Bell's forced card during the deal, which is
+    // not replayed when the simulator is driven to the blind manually.
+    sim.forced_card_id = live.forced_card_id;
     sim.boss_start_most_played_hand = Some(sim.most_played_hand_rank());
     if let Some(money) = scenario.initial_money {
         sim.money = money.max(0) as usize;
@@ -1832,6 +1845,15 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
                 boss: Some(format!("{} ({})", boss.name(), boss.id())),
                 target: Some(target),
             });
+        }
+        // The client re-picks Cerulean Bell's forced card on every draw from
+        // its own RNG stream. Mirror its observed choice; the simulator's own
+        // re-pick is covered by unit tests.
+        if live.active_boss() == Some(BossBlind::CeruleanBell) {
+            match live.forced_card_id {
+                Some(id) => sim.set_forced_card_id(id),
+                None => sim.clear_forced_card_id(),
+            }
         }
     }
 
@@ -2271,6 +2293,36 @@ async fn execute_step(
             play_and_check(bot, live, &ids).await?;
             sim.apply_live_action(LiveAction::Play(ids))?;
         }
+        Step::PlayForcedPlus(indices) => {
+            let cards = live.available.cards();
+            let forced = live
+                .forced_card_id
+                .ok_or("Cerulean Bell has no live forced card")?;
+            let forced_index = cards
+                .iter()
+                .position(|card| card.id == forced)
+                .ok_or("forced card is not in the live hand")?;
+            let mut indices = indices.clone();
+            if !indices.contains(&forced_index) {
+                indices.push(forced_index);
+            }
+            if indices.len() < 2 {
+                if let Some(other) = (0..cards.len()).find(|index| !indices.contains(index)) {
+                    indices.push(other);
+                }
+            }
+            let ids: Vec<usize> = indices
+                .iter()
+                .map(|index| {
+                    cards
+                        .get(*index)
+                        .map(|card| card.id)
+                        .ok_or_else(|| format!("play index {index} out of range"))
+                })
+                .collect::<Result<_, _>>()?;
+            play_and_check(bot, live, &ids).await?;
+            sim.apply_live_action(LiveAction::Play(ids))?;
+        }
         Step::SellJoker(index) => {
             // The client's disable event lands a frame after the sale
             // response; re-read until the boss flag catches up.
@@ -2637,6 +2689,7 @@ fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
         );
         cmp!("plays", live.plays, sim.plays);
         cmp!("discards", live.discards_remaining, sim.discards_remaining);
+        cmp!("forced_card_id", live.forced_card_id, sim.forced_card_id);
         if policy == DiffPolicy::BossAction {
             // Action rows must agree on the score and money the played hand
             // produced. `boss_triggered_this_hand` stays excluded because the

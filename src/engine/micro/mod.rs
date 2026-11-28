@@ -264,6 +264,13 @@ impl CandidateGenerator {
         hand: &[Card],
         selection: &[usize],
     ) -> Option<Candidate> {
+        // Cerulean Bell's forced card cannot be left out of a played hand.
+        if let Some(forced) = game.forced_card_id
+            && let Some(position) = hand.iter().position(|card| card.id == forced)
+            && !selection.contains(&position)
+        {
+            return None;
+        }
         let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
         // The Mouth zeroes any hand type other than the one locked in for the
         // round. Do not spend search budget on them.
@@ -294,9 +301,17 @@ impl CandidateGenerator {
     /// hand (the planner still prefers discards when it can draw one).
     fn enumerate_any(&self, game: &Game, hand: &[Card]) -> Vec<Candidate> {
         let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
+        let forced_position = game
+            .forced_card_id
+            .and_then(|forced| hand.iter().position(|card| card.id == forced));
         let mut candidates = Vec::new();
         for count in 1..=max_cards {
             for selection in (0..hand.len()).combinations(count) {
+                if let Some(position) = forced_position
+                    && !selection.contains(&position)
+                {
+                    continue;
+                }
                 let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
                 if let Some(evaluation) = game.calc_score_pure_summary(&cards) {
                     candidates.push(Candidate {
@@ -3327,6 +3342,35 @@ mod tests {
                 .best_hand_with_rules(game.hand_rules())
                 .expect("legal selection");
             assert!(!game.hand_debuffs(made.rank));
+        }
+    }
+
+    #[test]
+    fn cerulean_bell_play_candidates_always_include_the_forced_card() {
+        use balatro_types::BossBlind;
+
+        let hand = vec![
+            Card::new(Value::Ace, Suit::Heart),
+            Card::new(Value::King, Suit::Diamond),
+            Card::new(Value::Queen, Suit::Club),
+            Card::new(Value::Jack, Suit::Spade),
+            Card::new(Value::Ten, Suit::Heart),
+        ];
+        let mut game = game_with(hand.clone(), Vec::new());
+        game.blind = Some(Blind::Boss);
+        game.current_boss = Some(BossBlind::CeruleanBell);
+        let forced = hand[2].id;
+        game.set_forced_card_id(forced);
+
+        let generator = CandidateGenerator::new();
+        let candidates = generator.enumerate(&game, &hand);
+        assert!(!candidates.is_empty());
+        for candidate in &candidates {
+            assert!(
+                candidate.indices.contains(&2),
+                "play candidate {:?} omits the forced card",
+                candidate.indices
+            );
         }
     }
 

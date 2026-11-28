@@ -507,6 +507,18 @@ fn build_game(obs: GameState) -> Game {
         .collect();
     game.available = Available::from_cards(hand);
 
+    // Cerulean Bell marks one card `ability.forced_selection`; the client keeps
+    // it highlighted even when a play/discard asks to clear the selection.
+    if let Some(forced) = obs.hand.cards.iter().find(|card| {
+        card.state
+            .ability
+            .get("forced_selection")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }) {
+        game.set_forced_card_id(forced.id);
+    }
+
     // Balatro stores the draw pile bottom-first: the last card in
     // `G.deck.cards` is drawn next (`CardArea:draw_card_from` removes the
     // tail). `Deck` draws from the front, so reverse the reported order.
@@ -1627,6 +1639,31 @@ mod tests {
 
         let game = parse_gamestate(state).expect("state with boss key should parse");
         assert_eq!(game.current_boss, Some(BossBlind::Wall));
+    }
+
+    #[test]
+    fn imports_cerulean_bell_forced_card_from_ability() {
+        let mut state = sample_state();
+        state["blinds"]["small"]["status"] = json!("DEFEATED");
+        state["blinds"]["big"]["status"] = json!("DEFEATED");
+        state["blinds"]["boss"]["status"] = json!("CURRENT");
+        state["active_blind"] = json!({
+            "key": "bl_final_bell",
+            "name": "Cerulean Bell",
+            "chips": 600,
+            "mult": 2,
+            "effect": "",
+        });
+        state["hand"]["cards"][2]["state"]["ability"] = json!({ "forced_selection": true });
+        // Defensive: the first forced flag wins if the client reports more.
+        state["hand"]["cards"][3]["state"]["ability"] = json!({ "forced_selection": true });
+
+        let game = parse_gamestate(state).expect("Cerulean Bell state should parse");
+
+        assert_eq!(game.current_boss, Some(BossBlind::CeruleanBell));
+        assert_eq!(game.forced_card_id, Some(12));
+        assert_eq!(game.available.selected().len(), 1);
+        assert_eq!(game.available.selected()[0].id, 12);
     }
 
     #[test]
