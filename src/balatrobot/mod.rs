@@ -78,6 +78,16 @@ impl BalatroBot {
         self.game_call("select", serde_json::json!({})).await
     }
 
+    /// Force a specific blind from `BLIND_SELECT` (Boss takes an optional
+    /// `bl_*` key).
+    pub async fn force_blind(&self, blind: &str, boss: Option<&str>) -> BotResult<Game> {
+        let mut params = serde_json::json!({ "blind": blind });
+        if let Some(boss) = boss {
+            params["boss"] = serde_json::json!(boss);
+        }
+        self.game_call("force_blind", params).await
+    }
+
     // --- hand actions ----------------------------------------------------
 
     pub async fn play_hand(&self, indices: &[usize]) -> BotResult<Game> {

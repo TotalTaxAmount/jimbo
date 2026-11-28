@@ -19,8 +19,9 @@ use balatro_rs::{
     hand::SelectHand,
     joker::{JokerEffects, Jokers, SelectorValue},
     rank::HandRank,
-    stage::Stage,
+    stage::{Blind, Stage},
 };
+use balatro_types::BossBlind;
 use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
     config::Config,
@@ -31,6 +32,12 @@ use strum::IntoEnumIterator;
 use tokio::time::sleep;
 
 const BASE_SAVE: &str = "C:/users/steamuser/AppData/Roaming/Balatro/jimbo_matrix_base.save";
+/// Blind-select base used by boss scenarios; `force_blind` requires this state.
+const BASE_SELECT_SAVE: &str =
+    "C:/users/steamuser/AppData/Roaming/Balatro/jimbo_matrix_base_select.save";
+/// Scratch save used to rebuild blind-select panes after changing ante/boss.
+const BOSS_SELECT_SAVE: &str =
+    "C:/users/steamuser/AppData/Roaming/Balatro/jimbo_matrix_boss_select.save";
 const REPORT_PATH: &str = "docs/fidelity-matrix.md";
 
 type MatrixResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -92,6 +99,7 @@ enum Suite {
     Score,
     Exotic,
     Planner,
+    Boss,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,6 +124,8 @@ enum DiffPolicy {
     /// display of score/plays/discards/blind (the simulator resets the round
     /// immediately on clear).
     Economy,
+    /// Compare only the boss state a forced boss blind establishes.
+    Boss,
 }
 
 /// A live action in a multi-step scenario.
@@ -157,6 +167,8 @@ struct Scenario {
     initial_discards: Option<usize>,
     initial_chips: Option<usize>,
     diff: DiffPolicy,
+    /// Set for `Suite::Boss` scenarios: the boss forced on the live client.
+    boss: Option<BossBlind>,
 }
 
 impl Scenario {
@@ -179,6 +191,7 @@ impl Scenario {
             initial_discards: None,
             initial_chips: None,
             diff: DiffPolicy::Exact,
+            boss: None,
         }
     }
 
@@ -200,6 +213,7 @@ impl Scenario {
             initial_discards: None,
             initial_chips: None,
             diff: DiffPolicy::Exact,
+            boss: None,
         }
     }
 
@@ -216,12 +230,30 @@ impl Scenario {
             initial_discards: None,
             initial_chips: None,
             diff: DiffPolicy::Exact,
+            boss: None,
         }
     }
 
     fn with_chips(mut self, chips: usize) -> Self {
         self.initial_chips = Some(chips);
         self
+    }
+
+    fn boss(boss: BossBlind) -> Self {
+        Self {
+            name: format!("boss:{}", boss.id()),
+            jokers: Vec::new(),
+            cards: Vec::new(),
+            play: Vec::new(),
+            hands: 4,
+            suite: Suite::Boss,
+            steps: Vec::new(),
+            initial_money: None,
+            initial_discards: None,
+            initial_chips: None,
+            diff: DiffPolicy::Boss,
+            boss: Some(boss),
+        }
     }
 
     fn with_initial(mut self, money: Option<i64>, discards: Option<usize>) -> Self {
@@ -236,6 +268,7 @@ impl Scenario {
     }
 }
 
+#[derive(Default)]
 struct Row {
     name: String,
     status: String,
@@ -243,6 +276,10 @@ struct Row {
     actual_score: i64,
     actual_money: i64,
     detail: String,
+    /// Boss name for `Suite::Boss` rows.
+    boss: Option<String>,
+    /// Required score the forced boss reported.
+    target: Option<usize>,
 }
 
 // --- card sets ---------------------------------------------------------
@@ -458,6 +495,10 @@ fn planner_scenarios() -> Vec<Scenario> {
         .with_chips(49_990)
         .with_diff(DiffPolicy::Economy),
     ]
+}
+
+fn boss_scenarios() -> Vec<Scenario> {
+    BossBlind::iter().map(Scenario::boss).collect()
 }
 
 fn scenarios() -> (Vec<Scenario>, Vec<String>) {
@@ -1166,6 +1207,7 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
 
     out.extend(exotic_scenarios());
     out.extend(planner_scenarios());
+    out.extend(boss_scenarios());
 
     (out, skipped)
 }
@@ -1544,6 +1586,8 @@ async fn ensure_base(bot: &BalatroBot) -> MatrixResult<Game> {
     bot.return_to_menu().await?;
     bot.start_run("WHITE", "RED").await?;
     bot.set(json!({ "ante": 8, "round": 8 })).await?;
+    // `force_blind` requires BLIND_SELECT; keep a base at that stage too.
+    bot.save(BASE_SELECT_SAVE).await?;
     let game = bot.select_blind().await?;
     if game.required_score() < 10_000 {
         return Err(format!(
@@ -1556,7 +1600,79 @@ async fn ensure_base(bot: &BalatroBot) -> MatrixResult<Game> {
     Ok(game)
 }
 
+async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
+    let boss = scenario.boss.ok_or("boss scenario without a boss blind")?;
+    // Finishers only exist at ante 8; other bosses use their minimum ante.
+    let ante = if boss.is_finisher() {
+        8
+    } else {
+        boss.min_ante().max(1) as usize
+    };
+
+    bot.load(BASE_SELECT_SAVE).await?;
+    let select_state = bot
+        .set(json!({
+            "ante": ante,
+            "round": 8,
+            "ante_scaling": 1.0,
+            "boss": boss.id(),
+        }))
+        .await?;
+    // The panes are built from the saved ante/boss choices; rebuild them so
+    // force_blind selects the requested boss instead of the base's old pick.
+    bot.save(BOSS_SELECT_SAVE).await?;
+    bot.load(BOSS_SELECT_SAVE).await?;
+
+    let live = bot.force_blind("Boss", Some(boss.id())).await?;
+    let target = live.required_score();
+
+    // Drive the simulator to the same boss from the same blind-select base.
+    // `select_blind` is private to the engine and needs the Small/Big rounds
+    // cleared first, so mirror the Boss-selection state it establishes.
+    let mut sim = select_state;
+    sim.required_score_override = None;
+    sim.current_boss = Some(boss);
+    sim.blind = Some(Blind::Boss);
+    sim.stage = Stage::Blind(Blind::Boss);
+    sim.plays = sim.plays_per_round();
+    sim.discards_remaining = sim.discards_per_round();
+    if sim.active_boss() == Some(BossBlind::Water) {
+        sim.discards_remaining = 0;
+    }
+    sim.boss_start_most_played_hand = Some(sim.most_played_hand_rank());
+
+    let failures = diff_state(&live, &sim, DiffPolicy::Boss);
+    let detail = if failures.is_empty() {
+        format!("state matches ({:?})", scenario.diff)
+    } else {
+        let first = failures[0]
+            .split(':')
+            .next()
+            .unwrap_or("unknown")
+            .to_string();
+        format!("first divergence: {first}; {}", failures.join("; "))
+    };
+
+    Ok(Row {
+        name: scenario.name.clone(),
+        status: if failures.is_empty() {
+            "OK".to_string()
+        } else {
+            "FAIL".to_string()
+        },
+        prediction: None,
+        actual_score: 0,
+        actual_money: 0,
+        detail,
+        boss: Some(format!("{} ({})", boss.name(), boss.id())),
+        target: Some(target),
+    })
+}
+
 async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
+    if scenario.suite == Suite::Boss {
+        return run_boss(bot, scenario).await;
+    }
     for joker in &scenario.jokers {
         match Jokers::from_id(joker.key) {
             Some(parsed) if parsed.is_implemented() => {}
@@ -1568,6 +1684,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
                     actual_score: 0,
                     actual_money: 0,
                     detail: String::new(),
+                    ..Row::default()
                 });
             }
             None => {
@@ -1578,6 +1695,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
                     actual_score: 0,
                     actual_money: 0,
                     detail: String::new(),
+                    ..Row::default()
                 });
             }
         }
@@ -1628,6 +1746,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
                 actual_score: 0,
                 actual_money: 0,
                 detail: String::new(),
+                ..Row::default()
             });
         }
     }
@@ -1656,6 +1775,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
             actual_score: 0,
             actual_money: 0,
             detail: String::new(),
+            ..Row::default()
         });
     }
     let indices: Vec<usize> = offsets.iter().map(|offset| start + offset).collect();
@@ -1669,6 +1789,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
             actual_score: 0,
             actual_money: 0,
             detail: String::new(),
+            ..Row::default()
         });
     };
 
@@ -1690,6 +1811,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
             actual_score: 0,
             actual_money: 0,
             detail: String::new(),
+            ..Row::default()
         });
     }
 
@@ -1769,6 +1891,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
         actual_score,
         actual_money,
         detail: String::new(),
+        ..Row::default()
     })
 }
 
@@ -2232,6 +2355,51 @@ fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
         };
     }
 
+    if policy == DiffPolicy::Boss {
+        cmp!("current_boss", live.current_boss, sim.current_boss);
+        cmp!(
+            "required_score",
+            live.required_score(),
+            sim.required_score()
+        );
+        cmp!("plays", live.plays, sim.plays);
+        cmp!("discards", live.discards_remaining, sim.discards_remaining);
+        cmp!(
+            "boss_triggered_this_hand",
+            live.boss_triggered_this_hand(),
+            sim.boss_triggered_this_hand()
+        );
+        let mut live_jokers: Vec<usize> = live.debuffed_joker_ids().iter().copied().collect();
+        live_jokers.sort_unstable();
+        let mut sim_jokers: Vec<usize> = sim.debuffed_joker_ids().iter().copied().collect();
+        sim_jokers.sort_unstable();
+        cmp!("debuffed_joker_ids", live_jokers, sim_jokers);
+        cmp!(
+            "boss_disabled_by_luchador",
+            live.boss_disabled_by_luchador(),
+            sim.boss_disabled_by_luchador()
+        );
+        cmp!(
+            "boss_disabled_by_sale",
+            live.boss_disabled_by_sale(),
+            sim.boss_disabled_by_sale()
+        );
+        // The client only recomputes `most_played_poker_hand` at the end of a
+        // boss round and starts the run with the "High Card" default. Before
+        // any hand is recorded that value carries no signal, so compare only
+        // once the run has real play counts.
+        let has_recorded_plays =
+            HandRank::iter().any(|rank| live.planetarium.level(rank).plays > 0);
+        if has_recorded_plays {
+            cmp!(
+                "boss_start_most_played_hand",
+                live.boss_start_most_played_hand,
+                sim.boss_start_most_played_hand
+            );
+        }
+        return out;
+    }
+
     cmp!("money", live.money, sim.money);
     cmp!("debt", live.debt, sim.debt);
     let allow_random_side_effects = matches!(
@@ -2384,6 +2552,7 @@ async fn run_exotic(
                 actual_score: 0,
                 actual_money: 0,
                 detail: String::new(),
+                ..Row::default()
             });
         }
     }
@@ -2407,6 +2576,7 @@ async fn run_exotic(
         actual_score: live.score as i64 - before_score as i64,
         actual_money: live.money as i64 - before_money,
         detail,
+        ..Row::default()
     })
 }
 
@@ -2475,12 +2645,16 @@ fn format_report(rows: &[Row], skipped: &[String], base_hand: &str) -> String {
         .collect();
     if !interesting.is_empty() {
         report.push_str("## Mismatches / errors / skips\n\n");
-        report.push_str("| scenario | status | predicted score | actual | predicted $ | actual $ | triggers | detail |\n");
-        report.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        report.push_str("| scenario | boss | target | status | predicted score | actual | predicted $ | actual $ | triggers | detail |\n");
+        report.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
         for row in interesting {
             report.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {:+} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} | {:+} | {} | {} |\n",
                 row.name,
+                row.boss.as_deref().unwrap_or("-"),
+                row.target
+                    .map(|target| target.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
                 row.status,
                 format_score(row),
                 row.actual_score,
@@ -2499,13 +2673,17 @@ fn format_report(rows: &[Row], skipped: &[String], base_hand: &str) -> String {
 
     report.push_str("## All scenarios\n\n");
     report.push_str(
-        "| scenario | status | predicted score | actual | predicted $ | actual $ | triggers | detail |\n",
+        "| scenario | boss | target | status | predicted score | actual | predicted $ | actual $ | triggers | detail |\n",
     );
-    report.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    report.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for row in rows {
         report.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {:+} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {:+} | {} | {} |\n",
             row.name,
+            row.boss.as_deref().unwrap_or("-"),
+            row.target
+                .map(|target| target.to_string())
+                .unwrap_or_else(|| "-".to_string()),
             row.status,
             format_score(row),
             row.actual_score,
@@ -2529,6 +2707,31 @@ fn format_report(rows: &[Row], skipped: &[String], base_hand: &str) -> String {
     report
 }
 
+fn parse_boss(value: &str) -> MatrixResult<BossBlind> {
+    if let Some(boss) = BossBlind::from_id(value.trim()) {
+        return Ok(boss);
+    }
+    let token = value
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("the ")
+        .replace(' ', "_")
+        .replace('-', "_");
+    BossBlind::iter()
+        .find(|boss| {
+            let id_token = boss.id().trim_start_matches("bl_");
+            let short_id = id_token.replace("final_", "");
+            let name_token = boss
+                .name()
+                .to_ascii_lowercase()
+                .trim_start_matches("the ")
+                .replace(' ', "_");
+            let debug = format!("{boss:?}").to_ascii_lowercase();
+            token == id_token || token == short_id || token == name_token || token == debug
+        })
+        .ok_or_else(|| format!("unknown boss {value}; expected a bl_* id or short name").into())
+}
+
 #[tokio::main]
 async fn main() -> MatrixResult<()> {
     pretty_env_logger::formatted_builder()
@@ -2539,6 +2742,7 @@ async fn main() -> MatrixResult<()> {
     let mut filter: Option<String> = None;
     let mut limit = usize::MAX;
     let mut suite = Some(Suite::Score);
+    let mut boss_filter: Option<BossBlind> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2550,15 +2754,20 @@ async fn main() -> MatrixResult<()> {
                     .parse()
                     .map_err(|_| "--limit must be a number")?;
             }
+            "--boss" => {
+                let value = args.next().ok_or("--boss needs a value")?;
+                boss_filter = Some(parse_boss(&value)?);
+            }
             "--suite" => {
                 suite = match args.next().ok_or("--suite needs a value")?.as_str() {
                     "score" => Some(Suite::Score),
                     "exotic" => Some(Suite::Exotic),
                     "planner" => Some(Suite::Planner),
+                    "boss" => Some(Suite::Boss),
                     "all" => None,
                     other => {
                         return Err(format!(
-                            "unknown suite {other}; expected score, exotic, planner, or all"
+                            "unknown suite {other}; expected score, exotic, planner, boss, or all"
                         )
                         .into());
                     }
@@ -2566,7 +2775,7 @@ async fn main() -> MatrixResult<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "matrix [--suite score|exotic|planner|all] [--filter substring] [--limit N]"
+                    "matrix [--suite score|exotic|planner|boss|all] [--boss bl_id|short_name] [--filter substring] [--limit N]"
                 );
                 return Ok(());
             }
@@ -2594,6 +2803,7 @@ async fn main() -> MatrixResult<()> {
         .iter()
         .filter(|scenario| {
             suite.is_none_or(|suite| scenario.suite == suite)
+                && boss_filter.is_none_or(|boss| scenario.boss == Some(boss))
                 && filter
                     .as_ref()
                     .is_none_or(|needle| scenario.name.contains(needle.as_str()))
@@ -2629,8 +2839,19 @@ async fn main() -> MatrixResult<()> {
                     actual_score: 0,
                     actual_money: 0,
                     detail: String::new(),
+                    boss: scenario
+                        .boss
+                        .map(|boss| format!("{} ({})", boss.name(), boss.id())),
+                    target: None,
                 });
             }
+        }
+    }
+
+    if suite == Some(Suite::Boss) || boss_filter.is_some() {
+        // Leave the client in a usable blind-select state after boss forcing.
+        if let Err(error) = bot.load(BASE_SELECT_SAVE).await {
+            eprintln!("cleanup: could not restore the blind-select base: {error}");
         }
     }
 

@@ -154,6 +154,10 @@ pub struct ActiveBlind {
     /// The Eye's already-played hand types, when the client exposes them.
     #[serde(default)]
     pub hands: Option<HashMap<String, bool>>,
+    /// Generic client disable flag for the active blind (Luchador sale,
+    /// Verdant Leaf Joker sale, or a modded boss).
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -258,6 +262,9 @@ pub struct RoundInfo {
     pub reroll_cost: usize,
     #[serde(deserialize_with = "number::usize")]
     pub chips: usize,
+    /// The client's most-played poker hand for The Ox, when exposed.
+    #[serde(default)]
+    pub most_played_poker_hand: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -359,6 +366,18 @@ fn build_game(obs: GameState) -> Game {
         .filter(|chips| *chips > 0)
         .or_else(|| current_target(&obs.blinds));
     game.current_boss = boss;
+
+    // The Ox's target and the generic client boss-disable flag. Both are
+    // optional in the payload so older clients keep parsing.
+    game.boss_start_most_played_hand = obs
+        .round
+        .most_played_poker_hand
+        .as_deref()
+        .and_then(hand_rank_from_name)
+        .map(|rank| rank.scoring_rank());
+    if active.is_some_and(|blind| blind.disabled) {
+        game.set_boss_disabled_by_sale(true);
+    }
 
     // The Mouth locks the round to its first played hand type. Prefer the
     // client's `only_hand`; fall back to inference only when unambiguous.
@@ -1602,6 +1621,26 @@ mod tests {
 
         let game = parse_gamestate(state).expect("state with boss key should parse");
         assert_eq!(game.current_boss, Some(BossBlind::Wall));
+    }
+
+    #[test]
+    fn imports_boss_start_most_played_hand_and_disabled_flag() {
+        let mut state = sample_state();
+        activate_crimson_heart(&mut state);
+        state["round"]["most_played_poker_hand"] = json!("Flush");
+        state["active_blind"]["disabled"] = json!(true);
+
+        let game = parse_gamestate(state).expect("boss observation state should parse");
+        assert_eq!(game.boss_start_most_played_hand, Some(HandRank::Flush));
+        assert!(game.boss_disabled_by_sale());
+        assert_eq!(game.active_boss(), None);
+    }
+
+    #[test]
+    fn leaves_absent_boss_observation_fields_unset() {
+        let game = parse_gamestate(sample_state()).expect("sample state should parse");
+        assert_eq!(game.boss_start_most_played_hand, None);
+        assert!(!game.boss_disabled_by_sale());
     }
 
     #[test]
