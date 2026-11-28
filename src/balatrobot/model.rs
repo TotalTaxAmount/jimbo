@@ -538,7 +538,13 @@ fn build_game(obs: GameState) -> Game {
         .filter(|card| card.state.debuff)
         .map(|card| card.id)
         .collect();
-    game.set_debuffed_cards(debuffed_cards);
+    // A disabled boss applies no debuffs. The client can still report stale
+    // flags for a moment after a Verdant Leaf sale, so trust the disable.
+    if game.boss_disabled_by_sale() {
+        game.set_debuffed_cards(HashSet::new());
+    } else {
+        game.set_debuffed_cards(debuffed_cards);
+    }
 
     if let Some(max_id) = obs
         .hand

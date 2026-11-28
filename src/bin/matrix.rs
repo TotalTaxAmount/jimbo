@@ -151,6 +151,8 @@ enum Step {
     ClearBlind,
     /// Play cards by their absolute index in the live hand.
     PlayIndices(Vec<usize>),
+    /// Sell the joker at an absolute index in the live joker area.
+    SellJoker(usize),
     CashOut,
     NextRound,
     SelectBlind,
@@ -272,6 +274,11 @@ impl Scenario {
     fn with_initial(mut self, money: Option<i64>, discards: Option<usize>) -> Self {
         self.initial_money = money;
         self.initial_discards = discards;
+        self
+    }
+
+    fn with_jokers(mut self, jokers: &[JokerSpec]) -> Self {
+        self.jokers = jokers.to_vec();
         self
     }
 
@@ -577,6 +584,20 @@ fn boss_scenarios() -> Vec<Scenario> {
         "boss:hook:play_first",
         vec![Step::PlayIndices(vec![0])],
     ));
+    // Verdant Leaf debuffs every playing card; selling any Joker disables it.
+    out.push(Scenario::boss_steps(
+        BossBlind::VerdantLeaf,
+        "boss:verdant:play_first",
+        vec![Step::PlayIndices(vec![0])],
+    ));
+    out.push(
+        Scenario::boss_steps(
+            BossBlind::VerdantLeaf,
+            "boss:verdant:sell_joker_play",
+            vec![Step::SellJoker(0), Step::PlayIndices(vec![0])],
+        )
+        .with_jokers(&[j("j_joker")]),
+    );
     out
 }
 
@@ -1777,10 +1798,18 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     // Clone the live forced state so card ids line up, then drive both sides
     // through the same steps.
     let mut live = live;
+    // Scenario Jokers join the forced boss state before any action so their
+    // live ids are mirrored by the simulator clone below.
+    for joker in &scenario.jokers {
+        live = bot.add(joker_json(joker)).await?;
+    }
     let mut sim = live.clone();
     let before_score = live.score;
     let before_money = live.available_money();
     let mut prediction: Option<ScoreEvaluation> = None;
+    // Score/money when the predicted play starts; earlier steps (a Joker
+    // sale) are outside what the play prediction models.
+    let mut play_before: Option<(usize, i64)> = None;
 
     for (index, step) in scenario.steps.iter().enumerate() {
         if let Step::PlayIndices(indices) = step {
@@ -1789,6 +1818,7 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
                 .iter()
                 .filter_map(|index| cards.get(*index).copied())
                 .collect();
+            play_before = Some((live.score, live.available_money()));
             prediction = live.calc_score_pure(&played);
         }
         if let Err(error) = execute_step(bot, step, &mut live, &mut sim, &[]).await {
@@ -1819,29 +1849,33 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
         ));
     }
     // These hands are deterministic, so the stored prediction must equal the
-    // live delta exactly unless a probabilistic trigger was reported.
+    // played hand's delta exactly unless a probabilistic trigger was reported.
     if let Some(evaluation) = prediction.as_ref() {
+        let played_score =
+            play_before.map_or(actual_score, |(score, _)| live.score as i64 - score as i64);
+        let played_money =
+            play_before.map_or(actual_money, |(_, money)| live.available_money() - money);
         let score_ok = if evaluation.triggers == 0 {
-            evaluation.score == actual_score as f64
+            evaluation.score == played_score as f64
         } else {
-            actual_score as f64 >= evaluation.min_score as f64
-                && actual_score as f64 <= evaluation.max_score as f64
+            played_score as f64 >= evaluation.min_score as f64
+                && played_score as f64 <= evaluation.max_score as f64
         };
         if !score_ok {
             failures.push(format!(
-                "predicted_score: expected {} ({}..{}), live {actual_score}",
+                "predicted_score: expected {} ({}..{}), live {played_score}",
                 evaluation.score, evaluation.min_score, evaluation.max_score
             ));
         }
         let money_ok = if evaluation.triggers == 0 {
-            evaluation.money_delta == actual_money as f64
+            evaluation.money_delta == played_money as f64
         } else {
             true
         };
         if !money_ok {
             failures.push(format!(
-                "predicted_money: expected {:+.2}, live {actual_money:+}",
-                evaluation.money_delta
+                "predicted_money: expected {:+.2}, live {:+.2}",
+                evaluation.money_delta, played_money
             ));
         }
     }
@@ -2236,6 +2270,20 @@ async fn execute_step(
                 .collect::<Result<_, _>>()?;
             play_and_check(bot, live, &ids).await?;
             sim.apply_live_action(LiveAction::Play(ids))?;
+        }
+        Step::SellJoker(index) => {
+            // The client's disable event lands a frame after the sale
+            // response; re-read until the boss flag catches up.
+            sim.apply_live_action(LiveAction::SellJoker(*index))?;
+            bot.sell_joker(*index).await?;
+            *live = bot.get_gamestate().await?;
+            for _ in 0..5 {
+                if live.boss_disabled_by_sale() == sim.boss_disabled_by_sale() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                *live = bot.get_gamestate().await?;
+            }
         }
         Step::DiscardAdded(offsets) => {
             let ids = resolve_added_ids(added_ids, offsets)?;

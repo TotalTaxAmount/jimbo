@@ -124,6 +124,12 @@ impl BalatroBot {
             .await
     }
 
+    /// Sell the joker at a 0-based index in the live joker area.
+    pub async fn sell_joker(&self, index: usize) -> BotResult<Game> {
+        self.game_call("sell", serde_json::json!({ "joker": index }))
+            .await
+    }
+
     // --- round / shop transitions ---------------------------------------
 
     pub async fn cash_out(&self) -> BotResult<Game> {
