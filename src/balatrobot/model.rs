@@ -1435,6 +1435,21 @@ mod tests {
         })
     }
 
+    /// Put the sample state inside an active Crimson Heart round so Joker
+    /// debuff flags are meaningful under the boss-gated semantics.
+    fn activate_crimson_heart(state: &mut serde_json::Value) {
+        state["blinds"]["small"]["status"] = json!("DEFEATED");
+        state["blinds"]["big"]["status"] = json!("DEFEATED");
+        state["blinds"]["boss"]["status"] = json!("CURRENT");
+        state["active_blind"] = json!({
+            "key": "bl_final_heart",
+            "name": "Crimson Heart",
+            "chips": 600,
+            "mult": 2,
+            "effect": "",
+        });
+    }
+
     #[test]
     fn parses_mouth_only_hand_and_hands_played() {
         let mut state = sample_state();
@@ -1625,6 +1640,7 @@ mod tests {
     #[test]
     fn imports_debuffed_jokers_from_the_client() {
         let mut state = sample_state();
+        activate_crimson_heart(&mut state);
         // sample_state's Joker has client id 3; parse_joker maps that to the
         // engine instance id 4.
         state["jokers"]["cards"][0]["state"] = json!({ "debuff": true });
@@ -1638,6 +1654,7 @@ mod tests {
     #[test]
     fn a_debuffed_juggler_does_not_inflate_the_derived_base_hand_size() {
         let mut state = sample_state();
+        activate_crimson_heart(&mut state);
         state["jokers"]["cards"][0]["key"] = json!("j_juggler");
         state["jokers"]["cards"][0]["label"] = json!("Juggler");
         state["jokers"]["cards"][0]["cost"] = json!({ "sell": 2, "buy": 4 });
