@@ -2732,7 +2732,7 @@ async fn live_replay(
             .join(", ")
     );
     println!("  plan: {}", plan_signature(&plan));
-    ]
+
     println!(
         "  run seed: {}",
         game.seed_str.as_deref().unwrap_or("<none; boss forced>")
