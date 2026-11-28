@@ -570,6 +570,13 @@ fn boss_scenarios() -> Vec<Scenario> {
         "boss:pillar:play_first",
         vec![Step::PlayIndices(vec![0])],
     ));
+    // The Hook discards two held cards before scoring but must leave the
+    // score, money, and discard count matching the client.
+    out.push(Scenario::boss_steps(
+        BossBlind::Hook,
+        "boss:hook:play_first",
+        vec![Step::PlayIndices(vec![0])],
+    ));
     out
 }
 
