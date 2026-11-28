@@ -104,6 +104,16 @@ impl BalatroBot {
             .await
     }
 
+    /// Sort the hand using the client's own comparator.
+    pub async fn sort_hand(&self, sort: balatro_rs::action::SortBy) -> BotResult<Game> {
+        let by = match sort {
+            balatro_rs::action::SortBy::Rank => "rank",
+            balatro_rs::action::SortBy::Suit => "suit",
+        };
+        self.game_call("sort", serde_json::json!({ "by": by }))
+            .await
+    }
+
     // --- round / shop transitions ---------------------------------------
 
     pub async fn cash_out(&self) -> BotResult<Game> {
