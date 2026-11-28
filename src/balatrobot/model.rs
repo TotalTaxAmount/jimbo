@@ -393,6 +393,19 @@ fn build_game(obs: GameState) -> Game {
 
     game.jokers = obs.jokers.cards.iter().filter_map(parse_joker).collect();
     game.config.joker_slots = obs.jokers.limit.max(game.jokers.len()).max(5);
+    // The client is authoritative on disabled Jokers (Crimson Heart's chosen
+    // Joker, modded bosses). `parse_joker` uses `info.id + 1` as the engine
+    // instance id; keep that convention here. Set this before the effect
+    // registry and the base hand/play/discard derivation so boss-aware jokers
+    // and passive deltas see the disabled set.
+    let debuffed_jokers: HashSet<usize> = obs
+        .jokers
+        .cards
+        .iter()
+        .filter(|joker| joker.state.debuff)
+        .map(|joker| joker.id + 1)
+        .collect();
+    game.set_debuffed_jokers(debuffed_jokers);
     // Global (game-level) counters that `balatro-rs` keeps outside
     // `JokerState`. They must be seeded before the effect registry is built so
     // imported state scores correctly.
@@ -1607,6 +1620,33 @@ mod tests {
         let game = parse_gamestate(state).expect("Juggler state should parse");
         assert_eq!(game.config.available, 8);
         assert_eq!(game.hand_size(), 9);
+    }
+
+    #[test]
+    fn imports_debuffed_jokers_from_the_client() {
+        let mut state = sample_state();
+        // sample_state's Joker has client id 3; parse_joker maps that to the
+        // engine instance id 4.
+        state["jokers"]["cards"][0]["state"] = json!({ "debuff": true });
+
+        let game = parse_gamestate(state).expect("debuffed Joker state should parse");
+        assert!(game.is_joker_debuffed(4));
+        assert_eq!(game.debuffed_joker_ids().len(), 1);
+        assert_eq!(game.hand_size(), game.config.available);
+    }
+
+    #[test]
+    fn a_debuffed_juggler_does_not_inflate_the_derived_base_hand_size() {
+        let mut state = sample_state();
+        state["jokers"]["cards"][0]["key"] = json!("j_juggler");
+        state["jokers"]["cards"][0]["label"] = json!("Juggler");
+        state["jokers"]["cards"][0]["cost"] = json!({ "sell": 2, "buy": 4 });
+        state["jokers"]["cards"][0]["state"] = json!({ "debuff": true });
+        state["hand"]["limit"] = json!(8);
+
+        let game = parse_gamestate(state).expect("debuffed Juggler state should parse");
+        assert_eq!(game.config.available, 8);
+        assert_eq!(game.hand_size(), 8);
     }
 
     #[test]

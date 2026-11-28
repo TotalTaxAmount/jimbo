@@ -516,6 +516,9 @@ fn generate_case(
     let jokers = generate_jokers(&mut rng, config, virtual_ante);
     let joker_count = jokers.len();
     game.jokers = jokers;
+    // Generated states start mid-hand; let the boss pick its disabled Joker
+    // before the base hand/play/discard sizes are derived.
+    game.reroll_boss_hand_debuff();
 
     // Generate a hand of the requested size, back-solving the base hand size
     // from the jokers' hand-size modifiers so the initial state is coherent.
@@ -2729,9 +2732,7 @@ async fn live_replay(
             .join(", ")
     );
     println!("  plan: {}", plan_signature(&plan));
-    println!(
-        "  note: starts a new White/Red run and restores the hand, jokers, levels, boss, target, and counters; draw/discard pile contents are not restored"
-    );
+    ]
     println!(
         "  run seed: {}",
         game.seed_str.as_deref().unwrap_or("<none; boss forced>")
@@ -2786,11 +2787,7 @@ async fn live_replay(
         20,
     )
     .await
-    .map_err(|error| {
-        format!(
-            "force_blind failed: {error}. Reload the jimbo BalatroBot mod (force_blind endpoint) and retry"
-        )
-    })?;
+    .map_err(|error| format!("force_blind failed: {error}"))?;
     let selected = bot
         .get_gamestate()
         .await
@@ -2804,11 +2801,7 @@ async fn live_replay(
 
     live_call(&bot, "restore", restore_json(&spec), 30)
         .await
-        .map_err(|error| {
-            format!(
-                "restore endpoint failed: {error}. Reload the jimbo BalatroBot mod (restore endpoint) and retry"
-            )
-        })?;
+        .map_err(|error| format!("restore endpoint failed: {error}"))?;
     let before = bot
         .get_gamestate()
         .await
@@ -3097,7 +3090,7 @@ fn load_mismatch_replay(
     let record: JsonValue = serde_json::from_str(&source)
         .map_err(|error| format!("parse {}: {error}", path.display()))?;
 
-    let game = if record
+    let mut game = if record
         .get("state")
         .filter(|value| !value.is_null())
         .is_some()
@@ -3115,6 +3108,22 @@ fn load_mismatch_replay(
             path.display()
         )));
     };
+
+    // A captured `before` state serializes the engine's jokers, not the
+    // client's transient debuff flags. When `raw_before` exists, use it for
+    // the disabled-Joker set so live replay plans see the same Crimson Heart
+    // choice as the capture.
+    if record
+        .get("state")
+        .filter(|value| !value.is_null())
+        .is_none()
+        && let Some(raw) = record.get("raw_before").filter(|value| !value.is_null())
+        && let Ok(live) = parse_gamestate(raw.clone())
+    {
+        game.set_debuffed_jokers(live.debuffed_joker_ids().clone());
+        // `Game::from_json` built the effect registry before the overlay.
+        game.register_jokers();
+    }
 
     let plan = record
         .get("plan")
