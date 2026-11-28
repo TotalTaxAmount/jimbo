@@ -15,7 +15,7 @@ use std::time::Duration;
 use balatro_rs::{
     available::Available,
     card::{Card, Enhancement, Suit, Value, card_display},
-    game::{Game, LiveAction},
+    game::{Game, LiveAction, ScoreEvaluation},
     hand::SelectHand,
     joker::{JokerEffects, Jokers, SelectorValue},
     rank::HandRank,
@@ -126,6 +126,9 @@ enum DiffPolicy {
     Economy,
     /// Compare only the boss state a forced boss blind establishes.
     Boss,
+    /// Like `Boss`, but after a live action. The client gamestate does not
+    /// expose `boss_triggered_this_hand`, so that field is skipped.
+    BossAction,
 }
 
 /// A live action in a multi-step scenario.
@@ -146,6 +149,8 @@ enum Step {
     /// Set chips to target-1, reset money/hands/discards, and play the first
     /// card to clear the current blind.
     ClearBlind,
+    /// Play cards by their absolute index in the live hand.
+    PlayIndices(Vec<usize>),
     CashOut,
     NextRound,
     SelectBlind,
@@ -254,6 +259,14 @@ impl Scenario {
             diff: DiffPolicy::Boss,
             boss: Some(boss),
         }
+    }
+
+    /// A boss scenario that also plays a hand after forcing the boss.
+    fn boss_steps(boss: BossBlind, name: &str, steps: Vec<Step>) -> Self {
+        let mut scenario = Self::boss(boss);
+        scenario.name = name.to_string();
+        scenario.steps = steps;
+        scenario
     }
 
     fn with_initial(mut self, money: Option<i64>, discards: Option<usize>) -> Self {
@@ -498,7 +511,32 @@ fn planner_scenarios() -> Vec<Scenario> {
 }
 
 fn boss_scenarios() -> Vec<Scenario> {
-    BossBlind::iter().map(Scenario::boss).collect()
+    let mut out: Vec<Scenario> = BossBlind::iter().map(Scenario::boss).collect();
+    // Start-state only: the Needle must clamp the round to a single play.
+    out.push(Scenario::boss_steps(
+        BossBlind::Needle,
+        "boss:needle:one_play",
+        Vec::new(),
+    ));
+    // Action coverage: the generic suite only compares the forced start
+    // state, so play a hand to exercise the Flint rounding and the Psychic
+    // full-hand debuff.
+    out.push(Scenario::boss_steps(
+        BossBlind::Flint,
+        "boss:flint:play_first",
+        vec![Step::PlayIndices(vec![0])],
+    ));
+    out.push(Scenario::boss_steps(
+        BossBlind::Psychic,
+        "boss:psychic:four_cards",
+        vec![Step::PlayIndices(vec![0, 1, 2, 3])],
+    ));
+    out.push(Scenario::boss_steps(
+        BossBlind::Psychic,
+        "boss:psychic:five_cards",
+        vec![Step::PlayIndices(vec![0, 1, 2, 3, 4])],
+    ));
+    out
 }
 
 fn scenarios() -> (Vec<Scenario>, Vec<String>) {
@@ -1635,13 +1673,130 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     sim.blind = Some(Blind::Boss);
     sim.stage = Stage::Blind(Blind::Boss);
     sim.plays = sim.plays_per_round();
+    if sim.active_boss() == Some(BossBlind::Needle) {
+        sim.plays = 1;
+    }
     sim.discards_remaining = sim.discards_per_round();
     if sim.active_boss() == Some(BossBlind::Water) {
         sim.discards_remaining = 0;
     }
     sim.boss_start_most_played_hand = Some(sim.most_played_hand_rank());
 
-    let failures = diff_state(&live, &sim, DiffPolicy::Boss);
+    let start_failures = diff_state(&live, &sim, DiffPolicy::Boss);
+
+    if scenario.steps.is_empty() {
+        let detail = if start_failures.is_empty() {
+            format!("state matches ({:?})", scenario.diff)
+        } else {
+            let first = start_failures[0]
+                .split(':')
+                .next()
+                .unwrap_or("unknown")
+                .to_string();
+            format!("first divergence: {first}; {}", start_failures.join("; "))
+        };
+
+        return Ok(Row {
+            name: scenario.name.clone(),
+            status: if start_failures.is_empty() {
+                "OK".to_string()
+            } else {
+                "FAIL".to_string()
+            },
+            prediction: None,
+            actual_score: 0,
+            actual_money: 0,
+            detail,
+            boss: Some(format!("{} ({})", boss.name(), boss.id())),
+            target: Some(target),
+        });
+    }
+
+    // Action scenarios must agree on the forced state before playing.
+    if !start_failures.is_empty() {
+        return Ok(Row {
+            name: scenario.name.clone(),
+            status: "FAIL".to_string(),
+            prediction: None,
+            actual_score: 0,
+            actual_money: 0,
+            detail: format!("start state: {}", start_failures.join("; ")),
+            boss: Some(format!("{} ({})", boss.name(), boss.id())),
+            target: Some(target),
+        });
+    }
+
+    // Clone the live forced state so card ids line up, then drive both sides
+    // through the same steps.
+    let mut live = live;
+    let mut sim = live.clone();
+    let before_score = live.score;
+    let before_money = live.money as i64;
+    let mut prediction: Option<ScoreEvaluation> = None;
+
+    for (index, step) in scenario.steps.iter().enumerate() {
+        if let Step::PlayIndices(indices) = step {
+            let cards = live.available.cards();
+            let played: Vec<Card> = indices
+                .iter()
+                .filter_map(|index| cards.get(*index).copied())
+                .collect();
+            prediction = live.calc_score_pure(&played);
+        }
+        if let Err(error) = execute_step(bot, step, &mut live, &mut sim, &[]).await {
+            return Ok(Row {
+                name: scenario.name.clone(),
+                status: format!("ERROR: step {}: {error}", index + 1),
+                prediction: None,
+                actual_score: 0,
+                actual_money: 0,
+                detail: String::new(),
+                boss: Some(format!("{} ({})", boss.name(), boss.id())),
+                target: Some(target),
+            });
+        }
+    }
+
+    let actual_score = live.score as i64 - before_score as i64;
+    let actual_money = live.money as i64 - before_money;
+    let sim_score = sim.score as i64 - before_score as i64;
+    let sim_money = sim.money as i64 - before_money;
+    let mut failures = diff_state(&live, &sim, DiffPolicy::BossAction);
+    if sim_score != actual_score {
+        failures.push(format!("score_delta: live {actual_score}, sim {sim_score}"));
+    }
+    if sim_money != actual_money {
+        failures.push(format!(
+            "money_delta: live {actual_money:+}, sim {sim_money:+}"
+        ));
+    }
+    // These hands are deterministic, so the stored prediction must equal the
+    // live delta exactly unless a probabilistic trigger was reported.
+    if let Some(evaluation) = prediction.as_ref() {
+        let score_ok = if evaluation.triggers == 0 {
+            evaluation.score == actual_score as f64
+        } else {
+            actual_score as f64 >= evaluation.min_score as f64
+                && actual_score as f64 <= evaluation.max_score as f64
+        };
+        if !score_ok {
+            failures.push(format!(
+                "predicted_score: expected {} ({}..{}), live {actual_score}",
+                evaluation.score, evaluation.min_score, evaluation.max_score
+            ));
+        }
+        let money_ok = if evaluation.triggers == 0 {
+            evaluation.money_delta == actual_money as f64
+        } else {
+            true
+        };
+        if !money_ok {
+            failures.push(format!(
+                "predicted_money: expected {:+.2}, live {actual_money:+}",
+                evaluation.money_delta
+            ));
+        }
+    }
     let detail = if failures.is_empty() {
         format!("state matches ({:?})", scenario.diff)
     } else {
@@ -1660,9 +1815,17 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
         } else {
             "FAIL".to_string()
         },
-        prediction: None,
-        actual_score: 0,
-        actual_money: 0,
+        prediction: prediction.map(|evaluation| {
+            (
+                evaluation.score,
+                evaluation.min_score,
+                evaluation.max_score,
+                evaluation.money_delta,
+                evaluation.triggers,
+            )
+        }),
+        actual_score,
+        actual_money,
         detail,
         boss: Some(format!("{} ({})", boss.name(), boss.id())),
         target: Some(target),
@@ -2012,6 +2175,20 @@ async fn execute_step(
             play_and_check(bot, live, &ids).await?;
             sim.apply_live_action(LiveAction::Play(ids))?;
         }
+        Step::PlayIndices(indices) => {
+            let cards = live.available.cards();
+            let ids: Vec<usize> = indices
+                .iter()
+                .map(|index| {
+                    cards
+                        .get(*index)
+                        .map(|card| card.id)
+                        .ok_or_else(|| format!("play index {index} out of range"))
+                })
+                .collect::<Result<_, _>>()?;
+            play_and_check(bot, live, &ids).await?;
+            sim.apply_live_action(LiveAction::Play(ids))?;
+        }
         Step::DiscardAdded(offsets) => {
             let ids = resolve_added_ids(added_ids, offsets)?;
             let indices = ids_to_indices(live, &ids)?;
@@ -2355,7 +2532,7 @@ fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
         };
     }
 
-    if policy == DiffPolicy::Boss {
+    if matches!(policy, DiffPolicy::Boss | DiffPolicy::BossAction) {
         cmp!("current_boss", live.current_boss, sim.current_boss);
         cmp!(
             "required_score",
@@ -2364,11 +2541,20 @@ fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
         );
         cmp!("plays", live.plays, sim.plays);
         cmp!("discards", live.discards_remaining, sim.discards_remaining);
-        cmp!(
-            "boss_triggered_this_hand",
-            live.boss_triggered_this_hand(),
-            sim.boss_triggered_this_hand()
-        );
+        if policy == DiffPolicy::BossAction {
+            // Action rows must agree on the score and money the played hand
+            // produced. `boss_triggered_this_hand` stays excluded because the
+            // client gamestate does not expose it.
+            cmp!("score", live.score, sim.score);
+            cmp!("money", live.money, sim.money);
+        }
+        if policy == DiffPolicy::Boss {
+            cmp!(
+                "boss_triggered_this_hand",
+                live.boss_triggered_this_hand(),
+                sim.boss_triggered_this_hand()
+            );
+        }
         let mut live_jokers: Vec<usize> = live.debuffed_joker_ids().iter().copied().collect();
         live_jokers.sort_unstable();
         let mut sim_jokers: Vec<usize> = sim.debuffed_joker_ids().iter().copied().collect();
