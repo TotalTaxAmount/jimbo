@@ -536,6 +536,40 @@ fn boss_scenarios() -> Vec<Scenario> {
         "boss:psychic:five_cards",
         vec![Step::PlayIndices(vec![0, 1, 2, 3, 4])],
     ));
+    // Money-changing bosses: known starting dollars make the deltas
+    // meaningful. Tooth can go negative; Ox zeroes dollars.
+    out.push(
+        Scenario::boss_steps(
+            BossBlind::Tooth,
+            "boss:tooth:three_cards",
+            vec![Step::PlayIndices(vec![0, 1, 2])],
+        )
+        .with_initial(Some(10), None),
+    );
+    out.push(
+        Scenario::boss_steps(
+            BossBlind::Tooth,
+            "boss:tooth:debt",
+            vec![Step::PlayIndices(vec![0, 1, 2])],
+        )
+        .with_initial(Some(1), None),
+    );
+    // A fresh run's default most-played hand is High Card, so a one-card
+    // play matches The Ox.
+    out.push(
+        Scenario::boss_steps(
+            BossBlind::Ox,
+            "boss:ox:high_card",
+            vec![Step::PlayIndices(vec![0])],
+        )
+        .with_initial(Some(10), None),
+    );
+    // No cards were played earlier this ante, so the first play scores.
+    out.push(Scenario::boss_steps(
+        BossBlind::Pillar,
+        "boss:pillar:play_first",
+        vec![Step::PlayIndices(vec![0])],
+    ));
     out
 }
 
@@ -1661,7 +1695,10 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     bot.save(BOSS_SELECT_SAVE).await?;
     bot.load(BOSS_SELECT_SAVE).await?;
 
-    let live = bot.force_blind("Boss", Some(boss.id())).await?;
+    let mut live = bot.force_blind("Boss", Some(boss.id())).await?;
+    if let Some(money) = scenario.initial_money {
+        live = bot.set(json!({ "money": money })).await?;
+    }
     let target = live.required_score();
 
     // Drive the simulator to the same boss from the same blind-select base.
@@ -1681,6 +1718,10 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
         sim.discards_remaining = 0;
     }
     sim.boss_start_most_played_hand = Some(sim.most_played_hand_rank());
+    if let Some(money) = scenario.initial_money {
+        sim.money = money.max(0) as usize;
+        sim.debt = (-money).max(0) as usize;
+    }
 
     let start_failures = diff_state(&live, &sim, DiffPolicy::Boss);
 
@@ -1731,7 +1772,7 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     let mut live = live;
     let mut sim = live.clone();
     let before_score = live.score;
-    let before_money = live.money as i64;
+    let before_money = live.available_money();
     let mut prediction: Option<ScoreEvaluation> = None;
 
     for (index, step) in scenario.steps.iter().enumerate() {
@@ -1758,9 +1799,9 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     }
 
     let actual_score = live.score as i64 - before_score as i64;
-    let actual_money = live.money as i64 - before_money;
+    let actual_money = live.available_money() - before_money;
     let sim_score = sim.score as i64 - before_score as i64;
-    let sim_money = sim.money as i64 - before_money;
+    let sim_money = sim.available_money() - before_money;
     let mut failures = diff_state(&live, &sim, DiffPolicy::BossAction);
     if sim_score != actual_score {
         failures.push(format!("score_delta: live {actual_score}, sim {sim_score}"));
@@ -2128,12 +2169,12 @@ async fn play_and_check(bot: &BalatroBot, live: &mut Game, ids: &[usize]) -> Mat
     let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
     let prediction = live.calc_score_pure(&cards).ok_or("illegal exotic play")?;
     let before_score = live.score;
-    let before_money = live.money;
+    let before_money = live.available_money();
     let after = bot.play_hand(&indices).await?;
 
     if !matches!(after.stage, Stage::PostBlind()) {
         let actual_score = after.score as i64 - before_score as i64;
-        let actual_money = after.money as i64 - before_money as i64;
+        let actual_money = after.available_money() - before_money;
         let score_ok = if prediction.triggers == 0 {
             prediction.score == actual_score as f64
         } else {
@@ -2547,6 +2588,7 @@ fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
             // client gamestate does not expose it.
             cmp!("score", live.score, sim.score);
             cmp!("money", live.money, sim.money);
+            cmp!("debt", live.debt, sim.debt);
         }
         if policy == DiffPolicy::Boss {
             cmp!(
