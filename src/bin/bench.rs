@@ -1580,6 +1580,8 @@ struct Summary {
     clears: usize,
     losses: usize,
     reached_shop: usize,
+    money_total: u64,
+    money_cases: usize,
     latencies: Vec<Duration>,
     failures: Vec<PathBuf>,
 }
@@ -1605,6 +1607,13 @@ impl Summary {
             println!(
                 "blind outcomes: {} clears, {} losses, {} reached shop",
                 self.clears, self.losses, self.reached_shop
+            );
+        }
+        if self.money_cases > 0 {
+            println!(
+                "cash-out: {} cases, mean ${:.1} per blind",
+                self.money_cases,
+                self.money_total as f64 / self.money_cases as f64
             );
         }
         if !self.latencies.is_empty() {
@@ -1965,6 +1974,8 @@ fn run_blind_or_run(
                     match state.apply_live_action(LiveAction::CashOut) {
                         Ok(()) if matches!(state.stage, Stage::Shop()) => {
                             summary.reached_shop += 1;
+                            summary.money_total += state.money as u64;
+                            summary.money_cases += 1;
                         }
                         Ok(()) => {
                             eprintln!(

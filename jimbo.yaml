@@ -77,15 +77,25 @@ micro:
   fast_scoring: true
 
   # Blind economy. When a hand is already guaranteed to clear the blind,
-  # compare clearing now against one deliberately low-scoring money hand (and
-  # against spending a spare discard to draw economy cards). Greedy: the
-  # decision is re-evaluated after every action.
+  # compare clearing now against `Farm(k)` money hands and against spending a
+  # spare discard to draw economy cards. The decision is re-evaluated after
+  # every action.
   allow_farming: true
   # Clear probability a farm or econ-discard line may give up. 0 = only take
   # economy lines that still clear in every sampled world.
   farm_risk: 0.0
   # A farm/discard line must beat clearing now by this much expected cash.
   farm_min_gain: 1.0
+  # Farm(k): evaluate up to this many farm hands before the finisher. k=0 is
+  # the rush plan; hands are enumerated in increasing order so a tight budget
+  # still falls back to the greedy one-hand comparison.
+  farm_max_k: 3
+  # Sampled worlds for the economy comparison. These are a subset of `worlds`
+  # and are shared by every rush/farm/discard line (common random numbers).
+  farm_worlds: 16
+  # How many guaranteed clearing lines are tried as finisher/reserve sets.
+  # Two captures the cash-best finisher and a cheaper reserve such as a pair.
+  farm_finishers: 2
   # Value multiplier on cash-out money when comparing lines. Keep 1.0 until
   # the macro/shop value model exists.
   money_weight: 1.0

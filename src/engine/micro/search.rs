@@ -3,17 +3,19 @@ use std::time::Instant;
 
 use balatro_rs::{action::Action, card::Card, deck::Deck, game::Game, stage::Stage};
 
-use super::rollout::{self, RootAction, Trial};
+use super::rollout::{self, RootAction, Strategy, Trial};
 use super::{Candidate, CandidateGenerator, discard_candidates};
 
 /// Evaluate a root action with a one-ply recursive expectimax: after the
 /// root's draw, the next decision is chosen by lookahead rather than a fixed
 /// greedy policy. Depth 0 falls back to the greedy rollout policy.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_root(
     game: &Game,
     action: &RootAction,
     world: &[Card],
     generator: &CandidateGenerator,
+    strategy: &Strategy,
     depth: usize,
     deadline: Option<Instant>,
     seed: u64,
@@ -37,13 +39,20 @@ pub(crate) fn evaluate_root(
         return None;
     }
 
-    search(&mut sim, depth, generator, deadline, seed)
+    // A farm plan is a fixed sequence, so evaluate it with the strategy
+    // rollout instead of letting recursive lookahead clear early.
+    if matches!(strategy, Strategy::Farm { .. }) {
+        return rollout::policy_value(&sim, generator, strategy, seed, deadline);
+    }
+
+    search(&mut sim, depth, generator, strategy, deadline, seed)
 }
 
 fn search(
     game: &mut Game,
     depth: usize,
     generator: &CandidateGenerator,
+    strategy: &Strategy,
     deadline: Option<Instant>,
     seed: u64,
 ) -> Option<Trial> {
@@ -51,14 +60,14 @@ fn search(
         return Some(trial);
     }
     if depth == 0 || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-        return rollout::policy_value(game, seed, deadline);
+        return rollout::policy_value(game, generator, strategy, seed, deadline);
     }
 
     // Exact endgame: the last hand, with no discard left to improve it.
     if game.plays == 1 && game.discards_remaining == 0 {
         let hand = game.available.cards();
         if hand.is_empty() {
-            return rollout::policy_value(game, seed, deadline);
+            return rollout::policy_value(game, generator, strategy, seed, deadline);
         }
         let best = generator.top_play_unordered(game, &hand)?;
         let best = generator.order_candidate(game, &hand, &best);
@@ -84,12 +93,12 @@ fn search(
         let cards: Vec<Card> = chosen.indices.iter().map(|index| hand[*index]).collect();
         rollout::select_cards(game, &cards);
         game.handle_action(Action::Play()).ok()?;
-        return search(game, 0, generator, deadline, seed);
+        return search(game, 0, generator, strategy, deadline, seed);
     }
 
     let actions = next_actions(game, generator);
     if actions.is_empty() {
-        return rollout::policy_value(game, seed, deadline);
+        return rollout::policy_value(game, generator, strategy, seed, deadline);
     }
 
     let mut best: Option<Trial> = None;
@@ -101,7 +110,7 @@ fn search(
         if !apply_action(&mut sim, &action) {
             continue;
         }
-        let Some(trial) = search(&mut sim, depth - 1, generator, deadline, seed) else {
+        let Some(trial) = search(&mut sim, depth - 1, generator, strategy, deadline, seed) else {
             continue;
         };
         if better(&trial, best.as_ref()) {
@@ -113,7 +122,7 @@ fn search(
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             None
         } else {
-            rollout::policy_value(game, seed, deadline)
+            rollout::policy_value(game, generator, strategy, seed, deadline)
         }
     })
 }
@@ -288,6 +297,7 @@ mod tests {
             &action,
             &[],
             &generator,
+            &Strategy::Rush,
             1,
             Some(Instant::now() + std::time::Duration::from_secs(1)),
             0,
@@ -315,6 +325,7 @@ mod tests {
             &action,
             &[],
             &generator,
+            &Strategy::Rush,
             1,
             Some(Instant::now() + std::time::Duration::from_secs(1)),
             0,
@@ -352,6 +363,7 @@ mod tests {
             &action,
             &[],
             &CandidateGenerator::new(),
+            &Strategy::Rush,
             0,
             Some(Instant::now() + std::time::Duration::from_secs(1)),
             0,
