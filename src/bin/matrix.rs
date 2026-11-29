@@ -154,6 +154,20 @@ enum Step {
     /// Play the given indices plus the live Cerulean Bell forced card. An
     /// empty list means the forced card and one other card.
     PlayForcedPlus(Vec<usize>),
+    /// Play the first live face card (J/Q/K). The boss hands are dealt from a
+    /// fresh shuffle, so face-card positions cannot be hard-coded.
+    PlayFirstFace,
+    /// Play the first live hidden card, exercising reveal-on-play.
+    PlayFirstHidden,
+    /// Discard the first live face card (J/Q/K).
+    DiscardFirstFace,
+    /// Set money before the next step, so a repeated money effect (The Ox)
+    /// can be observed more than once.
+    SetMoney(i64),
+    /// Mirror the live hand, draw pile, and discard pile into the simulator.
+    /// Only needed where the client's RNG stream differs (The Hook's random
+    /// hook discard), so a later play can address the same live cards.
+    MirrorLiveCards,
     /// Sell the joker at an absolute index in the live joker area.
     SellJoker(usize),
     CashOut,
@@ -564,6 +578,15 @@ fn boss_scenarios() -> Vec<Scenario> {
         )
         .with_initial(Some(1), None),
     );
+    // The Tooth charges per played card on every hand, not only the first.
+    out.push(
+        Scenario::boss_steps(
+            BossBlind::Tooth,
+            "boss:tooth:two_plays",
+            vec![Step::PlayIndices(vec![0]), Step::PlayIndices(vec![0])],
+        )
+        .with_initial(Some(10), None),
+    );
     // A fresh run's default most-played hand is High Card, so a one-card
     // play matches The Ox.
     out.push(
@@ -574,7 +597,25 @@ fn boss_scenarios() -> Vec<Scenario> {
         )
         .with_initial(Some(10), None),
     );
-    // No cards were played earlier this ante, so the first play scores.
+    // Two matching hands: each play zeroes dollars. Money is restored to $5
+    // between plays so the second zeroing is observable.
+    out.push(
+        Scenario::boss_steps(
+            BossBlind::Ox,
+            "boss:ox:two_plays",
+            vec![
+                Step::PlayIndices(vec![0]),
+                Step::SetMoney(5),
+                Step::PlayIndices(vec![0]),
+            ],
+        )
+        .with_initial(Some(10), None),
+    );
+    // No cards were played earlier this ante, so the first play scores. The
+    // cross-blind case (Small -> Big -> Boss in one ante) is covered by the
+    // fork unit test `test_pillar_debuffs_cards_played_in_earlier_blinds_of_the_ante`;
+    // the live matrix can only force a boss directly from BLIND_SELECT, so it
+    // does not reproduce a live multi-blind ante.
     out.push(Scenario::boss_steps(
         BossBlind::Pillar,
         "boss:pillar:play_first",
@@ -587,12 +628,36 @@ fn boss_scenarios() -> Vec<Scenario> {
         "boss:cerulean:play_forced",
         vec![Step::PlayForcedPlus(Vec::new())],
     ));
+    // Two hands: the client re-picks the forced card after every draw; the
+    // loop in `run_boss` mirrors each observed pick before the next play.
+    out.push(Scenario::boss_steps(
+        BossBlind::CeruleanBell,
+        "boss:cerulean:two_plays",
+        vec![
+            Step::PlayForcedPlus(Vec::new()),
+            Step::PlayForcedPlus(Vec::new()),
+        ],
+    ));
     // The Hook discards two held cards before scoring but must leave the
     // score, money, and discard count matching the client.
     out.push(Scenario::boss_steps(
         BossBlind::Hook,
         "boss:hook:play_first",
         vec![Step::PlayIndices(vec![0])],
+    ));
+    // Two hands in a row: still no discard spent. The client's hook discard
+    // uses `pseudoseed('hook')`, so the simulator's random pick is
+    // distributionally correct but not seed-exact. Mirror only the card zones
+    // between plays so the second play addresses the same live cards; score,
+    // money, and the discard counter remain the simulator's own.
+    out.push(Scenario::boss_steps(
+        BossBlind::Hook,
+        "boss:hook:two_plays",
+        vec![
+            Step::PlayIndices(vec![0]),
+            Step::MirrorLiveCards,
+            Step::PlayIndices(vec![0]),
+        ],
     ));
     // The Fish sets `prepped` only after a played hand, so replacements stay
     // face-down but a discard before any hand draws face-up.
@@ -606,6 +671,14 @@ fn boss_scenarios() -> Vec<Scenario> {
         "boss:fish:discard_first",
         vec![Step::DiscardFirst],
     ));
+    // Fish hides every replacement draw after the first played hand. Play a
+    // visible card, then play the hidden replacement: it must reveal and the
+    // next replacement must hide again.
+    out.push(Scenario::boss_steps(
+        BossBlind::Fish,
+        "boss:fish:two_plays",
+        vec![Step::PlayIndices(vec![0]), Step::PlayFirstHidden],
+    ));
     // The House hides the opening deal; the first discard makes every
     // replacement draw face-up.
     out.push(Scenario::boss_steps(
@@ -618,6 +691,14 @@ fn boss_scenarios() -> Vec<Scenario> {
         "boss:house:discard_first",
         vec![Step::DiscardFirst],
     ));
+    // Discard one hidden opening card, then play another: the discard ends
+    // the hidden opening (its replacement is face-up), while the played
+    // hidden original must reveal and its replacement stay face-up.
+    out.push(Scenario::boss_steps(
+        BossBlind::House,
+        "boss:house:discard_then_play",
+        vec![Step::DiscardFirst, Step::PlayFirstHidden],
+    ));
     // The Mark hides only drawn face cards, including replacements.
     out.push(Scenario::boss_steps(
         BossBlind::Mark,
@@ -629,6 +710,16 @@ fn boss_scenarios() -> Vec<Scenario> {
         "boss:mark:discard_first",
         vec![Step::DiscardFirst],
     ));
+    // Play a hidden or visible face card, then discard another face card:
+    // played/discarded faces reveal and drawn faces hide. Two face cards are
+    // added as fixtures because a random deal can contain none.
+    let mut mark_faces = Scenario::boss_steps(
+        BossBlind::Mark,
+        "boss:mark:face_play_discard",
+        vec![Step::PlayFirstFace, Step::DiscardFirstFace],
+    );
+    mark_faces.cards = vec![c("S_K", "BONUS"), c("H_Q", "BONUS")];
+    out.push(mark_faces);
     // The Wheel hides each draw independently at 1/7. The client's
     // `pseudoseed('wheel')` stream cannot be reproduced here, so these rows
     // validate score/money but skip the hidden-set diff.
@@ -641,6 +732,13 @@ fn boss_scenarios() -> Vec<Scenario> {
         BossBlind::Wheel,
         "boss:wheel:discard_first",
         vec![Step::DiscardFirst],
+    ));
+    // Two hands: only score and money are compared because the client's
+    // `pseudoseed('wheel')` hide rolls are distributional, not seed-exact.
+    out.push(Scenario::boss_steps(
+        BossBlind::Wheel,
+        "boss:wheel:two_plays",
+        vec![Step::PlayIndices(vec![0]), Step::PlayIndices(vec![0])],
     ));
     // Amber Acorn flips the whole Joker lineup face down and shuffles it at
     // blind start. Its `aajk` shuffle is distributionally, not seed,
@@ -666,6 +764,19 @@ fn boss_scenarios() -> Vec<Scenario> {
             BossBlind::VerdantLeaf,
             "boss:verdant:sell_joker_play",
             vec![Step::SellJoker(0), Step::PlayIndices(vec![0])],
+        )
+        .with_jokers(&[j("j_joker")]),
+    );
+    // Sell then play two hands: the boss stays disabled and all cards score.
+    out.push(
+        Scenario::boss_steps(
+            BossBlind::VerdantLeaf,
+            "boss:verdant:sell_joker_two_plays",
+            vec![
+                Step::SellJoker(0),
+                Step::PlayIndices(vec![0]),
+                Step::PlayIndices(vec![0]),
+            ],
         )
         .with_jokers(&[j("j_joker")]),
     );
@@ -1914,6 +2025,12 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
             live = bot.add(joker_json(joker)).await?;
         }
     }
+    // Scenario cards are deterministic fixtures for rows that need a
+    // particular card class (for example The Mark's face cards). They join
+    // the post-deal hand before the simulator clone so both sides share ids.
+    for card in &scenario.cards {
+        live = bot.add(card_json(card)).await?;
+    }
     let mut sim = live.clone();
     let before_score = live.score;
     let before_money = live.available_money();
@@ -1923,12 +2040,7 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     let mut play_before: Option<(usize, i64)> = None;
 
     for (index, step) in scenario.steps.iter().enumerate() {
-        if let Step::PlayIndices(indices) = step {
-            let cards = live.available.cards();
-            let played: Vec<Card> = indices
-                .iter()
-                .filter_map(|index| cards.get(*index).copied())
-                .collect();
+        if let Some(played) = step_play_cards(step, &live) {
             play_before = Some((live.score, live.available_money()));
             prediction = live.calc_score_pure(&played);
         }
@@ -2324,6 +2436,38 @@ fn ids_to_indices(game: &Game, ids: &[usize]) -> MatrixResult<Vec<usize>> {
         .collect()
 }
 
+/// Index of the first card in the live hand matching `predicate`.
+fn first_matching_index(game: &Game, predicate: impl Fn(&Card) -> bool) -> Option<usize> {
+    game.available
+        .cards()
+        .iter()
+        .position(|card| predicate(card))
+}
+
+fn first_face_index(game: &Game) -> Option<usize> {
+    first_matching_index(game, Card::is_face_card)
+}
+
+fn first_hidden_index(game: &Game) -> Option<usize> {
+    first_matching_index(game, |card| game.is_card_hidden(card.id))
+}
+
+/// Cards a play-like step will play, for pre-step score prediction.
+fn step_play_cards(step: &Step, live: &Game) -> Option<Vec<Card>> {
+    let cards = live.available.cards();
+    match step {
+        Step::PlayIndices(indices) => Some(
+            indices
+                .iter()
+                .filter_map(|index| cards.get(*index).copied())
+                .collect(),
+        ),
+        Step::PlayFirstFace => first_face_index(live).map(|index| vec![cards[index]]),
+        Step::PlayFirstHidden => first_hidden_index(live).map(|index| vec![cards[index]]),
+        _ => None,
+    }
+}
+
 async fn play_and_check(bot: &BalatroBot, live: &mut Game, ids: &[usize]) -> MatrixResult<()> {
     let indices = ids_to_indices(live, ids)?;
     let hand = live.available.cards();
@@ -2420,6 +2564,37 @@ async fn execute_step(
                 .collect::<Result<_, _>>()?;
             play_and_check(bot, live, &ids).await?;
             sim.apply_live_action(LiveAction::Play(ids))?;
+        }
+        Step::PlayFirstFace => {
+            let index = first_face_index(live).ok_or("no face card in the live hand")?;
+            let card = live.available.cards()[index];
+            play_and_check(bot, live, &[card.id]).await?;
+            sim.apply_live_action(LiveAction::Play(vec![card.id]))?;
+        }
+        Step::PlayFirstHidden => {
+            let index = first_hidden_index(live).ok_or("no hidden card in the live hand")?;
+            let card = live.available.cards()[index];
+            play_and_check(bot, live, &[card.id]).await?;
+            sim.apply_live_action(LiveAction::Play(vec![card.id]))?;
+        }
+        Step::DiscardFirstFace => {
+            let index = first_face_index(live).ok_or("no face card in the live hand")?;
+            let card = live.available.cards()[index];
+            *live = bot.discard_hand(&[index]).await?;
+            sim.apply_live_action(LiveAction::Discard(vec![card.id]))?;
+        }
+        Step::SetMoney(money) => {
+            *live = bot.set(json!({ "money": money })).await?;
+            sim.money = (*money).max(0) as usize;
+            sim.debt = (-*money).max(0) as usize;
+        }
+        Step::MirrorLiveCards => {
+            // The client's hook-discard stream is not seed-reproducible, so
+            // only the card zones are mirrored. Score, money, discard count,
+            // and boss state stay the simulator's own.
+            sim.available = live.available.clone();
+            sim.deck = live.deck.clone();
+            sim.discarded = live.discarded.clone();
         }
         Step::SellJoker(index) => {
             // The client's disable event lands a frame after the sale
