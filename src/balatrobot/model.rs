@@ -17,6 +17,7 @@ use balatro_rs::{
     planet::Planetarium,
     rank::HandRank,
     stage::{Blind, End, Stage},
+    tag::{Tag, TagInstance},
     voucher::{Voucher, Vouchers},
 };
 use balatro_types::BossBlind;
@@ -191,6 +192,8 @@ pub struct GameState {
     pub blinds: Blinds,
     #[serde(default)]
     pub active_blind: Option<ActiveBlind>,
+    #[serde(default)]
+    pub tags: Vec<TagInfo>,
     pub jokers: Area,
     pub consumables: Area,
     pub hand: Area,
@@ -308,8 +311,20 @@ pub struct BlindInfo {
     pub effect: String,
     #[serde(deserialize_with = "number::f64")]
     pub score: f64,
+    pub tag_key: Option<String>,
     pub tag_name: String,
     pub tag_effect: String,
+}
+
+/// A tag banked in `G.GAME.tags`. `ability` keeps scalar per-instance data;
+/// Orbital tags put the chosen poker hand in `ability.orbital_hand`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TagInfo {
+    pub key: Option<String>,
+    pub name: String,
+    pub effect: String,
+    pub ability: serde_json::Value,
 }
 
 /// Parse a raw gamestate response into a simulator `Game`.
@@ -364,6 +379,20 @@ fn build_game(obs: GameState) -> Game {
     game.debt = (-obs.money).max(0) as usize;
     game.skips = obs.skips;
     game.round = obs.round_num;
+    // Banked tags and the per-ante Small/Big blind tags. The client is
+    // authoritative when it exposes a key/name; older payloads leave the
+    // simulator's freshly drawn tags in place.
+    if let Some(tag) = tag_from_client(
+        obs.blinds.small.tag_key.as_deref(),
+        &obs.blinds.small.tag_name,
+    ) {
+        game.small_blind_tag = tag;
+    }
+    if let Some(tag) = tag_from_client(obs.blinds.big.tag_key.as_deref(), &obs.blinds.big.tag_name)
+    {
+        game.big_blind_tag = tag;
+    }
+    game.tags = obs.tags.iter().filter_map(tag_instance).collect();
     game.score = obs.round.chips;
     game.plays = obs.round.hands_left;
     game.discards_remaining = obs.round.discards_left;
@@ -1369,6 +1398,59 @@ fn hand_rank(name: &str) -> Option<HandRank> {
     })
 }
 
+/// Resolve a client tag by its save id, falling back to the localized name
+/// for older payloads that only exposed `tag_name`.
+fn tag_from_client(key: Option<&str>, name: &str) -> Option<Tag> {
+    key.and_then(Tag::from_id).or_else(|| tag_from_name(name))
+}
+
+fn tag_from_name(name: &str) -> Option<Tag> {
+    Some(match name {
+        "Uncommon Tag" => Tag::Uncommon,
+        "Rare Tag" => Tag::Rare,
+        "Negative Tag" => Tag::Negative,
+        "Foil Tag" => Tag::Foil,
+        "Holographic Tag" => Tag::Holographic,
+        "Polychrome Tag" => Tag::Polychrome,
+        "Investment Tag" => Tag::Investment,
+        "Voucher Tag" => Tag::Voucher,
+        "Boss Tag" => Tag::Boss,
+        "Standard Tag" => Tag::Standard,
+        "Charm Tag" => Tag::Charm,
+        "Meteor Tag" => Tag::Meteor,
+        "Buffoon Tag" => Tag::Buffoon,
+        "Handy Tag" => Tag::Handy,
+        "Garbage Tag" => Tag::Garbage,
+        "Ethereal Tag" => Tag::Ethereal,
+        "Coupon Tag" => Tag::Coupon,
+        "Double Tag" => Tag::Double,
+        "Juggle Tag" => Tag::Juggle,
+        "D6 Tag" => Tag::D6,
+        "Top-up Tag" => Tag::TopUp,
+        "Speed Tag" => Tag::Speed,
+        // Older clients used "Skip Tag" for the same tag key.
+        "Skip Tag" => Tag::Speed,
+        "Orbital Tag" => Tag::Orbital,
+        "Economy Tag" => Tag::Economy,
+        "" => return None,
+        other => {
+            warn!("unknown tag name {other}");
+            return None;
+        }
+    })
+}
+
+fn tag_instance(info: &TagInfo) -> Option<TagInstance> {
+    let tag = tag_from_client(info.key.as_deref(), &info.name)?;
+    let orbital_hand = info
+        .ability
+        .get("orbital_hand")
+        .and_then(serde_json::Value::as_str)
+        .and_then(hand_rank)
+        .map(|rank| rank.scoring_rank());
+    Some(TagInstance { tag, orbital_hand })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2248,5 +2330,62 @@ mod tests {
         assert_eq!(yorick_discard_total(1, 23, 5), 41);
         assert_eq!(yorick_discard_total(0, 23, 23), 0);
         assert_eq!(yorick_discard_total(2, 23, 1), 68);
+    }
+
+    #[test]
+    fn parses_banked_tags_and_blind_tag_keys() {
+        let mut state = sample_state();
+        state["blinds"]["small"]["tag_key"] = json!("tag_handy");
+        state["blinds"]["big"]["tag_key"] = json!("tag_orbital");
+        state["tags"] = json!([
+            {
+                "key": "tag_orbital",
+                "name": "Orbital Tag",
+                "effect": "Upgrades the poker hand type shown on the tag by 3 levels",
+                "ability": { "orbital_hand": "Flush" }
+            },
+            {
+                "key": "tag_double",
+                "name": "Double Tag",
+                "effect": "Doubles the next Tag applied",
+                "ability": {}
+            }
+        ]);
+
+        let game = parse_gamestate(state).expect("tag state should parse");
+        assert_eq!(game.small_blind_tag, Tag::Handy);
+        assert_eq!(game.big_blind_tag, Tag::Orbital);
+        assert_eq!(
+            game.tags,
+            vec![
+                TagInstance::orbital(HandRank::Flush),
+                TagInstance::new(Tag::Double)
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_blind_tags_and_banked_tags_by_name_for_old_payloads() {
+        let mut state = sample_state();
+        // No tag_key: older clients only exposed the localized name.
+        state["blinds"]["small"]["tag_name"] = json!("Garbage Tag");
+        state["blinds"]["big"]["tag_name"] = json!("Speed Tag");
+        state["tags"] = json!([
+            { "name": "Economy Tag" },
+            { "name": "Orbital Tag", "ability": {} }
+        ]);
+
+        let game = parse_gamestate(state).expect("name-only tag state should parse");
+        assert_eq!(game.small_blind_tag, Tag::Garbage);
+        assert_eq!(game.big_blind_tag, Tag::Speed);
+        assert_eq!(
+            game.tags,
+            vec![
+                TagInstance::new(Tag::Economy),
+                // No orbital_hand in the ability: keep the target unknown so
+                // cash-out uses the current most-played hand.
+                TagInstance::new(Tag::Orbital),
+            ]
+        );
     }
 }
