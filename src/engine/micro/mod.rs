@@ -22,6 +22,8 @@ use crate::config::MicroConfig;
 mod rollout;
 mod search;
 
+pub mod belief;
+
 use rollout::{RootAction, Strategy, Trial};
 
 /// Candidate generation helpers: score/money play enumeration, card ordering,
