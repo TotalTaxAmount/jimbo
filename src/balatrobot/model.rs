@@ -425,6 +425,16 @@ fn build_game(obs: GameState) -> Game {
         .map(|joker| joker.id + 1)
         .collect();
     game.set_debuffed_jokers(debuffed_jokers);
+    // Face-down Jokers (Amber Acorn and modded bosses). `parse_joker` uses
+    // `info.id + 1` as the engine instance id; keep that convention here.
+    let hidden_jokers: HashSet<usize> = obs
+        .jokers
+        .cards
+        .iter()
+        .filter(|joker| joker.state.hidden)
+        .map(|joker| joker.id + 1)
+        .collect();
+    game.set_hidden_jokers(hidden_jokers);
     // Global (game-level) counters that `balatro-rs` keeps outside
     // `JokerState`. They must be seeded before the effect registry is built so
     // imported state scores correctly.
@@ -537,6 +547,19 @@ fn build_game(obs: GameState) -> Game {
         .iter()
         .filter_map(parse_playing_card)
         .collect();
+
+    // Face-down cards in the hand, draw pile, or discard pile. The client
+    // exposes the true identity anyway; the planner masks hidden hand values.
+    let hidden_cards: HashSet<usize> = obs
+        .hand
+        .cards
+        .iter()
+        .chain(obs.cards.cards.iter())
+        .chain(obs.discard.cards.iter())
+        .filter(|card| card.state.hidden)
+        .map(|card| card.id)
+        .collect();
+    game.set_hidden_cards(hidden_cards);
 
     // The client exposes the final per-card debuff state. This is the only
     // way to model bosses whose debuff depends on history (The Pillar) or on
@@ -1746,6 +1769,48 @@ mod tests {
         let game = parse_gamestate(state).expect("debuffed Juggler state should parse");
         assert_eq!(game.config.available, 8);
         assert_eq!(game.hand_size(), 8);
+    }
+
+    #[test]
+    fn imports_hidden_cards_and_jokers_from_the_client() {
+        let mut state = sample_state();
+        state["hand"]["cards"][0]["state"]["hidden"] = json!(true);
+        state["cards"]["cards"][1]["state"]["hidden"] = json!(true);
+        state["discard"]["cards"] = json!([card(40, "S_2")]);
+        state["discard"]["cards"][0]["state"]["hidden"] = json!(true);
+        state["jokers"]["cards"][0]["state"]["hidden"] = json!(true);
+
+        let game = parse_gamestate(state).expect("hidden state should parse");
+
+        // Hand, draw pile, and discard pile are all imported.
+        assert!(game.is_card_hidden(10));
+        assert!(game.is_card_hidden(21));
+        assert!(game.is_card_hidden(40));
+        assert_eq!(game.hidden_card_ids().len(), 3);
+        // Client id 3 maps to engine instance id 4.
+        assert!(game.is_joker_hidden(4));
+        assert_eq!(game.hidden_joker_ids().len(), 1);
+    }
+
+    #[test]
+    fn masked_planner_game_hides_hand_identity_but_keeps_ids_and_flags() {
+        let mut state = sample_state();
+        state["hand"]["cards"][0]["state"]["hidden"] = json!(true);
+        state["cards"]["cards"][0]["state"]["hidden"] = json!(true);
+
+        let game = parse_gamestate(state).expect("hidden state should parse");
+        let hand_id = game.available.cards()[0].id;
+        assert_eq!(game.available.cards()[0].value, Value::Ace);
+
+        let masked = game.masked_for_planner();
+        let card = masked.available.cards()[0];
+        assert_eq!(card.id, hand_id);
+        assert_ne!(card.value, Value::Ace);
+        assert_eq!(masked.available.cards().len(), game.available.cards().len());
+        assert!(masked.is_card_hidden(hand_id));
+        // Draw-pile identities and Jokers are not secret.
+        assert_eq!(masked.deck.cards(), game.deck.cards());
+        assert_eq!(masked.jokers.len(), game.jokers.len());
     }
 
     #[test]

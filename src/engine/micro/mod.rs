@@ -1590,6 +1590,18 @@ impl Micro {
 
     pub fn decide(&self, game: &Game) -> Plan {
         let start = Instant::now();
+        // Hidden hand identities must never reach scoring, the state seed, the
+        // order search, or rollouts. Mask only when the hand holds a hidden
+        // card so the visible-state path keeps its existing cost. Ids and
+        // positions are preserved, so the plan's indices still apply to the
+        // true game.
+        let masked = game
+            .available
+            .cards()
+            .iter()
+            .any(|card| game.is_card_hidden(card.id))
+            .then(|| game.masked_for_planner());
+        let game = masked.as_ref().unwrap_or(game);
         // A/B switch: force the exact branch enumeration for internal
         // ranking. Full predictions are exact either way.
         let exact_game = if self.fast_scoring {
@@ -2869,11 +2881,22 @@ fn state_seed(game: &Game) -> u64 {
     hash = mix(hash, game.required_score() as u64);
     hash = mix(hash, game.plays as u64);
     hash = mix(hash, game.discards_remaining as u64);
-    let mut hand: Vec<usize> = game.available.cards().iter().map(|card| card.id).collect();
-    hand.sort_unstable();
-    for id in hand {
+    // Hidden hand slots contribute only a count: neither their ids nor their
+    // true values may influence the world shuffle.
+    let mut visible: Vec<usize> = Vec::new();
+    let mut hidden = 0u64;
+    for card in game.available.cards() {
+        if game.is_card_hidden(card.id) {
+            hidden += 1;
+        } else {
+            visible.push(card.id);
+        }
+    }
+    visible.sort_unstable();
+    for id in visible {
         hash = mix(hash, id as u64);
     }
+    hash = mix(hash, hidden);
     hash
 }
 
@@ -3798,6 +3821,57 @@ mod tests {
         let mut deck: Vec<usize> = game.deck.cards().iter().map(|card| card.id).collect();
         deck.sort_unstable();
         assert_eq!(shuffled, deck);
+    }
+
+    #[test]
+    fn decide_masks_hidden_hand_identity() {
+        let micro = Micro::new();
+        let ace = hidden_single_card(Value::Ace);
+        let king = hidden_single_card(Value::King);
+
+        let ace_plan = micro.decide(&ace);
+        let king_plan = micro.decide(&king);
+
+        assert!(matches!(ace_plan.action, Action::Play));
+        assert!(matches!(king_plan.action, Action::Play));
+        assert_eq!(ace_plan.fallback_play, king_plan.fallback_play);
+        assert_eq!(
+            ace_plan
+                .predicted
+                .as_ref()
+                .map(|prediction| prediction.score),
+            king_plan
+                .predicted
+                .as_ref()
+                .map(|prediction| prediction.score)
+        );
+        // Both hidden values were scored as the same 2 of Spades placeholder.
+        assert_eq!(
+            ace_plan
+                .predicted
+                .as_ref()
+                .map(|prediction| prediction.score),
+            Some(7.0)
+        );
+    }
+
+    #[test]
+    fn state_seed_ignores_hidden_card_identity() {
+        let ace = hidden_single_card(Value::Ace);
+        let king = hidden_single_card(Value::King);
+        assert_eq!(
+            state_seed(&ace.masked_for_planner()),
+            state_seed(&king.masked_for_planner())
+        );
+    }
+
+    fn hidden_single_card(value: Value) -> Game {
+        let mut card = Card::new(value, Suit::Heart);
+        card.id = 9001;
+        let mut game = game_with(vec![card], Vec::new());
+        game.seed = 12_345;
+        game.hide_card(9001);
+        game
     }
 
     #[test]
