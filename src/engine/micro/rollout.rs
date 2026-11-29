@@ -18,11 +18,68 @@ use super::CandidateGenerator;
 /// a few plays before the finisher, so leave headroom over the old limit.
 const MAX_POLICY_STEPS: usize = 24;
 
+/// One paired rollout sample: a complete hand from the belief, when the
+/// decision hand has hidden slots, and a shuffled draw pile.
+///
+/// Visible hands keep `hand == None`, so their rollouts are byte-identical to
+/// the draw-pile-only worlds used before belief rollouts.
+pub struct World {
+    /// Sampled complete hand in slot order. `None` leaves the game's hand.
+    pub hand: Option<Vec<Card>>,
+    /// Shuffled draw pile for this trial.
+    pub deck: Vec<Card>,
+}
+
 /// A root action to evaluate across sampled worlds.
 pub struct RootAction {
+    /// Representative-hand cards. Used when the rollout has no belief hand.
     pub play: Option<Vec<Card>>,
     pub discard: Option<Vec<Card>>,
+    /// Positions in the decision hand, so the same root can be resolved
+    /// against a different belief hand (same ids and positions).
+    pub play_indices: Option<Vec<usize>>,
+    pub discard_indices: Option<Vec<usize>>,
     pub joker_order: Option<Vec<usize>>,
+}
+
+/// A root action resolved against one rollout hand.
+pub(crate) enum Resolved {
+    Play(Vec<Card>),
+    Discard(Vec<Card>),
+}
+
+impl RootAction {
+    /// Resolve the root cards for a rollout.
+    ///
+    /// With a belief hand, root positions are re-read from that hand; ids are
+    /// preserved across worlds, so `select_cards` still matches. Without one,
+    /// the representative cards are used unchanged.
+    pub(crate) fn resolve(&self, hand: Option<&[Card]>) -> Option<Resolved> {
+        match (&self.play, &self.discard) {
+            (Some(cards), None) => {
+                let cards = match hand {
+                    Some(hand) => resolve_indices(hand, self.play_indices.as_deref()?)?,
+                    None => cards.clone(),
+                };
+                Some(Resolved::Play(cards))
+            }
+            (None, Some(cards)) => {
+                let cards = match hand {
+                    Some(hand) => resolve_indices(hand, self.discard_indices.as_deref()?)?,
+                    None => cards.clone(),
+                };
+                Some(Resolved::Discard(cards))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn resolve_indices(hand: &[Card], indices: &[usize]) -> Option<Vec<Card>> {
+    indices
+        .iter()
+        .map(|&index| hand.get(index).copied())
+        .collect()
 }
 
 /// What the rollout policy should do after the root action.
@@ -49,19 +106,22 @@ pub struct Trial {
     pub progress: usize,
 }
 
-/// Simulate one root action in one sampled draw-pile order, then continue
-/// with the configured strategy until the blind ends.
+/// Simulate one root action in one sampled belief hand / draw-pile order, then
+/// continue with the configured strategy until the blind ends.
 pub(crate) fn simulate(
     game: &Game,
     action: &RootAction,
-    world: &[Card],
+    world: &World,
     generator: &CandidateGenerator,
     strategy: &Strategy,
     seed: u64,
     deadline: Option<Instant>,
 ) -> Option<Trial> {
     let mut sim = game.clone();
-    sim.deck = Deck::from_cards(world.to_vec());
+    sim.deck = Deck::from_cards(world.deck.clone());
+    if let Some(hand) = &world.hand {
+        sim.available = Available::from_cards(hand.iter().map(|card| (*card, false)).collect());
+    }
     sim.reseed(seed);
 
     if let Some(order) = &action.joker_order {
@@ -72,14 +132,15 @@ pub(crate) fn simulate(
     }
     sim.register_jokers();
 
-    if let Some(cards) = &action.play {
-        select_cards(&mut sim, cards);
-        sim.handle_action(Action::Play()).ok()?;
-    } else if let Some(cards) = &action.discard {
-        select_cards(&mut sim, cards);
-        sim.handle_action(Action::Discard()).ok()?;
-    } else {
-        return None;
+    match action.resolve(world.hand.as_deref())? {
+        Resolved::Play(cards) => {
+            select_cards(&mut sim, &cards);
+            sim.handle_action(Action::Play()).ok()?;
+        }
+        Resolved::Discard(cards) => {
+            select_cards(&mut sim, &cards);
+            sim.handle_action(Action::Discard()).ok()?;
+        }
     }
 
     policy_loop(&mut sim, generator, strategy, deadline)
@@ -299,12 +360,17 @@ mod tests {
         let action = RootAction {
             play: Some(vec![card]),
             discard: None,
+            play_indices: Some(vec![0]),
+            discard_indices: None,
             joker_order: None,
         };
         let trial = simulate(
             &game,
             &action,
-            &[],
+            &World {
+                hand: None,
+                deck: Vec::new(),
+            },
             &CandidateGenerator::new(),
             &Strategy::Rush,
             0,
@@ -315,6 +381,97 @@ mod tests {
         assert!(trial.cleared);
         // $3 small-blind base + 3 unused hands * $1.
         assert_eq!(trial.cash, 6);
+    }
+
+    /// The same root positions resolve to each world's own hidden identity,
+    /// and the rollout applies them by position rather than by the
+    /// representative card.
+    #[test]
+    fn root_indices_resolve_against_each_belief_hand() {
+        let king = Card::new(Value::King, Suit::Heart);
+        let three = Card::new(Value::Three, Suit::Club);
+        let first = vec![king, three];
+        let second = vec![three, king];
+
+        let action = RootAction {
+            play: Some(vec![first[1]]),
+            discard: None,
+            play_indices: Some(vec![1]),
+            discard_indices: None,
+            joker_order: None,
+        };
+
+        match action.resolve(Some(&first)) {
+            Some(Resolved::Play(cards)) => assert_eq!(cards, vec![three]),
+            _ => panic!("first world root did not resolve"),
+        }
+        match action.resolve(Some(&second)) {
+            Some(Resolved::Play(cards)) => assert_eq!(cards, vec![king]),
+            _ => panic!("second world root did not resolve"),
+        }
+        match action.resolve(None) {
+            Some(Resolved::Play(cards)) => assert_eq!(cards, vec![three]),
+            _ => panic!("visible root did not resolve its representative card"),
+        }
+    }
+
+    /// A paired hidden hand changes what the root scores: the same position
+    /// clears in the King world and fails in the Three world.
+    #[test]
+    fn paired_world_hand_drives_the_root_outcome() {
+        let hidden_id = 77;
+        let mut placeholder = Card::new(Value::Two, Suit::Spade);
+        placeholder.id = hidden_id;
+        let mut game = Game::new(Config::new());
+        game.stage = Stage::Blind(Blind::Small);
+        game.blind = Some(Blind::Small);
+        game.plays = 1;
+        game.required_score_override = Some(10);
+        game.available = Available::from_cards(vec![(placeholder, false)]);
+        game.deck = Deck::new();
+
+        let action = RootAction {
+            play: Some(vec![placeholder]),
+            discard: None,
+            play_indices: Some(vec![0]),
+            discard_indices: None,
+            joker_order: None,
+        };
+        let generator = CandidateGenerator::new();
+
+        let mut king = Card::new(Value::King, Suit::Heart);
+        king.id = hidden_id;
+        let king_trial = simulate(
+            &game,
+            &action,
+            &World {
+                hand: Some(vec![king]),
+                deck: Vec::new(),
+            },
+            &generator,
+            &Strategy::Rush,
+            0,
+            None,
+        )
+        .expect("king world");
+        assert!(king_trial.cleared);
+
+        let mut three = Card::new(Value::Three, Suit::Club);
+        three.id = hidden_id;
+        let three_trial = simulate(
+            &game,
+            &action,
+            &World {
+                hand: Some(vec![three]),
+                deck: Vec::new(),
+            },
+            &generator,
+            &Strategy::Rush,
+            0,
+            None,
+        )
+        .expect("three world");
+        assert!(!three_trial.cleared);
     }
 
     fn farm_game() -> Game {

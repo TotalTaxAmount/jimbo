@@ -25,7 +25,7 @@ mod search;
 pub mod belief;
 
 use belief::BeliefHand;
-use rollout::{RootAction, Strategy, Trial};
+use rollout::{RootAction, Strategy, Trial, World};
 
 /// Candidate generation helpers: score/money play enumeration, card ordering,
 /// and joker ordering.
@@ -2131,15 +2131,22 @@ impl Micro {
         // If a play is guaranteed to clear, compare it with `Farm(k)` money
         // hands and economical discards before taking it. The decision is
         // re-evaluated after every action.
-        if let Some((rush, clear_lines)) = self.immediate_clear(
-            game,
-            &hand,
-            &candidates,
-            money.as_ref(),
-            scoring_worlds,
-            joint_deadline,
-            joint_evals,
-        ) {
+        //
+        // The shortcut is only valid for a visible hand: its min_score is over
+        // the single known hand. For belief worlds, min_score is over a finite
+        // sample, not the hidden universe, so a rush/farm plan must be chosen
+        // by the paired rollouts below instead.
+        if !belief_active
+            && let Some((rush, clear_lines)) = self.immediate_clear(
+                game,
+                &hand,
+                &candidates,
+                money.as_ref(),
+                scoring_worlds,
+                joint_deadline,
+                joint_evals,
+            )
+        {
             if (self.allow_farming || self.econ_discards)
                 && let Some(economy) = self.blind_economy(
                     game,
@@ -2179,7 +2186,7 @@ impl Micro {
             return plan;
         }
 
-        let worlds = self.worlds(game);
+        let worlds = self.rollout_worlds(game, scoring_worlds);
         if worlds.is_empty() {
             let mut plan =
                 self.plan_from_root(game, &hand, &roots[0], &Stats::default(), belief_active);
@@ -2408,10 +2415,10 @@ impl Micro {
         &self,
         game: &Game,
         action: &RootAction,
-        worlds: &[Vec<Card>],
+        worlds: &[World],
         deadline: Option<Instant>,
     ) -> Option<Stats> {
-        let evaluate = |(trial, world): (usize, &Vec<Card>)| {
+        let evaluate = |(trial, world): (usize, &World)| {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return None;
             }
@@ -2452,10 +2459,10 @@ impl Micro {
         action: &RootAction,
         finisher_order: Option<&Vec<usize>>,
         strategy: &Strategy,
-        worlds: &[Vec<Card>],
+        worlds: &[World],
         deadline: Option<Instant>,
     ) -> Option<Stats> {
-        let evaluate = |(trial, world): (usize, &Vec<Card>)| {
+        let evaluate = |(trial, world): (usize, &World)| {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return None;
             }
@@ -2463,7 +2470,11 @@ impl Micro {
                 .seed
                 .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut sim = game.clone();
-            sim.deck = balatro_rs::deck::Deck::from_cards(world.to_vec());
+            sim.deck = balatro_rs::deck::Deck::from_cards(world.deck.clone());
+            if let Some(hand) = &world.hand {
+                sim.available =
+                    EngineAvailable::from_cards(hand.iter().map(|card| (*card, false)).collect());
+            }
             sim.reseed(seed);
             if let Some(order) = &action.joker_order {
                 sim.jokers = order
@@ -2472,20 +2483,20 @@ impl Micro {
                     .collect();
                 sim.register_jokers();
             }
-            match (&action.play, &action.discard) {
-                (Some(cards), None) => {
-                    rollout::select_cards(&mut sim, cards);
+            match action.resolve(world.hand.as_deref()) {
+                Some(rollout::Resolved::Play(cards)) => {
+                    rollout::select_cards(&mut sim, &cards);
                     if sim.handle_action(EngineAction::Play()).is_err() {
                         return None;
                     }
                 }
-                (None, Some(cards)) => {
-                    rollout::select_cards(&mut sim, cards);
+                Some(rollout::Resolved::Discard(cards)) => {
+                    rollout::select_cards(&mut sim, &cards);
                     if sim.handle_action(EngineAction::Discard()).is_err() {
                         return None;
                     }
                 }
-                _ => return None,
+                None => return None,
             }
             match finisher_order {
                 Some(order) => {
@@ -2534,7 +2545,7 @@ impl Micro {
             return None;
         }
 
-        let mut worlds = self.worlds(game);
+        let mut worlds = self.rollout_worlds(game, belief_worlds);
         worlds.truncate(self.farm_worlds);
         if worlds.is_empty() {
             return None;
@@ -2558,6 +2569,8 @@ impl Micro {
             let rush_action = RootAction {
                 play: Some(rush_cards.clone()),
                 discard: None,
+                play_indices: Some(line.candidate.indices.clone()),
+                discard_indices: None,
                 joker_order: line.candidate.joker_order.clone(),
             };
             let Some(rush_stats) = self.action_stats(game, &rush_action, &worlds, deadline) else {
@@ -2617,6 +2630,8 @@ impl Micro {
                         let action = RootAction {
                             play: Some(cards),
                             discard: None,
+                            play_indices: Some(root.indices.clone()),
+                            discard_indices: None,
                             joker_order: root.order.clone(),
                         };
                         let strategy = Strategy::Farm {
@@ -2673,6 +2688,8 @@ impl Micro {
                     let action = RootAction {
                         play: None,
                         discard: Some(cards),
+                        play_indices: None,
+                        discard_indices: Some(indices.clone()),
                         joker_order: None,
                     };
                     let mut strategies = vec![Strategy::Rush];
@@ -2901,6 +2918,8 @@ impl Micro {
             action: RootAction {
                 play: Some(best.indices.iter().map(|index| hand[*index]).collect()),
                 discard: None,
+                play_indices: Some(best.indices.clone()),
+                discard_indices: None,
                 joker_order,
             },
             joint: best.joint.clone(),
@@ -2949,6 +2968,8 @@ impl Micro {
                 action: RootAction {
                     play: None,
                     discard: Some(cards),
+                    play_indices: None,
+                    discard_indices: Some(indices.clone()),
                     joker_order: None,
                 },
                 joint: None,
@@ -3132,15 +3153,38 @@ impl Micro {
         BeliefHand::from_game(game, None, None).with_patterns_from_hand(&cards, hidden_ids)
     }
 
-    fn worlds(&self, game: &Game) -> Vec<Vec<Card>> {
+    /// Build the paired rollout samples for this decision.
+    ///
+    /// Each trial gets its draw-pile shuffle from the same deterministic seed
+    /// sequence as before. When belief worlds are active, the trial is also
+    /// paired with one sampled complete hand so p_clear and expected cash are
+    /// beliefs over hidden identities, not properties of world 0. The world
+    /// count stays `self.worlds`; hands and decks are paired, not crossed.
+    fn rollout_worlds(&self, game: &Game, scoring: Option<&ScoringWorlds>) -> Vec<World> {
         let deck = game.deck.cards();
         let base = self.world_base_seed(game);
-        (0..self.worlds)
-            .map(|trial| {
+        let count = self.worlds;
+        let hands: Vec<Option<Vec<Card>>> = match scoring {
+            Some(scoring) => {
+                let sampled: Vec<Vec<Card>> = scoring
+                    .games
+                    .iter()
+                    .map(|world| world.available.cards())
+                    .collect();
+                (0..count)
+                    .map(|trial| Some(sampled[trial % sampled.len()].clone()))
+                    .collect()
+            }
+            None => vec![None; count],
+        };
+        hands
+            .into_iter()
+            .enumerate()
+            .map(|(trial, hand)| {
                 let mut rng = StdRng::seed_from_u64(splitmix64(base ^ WORLD_DOMAIN ^ trial as u64));
                 let mut world = deck.clone();
                 world.shuffle(&mut rng);
-                world
+                World { hand, deck: world }
             })
             .collect()
     }
@@ -3149,7 +3193,7 @@ impl Micro {
         &self,
         game: &Game,
         root: &RootCandidate,
-        world: &[Card],
+        world: &World,
         trial: usize,
         deadline: Option<Instant>,
     ) -> Option<Trial> {
@@ -3204,7 +3248,7 @@ impl Micro {
         &self,
         game: &Game,
         roots: &[RootCandidate],
-        world: &[Card],
+        world: &World,
         trial: usize,
         deadline: Option<Instant>,
     ) -> Option<Vec<Trial>> {
@@ -3220,7 +3264,7 @@ impl Micro {
             .collect()
     }
 
-    fn evaluate(&self, game: &Game, roots: &[RootCandidate], worlds: &[Vec<Card>]) -> Vec<Stats> {
+    fn evaluate(&self, game: &Game, roots: &[RootCandidate], worlds: &[World]) -> Vec<Stats> {
         let start = Instant::now();
         let deadline = self.search_budget.map(|budget| start + budget);
 
@@ -3351,6 +3395,8 @@ fn add_play_root(
         action: RootAction {
             play: Some(cards),
             discard: None,
+            play_indices: Some(candidate.indices.clone()),
+            discard_indices: None,
             joker_order: candidate.joker_order.clone(),
         },
         joint: candidate.joint.clone(),
@@ -3367,6 +3413,8 @@ fn roots_placeholder(candidate: &Candidate) -> RootCandidate {
         action: RootAction {
             play: Some(Vec::new()),
             discard: None,
+            play_indices: Some(candidate.indices.clone()),
+            discard_indices: None,
             joker_order: candidate.joker_order.clone(),
         },
         joint: candidate.joint.clone(),
@@ -4197,10 +4245,10 @@ mod tests {
         game
     }
 
-    fn world_ids(worlds: &[Vec<Card>]) -> Vec<Vec<usize>> {
+    fn world_ids(worlds: &[World]) -> Vec<Vec<usize>> {
         worlds
             .iter()
-            .map(|world| world.iter().map(|card| card.id).collect())
+            .map(|world| world.deck.iter().map(|card| card.id).collect())
             .collect()
     }
 
@@ -4209,20 +4257,40 @@ mod tests {
         let micro = Micro::new();
         let game = deterministic_game();
 
-        let first = world_ids(&micro.worlds(&game));
-        let second = world_ids(&micro.worlds(&game));
+        let first = world_ids(&micro.rollout_worlds(&game, None));
+        let second = world_ids(&micro.rollout_worlds(&game, None));
         assert_eq!(first, second);
         assert_eq!(first.len(), micro.worlds);
 
         let mut other = game.clone();
         other.score += 1;
-        assert_ne!(first, world_ids(&micro.worlds(&other)));
+        assert_ne!(first, world_ids(&micro.rollout_worlds(&other, None)));
 
         let mut shuffled = first[0].clone();
         shuffled.sort_unstable();
         let mut deck: Vec<usize> = game.deck.cards().iter().map(|card| card.id).collect();
         deck.sort_unstable();
         assert_eq!(shuffled, deck);
+    }
+
+    /// Visible hands keep the draw-pile-only worlds: no belief hand is paired
+    /// and every deck is the exact seeded shuffle the old path produced.
+    #[test]
+    fn visible_rollout_worlds_leave_the_hand_visible() {
+        let micro = Micro::new();
+        let game = deterministic_game();
+
+        let base = micro.world_base_seed(&game);
+        let worlds = micro.rollout_worlds(&game, None);
+        assert_eq!(worlds.len(), micro.worlds);
+        for (trial, world) in worlds.iter().enumerate() {
+            assert!(world.hand.is_none(), "visible hands must not sample a hand");
+            let mut rng =
+                rand::rngs::StdRng::seed_from_u64(splitmix64(base ^ WORLD_DOMAIN ^ trial as u64));
+            let mut deck = game.deck.cards();
+            deck.shuffle(&mut rng);
+            assert_eq!(world.deck, deck);
+        }
     }
 
     fn belief_micro() -> Micro {
@@ -4541,6 +4609,185 @@ mod tests {
         let auto_first = micro.decide(&game);
         let auto_second = micro.decide(&game);
         assert_eq!(plan_signature(&auto_first), plan_signature(&auto_second));
+    }
+
+    /// A hidden single card can be a King (clears) or a Three (does not).
+    /// p_clear must be the belief over those identities, strictly between the
+    /// omniscient extremes.
+    fn ambiguous_hidden_game() -> (Game, BeliefHand) {
+        let mut hidden = Card::new(Value::Queen, Suit::Heart);
+        hidden.id = 9001;
+        let mut game = game_with(vec![hidden], Vec::new());
+        game.seed = 424_242;
+        game.stage = Stage::Blind(Blind::Small);
+        game.blind = Some(Blind::Small);
+        game.plays = 1;
+        game.discards_remaining = 0;
+        game.required_score_override = Some(10);
+        game.hide_card(9001);
+
+        let mut king = Card::new(Value::King, Suit::Club);
+        king.id = 9101;
+        let mut three = Card::new(Value::Three, Suit::Spade);
+        three.id = 9102;
+        let belief = BeliefHand::from_observation(
+            &game.available.cards(),
+            game.hidden_card_ids(),
+            vec![king, three],
+            super::belief::BossContext::None,
+        );
+        (game, belief)
+    }
+
+    fn ambiguous_micro() -> Micro {
+        use crate::config::MicroConfig;
+
+        Micro::with_config(MicroConfig {
+            worlds: 8,
+            farm_worlds: 8,
+            search_budget_ms: None,
+            order_budget_ms: None,
+            joint_budget_ms: None,
+            joint_max_evals: Some(200),
+            allow_farming: false,
+            econ_discards: false,
+            ..MicroConfig::default()
+        })
+    }
+
+    #[test]
+    fn belief_p_clear_is_strictly_between_zero_and_one() {
+        let (game, belief) = ambiguous_hidden_game();
+        let micro = ambiguous_micro();
+
+        // The deterministic sample must actually contain both identities.
+        let seed = micro.world_base_seed(&game);
+        let sampled = belief.sample_worlds_seeded(micro.worlds, seed);
+        assert!(
+            sampled
+                .iter()
+                .any(|world| world.hand[0].value == Value::King)
+        );
+        assert!(
+            sampled
+                .iter()
+                .any(|world| world.hand[0].value == Value::Three)
+        );
+
+        let plan = micro.decide_with_belief(&game, Some(belief));
+        assert!(matches!(plan.action, Action::Play));
+        let p_clear = plan.p_clear.expect("a belief p_clear");
+        assert!(
+            p_clear > 0.0 && p_clear < 1.0,
+            "p_clear {p_clear} must average the hidden identities"
+        );
+        // Only the King worlds clear, so the cash expectation is the small
+        // blind base with no unused hands.
+        assert_eq!(plan.expected_cash, Some(3.0));
+    }
+
+    /// Every sampled world clears, so the old min_score shortcut returned a
+    /// rush plan with `p_clear = 1` and representative cash. Belief-active
+    /// decisions must still go through the paired rollouts: expected cash is
+    /// the mean over the sampled worlds, not the representative's cash.
+    ///
+    /// Rollouts share the scoring sample, so a finite sample that misses a
+    /// failing hidden identity still reports `p_clear = 1`. The mixed case is
+    /// covered by `belief_p_clear_is_strictly_between_zero_and_one`; this test
+    /// observes the bypass through the cash statistic instead.
+    #[test]
+    fn belief_plan_bypasses_the_sampled_min_score_shortcut() {
+        use balatro_rs::joker::GoldenTicket;
+
+        let mut hidden = Card::new(Value::Queen, Suit::Heart);
+        hidden.id = 9001;
+        let mut game = game_with(
+            vec![hidden],
+            vec![Jokers::GoldenTicket(GoldenTicket::default())],
+        );
+        game.seed = 313_131;
+        game.stage = Stage::Blind(Blind::Small);
+        game.blind = Some(Blind::Small);
+        game.plays = 1;
+        game.discards_remaining = 0;
+        game.required_score_override = Some(10);
+        game.hide_card(9001);
+
+        // Both identities clear (King high card 15 >= 10); only the Gold copy
+        // pays Golden Ticket money, so the representative cash is not the
+        // belief cash.
+        let plain = Card::new(Value::King, Suit::Heart);
+        let mut gold = Card::new(Value::King, Suit::Spade);
+        gold.enhancement = Some(Enhancement::Gold);
+        let belief = BeliefHand::from_observation(
+            &game.available.cards(),
+            game.hidden_card_ids(),
+            vec![plain, gold],
+            super::belief::BossContext::None,
+        );
+
+        let micro = ambiguous_micro();
+        let seed = micro.world_base_seed(&game);
+        let sampled = belief.sample_worlds_seeded(micro.worlds, seed);
+        let gold_worlds = sampled
+            .iter()
+            .filter(|world| world.hand[0].enhancement == Some(Enhancement::Gold))
+            .count();
+        assert!(
+            gold_worlds > 0 && gold_worlds < sampled.len(),
+            "sample must mix plain and Gold identities"
+        );
+
+        let scoring =
+            ScoringWorlds::from_belief(&game, &belief, micro.worlds, seed).expect("belief worlds");
+        let representative_cash = {
+            let representative = scoring.representative();
+            let hand = representative.available.cards();
+            cash_if_clears(representative, &hand, &[0]).expect("representative clears") as f64
+        };
+        let expected_cash = scoring
+            .games
+            .iter()
+            .map(|world| {
+                let hand = world.available.cards();
+                cash_if_clears(world, &hand, &[0]).expect("world clears") as f64
+            })
+            .sum::<f64>()
+            / scoring.games.len() as f64;
+
+        let plan = micro.decide_with_belief(&game, Some(belief));
+        assert!(matches!(plan.action, Action::Play));
+        assert_eq!(plan.p_clear, Some(1.0));
+        let cash = plan.expected_cash.expect("rollout cash");
+        assert!(
+            (cash - expected_cash).abs() < 1e-9,
+            "expected cash {cash} is not the paired-world mean {expected_cash}"
+        );
+        assert!(
+            (cash - representative_cash).abs() > 1e-9,
+            "expected cash {cash} still looks like representative cash {representative_cash}"
+        );
+    }
+
+    #[test]
+    fn belief_rollout_worlds_pair_hands_deterministically() {
+        let (game, belief) = ambiguous_hidden_game();
+        let micro = ambiguous_micro();
+        let seed = micro.world_base_seed(&game);
+        let scoring =
+            ScoringWorlds::from_belief(&game, &belief, micro.worlds, seed).expect("belief worlds");
+
+        let first = micro.rollout_worlds(&game, Some(&scoring));
+        let second = micro.rollout_worlds(&game, Some(&scoring));
+        assert_eq!(first.len(), micro.worlds);
+
+        for (trial, (left, right)) in first.iter().zip(&second).enumerate() {
+            assert!(left.hand.is_some(), "hidden rollouts must pair a hand");
+            assert_eq!(left.hand, right.hand);
+            assert_eq!(left.deck, right.deck);
+            let expected = scoring.games[trial % scoring.games.len()].available.cards();
+            assert_eq!(left.hand.as_ref().unwrap(), &expected);
+        }
     }
 
     #[test]
@@ -5243,5 +5490,240 @@ mod tests {
             .expect("order");
         let best = brute_force_order_score(&game, &hand, &[4], game.jokers.len());
         assert_eq!(choice.evaluation.score, best);
+    }
+
+    // --- Hidden-boss reveal / re-sort lifecycle -------------------------
+
+    fn hidden_boss_game(boss: BossBlind, hand: Vec<Card>, deck: Vec<Card>) -> Game {
+        let mut config = Config::new();
+        config.discards = 4;
+        let mut game = Game::new(config);
+        game.stage = Stage::Blind(Blind::Boss);
+        game.blind = Some(Blind::Boss);
+        game.current_boss = Some(boss);
+        game.required_score_override = Some(1_000_000);
+        game.plays = 4;
+        game.discards_remaining = game.discards_per_round();
+        game.available =
+            Available::from_cards(hand.into_iter().map(|card| (card, false)).collect());
+        game.deck = Deck::from_cards(deck);
+        game
+    }
+
+    fn flat_hand(values: &[(Value, Suit)]) -> Vec<Card> {
+        values
+            .iter()
+            .map(|&(value, suit)| Card::new(value, suit))
+            .collect()
+    }
+
+    fn play_card(game: &mut Game, card: Card) {
+        game.handle_action(EngineAction::SelectCard(card))
+            .expect("select play");
+        game.handle_action(EngineAction::Play()).expect("play");
+    }
+
+    fn discard_card(game: &mut Game, card: Card) {
+        game.handle_action(EngineAction::SelectCard(card))
+            .expect("select discard");
+        game.handle_action(EngineAction::Discard())
+            .expect("discard");
+    }
+
+    /// A fresh belief from the post-action state must expose exactly the
+    /// currently hidden slots.
+    fn belief_tracks_hidden(game: &Game) -> BeliefHand {
+        let belief = BeliefHand::from_game(game, None, None)
+            .with_patterns_from_hand(&game.available.cards(), game.hidden_card_ids());
+        assert_eq!(belief.hidden_ids(), *game.hidden_card_ids());
+        let cards = game.available.cards();
+        for position in belief.hidden_positions() {
+            assert!(
+                game.is_card_hidden(cards[position].id),
+                "belief slot {position} does not match a hidden card"
+            );
+        }
+        belief
+    }
+
+    fn low_hand() -> Vec<Card> {
+        flat_hand(&[
+            (Value::Two, Suit::Heart),
+            (Value::Three, Suit::Club),
+            (Value::Four, Suit::Diamond),
+            (Value::Five, Suit::Spade),
+            (Value::Six, Suit::Heart),
+            (Value::Seven, Suit::Club),
+            (Value::Eight, Suit::Diamond),
+            (Value::Nine, Suit::Spade),
+        ])
+    }
+
+    fn high_deck() -> Vec<Card> {
+        flat_hand(&[
+            (Value::Ten, Suit::Heart),
+            (Value::Jack, Suit::Club),
+            (Value::Queen, Suit::Diamond),
+            (Value::King, Suit::Spade),
+            (Value::Ace, Suit::Heart),
+            (Value::Two, Suit::Club),
+            (Value::Three, Suit::Diamond),
+            (Value::Four, Suit::Spade),
+            (Value::Five, Suit::Heart),
+            (Value::Six, Suit::Club),
+            (Value::Seven, Suit::Diamond),
+            (Value::Eight, Suit::Spade),
+        ])
+    }
+
+    #[test]
+    fn fish_reveals_played_cards_and_hides_replacement_draws() {
+        let deck = high_deck();
+        let mut game = hidden_boss_game(BossBlind::Fish, low_hand(), deck.clone());
+        assert!(game.hidden_card_ids().is_empty(), "the deal is face-up");
+
+        let played = game.available.cards()[0];
+        play_card(&mut game, played);
+        assert!(!game.is_card_hidden(played.id));
+        assert_eq!(game.hidden_card_ids(), &HashSet::from([deck[0].id]));
+        let belief = belief_tracks_hidden(&game);
+        assert_eq!(belief.hidden_positions().len(), 1);
+
+        // Playing the hidden card reveals it and hides the next replacement.
+        play_card(&mut game, deck[0]);
+        assert!(!game.is_card_hidden(deck[0].id));
+        assert_eq!(game.hidden_card_ids(), &HashSet::from([deck[1].id]));
+        belief_tracks_hidden(&game);
+    }
+
+    #[test]
+    fn house_hides_the_deal_through_sort_and_reveals_on_discard() {
+        use balatro_rs::action::SortBy;
+
+        let deck = high_deck();
+        let mut game = hidden_boss_game(BossBlind::House, low_hand(), deck);
+        for card in game.available.cards() {
+            game.hide_card(card.id);
+        }
+        assert_eq!(game.hidden_card_ids().len(), 8);
+        let hidden_before = game.hidden_card_ids().clone();
+
+        // Sorting keeps hidden flags keyed by id.
+        game.handle_action(EngineAction::SortHand(SortBy::Rank))
+            .expect("sort in a blind");
+        assert_eq!(game.hidden_card_ids(), &hidden_before);
+        let belief = belief_tracks_hidden(&game);
+        assert_eq!(belief.hidden_count(), 8);
+
+        // The first discard ends the hidden opening; the replacement is
+        // face-up and the belief now sees seven hidden slots.
+        let discarded = game.available.cards()[0];
+        discard_card(&mut game, discarded);
+        assert!(!game.is_card_hidden(discarded.id));
+        assert_eq!(game.hidden_card_ids().len(), 7);
+        assert!(!game.hidden_card_ids().contains(&discarded.id));
+        let belief = belief_tracks_hidden(&game);
+        assert_eq!(belief.hidden_count(), 7);
+
+        // Playing a still-hidden card reveals it; its replacement stays
+        // face-up.
+        let hidden_card = game
+            .available
+            .cards()
+            .into_iter()
+            .find(|card| game.is_card_hidden(card.id))
+            .expect("a still-hidden card");
+        play_card(&mut game, hidden_card);
+        assert!(!game.is_card_hidden(hidden_card.id));
+        assert_eq!(game.hidden_card_ids().len(), 6);
+        belief_tracks_hidden(&game);
+    }
+
+    #[test]
+    fn mark_hides_replacement_face_cards_and_reveals_played_cards() {
+        let hand = flat_hand(&[
+            (Value::Jack, Suit::Heart),
+            (Value::Queen, Suit::Diamond),
+            (Value::King, Suit::Spade),
+            (Value::Ace, Suit::Club),
+            (Value::Two, Suit::Heart),
+            (Value::Three, Suit::Club),
+            (Value::Four, Suit::Spade),
+            (Value::Five, Suit::Diamond),
+        ]);
+        let deck = flat_hand(&[
+            (Value::Queen, Suit::Heart),
+            (Value::Two, Suit::Club),
+            (Value::King, Suit::Diamond),
+            (Value::Six, Suit::Heart),
+            (Value::Seven, Suit::Club),
+            (Value::Eight, Suit::Spade),
+        ]);
+        let mut game = hidden_boss_game(BossBlind::Mark, hand, deck.clone());
+        for card in game.available.cards() {
+            if card.is_face_card() {
+                game.hide_card(card.id);
+            }
+        }
+        assert_eq!(game.hidden_card_ids().len(), 3);
+
+        // A non-face play draws a face replacement, which hides.
+        let played = game
+            .available
+            .cards()
+            .into_iter()
+            .find(|card| !card.is_face_card() && !game.is_card_hidden(card.id))
+            .expect("a visible non-face card");
+        play_card(&mut game, played);
+        assert!(!game.is_card_hidden(played.id));
+        assert!(game.is_card_hidden(deck[0].id));
+        assert_eq!(game.hidden_card_ids().len(), 4);
+        belief_tracks_hidden(&game);
+
+        // A hidden face card is revealed by playing it; the next draw is a
+        // non-face and stays visible.
+        let hidden_face = game
+            .available
+            .cards()
+            .into_iter()
+            .find(|card| game.is_card_hidden(card.id))
+            .expect("a hidden face card");
+        play_card(&mut game, hidden_face);
+        assert!(!game.is_card_hidden(hidden_face.id));
+        assert!(!game.is_card_hidden(deck[1].id));
+        assert_eq!(game.hidden_card_ids().len(), 3);
+        belief_tracks_hidden(&game);
+    }
+
+    #[test]
+    fn wheel_hides_draws_by_probability_and_reveals_played_cards() {
+        let deck = high_deck();
+        let mut game = hidden_boss_game(BossBlind::Wheel, low_hand(), deck.clone());
+        game.prob_mult = 7;
+
+        let played = game.available.cards()[0];
+        play_card(&mut game, played);
+        assert!(!game.is_card_hidden(played.id));
+        assert_eq!(game.hidden_card_ids(), &HashSet::from([deck[0].id]));
+        belief_tracks_hidden(&game);
+
+        // Playing the hidden card reveals it; the next roll still hides.
+        play_card(&mut game, deck[0]);
+        assert!(!game.is_card_hidden(deck[0].id));
+        assert_eq!(game.hidden_card_ids(), &HashSet::from([deck[1].id]));
+        belief_tracks_hidden(&game);
+
+        // With the roll impossible, replacement draws stay face-up.
+        game.prob_mult = 0;
+        let visible = game
+            .available
+            .cards()
+            .into_iter()
+            .find(|card| !game.is_card_hidden(card.id))
+            .expect("a visible card");
+        let hidden_before = game.hidden_card_ids().clone();
+        play_card(&mut game, visible);
+        assert_eq!(game.hidden_card_ids(), &hidden_before);
+        belief_tracks_hidden(&game);
     }
 }

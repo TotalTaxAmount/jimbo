@@ -82,6 +82,11 @@ impl Engine {
         // plan over belief worlds. A failed observation falls back to the
         // masked placeholder path — never to `Micro::decide`, whose automatic
         // simulation belief reads the true hand and is bench/matrix-only.
+        //
+        // This runs once per decision from that decision's gamestate, so a
+        // card played/discarded or revealed since the previous decision is
+        // already part of the observation. There is deliberately no second
+        // sort or reveal path in the engine.
         let hand_hidden = game
             .available
             .cards()

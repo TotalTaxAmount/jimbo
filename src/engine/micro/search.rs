@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use balatro_rs::{action::Action, card::Card, deck::Deck, game::Game, stage::Stage};
 
-use super::rollout::{self, RootAction, Strategy, Trial};
+use super::rollout::{self, RootAction, Strategy, Trial, World};
 use super::{Candidate, CandidateGenerator, discard_candidates};
 
 /// Evaluate a root action with a one-ply recursive expectimax: after the
@@ -13,7 +13,7 @@ use super::{Candidate, CandidateGenerator, discard_candidates};
 pub(crate) fn evaluate_root(
     game: &Game,
     action: &RootAction,
-    world: &[Card],
+    world: &World,
     generator: &CandidateGenerator,
     strategy: &Strategy,
     depth: usize,
@@ -21,7 +21,12 @@ pub(crate) fn evaluate_root(
     seed: u64,
 ) -> Option<Trial> {
     let mut sim = game.clone();
-    sim.deck = Deck::from_cards(world.to_vec());
+    sim.deck = Deck::from_cards(world.deck.clone());
+    if let Some(hand) = &world.hand {
+        sim.available = balatro_rs::available::Available::from_cards(
+            hand.iter().map(|card| (*card, false)).collect(),
+        );
+    }
     sim.reseed(seed);
 
     if let Some(order) = &action.joker_order {
@@ -35,7 +40,7 @@ pub(crate) fn evaluate_root(
     // also gives each rollout its own effect instances.
     sim.register_jokers();
 
-    if !apply_action(&mut sim, action) {
+    if !apply_action(&mut sim, action, world.hand.as_deref()) {
         return None;
     }
 
@@ -107,7 +112,7 @@ fn search(
             break;
         }
         let mut sim = game.clone();
-        if !apply_action(&mut sim, &action) {
+        if !apply_action(&mut sim, &action, None) {
             continue;
         }
         let Some(trial) = search(&mut sim, depth - 1, generator, strategy, deadline, seed) else {
@@ -181,6 +186,8 @@ fn next_actions(game: &Game, generator: &CandidateGenerator) -> Vec<RootAction> 
             actions.push(RootAction {
                 play: None,
                 discard: Some(cards),
+                play_indices: None,
+                discard_indices: Some(discard.clone()),
                 joker_order: None,
             });
         }
@@ -205,21 +212,23 @@ fn push_play(
     actions.push(RootAction {
         play: Some(cards),
         discard: None,
+        play_indices: Some(indices.to_vec()),
+        discard_indices: None,
         joker_order: None,
     });
 }
 
-fn apply_action(game: &mut Game, action: &RootAction) -> bool {
-    match (&action.play, &action.discard) {
-        (Some(cards), None) => {
-            rollout::select_cards(game, cards);
+fn apply_action(game: &mut Game, action: &RootAction, hand: Option<&[Card]>) -> bool {
+    match action.resolve(hand) {
+        Some(rollout::Resolved::Play(cards)) => {
+            rollout::select_cards(game, &cards);
             game.handle_action(Action::Play()).is_ok()
         }
-        (None, Some(cards)) => {
-            rollout::select_cards(game, cards);
+        Some(rollout::Resolved::Discard(cards)) => {
+            rollout::select_cards(game, &cards);
             game.handle_action(Action::Discard()).is_ok()
         }
-        _ => false,
+        None => false,
     }
 }
 
@@ -289,13 +298,18 @@ mod tests {
         let action = RootAction {
             play: Some(hand.clone()),
             discard: None,
+            play_indices: Some((0..hand.len()).collect()),
+            discard_indices: None,
             joker_order: None,
         };
 
         let trial = evaluate_root(
             &game,
             &action,
-            &[],
+            &World {
+                hand: None,
+                deck: Vec::new(),
+            },
             &generator,
             &Strategy::Rush,
             1,
@@ -317,13 +331,18 @@ mod tests {
         let action = RootAction {
             play: Some(hand.clone()),
             discard: None,
+            play_indices: Some((0..hand.len()).collect()),
+            discard_indices: None,
             joker_order: None,
         };
 
         let trial = evaluate_root(
             &game,
             &action,
-            &[],
+            &World {
+                hand: None,
+                deck: Vec::new(),
+            },
             &generator,
             &Strategy::Rush,
             1,
@@ -356,12 +375,17 @@ mod tests {
         let action = RootAction {
             play: Some(vec![card]),
             discard: None,
+            play_indices: Some(vec![0]),
+            discard_indices: None,
             joker_order: Some(vec![1, 0]),
         };
         let trial = evaluate_root(
             &game,
             &action,
-            &[],
+            &World {
+                hand: None,
+                deck: Vec::new(),
+            },
             &CandidateGenerator::new(),
             &Strategy::Rush,
             0,
