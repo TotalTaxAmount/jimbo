@@ -594,6 +594,54 @@ fn boss_scenarios() -> Vec<Scenario> {
         "boss:hook:play_first",
         vec![Step::PlayIndices(vec![0])],
     ));
+    // The Fish sets `prepped` only after a played hand, so replacements stay
+    // face-down but a discard before any hand draws face-up.
+    out.push(Scenario::boss_steps(
+        BossBlind::Fish,
+        "boss:fish:play_first",
+        vec![Step::PlayIndices(vec![0])],
+    ));
+    out.push(Scenario::boss_steps(
+        BossBlind::Fish,
+        "boss:fish:discard_first",
+        vec![Step::DiscardFirst],
+    ));
+    // The House hides the opening deal; the first discard makes every
+    // replacement draw face-up.
+    out.push(Scenario::boss_steps(
+        BossBlind::House,
+        "boss:house:play_first",
+        vec![Step::PlayIndices(vec![0])],
+    ));
+    out.push(Scenario::boss_steps(
+        BossBlind::House,
+        "boss:house:discard_first",
+        vec![Step::DiscardFirst],
+    ));
+    // The Mark hides only drawn face cards, including replacements.
+    out.push(Scenario::boss_steps(
+        BossBlind::Mark,
+        "boss:mark:play_first",
+        vec![Step::PlayIndices(vec![0])],
+    ));
+    out.push(Scenario::boss_steps(
+        BossBlind::Mark,
+        "boss:mark:discard_first",
+        vec![Step::DiscardFirst],
+    ));
+    // The Wheel hides each draw independently at 1/7. The client's
+    // `pseudoseed('wheel')` stream cannot be reproduced here, so these rows
+    // validate score/money but skip the hidden-set diff.
+    out.push(Scenario::boss_steps(
+        BossBlind::Wheel,
+        "boss:wheel:play_first",
+        vec![Step::PlayIndices(vec![0])],
+    ));
+    out.push(Scenario::boss_steps(
+        BossBlind::Wheel,
+        "boss:wheel:discard_first",
+        vec![Step::DiscardFirst],
+    ));
     // Verdant Leaf debuffs every playing card; selling any Joker disables it.
     out.push(Scenario::boss_steps(
         BossBlind::VerdantLeaf,
@@ -2670,6 +2718,18 @@ fn seal_count(game: &Game) -> usize {
         .count()
 }
 
+fn hidden_hand_ids(game: &Game) -> Vec<usize> {
+    let mut ids: Vec<usize> = game
+        .available
+        .cards()
+        .into_iter()
+        .filter(|card| game.is_card_hidden(card.id))
+        .map(|card| card.id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
     let mut out = Vec::new();
     macro_rules! cmp {
@@ -2697,6 +2757,17 @@ fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
             cmp!("score", live.score, sim.score);
             cmp!("money", live.money, sim.money);
             cmp!("debt", live.debt, sim.debt);
+            // The Fish/House/Mark hiding rules are deterministic, so the hand
+            // must stay in sync. The Wheel rolls `pseudoseed('wheel')` per
+            // draw in the client; its hidden set is distributionally but not
+            // seed-equivalent, so it is excluded from the diff.
+            if live.current_boss != Some(BossBlind::Wheel) {
+                cmp!(
+                    "hidden_hand_ids",
+                    hidden_hand_ids(live),
+                    hidden_hand_ids(sim)
+                );
+            }
         }
         if policy == DiffPolicy::Boss {
             cmp!(
