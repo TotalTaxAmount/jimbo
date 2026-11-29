@@ -100,6 +100,8 @@ enum Suite {
     Exotic,
     Planner,
     Boss,
+    /// Live-only ante progression: Small -> Big -> Pillar in one run.
+    Pillar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -286,6 +288,26 @@ impl Scenario {
         scenario.name = name.to_string();
         scenario.steps = steps;
         scenario
+    }
+
+    /// A live-only ante progression scenario. This cannot be replayed by the
+    /// differential simulator, so `run_pillar` asserts the observed client
+    /// state directly instead of comparing against a simulated run.
+    fn pillar(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            jokers: Vec::new(),
+            cards: Vec::new(),
+            play: Vec::new(),
+            hands: 4,
+            suite: Suite::Pillar,
+            steps: Vec::new(),
+            initial_money: None,
+            initial_discards: None,
+            initial_chips: None,
+            diff: DiffPolicy::Exact,
+            boss: Some(BossBlind::Pillar),
+        }
     }
 
     fn with_initial(mut self, money: Option<i64>, discards: Option<usize>) -> Self {
@@ -532,6 +554,10 @@ fn planner_scenarios() -> Vec<Scenario> {
         .with_chips(49_990)
         .with_diff(DiffPolicy::Economy),
     ]
+}
+
+fn pillar_scenarios() -> Vec<Scenario> {
+    vec![Scenario::pillar("pillar:small_big_boss")]
 }
 
 fn boss_scenarios() -> Vec<Scenario> {
@@ -1490,6 +1516,7 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
     out.extend(exotic_scenarios());
     out.extend(planner_scenarios());
     out.extend(boss_scenarios());
+    out.extend(pillar_scenarios());
 
     (out, skipped)
 }
@@ -2146,9 +2173,199 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     })
 }
 
+fn live_only_row(scenario: &Scenario, status: &str, detail: String, target: Option<usize>) -> Row {
+    let boss = BossBlind::Pillar;
+    Row {
+        name: scenario.name.clone(),
+        status: status.to_string(),
+        prediction: None,
+        actual_score: 0,
+        actual_money: 0,
+        detail,
+        boss: Some(format!("{} ({})", boss.name(), boss.id())),
+        target,
+    }
+}
+
+/// Play a fresh ante through Small and Big, then force The Pillar and assert
+/// that exactly the two cards played in those blinds are debuffed. The client
+/// is the source of truth here: the differential simulator cannot cheaply
+/// replay the cross-blind ante (RNG, deck order, and shop transitions), so this
+/// row is a live-only assertion rather than a sim comparison.
+async fn run_pillar(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
+    let boss = BossBlind::Pillar;
+    bot.return_to_menu().await?;
+    // The menu transition is asynchronous; starting immediately can race the
+    // client's state and return INVALID_STATE. Let it settle, then retry once.
+    sleep(Duration::from_millis(1000)).await;
+    let mut live = match bot.start_run("WHITE", "RED").await {
+        Ok(game) => game,
+        Err(first) => {
+            sleep(Duration::from_millis(1000)).await;
+            match bot.start_run("WHITE", "RED").await {
+                Ok(game) => game,
+                Err(second) => {
+                    return Err(format!("start failed after retry: {first}; {second}").into());
+                }
+            }
+        }
+    };
+    if !matches!(live.stage, Stage::PreBlind()) {
+        return Ok(live_only_row(
+            scenario,
+            "FAIL",
+            format!(
+                "fresh run did not start at BLIND_SELECT (got {:?})",
+                live.stage
+            ),
+            None,
+        ));
+    }
+
+    // Set the Boss choice before the first blind is forced. The current
+    // blind-select panes were already built, but the panes for the following
+    // blinds are rebuilt from `blind_choices`, so Small/Big still work and the
+    // final Boss pane selects The Pillar.
+    bot.set(json!({ "boss": boss.id() })).await?;
+
+    let mut markers = Vec::with_capacity(2);
+    let mut target = None;
+    for (blind, label) in [("Small", "small"), ("Big", "big")] {
+        live = bot.force_blind(blind, None).await?;
+        let Some(card) = live.available.cards().first().copied() else {
+            return Ok(live_only_row(
+                scenario,
+                "FAIL",
+                format!("{label}: no cards dealt"),
+                target,
+            ));
+        };
+        let marker = card.id;
+        markers.push(marker);
+
+        let required = live.required_score();
+        target = Some(required);
+        live = bot
+            .set(json!({ "chips": required.saturating_sub(1) }))
+            .await?;
+        if live.available.cards().first().map(|card| card.id) != Some(marker) {
+            return Ok(live_only_row(
+                scenario,
+                "FAIL",
+                format!("{label}: hand changed after setting chips (marker {marker} moved)"),
+                target,
+            ));
+        }
+        live = bot.play_hand(&[0]).await?;
+        if !matches!(live.stage, Stage::PostBlind()) {
+            return Ok(live_only_row(
+                scenario,
+                "FAIL",
+                format!(
+                    "{label}: marker {marker} did not clear the blind (got {:?})",
+                    live.stage
+                ),
+                target,
+            ));
+        }
+
+        bot.cash_out().await?;
+        live = bot.next_round().await?;
+        if !matches!(live.stage, Stage::PreBlind()) {
+            return Ok(live_only_row(
+                scenario,
+                "FAIL",
+                format!(
+                    "{label}: expected BLIND_SELECT after cash out (got {:?})",
+                    live.stage
+                ),
+                target,
+            ));
+        }
+    }
+
+    live = bot.force_blind("Boss", Some(boss.id())).await?;
+    if live.current_boss != Some(boss) {
+        return Ok(live_only_row(
+            scenario,
+            "FAIL",
+            format!("boss: expected {}, got {:?}", boss.id(), live.current_boss),
+            target,
+        ));
+    }
+
+    let boss_target = live.required_score();
+    let mut debuffed: Vec<usize> = live.debuffed_card_ids().iter().copied().collect();
+    debuffed.sort_unstable();
+
+    let mut issues = Vec::new();
+    for marker in &markers {
+        if !live.debuffed_card_ids().contains(marker) {
+            issues.push(format!("marker {marker} not debuffed"));
+        }
+    }
+    for id in &debuffed {
+        if !markers.contains(id) {
+            issues.push(format!("unplayed card {id} debuffed"));
+        }
+    }
+
+    // Any card not played in the ante is a control. With a fresh run only the
+    // two markers were played, so a debuffed control would be a real failure.
+    let control = live
+        .available
+        .cards()
+        .into_iter()
+        .chain(live.deck.cards())
+        .chain(live.discarded.iter().copied())
+        .map(|card| card.id)
+        .find(|id| !markers.contains(id));
+    if let Some(control) = control {
+        if live.debuffed_card_ids().contains(&control) {
+            issues.push(format!("control {control} debuffed"));
+        }
+    } else {
+        issues.push("no control card available".to_string());
+    }
+
+    let markers_text = markers
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let debuffed_text = debuffed
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let control_text = control
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let detail = if issues.is_empty() {
+        format!(
+            "live-only: markers [{markers_text}] debuffed [{debuffed_text}]; control {control_text} not debuffed"
+        )
+    } else {
+        format!(
+            "live-only: markers [{markers_text}] debuffed [{debuffed_text}]; control {control_text}; {}",
+            issues.join("; ")
+        )
+    };
+
+    Ok(live_only_row(
+        scenario,
+        if issues.is_empty() { "OK" } else { "FAIL" },
+        detail,
+        Some(boss_target),
+    ))
+}
+
 async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     if scenario.suite == Suite::Boss {
         return run_boss(bot, scenario).await;
+    }
+    if scenario.suite == Suite::Pillar {
+        return run_pillar(bot, scenario).await;
     }
     for joker in &scenario.jokers {
         match Jokers::from_id(joker.key) {
@@ -3407,10 +3624,11 @@ async fn main() -> MatrixResult<()> {
                     "exotic" => Some(Suite::Exotic),
                     "planner" => Some(Suite::Planner),
                     "boss" => Some(Suite::Boss),
+                    "pillar" | "ante" => Some(Suite::Pillar),
                     "all" => None,
                     other => {
                         return Err(format!(
-                            "unknown suite {other}; expected score, exotic, planner, boss, or all"
+                            "unknown suite {other}; expected score, exotic, planner, boss, pillar, ante, or all"
                         )
                         .into());
                     }
@@ -3418,7 +3636,7 @@ async fn main() -> MatrixResult<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "matrix [--suite score|exotic|planner|boss|all] [--boss bl_id|short_name] [--filter substring] [--limit N]"
+                    "matrix [--suite score|exotic|planner|boss|pillar|ante|all] [--boss bl_id|short_name] [--filter substring] [--limit N]"
                 );
                 return Ok(());
             }
@@ -3491,7 +3709,7 @@ async fn main() -> MatrixResult<()> {
         }
     }
 
-    if suite == Some(Suite::Boss) || boss_filter.is_some() {
+    if suite == Some(Suite::Boss) || suite == Some(Suite::Pillar) || boss_filter.is_some() {
         // Leave the client in a usable blind-select state after boss forcing.
         if let Err(error) = bot.load(BASE_SELECT_SAVE).await {
             eprintln!("cleanup: could not restore the blind-select base: {error}");
