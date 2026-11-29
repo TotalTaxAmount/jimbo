@@ -1390,7 +1390,7 @@ fn prediction_mismatch(plan: &Plan, outcome: &ApplyOutcome) -> Option<String> {
         return None;
     }
     let prediction = plan.predicted.as_ref()?;
-    let score_ok = if prediction.triggers == 0 {
+    let score_ok = if prediction.exact && prediction.triggers == 0 {
         (prediction.score - outcome.actual_score as f64).abs() < 1e-6
     } else {
         outcome.actual_score as f64 >= prediction.min_score as f64
@@ -1402,7 +1402,7 @@ fn prediction_mismatch(plan: &Plan, outcome: &ApplyOutcome) -> Option<String> {
             prediction.score, prediction.min_score, prediction.max_score, outcome.actual_score
         ));
     }
-    let money_ok = prediction.triggers > 0
+    let money_ok = (!prediction.exact || prediction.triggers > 0)
         || (prediction.money_delta - outcome.actual_money as f64).abs() < 1e-6;
     if !money_ok {
         return Some(format!(
@@ -2270,7 +2270,7 @@ fn replay_mismatch(path: &Path, micro: &Micro) -> Result<(), Box<dyn Error + Sen
         }
         (Some(sim), Some(live)) => {
             let live_in_current_range = current_evaluation.as_ref().is_some_and(|evaluation| {
-                evaluation.triggers > 0
+                (evaluation.triggers > 0 || !evaluation.exact)
                     && live >= evaluation.min_score as i64
                     && live <= evaluation.max_score as i64
             });
@@ -2924,13 +2924,13 @@ async fn live_replay(
                     ));
                 } else if !live_cleared {
                     if let Some(eval) = &evaluation {
-                        let score_ok = if eval.triggers == 0 {
+                        let score_ok = if eval.exact && eval.triggers == 0 {
                             (eval.score - live_score as f64).abs() < 1e-6
                         } else {
                             live_score as f64 >= eval.min_score as f64
                                 && live_score as f64 <= eval.max_score as f64
                         };
-                        let money_ok = eval.triggers > 0
+                        let money_ok = (!eval.exact || eval.triggers > 0)
                             || (eval.money_delta - live_money as f64).abs() < 1e-6;
                         if !score_ok || !money_ok {
                             comparison = Some(format!(

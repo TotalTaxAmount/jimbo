@@ -24,6 +24,7 @@ mod search;
 
 pub mod belief;
 
+use belief::BeliefHand;
 use rollout::{RootAction, Strategy, Trial};
 
 /// Candidate generation helpers: score/money play enumeration, card ordering,
@@ -101,6 +102,181 @@ pub(crate) struct Candidate {
 /// Rankings share this instead of re-scoring the same subsets.
 struct CandidateSet {
     candidates: Vec<Candidate>,
+}
+
+/// Complete belief hands used to score candidates as expectations over the
+/// hidden identities.
+///
+/// Each game is a clone of the decision state with `available` replaced by one
+/// sampled complete hand. Positions and ids are preserved, so candidate
+/// indices and forced-card checks still apply. World 0 is the representative
+/// game for the rest of the search: card/joker ordering, joint search, roots,
+/// and rollouts all work on one concrete hand. Those paths are the documented
+/// Goal 13 refinement target; candidate *ranking* already uses the aggregate
+/// below.
+struct ScoringWorlds {
+    games: Vec<Game>,
+}
+
+impl ScoringWorlds {
+    /// Sample up to `k` worlds from a belief and turn each into a game clone.
+    ///
+    /// Returns `None` when the belief does not describe this hand (ids or
+    /// positions differ) or when sampling yields no world. Callers must fall
+    /// back to the masked placeholder path in that case.
+    fn from_belief(game: &Game, belief: &BeliefHand, k: usize, seed: u64) -> Option<Self> {
+        let cards = game.available.cards();
+        let matches = belief.hand_len() == cards.len()
+            && belief
+                .slots
+                .iter()
+                .zip(&cards)
+                .enumerate()
+                .all(|(position, (slot, card))| {
+                    slot.position == position
+                        && slot.id == card.id
+                        && (slot.is_hidden() || slot.visible == Some(*card))
+                });
+        if !matches {
+            return None;
+        }
+
+        let worlds = belief.sample_worlds_seeded(k.max(1), seed);
+        if worlds.is_empty() {
+            return None;
+        }
+
+        let games = worlds
+            .into_iter()
+            .map(|world| {
+                let mut world_game = game.clone();
+                world_game.available = EngineAvailable::from_cards(
+                    world.hand.iter().map(|card| (*card, false)).collect(),
+                );
+                world_game
+            })
+            .collect();
+        Some(Self { games })
+    }
+
+    /// Explicit worlds for deterministic scoring tests.
+    #[cfg(test)]
+    fn from_hands(game: &Game, hands: Vec<Vec<Card>>) -> Self {
+        let games = hands
+            .into_iter()
+            .map(|hand| {
+                let mut world_game = game.clone();
+                world_game.available =
+                    EngineAvailable::from_cards(hand.iter().map(|card| (*card, false)).collect());
+                world_game
+            })
+            .collect();
+        Self { games }
+    }
+
+    fn representative(&self) -> &Game {
+        &self.games[0]
+    }
+
+    /// Score one play subset in every world and aggregate the result.
+    ///
+    /// Worlds where the selection cannot make a hand, or where the active boss
+    /// debuffs the made rank, are skipped. An empty set of scored worlds means
+    /// the play is not scorable under this belief. `rank` is taken from the
+    /// first world that scored, so setup-rank candidates remain stable.
+    fn aggregate_play(
+        &self,
+        indices: &[usize],
+        order: Option<&[usize]>,
+        filter_illegal: bool,
+    ) -> Option<(ScoreEvaluation, Option<HandRank>)> {
+        let mut evaluations = Vec::with_capacity(self.games.len());
+        let mut rank = None;
+        for world in &self.games {
+            let evaluation = match order {
+                Some(order) => {
+                    let variant = reordered_game(world, Some(order));
+                    score_world_play(&variant, indices, filter_illegal, &mut rank)
+                }
+                None => score_world_play(world, indices, filter_illegal, &mut rank),
+            };
+            if let Some(evaluation) = evaluation {
+                evaluations.push(evaluation);
+            }
+        }
+        Some((aggregate_evaluations(evaluations)?, rank))
+    }
+}
+
+/// Score one selection against one complete hand.
+fn score_world_play(
+    world: &Game,
+    indices: &[usize],
+    filter_illegal: bool,
+    rank: &mut Option<HandRank>,
+) -> Option<ScoreEvaluation> {
+    let hand = world.available.cards();
+    let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+    if filter_illegal {
+        let made = SelectHand::new(cards.clone())
+            .best_hand_with_rules(world.hand_rules())
+            .ok()?;
+        if world.hand_debuffs(made.rank) {
+            return None;
+        }
+        rank.get_or_insert(made.rank);
+        world.calc_score_pure_made_summary(&cards, made)
+    } else {
+        world.calc_score_pure_summary(&cards)
+    }
+}
+
+/// Combine per-world scoring into a marginal expectation.
+///
+/// - `score` and `money_delta` are arithmetic means over the worlds that
+///   scored, so ranking optimises expected value.
+/// - `min_score` / `max_score` are the worst / best values over those worlds,
+///   so a guaranteed clear still requires every world to clear.
+/// - `triggers` is the sum of probabilistic triggers across worlds.
+/// - `exact` is true only for a single exact world. A multi-world aggregate is
+///   an expectation and must never be reported as exact.
+/// - `jokers_after` comes from the first scored world. Candidate scoring uses
+///   summary evaluations, which leave it empty anyway.
+fn aggregate_evaluations(evaluations: Vec<ScoreEvaluation>) -> Option<ScoreEvaluation> {
+    let count = evaluations.len();
+    if count == 0 {
+        return None;
+    }
+    let worlds = count as f64;
+    let score = evaluations.iter().map(|e| e.score).sum::<f64>() / worlds;
+    let money_delta = evaluations.iter().map(|e| e.money_delta).sum::<f64>() / worlds;
+    let min_score = evaluations.iter().map(|e| e.min_score).min()?;
+    let max_score = evaluations.iter().map(|e| e.max_score).max()?;
+    let triggers = evaluations.iter().map(|e| e.triggers).sum();
+    let exact = count == 1 && evaluations[0].exact;
+    let jokers_after = evaluations[0].jokers_after.clone();
+    Some(ScoreEvaluation {
+        score,
+        money_delta,
+        min_score,
+        max_score,
+        triggers,
+        exact,
+        jokers_after,
+    })
+}
+
+/// Aggregate a play under a specific joker/card order. Returns `None` when
+/// there is no belief (the representative evaluation already applies) or when
+/// no world can score the play.
+fn aggregate_order_evaluation(
+    worlds: Option<&ScoringWorlds>,
+    indices: &[usize],
+    order: Option<&[usize]>,
+) -> Option<ScoreEvaluation> {
+    worlds
+        .and_then(|worlds| worlds.aggregate_play(indices, order, true))
+        .map(|(evaluation, _)| evaluation)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -212,8 +388,8 @@ impl CandidateGenerator {
     }
 
     pub(crate) fn top_plays(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
-        let set = self.enumerate_set(game, hand);
-        self.top_plays_from(game, hand, &set, limit)
+        let set = self.enumerate_set(game, hand, None);
+        self.top_plays_from(game, hand, &set, limit, None)
     }
 
     fn top_plays_from(
@@ -222,20 +398,30 @@ impl CandidateGenerator {
         hand: &[Card],
         set: &CandidateSet,
         limit: usize,
+        worlds: Option<&ScoringWorlds>,
     ) -> Vec<Candidate> {
         let mut ranked: Vec<&Candidate> = set.candidates.iter().collect();
         ranked.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
         ranked.truncate(limit);
 
         let candidates: Vec<Candidate> = ranked.into_iter().cloned().collect();
-        let mut ordered = self.order_all(game, hand, candidates);
+        let mut ordered = self.order_all(game, hand, candidates, worlds);
         ordered.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
         ordered
     }
 
     /// Score every legal play subset once. Rankings and the recursive search
     /// share this result instead of re-enumerating the same hand.
-    fn enumerate_set(&self, game: &Game, hand: &[Card]) -> CandidateSet {
+    ///
+    /// With belief worlds, each subset is scored in every world and ranked by
+    /// the aggregated expectation; without them, scoring stays exactly as
+    /// before (one representative hand).
+    fn enumerate_set(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        worlds: Option<&ScoringWorlds>,
+    ) -> CandidateSet {
         let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
         let mut selections: Vec<Vec<usize>> = Vec::new();
         for count in 1..=max_cards {
@@ -245,7 +431,7 @@ impl CandidateGenerator {
         let candidates: Vec<Candidate> = if self.can_parallelize(selections.len()) {
             selections
                 .par_iter()
-                .map(|selection| self.score_selection(game, hand, selection))
+                .map(|selection| self.score_selection(game, hand, selection, worlds))
                 .collect::<Vec<_>>()
                 .into_iter()
                 .flatten()
@@ -253,7 +439,7 @@ impl CandidateGenerator {
         } else {
             selections
                 .iter()
-                .filter_map(|selection| self.score_selection(game, hand, selection))
+                .filter_map(|selection| self.score_selection(game, hand, selection, worlds))
                 .collect()
         };
 
@@ -265,6 +451,7 @@ impl CandidateGenerator {
         game: &Game,
         hand: &[Card],
         selection: &[usize],
+        worlds: Option<&ScoringWorlds>,
     ) -> Option<Candidate> {
         // Cerulean Bell's forced card cannot be left out of a played hand.
         if let Some(forced) = game.forced_card_id
@@ -273,35 +460,46 @@ impl CandidateGenerator {
         {
             return None;
         }
-        let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
-        // The Mouth zeroes any hand type other than the one locked in for the
-        // round. Do not spend search budget on them.
-        let made = SelectHand::new(cards.clone())
-            .best_hand_with_rules(game.hand_rules())
-            .ok()?;
-        if game.hand_debuffs(made.rank) {
-            return None;
-        }
-        let rank = made.rank;
-        let evaluation = game.calc_score_pure_made_summary(&cards, made)?;
+        let (evaluation, rank) = match worlds {
+            Some(worlds) => worlds.aggregate_play(selection, None, true)?,
+            None => {
+                let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
+                // The Mouth zeroes any hand type other than the one locked in
+                // for the round. Do not spend search budget on them.
+                let made = SelectHand::new(cards.clone())
+                    .best_hand_with_rules(game.hand_rules())
+                    .ok()?;
+                if game.hand_debuffs(made.rank) {
+                    return None;
+                }
+                let rank = made.rank;
+                let evaluation = game.calc_score_pure_made_summary(&cards, made)?;
+                (evaluation, Some(rank))
+            }
+        };
         Some(Candidate {
             indices: selection.to_vec(),
             evaluation,
             joker_order: None,
-            rank: Some(rank),
+            rank,
             joint: None,
         })
     }
 
     /// Compatibility helper for callers that only need the scored subsets.
     fn enumerate(&self, game: &Game, hand: &[Card]) -> Vec<Candidate> {
-        self.enumerate_set(game, hand).candidates
+        self.enumerate_set(game, hand, None).candidates
     }
 
     /// Enumerate every legal subset, including hands The Mouth would debuff.
     /// Only used to recover when no allowed hand type exists in the current
     /// hand (the planner still prefers discards when it can draw one).
-    fn enumerate_any(&self, game: &Game, hand: &[Card]) -> Vec<Candidate> {
+    fn enumerate_any(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        worlds: Option<&ScoringWorlds>,
+    ) -> Vec<Candidate> {
         let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
         let forced_position = game
             .forced_card_id
@@ -314,8 +512,16 @@ impl CandidateGenerator {
                 {
                     continue;
                 }
-                let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
-                if let Some(evaluation) = game.calc_score_pure_summary(&cards) {
+                let evaluation = match worlds {
+                    Some(worlds) => worlds
+                        .aggregate_play(&selection, None, false)
+                        .map(|(evaluation, _)| evaluation),
+                    None => {
+                        let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
+                        game.calc_score_pure_summary(&cards)
+                    }
+                };
+                if let Some(evaluation) = evaluation {
                     candidates.push(Candidate {
                         indices: selection,
                         evaluation,
@@ -329,10 +535,16 @@ impl CandidateGenerator {
         candidates
     }
 
-    fn order_all(&self, game: &Game, hand: &[Card], candidates: Vec<Candidate>) -> Vec<Candidate> {
+    fn order_all(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        candidates: Vec<Candidate>,
+        worlds: Option<&ScoringWorlds>,
+    ) -> Vec<Candidate> {
         let order_one = |candidate: Candidate| {
             let (indices, evaluation) =
-                self.best_card_order(game, hand, &candidate.indices, candidate.evaluation);
+                self.best_card_order(game, hand, &candidate.indices, candidate.evaluation, worlds);
             Candidate {
                 indices,
                 evaluation,
@@ -360,8 +572,13 @@ impl CandidateGenerator {
 
     /// Best play ignoring The Mouth's restriction. Used only when the hand
     /// cannot make the locked-in type at all.
-    pub(crate) fn best_play_any(&self, game: &Game, hand: &[Card]) -> Option<Candidate> {
-        let mut candidates = self.enumerate_any(game, hand);
+    pub(crate) fn best_play_any(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        worlds: Option<&ScoringWorlds>,
+    ) -> Option<Candidate> {
+        let mut candidates = self.enumerate_any(game, hand, worlds);
         candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
         candidates.into_iter().next()
     }
@@ -372,8 +589,13 @@ impl CandidateGenerator {
         hand: &[Card],
         candidate: &Candidate,
     ) -> Candidate {
-        let (indices, evaluation) =
-            self.best_card_order(game, hand, &candidate.indices, candidate.evaluation.clone());
+        let (indices, evaluation) = self.best_card_order(
+            game,
+            hand,
+            &candidate.indices,
+            candidate.evaluation.clone(),
+            None,
+        );
         Candidate {
             indices,
             evaluation,
@@ -385,8 +607,8 @@ impl CandidateGenerator {
 
     #[cfg(test)]
     pub(crate) fn money_plays(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
-        let set = self.enumerate_set(game, hand);
-        self.money_plays_from(game, hand, &set, limit)
+        let set = self.enumerate_set(game, hand, None);
+        self.money_plays_from(game, hand, &set, limit, None)
     }
 
     fn money_plays_from(
@@ -395,17 +617,19 @@ impl CandidateGenerator {
         hand: &[Card],
         set: &CandidateSet,
         limit: usize,
+        worlds: Option<&ScoringWorlds>,
     ) -> Vec<Candidate> {
         let mut ranked: Vec<&Candidate> = set.candidates.iter().collect();
         ranked.sort_by(|a, b| compare_money(a, b));
         ranked.truncate(limit);
 
         let candidates: Vec<Candidate> = ranked.into_iter().cloned().collect();
-        let mut ordered = self.order_all(game, hand, candidates);
+        let mut ordered = self.order_all(game, hand, candidates, worlds);
         ordered.sort_by(compare_money);
         ordered
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn money_plays_below_from(
         &self,
         game: &Game,
@@ -414,6 +638,7 @@ impl CandidateGenerator {
         required: usize,
         reserve: &HashSet<usize>,
         limit: usize,
+        worlds: Option<&ScoringWorlds>,
     ) -> Vec<Candidate> {
         let mut ranked: Vec<&Candidate> = set
             .candidates
@@ -430,7 +655,7 @@ impl CandidateGenerator {
         ranked.truncate(limit);
 
         let candidates: Vec<Candidate> = ranked.into_iter().cloned().collect();
-        let mut ordered = self.order_all(game, hand, candidates);
+        let mut ordered = self.order_all(game, hand, candidates, worlds);
         ordered.sort_by(compare_money);
         ordered
     }
@@ -447,7 +672,7 @@ impl CandidateGenerator {
     ) -> Option<Candidate> {
         let required = game.required_score();
         let mut best: Option<Candidate> = None;
-        for candidate in self.enumerate_set(game, hand).candidates {
+        for candidate in self.enumerate_set(game, hand, None).candidates {
             if game.score + candidate.evaluation.max_score >= required {
                 continue;
             }
@@ -476,7 +701,7 @@ impl CandidateGenerator {
     /// One enumeration shared by the recursive action set: best score, best
     /// money, and the best play for every made-hand rank present.
     fn analyze_plays(&self, game: &Game, hand: &[Card]) -> PlayAnalysis {
-        let set = self.enumerate_set(game, hand);
+        let set = self.enumerate_set(game, hand, None);
         self.analyze_plays_from(&set)
     }
 
@@ -536,8 +761,8 @@ impl CandidateGenerator {
     /// Best play of every made-hand rank, ordered for the current lineup.
     #[cfg(test)]
     fn top_plays_by_rank(&self, game: &Game, hand: &[Card], limit: usize) -> Vec<Candidate> {
-        let set = self.enumerate_set(game, hand);
-        self.top_plays_by_rank_from(game, hand, &set, limit)
+        let set = self.enumerate_set(game, hand, None);
+        self.top_plays_by_rank_from(game, hand, &set, limit, None)
     }
 
     fn top_plays_by_rank_from(
@@ -546,12 +771,13 @@ impl CandidateGenerator {
         hand: &[Card],
         set: &CandidateSet,
         limit: usize,
+        worlds: Option<&ScoringWorlds>,
     ) -> Vec<Candidate> {
         let analysis = self.analyze_plays_from(set);
         let stats: Vec<(HandRank, PlayStat)> = analysis.by_rank.into_iter().take(limit).collect();
 
         let order_one = |(rank, stat): (HandRank, PlayStat)| {
-            self.order_indices(game, hand, &stat.indices)
+            self.order_indices(game, hand, &stat.indices, worlds)
                 .map(|mut candidate| {
                     candidate.rank = Some(rank);
                     candidate
@@ -566,10 +792,16 @@ impl CandidateGenerator {
         ordered.into_iter().flatten().collect()
     }
 
-    fn order_indices(&self, game: &Game, hand: &[Card], indices: &[usize]) -> Option<Candidate> {
+    fn order_indices(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        indices: &[usize],
+        worlds: Option<&ScoringWorlds>,
+    ) -> Option<Candidate> {
         let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
         let current = game.calc_score_pure_summary(&cards)?;
-        let (indices, evaluation) = self.best_card_order(game, hand, indices, current);
+        let (indices, evaluation) = self.best_card_order(game, hand, indices, current, worlds);
         Some(Candidate {
             indices,
             evaluation,
@@ -585,6 +817,7 @@ impl CandidateGenerator {
         hand: &[Card],
         indices: &[usize],
         current: ScoreEvaluation,
+        worlds: Option<&ScoringWorlds>,
     ) -> (Vec<usize>, ScoreEvaluation) {
         if indices.len() <= 1 {
             return (indices.to_vec(), current);
@@ -592,6 +825,15 @@ impl CandidateGenerator {
 
         let mut best_indices = indices.to_vec();
         let mut best = current;
+        // With belief worlds, `current` is already the aggregate, so compare
+        // permutations against the representative world's own baseline and
+        // aggregate the winning order afterwards.
+        if worlds.is_some() {
+            let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+            if let Some(evaluation) = game.calc_score_pure_summary(&cards) {
+                best = evaluation;
+            }
+        }
         for permutation in indices.iter().permutations(indices.len()) {
             let ordered: Vec<usize> = permutation.iter().map(|index| **index).collect();
             if ordered == indices {
@@ -604,6 +846,11 @@ impl CandidateGenerator {
                 best = evaluation;
                 best_indices = ordered;
             }
+        }
+        if let Some(worlds) = worlds
+            && let Some((evaluation, _)) = worlds.aggregate_play(&best_indices, None, true)
+        {
+            best = evaluation;
         }
         (best_indices, best)
     }
@@ -1590,30 +1837,68 @@ impl Micro {
         }
     }
 
+    /// Plan for the current game.
+    ///
+    /// When the hand contains hidden cards this builds a simulation belief from
+    /// the true hand (player-known composition plus sort patterns) so
+    /// bench/matrix runs exercise belief-aware scoring. **This is the only
+    /// entry point that derives patterns from hidden identities, so the live
+    /// engine must never call it on a hidden hand** — it uses
+    /// [`Self::decide_with_belief`] with patterns observed from the client.
     pub fn decide(&self, game: &Game) -> Plan {
+        let belief = hand_has_hidden(game).then(|| self.simulation_belief(game));
+        self.decide_inner(game, belief)
+    }
+
+    /// Plan using a caller-supplied belief over hidden hand slots.
+    ///
+    /// `None` never auto-builds a simulation belief: for a hidden hand it
+    /// falls back to the masked 2S placeholder path, which is what the live
+    /// engine uses when sort-pattern observation fails. A belief for a hand
+    /// without hidden cards is ignored. A belief that does not match the
+    /// current hand's ids/positions, or that samples no world, also falls back
+    /// to the masked placeholder path.
+    pub fn decide_with_belief(&self, game: &Game, belief: Option<BeliefHand>) -> Plan {
+        self.decide_inner(game, belief)
+    }
+
+    fn decide_inner(&self, game: &Game, belief: Option<BeliefHand>) -> Plan {
         let start = Instant::now();
-        // Hidden hand identities must never reach scoring, the state seed, the
-        // order search, or rollouts. Mask only when the hand holds a hidden
-        // card so the visible-state path keeps its existing cost. Ids and
-        // positions are preserved, so the plan's indices still apply to the
-        // true game.
-        let masked = game
-            .available
-            .cards()
-            .iter()
-            .any(|card| game.is_card_hidden(card.id))
-            .then(|| game.masked_for_planner());
-        let game = masked.as_ref().unwrap_or(game);
         // A/B switch: force the exact branch enumeration for internal
         // ranking. Full predictions are exact either way.
-        let exact_game = if self.fast_scoring {
-            None
+        let base = if self.fast_scoring {
+            game.clone()
         } else {
             let mut exact = game.clone();
             exact.fast_prob_scoring = false;
-            Some(exact)
+            exact
         };
-        let game = exact_game.as_ref().unwrap_or(game);
+        let hand_has_hidden = hand_has_hidden(&base);
+        // Goal 12: hidden hand candidates are ranked as expectations over
+        // complete belief hands. Ids and positions are preserved, so plans
+        // still apply to the true game. No belief (or a failed sample) keeps
+        // the masked 2S placeholder path below.
+        let belief_worlds = if hand_has_hidden {
+            belief.and_then(|belief| {
+                ScoringWorlds::from_belief(
+                    &base,
+                    &belief,
+                    self.worlds.max(1),
+                    self.world_base_seed(game),
+                )
+            })
+        } else {
+            None
+        };
+        let masked =
+            (hand_has_hidden && belief_worlds.is_none()).then(|| base.masked_for_planner());
+        let game = belief_worlds
+            .as_ref()
+            .map(ScoringWorlds::representative)
+            .or(masked.as_ref())
+            .unwrap_or(&base);
+        let scoring_worlds = belief_worlds.as_ref();
+        let belief_active = scoring_worlds.is_some();
         // One joint-search budget for the whole decision. Per-call budgets
         // used to stack (3 calls could spend 3x the configured budget).
         let joint_deadline = self.inner.joint_budget.map(|budget| start + budget);
@@ -1633,10 +1918,10 @@ impl Micro {
         }
 
         // All rankings below share one scored enumeration of this hand.
-        let base_set = self.inner.enumerate_set(game, &hand);
+        let base_set = self.inner.enumerate_set(game, &hand, scoring_worlds);
         let best = match self
             .inner
-            .top_plays_from(game, &hand, &base_set, self.inner.top_plays)
+            .top_plays_from(game, &hand, &base_set, self.inner.top_plays, scoring_worlds)
             .into_iter()
             .next()
         {
@@ -1644,7 +1929,7 @@ impl Micro {
             // No allowed hand type under The Mouth. Prefer a discard while
             // one remains; only take the zero-score raw hand when the round
             // has no discards left.
-            None => match self.inner.best_play_any(game, &hand) {
+            None => match self.inner.best_play_any(game, &hand, scoring_worlds) {
                 Some(raw) => {
                     if game.discards() > 0
                         && let Some(indices) = mouth_fallback_discard(&hand)
@@ -1690,7 +1975,7 @@ impl Micro {
             joint_deadline,
             joint_evals,
         ) else {
-            return self.fallback_plan(game, &hand, &best, None);
+            return self.fallback_plan(game, &hand, &best, None, belief_active);
         };
         let seed_order = seed_choice.order.clone();
         configs.insert(sorted_key(&seed_choice.indices), seed_choice);
@@ -1706,13 +1991,24 @@ impl Micro {
         let mut by_key: BTreeMap<Vec<usize>, Candidate> = BTreeMap::new();
         for (order, seed_game) in &seeds {
             // The first seed is the live lineup: reuse its scored enumeration.
+            // A reordered-joker seed is a representative-world search (Goal 13
+            // will extend the belief to joker orderings), so it does not
+            // re-aggregate over belief worlds.
             let seed_set = if order.is_none() {
                 None
             } else {
-                Some(self.inner.enumerate_set(seed_game, &hand))
+                Some(self.inner.enumerate_set(seed_game, &hand, None))
             };
             let set = seed_set.as_ref().unwrap_or(&base_set);
-            for mut candidate in self.inner.top_plays_from(seed_game, &hand, set, 4) {
+            let seed_worlds = if order.is_none() {
+                scoring_worlds
+            } else {
+                None
+            };
+            for mut candidate in self
+                .inner
+                .top_plays_from(seed_game, &hand, set, 4, seed_worlds)
+            {
                 let mut key = candidate.indices.clone();
                 key.sort_unstable();
                 candidate.joker_order = order.clone();
@@ -1728,10 +2024,13 @@ impl Micro {
                 }
             }
         }
-        for mut candidate in
-            self.inner
-                .top_plays_by_rank_from(game, &hand, &base_set, self.inner.rank_candidates)
-        {
+        for mut candidate in self.inner.top_plays_by_rank_from(
+            game,
+            &hand,
+            &base_set,
+            self.inner.rank_candidates,
+            scoring_worlds,
+        ) {
             let mut key = candidate.indices.clone();
             key.sort_unstable();
             candidate.joker_order = None;
@@ -1778,7 +2077,12 @@ impl Micro {
             if let Some(choice) = choice {
                 candidate.indices = choice.indices;
                 candidate.joker_order = choice.order;
-                candidate.evaluation = choice.evaluation;
+                candidate.evaluation = aggregate_order_evaluation(
+                    scoring_worlds,
+                    &candidate.indices,
+                    candidate.joker_order.as_deref(),
+                )
+                .unwrap_or(choice.evaluation);
                 candidate.joint = Some(choice.stats);
             }
         }
@@ -1792,13 +2096,14 @@ impl Micro {
                 configs
                     .get(&sorted_key(&best.indices))
                     .and_then(|choice| choice.order.clone()),
+                belief_active,
             );
         };
 
         // The money play gets a joint configuration for money, not score.
         let mut money = self
             .inner
-            .money_plays_from(game, &hand, &base_set, 1)
+            .money_plays_from(game, &hand, &base_set, 1, scoring_worlds)
             .into_iter()
             .next();
         if let Some(candidate) = money.as_mut()
@@ -1814,7 +2119,12 @@ impl Micro {
         {
             candidate.indices = choice.indices;
             candidate.joker_order = choice.order;
-            candidate.evaluation = choice.evaluation;
+            candidate.evaluation = aggregate_order_evaluation(
+                scoring_worlds,
+                &candidate.indices,
+                candidate.joker_order.as_deref(),
+            )
+            .unwrap_or(choice.evaluation);
             candidate.joint = Some(choice.stats);
         }
 
@@ -1826,6 +2136,7 @@ impl Micro {
             &hand,
             &candidates,
             money.as_ref(),
+            scoring_worlds,
             joint_deadline,
             joint_evals,
         ) {
@@ -1839,6 +2150,7 @@ impl Micro {
                     start,
                     joint_deadline,
                     joint_evals,
+                    scoring_worlds,
                 )
             {
                 return economy;
@@ -1855,8 +2167,13 @@ impl Micro {
             joint_evals,
         );
         if roots.is_empty() {
-            let mut plan =
-                self.plan_from_root(game, &hand, &roots_placeholder(base), &Stats::default());
+            let mut plan = self.plan_from_root(
+                game,
+                &hand,
+                &roots_placeholder(base),
+                &Stats::default(),
+                belief_active,
+            );
             plan.p_clear = None;
             plan.expected_cash = None;
             return plan;
@@ -1864,7 +2181,8 @@ impl Micro {
 
         let worlds = self.worlds(game);
         if worlds.is_empty() {
-            let mut plan = self.plan_from_root(game, &hand, &roots[0], &Stats::default());
+            let mut plan =
+                self.plan_from_root(game, &hand, &roots[0], &Stats::default(), belief_active);
             plan.p_clear = None;
             plan.expected_cash = None;
             return plan;
@@ -1888,6 +2206,7 @@ impl Micro {
                 configs
                     .get(&sorted_key(&best.indices))
                     .and_then(|choice| choice.order.clone()),
+                belief_active,
             );
         };
 
@@ -1914,19 +2233,21 @@ impl Micro {
             if immediate { "" } else { " (non-clearing)" }
         );
 
-        self.plan_from_root(game, &hand, root, stat)
+        self.plan_from_root(game, &hand, root, stat, belief_active)
     }
 
     /// If any play is guaranteed to clear the blind, take the best one by
     /// cash-out money. Discarding when a winning hand exists is never useful.
     /// Returns the rush plan plus every viable clearing line so the economy
     /// planner can try their reserve sets.
+    #[allow(clippy::too_many_arguments)]
     fn immediate_clear(
         &self,
         game: &Game,
         hand: &[Card],
         top: &[Candidate],
         money: Option<&Candidate>,
+        worlds: Option<&ScoringWorlds>,
         joint_deadline: Option<Instant>,
         joint_evals: Option<usize>,
     ) -> Option<(Plan, Vec<ClearLine>)> {
@@ -1998,7 +2319,15 @@ impl Micro {
             ) else {
                 continue;
             };
-            if choice.evaluation.min_score < remaining {
+            let evaluation = match aggregate_order_evaluation(
+                worlds,
+                &choice.indices,
+                choice.order.as_deref(),
+            ) {
+                Some(evaluation) => evaluation,
+                None => choice.evaluation.clone(),
+            };
+            if evaluation.min_score < remaining {
                 continue;
             }
             let Some(expected_cash) = choice.cash else {
@@ -2019,7 +2348,7 @@ impl Micro {
                 line.cash = cash;
                 line.candidate.indices = choice.indices;
                 line.candidate.joker_order = choice.order;
-                line.candidate.evaluation = choice.evaluation;
+                line.candidate.evaluation = evaluation;
                 line.candidate.joint = Some(choice.stats);
             }
         }
@@ -2038,26 +2367,38 @@ impl Micro {
             best.candidate.indices, best.cash, best.candidate.evaluation.min_score, remaining
         );
 
-        let plan = self.clear_plan(game, hand, best.cash, &best.candidate);
+        let plan = self.clear_plan(game, hand, best.cash, &best.candidate, worlds.is_some());
         Some((plan, viable))
     }
 
-    fn clear_plan(&self, game: &Game, hand: &[Card], cash: usize, candidate: &Candidate) -> Plan {
+    fn clear_plan(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        cash: usize,
+        candidate: &Candidate,
+        belief_active: bool,
+    ) -> Plan {
         let order = hand_permutation(hand.len(), &candidate.indices);
         let identity = order
             .iter()
             .enumerate()
             .all(|(index, value)| index == *value);
         let played_cards: Vec<Card> = candidate.indices.iter().map(|index| hand[*index]).collect();
-        let predicted =
-            reordered_game(game, candidate.joker_order.as_deref()).calc_score_pure(&played_cards);
+        // With belief worlds the candidate evaluation is the aggregate
+        // expectation; do not report one representative world as the result.
+        let predicted = if belief_active {
+            Some(candidate.evaluation.clone())
+        } else {
+            reordered_game(game, candidate.joker_order.as_deref()).calc_score_pure(&played_cards)
+        };
         Plan {
             joker_order: candidate.joker_order.clone(),
             hand_order: if identity { None } else { Some(order) },
             action: Action::Play,
             play_count: candidate.indices.len(),
             fallback_play: candidate.indices.clone(),
-            predicted: predicted.or(Some(candidate.evaluation.clone())),
+            predicted,
             p_clear: Some(1.0),
             expected_cash: Some(cash as f64),
         }
@@ -2187,6 +2528,7 @@ impl Micro {
         start: Instant,
         joint_deadline: Option<Instant>,
         joint_evals: Option<usize>,
+        belief_worlds: Option<&ScoringWorlds>,
     ) -> Option<Plan> {
         if !self.allow_farming && !self.econ_discards {
             return None;
@@ -2266,6 +2608,7 @@ impl Micro {
                     money,
                     joint_deadline,
                     joint_evals,
+                    belief_worlds,
                 );
                 for k in 1..=max_k {
                     for root in &roots {
@@ -2301,7 +2644,14 @@ impl Micro {
                         if cash <= rush_baseline + self.farm_min_gain {
                             continue;
                         }
-                        let plan = self.farm_plan(game, hand, root, stats.p(), stats.mean_cash());
+                        let plan = self.farm_plan(
+                            game,
+                            hand,
+                            root,
+                            stats.p(),
+                            stats.mean_cash(),
+                            belief_worlds.is_some(),
+                        );
                         let label = format!(
                             "farm k={k} {:?} score {}",
                             plan.fallback_play,
@@ -2404,6 +2754,7 @@ impl Micro {
         money: Option<&Candidate>,
         joint_deadline: Option<Instant>,
         joint_evals: Option<usize>,
+        worlds: Option<&ScoringWorlds>,
     ) -> Vec<JointChoice> {
         let mut candidates: Vec<Candidate> = Vec::new();
         if let Some(money) = money {
@@ -2411,7 +2762,7 @@ impl Micro {
         }
         candidates.extend(
             self.inner
-                .money_plays_below_from(game, hand, base_set, required, reserve, 8),
+                .money_plays_below_from(game, hand, base_set, required, reserve, 8, worlds),
         );
 
         let mut seen = HashSet::new();
@@ -2441,7 +2792,7 @@ impl Micro {
                 continue;
             }
 
-            let Some(choice) = self.inner.best_play_configuration_until(
+            let Some(mut choice) = self.inner.best_play_configuration_until(
                 game,
                 hand,
                 &candidate.indices,
@@ -2452,6 +2803,12 @@ impl Micro {
             ) else {
                 continue;
             };
+            if let Some(worlds) = worlds
+                && let Some((evaluation, _)) =
+                    worlds.aggregate_play(&choice.indices, choice.order.as_deref(), true)
+            {
+                choice.evaluation = evaluation;
+            }
             if choice.evaluation.max_score + game.score >= required {
                 continue;
             }
@@ -2480,6 +2837,7 @@ impl Micro {
         root: &JointChoice,
         p_clear: f64,
         expected_cash: f64,
+        belief_active: bool,
     ) -> Plan {
         let order = hand_permutation(hand.len(), &root.indices);
         let identity = order
@@ -2487,14 +2845,21 @@ impl Micro {
             .enumerate()
             .all(|(index, value)| index == *value);
         let cards: Vec<Card> = root.indices.iter().map(|index| hand[*index]).collect();
-        let predicted = reordered_game(game, root.order.as_deref()).calc_score_pure(&cards);
+        // `root.evaluation` is already aggregated over belief worlds when one
+        // is active; the representative-world full evaluation is for the
+        // visible path only.
+        let predicted = if belief_active {
+            Some(root.evaluation.clone())
+        } else {
+            reordered_game(game, root.order.as_deref()).calc_score_pure(&cards)
+        };
         Plan {
             joker_order: root.order.clone(),
             hand_order: if identity { None } else { Some(order) },
             action: Action::Play,
             play_count: root.indices.len(),
             fallback_play: root.indices.clone(),
-            predicted: predicted.or(Some(root.evaluation.clone())),
+            predicted,
             p_clear: Some(p_clear),
             expected_cash: Some(expected_cash),
         }
@@ -2506,20 +2871,26 @@ impl Micro {
         hand: &[Card],
         best: &Candidate,
         joker_order: Option<Vec<usize>>,
+        belief_active: bool,
     ) -> Plan {
-        let evaluation = match &joker_order {
-            Some(order) => {
-                let mut variant = game.clone();
-                variant.jokers = order
-                    .iter()
-                    .map(|index| game.jokers[*index].clone())
-                    .collect();
-                let cards: Vec<Card> = best.indices.iter().map(|index| hand[*index]).collect();
-                variant
-                    .calc_score_pure_summary(&cards)
-                    .unwrap_or_else(|| best.evaluation.clone())
+        let evaluation = if belief_active {
+            // `best.evaluation` is the aggregate over belief worlds.
+            best.evaluation.clone()
+        } else {
+            match &joker_order {
+                Some(order) => {
+                    let mut variant = game.clone();
+                    variant.jokers = order
+                        .iter()
+                        .map(|index| game.jokers[*index].clone())
+                        .collect();
+                    let cards: Vec<Card> = best.indices.iter().map(|index| hand[*index]).collect();
+                    variant
+                        .calc_score_pure_summary(&cards)
+                        .unwrap_or_else(|| best.evaluation.clone())
+                }
+                None => best.evaluation.clone(),
             }
-            None => best.evaluation.clone(),
         };
         let root = RootCandidate {
             label: "fallback".to_string(),
@@ -2534,7 +2905,7 @@ impl Micro {
             },
             joint: best.joint.clone(),
         };
-        let mut plan = self.plan_from_root(game, hand, &root, &Stats::default());
+        let mut plan = self.plan_from_root(game, hand, &root, &Stats::default(), belief_active);
         plan.p_clear = None;
         plan.expected_cash = None;
         plan
@@ -2693,6 +3064,7 @@ impl Micro {
         hand: &[Card],
         root: &RootCandidate,
         stats: &Stats,
+        belief_active: bool,
     ) -> Plan {
         let p_clear = Some(stats.p());
         let expected_cash = Some(stats.mean_cash());
@@ -2708,19 +3080,25 @@ impl Micro {
                     .iter()
                     .enumerate()
                     .all(|(index, value)| index == *value);
-                // Rankings use the cheap summary score; the reported
-                // prediction is always the bit-exact full evaluation.
-                let predicted = root.action.play.as_ref().and_then(|cards| {
-                    let variant = reordered_game(game, root.action.joker_order.as_deref());
-                    variant.calc_score_pure(cards)
-                });
+                // Rankings use the cheap summary score. Visible hands report
+                // the bit-exact full evaluation of the played cards; with
+                // belief worlds the candidate evaluation is already the
+                // aggregate expectation, so it is the prediction.
+                let predicted = if belief_active {
+                    Some(evaluation.clone())
+                } else {
+                    root.action.play.as_ref().and_then(|cards| {
+                        let variant = reordered_game(game, root.action.joker_order.as_deref());
+                        variant.calc_score_pure(cards)
+                    })
+                };
                 Plan {
                     joker_order,
                     hand_order: if identity { None } else { Some(order) },
                     action: Action::Play,
                     play_count: indices.len(),
                     fallback_play: indices.clone(),
-                    predicted: predicted.or(Some(evaluation.clone())),
+                    predicted,
                     p_clear,
                     expected_cash,
                 }
@@ -2740,6 +3118,18 @@ impl Micro {
 
     fn world_base_seed(&self, game: &Game) -> u64 {
         self.world_seed.unwrap_or_else(|| state_seed(game))
+    }
+
+    /// Build the bench/matrix belief from the true hand.
+    ///
+    /// The live engine passes observed sort patterns through
+    /// [`Self::decide_with_belief`] instead; this helper is the only place the
+    /// planner derives hidden sort patterns from the true hidden identities.
+    /// It is therefore simulation-only, never a live no-peek path.
+    fn simulation_belief(&self, game: &Game) -> BeliefHand {
+        let cards = game.available.cards();
+        let hidden_ids = game.hidden_card_ids();
+        BeliefHand::from_game(game, None, None).with_patterns_from_hand(&cards, hidden_ids)
     }
 
     fn worlds(&self, game: &Game) -> Vec<Vec<Card>> {
@@ -2870,6 +3260,16 @@ const WORLD_DOMAIN: u64 = 0x5DEE_CE66_D1CE_4E5B;
 
 /// How many candidate roots the debug breakdown prints per decision.
 const TOP_LINE_LOG_LIMIT: usize = 8;
+
+/// Whether any card in the current hand is hidden from the player.
+///
+/// Hidden draw/discard cards do not affect planning; only hand slots do.
+fn hand_has_hidden(game: &Game) -> bool {
+    game.available
+        .cards()
+        .iter()
+        .any(|card| game.is_card_hidden(card.id))
+}
 
 /// Stable per-state seed, so a decision is reproducible and different states
 /// do not reuse the same shuffle pattern.
@@ -3825,17 +4225,177 @@ mod tests {
         assert_eq!(shuffled, deck);
     }
 
+    fn belief_micro() -> Micro {
+        use crate::config::MicroConfig;
+
+        Micro::with_config(MicroConfig {
+            worlds: 4,
+            farm_worlds: 4,
+            search_budget_ms: None,
+            joint_budget_ms: None,
+            order_budget_ms: None,
+            joint_max_evals: Some(200),
+            ..MicroConfig::default()
+        })
+    }
+
+    fn empty_belief(game: &Game) -> BeliefHand {
+        BeliefHand::from_observation(
+            &game.available.cards(),
+            game.hidden_card_ids(),
+            Vec::new(),
+            super::belief::BossContext::None,
+        )
+    }
+
+    /// A hidden single card can be one of two identities. Candidate scoring
+    /// must report the expectation and the min/max range, not the 2S
+    /// placeholder.
     #[test]
-    fn decide_masks_hidden_hand_identity() {
-        let micro = Micro::new();
+    fn belief_candidate_scoring_is_the_world_expectation() {
+        let game = hidden_single_card(Value::Ace);
+        let placeholder_hand = game.masked_for_planner().available.cards();
+        let generator = CandidateGenerator::new();
+
+        let world_card = |value: Value| {
+            let mut card = Card::new(value, Suit::Heart);
+            card.id = 9001;
+            card
+        };
+        let worlds = ScoringWorlds::from_hands(
+            &game,
+            vec![
+                vec![world_card(Value::King)],
+                vec![world_card(Value::Three)],
+            ],
+        );
+        let scored = generator
+            .score_selection(&game, &placeholder_hand, &[0], Some(&worlds))
+            .expect("both worlds score a high card");
+
+        // High card: 5 base chips + the card's rank value.
+        assert!((scored.evaluation.score - 11.5).abs() < 1e-9);
+        assert_eq!(scored.evaluation.min_score, 8);
+        assert_eq!(scored.evaluation.max_score, 15);
+        assert!(
+            !scored.evaluation.exact,
+            "a multi-world expectation must not be reported as exact"
+        );
+
+        let placeholder = generator
+            .score_selection(&game, &placeholder_hand, &[0], None)
+            .expect("placeholder scores");
+        assert_eq!(placeholder.evaluation.score, 7.0);
+        assert_ne!(scored.evaluation.score, placeholder.evaluation.score);
+    }
+
+    /// The exactness flag must describe the value actually returned: only a
+    /// single exact world is exact, never a multi-world mean.
+    #[test]
+    fn aggregate_exactness_is_single_world_only() {
+        let evaluation = |score: f64| ScoreEvaluation {
+            score,
+            money_delta: 0.0,
+            min_score: score as usize,
+            max_score: score as usize,
+            triggers: 0,
+            exact: true,
+            jokers_after: Vec::new(),
+        };
+
+        assert!(aggregate_evaluations(vec![evaluation(10.0)]).unwrap().exact);
+        assert!(
+            !aggregate_evaluations(vec![evaluation(10.0), evaluation(20.0)])
+                .unwrap()
+                .exact
+        );
+    }
+
+    /// The canonical 10D / hidden / 10H hand: the observed sort patterns pin
+    /// the hidden card to 10C, and `decide_with_belief` plans against those
+    /// worlds.
+    #[test]
+    fn decide_with_belief_uses_sort_constrained_worlds() {
+        let hand = vec![
+            Card::new(Value::Ten, Suit::Diamond),
+            Card::new(Value::Ten, Suit::Club),
+            Card::new(Value::Ten, Suit::Heart),
+        ];
+        let hidden_id = hand[1].id;
+        let mut game = game_with(hand.clone(), Vec::new());
+        game.hide_card(hidden_id);
+        game.blind = Some(Blind::Small);
+
+        let belief = BeliefHand::from_game(&game, None, None)
+            .with_patterns_from_hand(&game.available.cards(), game.hidden_card_ids());
+        let hidden_position = belief.hidden_positions()[0];
+
+        let worlds = belief.sample_worlds_seeded(8, 5);
+        assert!(!worlds.is_empty());
+        for world in &worlds {
+            assert!(belief.accepts(&world.hand));
+            assert_eq!(world.hand[hidden_position].value, Value::Ten);
+            assert_eq!(world.hand[hidden_position].suit, Suit::Club);
+        }
+
+        let plan = belief_micro().decide_with_belief(&game, Some(belief));
+        assert!(matches!(plan.action, Action::Play));
+        assert!(plan.play_count >= 2);
+        assert!(plan.predicted.is_some());
+    }
+
+    /// Visible hands do not build a belief, so the new entry point must match
+    /// `decide` exactly.
+    #[test]
+    fn visible_hand_decision_is_unchanged_by_the_belief_api() {
+        let micro = belief_micro();
+        let game = deterministic_game();
+
+        let base = micro.decide(&game);
+        let with_api = micro.decide_with_belief(&game, None);
+
+        assert_eq!(plan_signature(&base), plan_signature(&with_api));
+        assert_eq!(base.joker_order, with_api.joker_order);
+        assert!(
+            base.predicted
+                .as_ref()
+                .is_some_and(|prediction| prediction.exact),
+            "visible hands keep the exact full-evaluation path"
+        );
+        assert_eq!(
+            base.predicted.as_ref().map(|prediction| prediction.score),
+            with_api
+                .predicted
+                .as_ref()
+                .map(|prediction| prediction.score)
+        );
+    }
+
+    /// A belief with no admissible world falls back to the masked placeholder
+    /// path instead of panicking or returning no candidates.
+    #[test]
+    fn empty_belief_falls_back_to_the_masked_placeholder() {
+        let micro = belief_micro();
+        let game = hidden_single_card(Value::Ace);
+        let plan = micro.decide_with_belief(&game, Some(empty_belief(&game)));
+
+        assert!(matches!(plan.action, Action::Play));
+        assert_eq!(
+            plan.predicted.as_ref().map(|prediction| prediction.score),
+            Some(7.0)
+        );
+    }
+
+    /// Hidden-identity masking still applies when no worlds exist.
+    #[test]
+    fn masked_fallback_hides_hidden_identity() {
+        let micro = belief_micro();
         let ace = hidden_single_card(Value::Ace);
         let king = hidden_single_card(Value::King);
 
-        let ace_plan = micro.decide(&ace);
-        let king_plan = micro.decide(&king);
+        let ace_plan = micro.decide_with_belief(&ace, Some(empty_belief(&ace)));
+        let king_plan = micro.decide_with_belief(&king, Some(empty_belief(&king)));
 
-        assert!(matches!(ace_plan.action, Action::Play));
-        assert!(matches!(king_plan.action, Action::Play));
         assert_eq!(ace_plan.fallback_play, king_plan.fallback_play);
         assert_eq!(
             ace_plan
@@ -3847,14 +4407,140 @@ mod tests {
                 .as_ref()
                 .map(|prediction| prediction.score)
         );
-        // Both hidden values were scored as the same 2 of Spades placeholder.
+    }
+
+    /// `decide_with_belief(None)` on a hidden hand must take the masked
+    /// placeholder path; only the simulation `decide` entry point may look at
+    /// the true composition.
+    #[test]
+    fn decide_with_explicit_none_masks_hidden_identity() {
+        let micro = belief_micro();
+        let game = hidden_single_card(Value::Ace);
+
+        let masked = micro.decide_with_belief(&game, None);
         assert_eq!(
-            ace_plan
+            masked.predicted.as_ref().map(|prediction| prediction.score),
+            Some(7.0)
+        );
+
+        let simulated = micro.decide(&game);
+        assert_eq!(
+            simulated
                 .predicted
                 .as_ref()
                 .map(|prediction| prediction.score),
-            Some(7.0)
+            Some(16.0)
         );
+    }
+
+    /// Live observation passes rank/suit patterns rather than true hidden
+    /// values; the resulting plan still uses the restored hand order.
+    #[test]
+    fn decision_from_observed_patterns_produces_a_plan() {
+        use balatro_rs::action::SortBy;
+        use std::collections::HashSet;
+
+        let hand = vec![
+            Card::new(Value::Ten, Suit::Diamond),
+            Card::new(Value::Ten, Suit::Club),
+            Card::new(Value::Ten, Suit::Heart),
+        ];
+        let hidden_id = hand[1].id;
+        let hidden_ids: HashSet<usize> = HashSet::from([hidden_id]);
+        let mut game = game_with(hand.clone(), Vec::new());
+        game.hide_card(hidden_id);
+        game.blind = Some(Blind::Small);
+
+        let rank = super::belief::sort_pattern(&game.available.cards(), &hidden_ids, SortBy::Rank);
+        let suit = super::belief::sort_pattern(&game.available.cards(), &hidden_ids, SortBy::Suit);
+        let belief = BeliefHand::from_game(&game, Some(rank), Some(suit));
+
+        let plan = belief_micro().decide_with_belief(&game, Some(belief));
+        assert!(matches!(plan.action, Action::Play));
+        assert!(plan.play_count >= 2);
+        // Plan indices refer to the restored (pre-sort) hand order.
+        assert!(plan.fallback_play.iter().all(|&index| index < hand.len()));
+    }
+
+    /// A hidden-hand plan reports the multi-world expectation: its prediction
+    /// is the mean over the sampled belief worlds and is not marked exact.
+    #[test]
+    fn hidden_plan_prediction_is_a_multi_world_expectation() {
+        let micro = belief_micro();
+        let mut game = hidden_single_card(Value::Ace);
+        game.seed = 424_242;
+        game.deck = Deck::from_cards(vec![
+            Card::new(Value::King, Suit::Club),
+            Card::new(Value::Three, Suit::Diamond),
+            Card::new(Value::Five, Suit::Heart),
+            Card::new(Value::Six, Suit::Spade),
+            Card::new(Value::Seven, Suit::Club),
+            Card::new(Value::Nine, Suit::Diamond),
+        ]);
+
+        let belief = BeliefHand::from_game(&game, None, None)
+            .with_patterns_from_hand(&game.available.cards(), game.hidden_card_ids());
+        let plan = micro.decide_with_belief(&game, Some(belief.clone()));
+
+        let predicted = plan.predicted.as_ref().expect("a play prediction");
+        assert!(
+            !predicted.exact,
+            "a multi-world expectation must not be marked exact"
+        );
+
+        // Reproduce the planner's sample and average the played cards.
+        let worlds = belief.sample_worlds_seeded(micro.worlds, micro.world_base_seed(&game));
+        assert!(worlds.len() > 1);
+        let scores: Vec<f64> = worlds
+            .iter()
+            .map(|world| {
+                let mut world_game = game.clone();
+                world_game.available = EngineAvailable::from_cards(
+                    world.hand.iter().map(|card| (*card, false)).collect(),
+                );
+                let cards: Vec<Card> = plan
+                    .fallback_play
+                    .iter()
+                    .map(|index| world.hand[*index])
+                    .collect();
+                world_game
+                    .calc_score_pure(&cards)
+                    .expect("legal play")
+                    .score
+            })
+            .collect();
+        assert!(
+            scores.iter().any(|score| *score != scores[0]),
+            "the test world sample should contain more than one hidden identity"
+        );
+        let expected = scores.iter().sum::<f64>() / scores.len() as f64;
+        assert!((predicted.score - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn belief_decisions_are_deterministic_for_a_fixed_seed() {
+        let micro = belief_micro();
+        let mut game = hidden_single_card(Value::Queen);
+        game.seed = 987_654;
+        game.deck = Deck::from_cards(vec![
+            Card::new(Value::Two, Suit::Club),
+            Card::new(Value::Five, Suit::Heart),
+            Card::new(Value::Nine, Suit::Diamond),
+        ]);
+        game.required_score_override = Some(20);
+        game.discards_remaining = 1;
+        game.blind = Some(Blind::Small);
+
+        let belief = BeliefHand::from_game(&game, None, None)
+            .with_patterns_from_hand(&game.available.cards(), game.hidden_card_ids());
+
+        let first = micro.decide_with_belief(&game, Some(belief.clone()));
+        let second = micro.decide_with_belief(&game, Some(belief));
+        assert_eq!(plan_signature(&first), plan_signature(&second));
+
+        let auto_first = micro.decide(&game);
+        let auto_second = micro.decide(&game);
+        assert_eq!(plan_signature(&auto_first), plan_signature(&auto_second));
     }
 
     #[test]
@@ -4112,8 +4798,13 @@ mod tests {
 
         let mut ordered = Vec::new();
         for candidate in candidates {
-            let (indices, evaluation) =
-                generator.best_card_order(game, hand, &candidate.indices, candidate.evaluation);
+            let (indices, evaluation) = generator.best_card_order(
+                game,
+                hand,
+                &candidate.indices,
+                candidate.evaluation,
+                None,
+            );
             ordered.push(Candidate {
                 indices,
                 evaluation,

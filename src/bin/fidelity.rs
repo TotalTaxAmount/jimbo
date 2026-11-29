@@ -191,7 +191,7 @@ async fn main() -> HarnessResult<()> {
         prediction.money_delta - actual_money as f64
     );
 
-    if prediction.triggers == 0 {
+    if prediction.exact && prediction.triggers == 0 {
         if prediction.score != actual_score as f64 {
             return Err(format!(
                 "score mismatch: predicted {:.3}, actual {}",

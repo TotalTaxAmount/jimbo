@@ -14,7 +14,10 @@ use tokio::time::sleep;
 use crate::{
     balatrobot::BalatroBot,
     config::Config,
-    engine::micro::{Action, Micro, Plan},
+    engine::micro::{
+        Action, Micro, Plan,
+        belief::{self, BeliefHand},
+    },
 };
 
 pub mod micro;
@@ -74,7 +77,64 @@ impl Engine {
     }
 
     async fn play_micro(&self, game: &Game) -> EngineResult {
-        let plan = self.micro.decide(game);
+        // Hidden-hand planning must not peek at the true hidden identities.
+        // Observe the client's rank/suit sort patterns, restore the hand, and
+        // plan over belief worlds. A failed observation falls back to the
+        // masked placeholder path — never to `Micro::decide`, whose automatic
+        // simulation belief reads the true hand and is bench/matrix-only.
+        let hand_hidden = game
+            .available
+            .cards()
+            .iter()
+            .any(|card| game.is_card_hidden(card.id));
+        let mut fallback_game: Option<Game> = None;
+        let observation = if hand_hidden {
+            match belief::observe_sort_patterns_from(self.bot.as_ref(), game).await {
+                Ok(observation) => Some(observation),
+                Err(error) => {
+                    warn!(
+                        "hidden-hand sort observation failed: {error}; falling back to masked planning"
+                    );
+                    // The live hand may be left in the last sorted order after
+                    // a failed observation. Re-read so plan indices still
+                    // refer to the client's current order.
+                    match self.bot.get_gamestate().await {
+                        Ok(current) => fallback_game = Some(current),
+                        Err(error) => {
+                            warn!("could not re-read gamestate after sort failure: {error}")
+                        }
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let plan = match &observation {
+            Some(observation) => {
+                let belief = BeliefHand::from_game(
+                    &observation.restored,
+                    Some(observation.rank.clone()),
+                    Some(observation.suit.clone()),
+                );
+                self.micro
+                    .decide_with_belief(&observation.restored, Some(belief))
+            }
+            None if hand_hidden => {
+                let current = fallback_game.as_ref().unwrap_or(game);
+                self.micro.decide_with_belief(current, None)
+            }
+            None => self.micro.decide(game),
+        };
+        // Sort observation rearranges the hand and restores it. Use the
+        // restored (or re-read) state for validation, raw capture, and the
+        // action so plan indices refer to the order the client actually has.
+        let game = observation
+            .as_ref()
+            .map(|observation| &observation.restored)
+            .or(fallback_game.as_ref())
+            .unwrap_or(game);
         debug!(
             "plan: joker_order={:?} hand_order={:?} fallback={:?} play_count={} p_clear={:?} predicted={:?}",
             plan.joker_order,
@@ -184,13 +244,13 @@ impl Engine {
         let actual_score = after.score as i64 - before.score as i64;
         let actual_money = after.money as i64 - before.money as i64;
 
-        let score_ok = if prediction.triggers == 0 {
+        let score_ok = if prediction.exact && prediction.triggers == 0 {
             (prediction.score - actual_score as f64).abs() < 1e-6
         } else {
             actual_score as f64 >= prediction.min_score as f64
                 && actual_score as f64 <= prediction.max_score as f64
         };
-        let money_ok = if prediction.triggers == 0 {
+        let money_ok = if prediction.exact && prediction.triggers == 0 {
             (prediction.money_delta - actual_money as f64).abs() < 1e-6
         } else {
             true

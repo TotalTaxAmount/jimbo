@@ -1925,7 +1925,7 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
             play_before.map_or(actual_score, |(score, _)| live.score as i64 - score as i64);
         let played_money =
             play_before.map_or(actual_money, |(_, money)| live.available_money() - money);
-        let score_ok = if evaluation.triggers == 0 {
+        let score_ok = if evaluation.exact && evaluation.triggers == 0 {
             evaluation.score == played_score as f64
         } else {
             played_score as f64 >= evaluation.min_score as f64
@@ -1937,7 +1937,7 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
                 evaluation.score, evaluation.min_score, evaluation.max_score
             ));
         }
-        let money_ok = if evaluation.triggers == 0 {
+        let money_ok = if evaluation.exact && evaluation.triggers == 0 {
             evaluation.money_delta == played_money as f64
         } else {
             true
@@ -2133,13 +2133,13 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
     let actual_score = after.score as i64 - before_score as i64;
     let actual_money = after.money as i64 - before_money as i64;
 
-    let score_ok = if prediction.triggers == 0 {
+    let score_ok = if prediction.exact && prediction.triggers == 0 {
         prediction.score == actual_score as f64
     } else {
         actual_score as f64 >= prediction.min_score as f64
             && actual_score as f64 <= prediction.max_score as f64
     };
-    let money_ok = if prediction.triggers == 0 {
+    let money_ok = if prediction.exact && prediction.triggers == 0 {
         prediction.money_delta == actual_money as f64
     } else {
         true
@@ -2182,7 +2182,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
     }
 
     let status = if score_ok && money_ok {
-        if prediction.triggers == 0 {
+        if prediction.exact && prediction.triggers == 0 {
             "OK".to_string()
         } else {
             "OK(range)".to_string()
@@ -2286,13 +2286,13 @@ async fn play_and_check(bot: &BalatroBot, live: &mut Game, ids: &[usize]) -> Mat
     if !matches!(after.stage, Stage::PostBlind()) {
         let actual_score = after.score as i64 - before_score as i64;
         let actual_money = after.available_money() - before_money;
-        let score_ok = if prediction.triggers == 0 {
+        let score_ok = if prediction.exact && prediction.triggers == 0 {
             prediction.score == actual_score as f64
         } else {
             actual_score as f64 >= prediction.min_score as f64
                 && actual_score as f64 <= prediction.max_score as f64
         };
-        let money_ok = if prediction.triggers == 0 {
+        let money_ok = if prediction.exact && prediction.triggers == 0 {
             prediction.money_delta == actual_money as f64
         } else {
             true
@@ -2615,13 +2615,13 @@ async fn execute_step(
                     {
                         let actual_score = live.score as i64 - before_score as i64;
                         let actual_money = live.money as i64 - before_money;
-                        let score_ok = if prediction.triggers == 0 {
+                        let score_ok = if prediction.exact && prediction.triggers == 0 {
                             (prediction.score - actual_score as f64).abs() < 1e-6
                         } else {
                             actual_score as f64 >= prediction.min_score as f64
                                 && actual_score as f64 <= prediction.max_score as f64
                         };
-                        let money_ok = prediction.triggers != 0
+                        let money_ok = (!prediction.exact || prediction.triggers != 0)
                             || (prediction.money_delta - actual_money as f64).abs() < 1e-6;
                         if !score_ok || !money_ok {
                             return Err(format!(

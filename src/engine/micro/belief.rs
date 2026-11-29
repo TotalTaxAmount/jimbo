@@ -208,6 +208,44 @@ pub struct BeliefHand {
 }
 
 impl BeliefHand {
+    /// Build a belief for a game state, optionally with observed patterns.
+    ///
+    /// Slots come from `game.available` in position order; hidden slots keep
+    /// only their ids. The unseen multiset is the hidden hand cards' multiset
+    /// plus the draw pile (`game.deck.cards()`), then filtered by the boss
+    /// hiding rule. This is **player-known composition, not slot identities**:
+    /// a hidden card has to be one of the cards that left the known full deck,
+    /// so its identity legitimately appears in the multiset, but no hidden
+    /// value is written into a slot. Sampling still shuffles the multiset, so
+    /// the belief never asserts which hidden slot holds which card.
+    ///
+    /// The boss context is derived from `game.current_boss`. Live callers pass
+    /// patterns from [`observe_sort_patterns`]; simulation/bench callers can
+    /// attach patterns derived from the true hand with
+    /// [`Self::with_patterns_from_hand`].
+    pub fn from_game(
+        game: &Game,
+        rank_pattern: Option<SortPattern>,
+        suit_pattern: Option<SortPattern>,
+    ) -> Self {
+        let cards = game.available.cards();
+        let hidden_ids = game.hidden_card_ids();
+        let mut unseen: Vec<Card> = cards
+            .iter()
+            .filter(|card| hidden_ids.contains(&card.id))
+            .copied()
+            .collect();
+        unseen.extend(game.deck.cards());
+
+        Self::from_observation(
+            &cards,
+            hidden_ids,
+            unseen,
+            BossContext::from_boss(game.current_boss),
+        )
+        .with_patterns(rank_pattern, suit_pattern)
+    }
+
     /// Build a belief from an observed hand and the hidden slot ids.
     ///
     /// Hidden card values are deliberately discarded: only their ids are kept.
@@ -829,6 +867,54 @@ mod tests {
         let worlds = belief.sample_worlds_seeded(4, 1);
         assert_eq!(worlds.len(), 4);
         assert_eq!(worlds[0].hand[1].value, Value::Ten);
+    }
+
+    #[test]
+    fn from_game_builds_slots_composition_and_boss_context() {
+        use balatro_rs::{available::Available, config::Config, deck::Deck};
+
+        let hidden_id = 200;
+        let visible = card(Value::Two, Suit::Diamond, 100);
+        let hidden = card(Value::Ten, Suit::Club, hidden_id);
+        let deck = vec![
+            card(Value::Nine, Suit::Heart, 300),
+            card(Value::King, Suit::Spade, 301),
+        ];
+        let mut game = Game::new(Config::new());
+        game.available = Available::from_cards(vec![(visible, false), (hidden, false)]);
+        game.deck = Deck::from_cards(deck);
+        game.hide_card(hidden_id);
+        game.current_boss = Some(BossBlind::Mark);
+        let pattern = SortPattern::new(vec![false, true, false]);
+
+        let belief = BeliefHand::from_game(&game, Some(pattern.clone()), None);
+
+        assert_eq!(belief.hand_len(), 2);
+        assert_eq!(belief.hidden_positions(), vec![1]);
+        assert_eq!(belief.boss, BossContext::Mark);
+        assert_eq!(belief.rank_pattern, Some(pattern));
+        // Composition only: the hidden identity appears in the unseen pool
+        // together with the draw pile, but not in the slot.
+        assert!(belief.slots[1].is_hidden());
+        assert_eq!(belief.unseen.len(), 3);
+        assert!(
+            belief
+                .unseen
+                .iter()
+                .any(|card| card.value == Value::Ten && card.suit == Suit::Club)
+        );
+        assert!(
+            belief
+                .unseen
+                .iter()
+                .any(|card| card.value == Value::Nine && card.suit == Suit::Heart)
+        );
+        assert!(
+            belief
+                .unseen
+                .iter()
+                .any(|card| card.value == Value::King && card.suit == Suit::Spade)
+        );
     }
 
     #[test]
