@@ -153,7 +153,8 @@ pub struct ActiveBlind {
     pub name: String,
     #[serde(deserialize_with = "number::f64")]
     pub chips: f64,
-    pub mult: f32,
+    #[serde(deserialize_with = "number::f64")]
+    pub mult: f64,
     #[serde(default)]
     pub effect: serde_json::Value,
     /// The Mouth's locked-in hand type, when the client exposes it.
