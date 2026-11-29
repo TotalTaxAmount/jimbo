@@ -35,6 +35,11 @@ pub(crate) fn evaluate_root(
             .map(|index| game.jokers[*index].clone())
             .collect();
     }
+    // A sampled Joker permutation (Amber Acorn) supersedes any order: the true
+    // lineup order is hidden and must not leak into the rollout.
+    if let Some(jokers) = &world.jokers {
+        sim.jokers = jokers.clone();
+    }
     // Blueprint/Brainstorm resolve their copied effects by joker position at
     // registration time, so a permuted lineup needs a fresh registry. This
     // also gives each rollout its own effect instances.
@@ -308,6 +313,7 @@ mod tests {
             &action,
             &World {
                 hand: None,
+                jokers: None,
                 deck: Vec::new(),
             },
             &generator,
@@ -341,6 +347,7 @@ mod tests {
             &action,
             &World {
                 hand: None,
+                jokers: None,
                 deck: Vec::new(),
             },
             &generator,
@@ -384,6 +391,7 @@ mod tests {
             &action,
             &World {
                 hand: None,
+                jokers: None,
                 deck: Vec::new(),
             },
             &CandidateGenerator::new(),

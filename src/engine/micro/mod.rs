@@ -108,14 +108,18 @@ struct CandidateSet {
 /// hidden identities.
 ///
 /// Each game is a clone of the decision state with `available` replaced by one
-/// sampled complete hand. Positions and ids are preserved, so candidate
+/// sampled complete hand and/or `jokers` replaced by one sampled permutation
+/// of the known Joker set. Positions and ids are preserved, so candidate
 /// indices and forced-card checks still apply. World 0 is the representative
-/// game for the rest of the search: card/joker ordering, joint search, roots,
-/// and rollouts all work on one concrete hand. Those paths are the documented
-/// Goal 13 refinement target; candidate *ranking* already uses the aggregate
-/// below.
+/// game for the rest of the search: card/joker ordering, roots, and rollouts
+/// all work on one concrete hand. Those paths are the documented Goal 13
+/// refinement target; candidate *ranking* already uses the aggregate below.
 struct ScoringWorlds {
     games: Vec<Game>,
+    /// Whether the worlds vary the hidden hand.
+    hand_world: bool,
+    /// Whether the worlds vary the Joker permutation (Amber Acorn).
+    joker_world: bool,
 }
 
 impl ScoringWorlds {
@@ -156,7 +160,53 @@ impl ScoringWorlds {
                 world_game
             })
             .collect();
-        Some(Self { games })
+        Some(Self {
+            games,
+            hand_world: true,
+            joker_world: false,
+        })
+    }
+
+    /// Sample `k` Joker permutations of the known lineup. Used by Amber Acorn
+    /// when the hand itself is visible: the player knows the Joker set but not
+    /// the shuffled positions.
+    ///
+    /// A single-Joker lineup has no position uncertainty, so it returns
+    /// `None` and the normal exact path remains in use.
+    fn from_jokers(game: &Game, k: usize, seed: u64) -> Option<Self> {
+        if game.jokers.len() < 2 {
+            return None;
+        }
+        let orders = sample_joker_orders(game.jokers.len(), k, seed);
+        let games = orders
+            .into_iter()
+            .map(|order| joker_world_game(game, &order))
+            .collect();
+        Some(Self {
+            games,
+            hand_world: false,
+            joker_world: true,
+        })
+    }
+
+    /// Pair sampled Joker permutations with existing hand belief worlds.
+    ///
+    /// The same world index drives both samples, so a hidden hand and a hidden
+    /// Joker lineup stay deterministically paired and the world count does not
+    /// square.
+    fn with_joker_permutations(mut self, game: &Game, k: usize, seed: u64) -> Self {
+        if game.jokers.len() < 2 || self.games.is_empty() {
+            return self;
+        }
+        let orders = sample_joker_orders(game.jokers.len(), k, seed);
+        if orders.is_empty() {
+            return self;
+        }
+        for (trial, world) in self.games.iter_mut().enumerate() {
+            *world = joker_world_game(world, &orders[trial % orders.len()]);
+        }
+        self.joker_world = true;
+        self
     }
 
     /// Explicit worlds for deterministic scoring tests.
@@ -171,7 +221,25 @@ impl ScoringWorlds {
                 world_game
             })
             .collect();
-        Self { games }
+        Self {
+            games,
+            hand_world: true,
+            joker_world: false,
+        }
+    }
+
+    /// Explicit Joker permutations for deterministic scoring tests.
+    #[cfg(test)]
+    fn from_joker_orders(game: &Game, orders: Vec<Vec<usize>>) -> Self {
+        let games = orders
+            .into_iter()
+            .map(|order| joker_world_game(game, &order))
+            .collect();
+        Self {
+            games,
+            hand_world: false,
+            joker_world: true,
+        }
     }
 
     fn representative(&self) -> &Game {
@@ -204,7 +272,13 @@ impl ScoringWorlds {
                 evaluations.push(evaluation);
             }
         }
-        Some((aggregate_evaluations(evaluations)?, rank))
+        let mut evaluation = aggregate_evaluations(evaluations)?;
+        // A sampled Joker permutation is never an exact evaluation, even when
+        // the configured world count is one.
+        if self.joker_world {
+            evaluation.exact = false;
+        }
+        Some((evaluation, rank))
     }
 }
 
@@ -1114,6 +1188,31 @@ impl CandidateGenerator {
         outer_deadline: Option<Instant>,
         max_evals: Option<usize>,
     ) -> Option<JointChoice> {
+        if joker_order_is_hidden(game) {
+            // Amber Acorn: every Joker position is equally likely, so there is
+            // no order to maximise. Keep the card order optimisation (cards
+            // are visible) and never return a Joker order.
+            let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+            let current = game.calc_score_pure_summary(&cards)?;
+            let (indices, _) = self.best_card_order(game, hand, indices, current, None);
+            let cards_len = indices.len();
+            let sample = self.sample_order(game, hand, &indices, None, goal)?;
+            return Some(JointChoice {
+                indices,
+                order: None,
+                evaluation: sample.evaluation,
+                cash: sample.cash,
+                stats: JointStats {
+                    jokers: game.jokers.len(),
+                    cards: cards_len,
+                    approximate: false,
+                    starts: 0,
+                    polish_passes: 0,
+                    evaluations: 0,
+                    budget_hit: false,
+                },
+            });
+        }
         let jokers = game.jokers.len();
         let deadline = match (
             self.joint_budget.map(|budget| Instant::now() + budget),
@@ -1873,31 +1972,43 @@ impl Micro {
             exact.fast_prob_scoring = false;
             exact
         };
-        let hand_has_hidden = hand_has_hidden(&base);
+        let hand_hidden = hand_has_hidden(&base);
         // Goal 12: hidden hand candidates are ranked as expectations over
         // complete belief hands. Ids and positions are preserved, so plans
         // still apply to the true game. No belief (or a failed sample) keeps
         // the masked 2S placeholder path below.
-        let belief_worlds = if hand_has_hidden {
+        //
+        // Goal 14: Amber Acorn hides the Joker order, not the Joker set. When
+        // the order is unknown, sample K Joker permutations and average
+        // candidate scores over them. Hand and Joker worlds share one world
+        // index, so they pair deterministically without squaring the count.
+        let world_seed = self.world_base_seed(game);
+        let joker_worlds_enabled = joker_order_is_hidden(&base) && base.jokers.len() > 1;
+        let hand_worlds = if hand_hidden {
             belief.and_then(|belief| {
-                ScoringWorlds::from_belief(
-                    &base,
-                    &belief,
-                    self.worlds.max(1),
-                    self.world_base_seed(game),
-                )
+                ScoringWorlds::from_belief(&base, &belief, self.worlds.max(1), world_seed)
             })
         } else {
             None
         };
-        let masked =
-            (hand_has_hidden && belief_worlds.is_none()).then(|| base.masked_for_planner());
-        let game = belief_worlds
+        let masked = (hand_hidden && hand_worlds.is_none()).then(|| base.masked_for_planner());
+        let fallback_game = masked.as_ref().unwrap_or(&base);
+        let scoring_worlds_owned = match hand_worlds {
+            Some(worlds) if joker_worlds_enabled => {
+                Some(worlds.with_joker_permutations(&base, self.worlds.max(1), world_seed))
+            }
+            Some(worlds) => Some(worlds),
+            None if joker_worlds_enabled => {
+                ScoringWorlds::from_jokers(fallback_game, self.worlds.max(1), world_seed)
+            }
+            None => None,
+        };
+        let game = scoring_worlds_owned
             .as_ref()
             .map(ScoringWorlds::representative)
             .or(masked.as_ref())
             .unwrap_or(&base);
-        let scoring_worlds = belief_worlds.as_ref();
+        let scoring_worlds = scoring_worlds_owned.as_ref();
         let belief_active = scoring_worlds.is_some();
         // One joint-search budget for the whole decision. Per-call budgets
         // used to stack (3 calls could spend 3x the configured budget).
@@ -2172,6 +2283,7 @@ impl Micro {
             money.as_ref(),
             joint_deadline,
             joint_evals,
+            scoring_worlds,
         );
         if roots.is_empty() {
             let mut plan = self.plan_from_root(
@@ -2481,8 +2593,13 @@ impl Micro {
                     .iter()
                     .map(|index| game.jokers[*index].clone())
                     .collect();
-                sim.register_jokers();
             }
+            // With Amber Acorn the true lineup order is hidden. Each rolled
+            // world carries its own sampled permutation instead.
+            if let Some(jokers) = &world.jokers {
+                sim.jokers = jokers.clone();
+            }
+            sim.register_jokers();
             match action.resolve(world.hand.as_deref()) {
                 Some(rollout::Resolved::Play(cards)) => {
                     rollout::select_cards(&mut sim, &cards);
@@ -2505,7 +2622,12 @@ impl Micro {
                         .map(|index| game.jokers[*index].clone())
                         .collect();
                 }
-                None => sim.jokers = game.jokers.clone(),
+                None => {
+                    // Keep the sampled permutation when Jokers are hidden.
+                    if world.jokers.is_none() {
+                        sim.jokers = game.jokers.clone();
+                    }
+                }
             }
             sim.register_jokers();
             rollout::policy_value(&sim, &self.inner, strategy, seed, deadline)
@@ -2930,6 +3052,7 @@ impl Micro {
         plan
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_roots(
         &self,
         game: &Game,
@@ -2938,6 +3061,7 @@ impl Micro {
         money: Option<&Candidate>,
         joint_deadline: Option<Instant>,
         joint_evals: Option<usize>,
+        worlds: Option<&ScoringWorlds>,
     ) -> Vec<RootCandidate> {
         let mut roots = Vec::new();
         let mut seen: HashSet<(u8, Vec<usize>)> = HashSet::new();
@@ -3027,13 +3151,19 @@ impl Micro {
             indices.extend(kickers);
             let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
             let base_game = reordered_game(game, base.joker_order.as_deref());
-            if let Some(evaluation) = base_game.calc_score_pure_summary(&cards)
+            // With belief/Joker worlds the candidate must be judged by the
+            // permutation aggregate, not one representative lineup.
+            let evaluation = worlds
+                .and_then(|worlds| worlds.aggregate_play(&indices, None, true))
+                .map(|(evaluation, _)| evaluation)
+                .or_else(|| base_game.calc_score_pure_summary(&cards));
+            if let Some(evaluation) = evaluation
                 && evaluation.score + 1e-6 >= base.evaluation.score
                 && evaluation.money_delta + 1e-6 >= base.evaluation.money_delta
             {
                 // Kickers can change the made hand, so re-optimise for the
                 // actual cycle play rather than reusing the base order.
-                let (indices, order, evaluation, joint) = self
+                let (indices, order, mut evaluation, joint) = self
                     .inner
                     .best_play_configuration_until(
                         game,
@@ -3058,6 +3188,11 @@ impl Micro {
                         evaluation,
                         base.joint.clone(),
                     ));
+                if let Some(worlds) = worlds
+                    && let Some((aggregate, _)) = worlds.aggregate_play(&indices, None, true)
+                {
+                    evaluation = aggregate;
+                }
                 let candidate = Candidate {
                     indices,
                     evaluation,
@@ -3158,33 +3293,44 @@ impl Micro {
     /// Each trial gets its draw-pile shuffle from the same deterministic seed
     /// sequence as before. When belief worlds are active, the trial is also
     /// paired with one sampled complete hand so p_clear and expected cash are
-    /// beliefs over hidden identities, not properties of world 0. The world
-    /// count stays `self.worlds`; hands and decks are paired, not crossed.
+    /// beliefs over hidden identities, not properties of world 0. When Joker
+    /// worlds are active, the trial is paired with one sampled Joker
+    /// permutation. Hand, Joker, and deck samples share the world index, so the
+    /// world count stays `self.worlds`; they are paired, not crossed.
     fn rollout_worlds(&self, game: &Game, scoring: Option<&ScoringWorlds>) -> Vec<World> {
         let deck = game.deck.cards();
         let base = self.world_base_seed(game);
         let count = self.worlds;
-        let hands: Vec<Option<Vec<Card>>> = match scoring {
-            Some(scoring) => {
-                let sampled: Vec<Vec<Card>> = scoring
+        let hands: Option<Vec<Vec<Card>>> =
+            scoring.filter(|worlds| worlds.hand_world).map(|scoring| {
+                scoring
                     .games
                     .iter()
                     .map(|world| world.available.cards())
-                    .collect();
-                (0..count)
-                    .map(|trial| Some(sampled[trial % sampled.len()].clone()))
                     .collect()
-            }
-            None => vec![None; count],
-        };
-        hands
-            .into_iter()
-            .enumerate()
-            .map(|(trial, hand)| {
+            });
+        let jokers: Option<Vec<Vec<Jokers>>> =
+            scoring.filter(|worlds| worlds.joker_world).map(|scoring| {
+                scoring
+                    .games
+                    .iter()
+                    .map(|world| world.jokers.clone())
+                    .collect()
+            });
+        (0..count)
+            .map(|trial| {
                 let mut rng = StdRng::seed_from_u64(splitmix64(base ^ WORLD_DOMAIN ^ trial as u64));
                 let mut world = deck.clone();
                 world.shuffle(&mut rng);
-                World { hand, deck: world }
+                World {
+                    hand: hands
+                        .as_ref()
+                        .map(|sampled| sampled[trial % sampled.len()].clone()),
+                    jokers: jokers
+                        .as_ref()
+                        .map(|sampled| sampled[trial % sampled.len()].clone()),
+                    deck: world,
+                }
             })
             .collect()
     }
@@ -3302,6 +3448,9 @@ impl Micro {
 /// Distinguishes world shuffles from scoring RNG derived from the same seed.
 const WORLD_DOMAIN: u64 = 0x5DEE_CE66_D1CE_4E5B;
 
+/// Distinguishes sampled Joker permutations from deck/hand world shuffles.
+const JOKER_WORLD_DOMAIN: u64 = 0xA3B1_95F0_2C7E_11D9;
+
 /// How many candidate roots the debug breakdown prints per decision.
 const TOP_LINE_LOG_LIMIT: usize = 8;
 
@@ -3313,6 +3462,15 @@ fn hand_has_hidden(game: &Game) -> bool {
         .cards()
         .iter()
         .any(|card| game.is_card_hidden(card.id))
+}
+
+/// Whether the Joker positions are unknown to the player (Amber Acorn).
+///
+/// The set of Jokers is still known; only the shuffled order is hidden. Every
+/// chosen order has the same expected value, so Joker-order optimisation is
+/// disabled and permutations are sampled for scoring and rollouts instead.
+fn joker_order_is_hidden(game: &Game) -> bool {
+    game.has_hidden_jokers() || game.active_boss() == Some(BossBlind::AmberAcorn)
 }
 
 /// Stable per-state seed, so a decision is reproducible and different states
@@ -3352,6 +3510,35 @@ fn splitmix64(mut value: u64) -> u64 {
     mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     mixed ^ (mixed >> 31)
+}
+
+/// Sample `k` deterministic permutations of `0..count`.
+///
+/// Amber Acorn's client shuffle is uniform but not seed-reproducible here, so
+/// sampling with replacement from the same uniform distribution is the
+/// expected-value-equivalent choice.
+fn sample_joker_orders(count: usize, k: usize, seed: u64) -> Vec<Vec<usize>> {
+    (0..k.max(1))
+        .map(|trial| {
+            let mut rng =
+                StdRng::seed_from_u64(splitmix64(seed ^ JOKER_WORLD_DOMAIN ^ trial as u64));
+            let mut order: Vec<usize> = (0..count).collect();
+            order.shuffle(&mut rng);
+            order
+        })
+        .collect()
+}
+
+/// Clone a game and install one Joker permutation, rebuilding the effect
+/// registry because Blueprint/Brainstorm resolve by position.
+fn joker_world_game(game: &Game, order: &[usize]) -> Game {
+    let mut world = game.clone();
+    world.jokers = order
+        .iter()
+        .map(|index| game.jokers[*index].clone())
+        .collect();
+    world.register_jokers();
+    world
 }
 
 fn log_joint(prefix: &str, stats: &JointStats) {
@@ -4583,6 +4770,297 @@ mod tests {
         );
         let expected = scores.iter().sum::<f64>() / scores.len() as f64;
         assert!((predicted.score - expected).abs() < 1e-9);
+    }
+
+    /// Two Jokers whose combined score depends on their order: Blueprint
+    /// copies the Joker to its right, so [Blueprint, TheJoker] is +8 Mult and
+    /// [TheJoker, Blueprint] is only +4 Mult.
+    fn position_jokers() -> (Jokers, Jokers) {
+        let mut blueprint = Jokers::from_id("j_blueprint").expect("blueprint");
+        blueprint.set_instance_id(1);
+        let mut the_joker = Jokers::from_id("j_joker").expect("the joker");
+        the_joker.set_instance_id(2);
+        (blueprint, the_joker)
+    }
+
+    fn joker_micro() -> Micro {
+        use crate::config::MicroConfig;
+
+        Micro::with_config(MicroConfig {
+            worlds: 8,
+            farm_worlds: 8,
+            search_budget_ms: None,
+            order_budget_ms: None,
+            joint_budget_ms: None,
+            joint_max_evals: Some(200),
+            allow_farming: false,
+            econ_discards: false,
+            ..MicroConfig::default()
+        })
+    }
+
+    fn hide_all_jokers(game: &mut Game) {
+        let ids: Vec<usize> = game
+            .jokers
+            .iter()
+            .map(|joker| joker.instance_id())
+            .collect();
+        for id in ids {
+            game.hide_joker(id);
+        }
+    }
+
+    fn amber_acorn_game(hand: Vec<Card>, jokers: Vec<Jokers>) -> Game {
+        let mut game = game_with(hand, jokers);
+        game.stage = Stage::Blind(Blind::Boss);
+        game.blind = Some(Blind::Boss);
+        game.current_boss = Some(balatro_types::BossBlind::AmberAcorn);
+        hide_all_jokers(&mut game);
+        game
+    }
+
+    #[test]
+    fn joker_worlds_sample_distinct_permutations_of_the_known_set() {
+        let (blueprint, the_joker) = position_jokers();
+        let game = game_with(
+            vec![Card::new(Value::King, Suit::Heart)],
+            vec![blueprint, the_joker],
+        );
+
+        let worlds = ScoringWorlds::from_jokers(&game, 8, 424_242).expect("joker worlds");
+        assert_eq!(worlds.games.len(), 8);
+        assert!(worlds.joker_world);
+        assert!(!worlds.hand_world);
+
+        let mut permutations: Vec<Vec<usize>> = worlds
+            .games
+            .iter()
+            .map(|world| {
+                world
+                    .jokers
+                    .iter()
+                    .map(|joker| joker.instance_id())
+                    .collect()
+            })
+            .collect();
+        for order in &permutations {
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, vec![1, 2], "permutation must keep the Joker set");
+        }
+        permutations.sort();
+        permutations.dedup();
+        assert!(
+            permutations.len() > 1,
+            "sampling must vary the Joker order, not reuse one lineup"
+        );
+    }
+
+    /// Candidate scoring must be the mean over the sampled permutations and
+    /// must not be reported as exact.
+    #[test]
+    fn joker_world_candidate_score_is_the_permutation_expectation() {
+        let (blueprint, the_joker) = position_jokers();
+        let game = game_with(
+            vec![Card::new(Value::King, Suit::Heart)],
+            vec![blueprint, the_joker],
+        );
+        let hand = game.available.cards();
+        let generator = CandidateGenerator::new();
+        let worlds = ScoringWorlds::from_joker_orders(&game, vec![vec![0, 1], vec![1, 0]]);
+
+        let scored = generator
+            .score_selection(&game, &hand, &[0], Some(&worlds))
+            .expect("both permutations score a high card");
+        // [Blueprint, TheJoker] = 15 * (1 + 4 + 4) = 135.
+        // [TheJoker, Blueprint] = 15 * (1 + 4) = 75.
+        assert!((scored.evaluation.score - 105.0).abs() < 1e-9);
+        assert_eq!(scored.evaluation.min_score, 75);
+        assert_eq!(scored.evaluation.max_score, 135);
+        assert!(
+            !scored.evaluation.exact,
+            "a multi-permutation expectation must not be exact"
+        );
+    }
+
+    /// Amber's rollout worlds pair the sampled Joker permutation with the deck
+    /// world and leave the visible hand untouched.
+    #[test]
+    fn amber_rollout_worlds_pair_jokers_without_sampling_the_hand() {
+        let (blueprint, the_joker) = position_jokers();
+        let game = amber_acorn_game(
+            vec![
+                Card::new(Value::King, Suit::Heart),
+                Card::new(Value::Queen, Suit::Diamond),
+            ],
+            vec![blueprint, the_joker],
+        );
+        let micro = joker_micro();
+        let worlds = ScoringWorlds::from_jokers(&game, micro.worlds, micro.world_base_seed(&game))
+            .expect("joker worlds");
+        let rolled = micro.rollout_worlds(&game, Some(&worlds));
+
+        assert_eq!(rolled.len(), micro.worlds);
+        for (trial, world) in rolled.iter().enumerate() {
+            assert!(world.hand.is_none(), "Amber hides Jokers, not cards");
+            let jokers = world.jokers.as_ref().expect("a paired permutation");
+            let mut ids: Vec<usize> = jokers.iter().map(|joker| joker.instance_id()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![1, 2], "the known Joker set is preserved");
+            // The same world index drives the Joker sample.
+            assert_eq!(ids, {
+                let mut expected: Vec<usize> = worlds.games[trial]
+                    .jokers
+                    .iter()
+                    .map(|joker| joker.instance_id())
+                    .collect();
+                expected.sort_unstable();
+                expected
+            });
+        }
+    }
+
+    /// When a hidden hand and a hidden Joker lineup coexist, one world index
+    /// drives both samples instead of squaring the world count.
+    #[test]
+    fn hidden_hand_and_joker_worlds_pair_by_world_index() {
+        let (blueprint, the_joker) = position_jokers();
+        let ace = Card::new(Value::Ace, Suit::Heart);
+        let king = Card::new(Value::King, Suit::Club);
+        let game = game_with(vec![ace], vec![blueprint, the_joker]);
+        let worlds = ScoringWorlds::from_hands(&game, vec![vec![ace], vec![king]])
+            .with_joker_permutations(&game, 2, 7);
+        assert!(worlds.hand_world && worlds.joker_world);
+
+        let micro = joker_micro();
+        let rolled = micro.rollout_worlds(&game, Some(&worlds));
+        assert_eq!(rolled.len(), micro.worlds);
+        for (trial, world) in rolled.iter().enumerate() {
+            let expected = &worlds.games[trial % worlds.games.len()];
+            assert_eq!(
+                world.hand.as_ref().expect("paired hand"),
+                &expected.available.cards()
+            );
+            let actual: Vec<usize> = world
+                .jokers
+                .as_ref()
+                .expect("paired jokers")
+                .iter()
+                .map(|joker| joker.instance_id())
+                .collect();
+            let expected_order: Vec<usize> = expected
+                .jokers
+                .iter()
+                .map(|joker| joker.instance_id())
+                .collect();
+            assert_eq!(actual, expected_order);
+        }
+    }
+
+    /// End-to-end: Amber Acorn's plan averages clearing probability over the
+    /// sampled Joker permutations and never chooses a Joker order.
+    #[test]
+    fn amber_acorn_plan_averages_permutations_and_chooses_no_order() {
+        let (blueprint, the_joker) = position_jokers();
+        let mut game = amber_acorn_game(
+            vec![Card::new(Value::King, Suit::Heart)],
+            vec![blueprint, the_joker],
+        );
+        game.plays = 1;
+        game.discards_remaining = 0;
+        game.required_score_override = Some(100);
+        game.seed = 424_242;
+
+        let micro = joker_micro();
+        let worlds = ScoringWorlds::from_jokers(&game, micro.worlds, micro.world_base_seed(&game))
+            .expect("joker worlds");
+        let blueprint_first = worlds
+            .games
+            .iter()
+            .filter(|world| world.jokers[0].id() == "j_blueprint")
+            .count();
+        assert!(
+            blueprint_first > 0 && blueprint_first < worlds.games.len(),
+            "the deterministic sample must contain both Joker orders"
+        );
+
+        let plan = micro.decide(&game);
+        let with_belief = micro.decide_with_belief(&game, None);
+
+        assert!(plan.joker_order.is_none());
+        assert!(with_belief.joker_order.is_none());
+        let predicted = plan.predicted.as_ref().expect("a play prediction");
+        assert!(
+            !predicted.exact,
+            "the Joker-permutation aggregate must not be exact"
+        );
+        let p_clear = plan.p_clear.expect("a permutation p_clear");
+        assert!(
+            p_clear > 0.0 && p_clear < 1.0,
+            "p_clear {p_clear} must average the Joker permutations"
+        );
+    }
+
+    #[test]
+    fn amber_acorn_decisions_are_deterministic_for_a_fixed_seed() {
+        let (blueprint, the_joker) = position_jokers();
+        let mut game = amber_acorn_game(
+            vec![
+                Card::new(Value::King, Suit::Heart),
+                Card::new(Value::Queen, Suit::Diamond),
+            ],
+            vec![blueprint, the_joker],
+        );
+        game.required_score_override = Some(100);
+        game.seed = 987_654;
+
+        let micro = joker_micro();
+        let first = micro.decide(&game);
+        let second = micro.decide(&game);
+
+        assert_eq!(plan_signature(&first), plan_signature(&second));
+        assert_eq!(first.joker_order, second.joker_order);
+        assert_eq!(
+            first
+                .predicted
+                .as_ref()
+                .map(|prediction| (prediction.score.to_bits(), prediction.exact)),
+            second
+                .predicted
+                .as_ref()
+                .map(|prediction| (prediction.score.to_bits(), prediction.exact))
+        );
+    }
+
+    /// The visible path keeps Joker-order optimisation exactly as before.
+    #[test]
+    fn visible_joker_order_optimization_still_runs() {
+        let (blueprint, the_joker) = position_jokers();
+        let mut game = game_with(
+            vec![Card::new(Value::King, Suit::Heart)],
+            vec![blueprint, the_joker],
+        );
+        game.plays = 1;
+        game.discards_remaining = 0;
+        game.required_score_override = Some(100);
+        game.blind = Some(Blind::Small);
+
+        let plan = joker_micro().decide(&game);
+
+        // The live order [Blueprint, TheJoker] already clears, so no reorder
+        // is required; force the bad order and prove the optimizer fixes it.
+        assert!(plan.p_clear == Some(1.0));
+
+        let mut reversed = game.clone();
+        reversed.jokers.reverse();
+        reversed.register_jokers();
+        let plan = joker_micro().decide(&reversed);
+        assert_eq!(
+            plan.joker_order,
+            Some(vec![1, 0]),
+            "visible Jokers must still be reordered for score"
+        );
+        assert_eq!(plan.p_clear, Some(1.0));
     }
 
     #[test]

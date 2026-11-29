@@ -642,6 +642,19 @@ fn boss_scenarios() -> Vec<Scenario> {
         "boss:wheel:discard_first",
         vec![Step::DiscardFirst],
     ));
+    // Amber Acorn flips the whole Joker lineup face down and shuffles it at
+    // blind start. Its `aajk` shuffle is distributionally, not seed,
+    // equivalent in the simulator, so this row compares the hidden-id set and
+    // score/money; it never compares the Joker order.
+    out.push(
+        Scenario::boss_steps(
+            BossBlind::AmberAcorn,
+            "boss:amber:jokers",
+            vec![Step::PlayIndices(vec![0])],
+        )
+        .with_jokers(&[j("j_joker"), j("j_blueprint"), j("j_baron")])
+        .with_diff(DiffPolicy::BossAction),
+    );
     // Verdant Leaf debuffs every playing card; selling any Joker disables it.
     out.push(Scenario::boss_steps(
         BossBlind::VerdantLeaf,
@@ -1781,7 +1794,27 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     bot.save(BOSS_SELECT_SAVE).await?;
     bot.load(BOSS_SELECT_SAVE).await?;
 
+    // Amber Acorn hides and shuffles the Joker lineup at blind start, so its
+    // scenario Jokers must exist before the blind is forced. The client uses
+    // `G.jokers:shuffle('aajk')`, which the simulator cannot reproduce
+    // seed-exactly; this row mirrors the observed live hidden set/order into
+    // the sim for differential validation and compares score/money and the
+    // hidden-id set, never the permutation.
+    let jokers_before_blind = boss == BossBlind::AmberAcorn && !scenario.jokers.is_empty();
+    if jokers_before_blind {
+        for joker in &scenario.jokers {
+            bot.add(joker_json(joker)).await?;
+        }
+    }
+
     let mut live = bot.force_blind("Boss", Some(boss.id())).await?;
+    if jokers_before_blind {
+        // Amber flips the Jokers immediately but shuffles them in delayed
+        // E_MANAGER events (~1s total). Read the settled lineup so the score
+        // comparison and the differential mirror use the final order.
+        sleep(Duration::from_millis(1200)).await;
+        live = bot.get_gamestate().await?;
+    }
     if let Some(money) = scenario.initial_money {
         live = bot.set(json!({ "money": money })).await?;
     }
@@ -1811,8 +1844,22 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
         sim.money = money.max(0) as usize;
         sim.debt = (-money).max(0) as usize;
     }
+    // Differential-only mirror: the client has already shuffled the hidden
+    // lineup, and its `aajk` stream has no seed parity in the simulator.
+    if jokers_before_blind {
+        sim.jokers = live.jokers.clone();
+        sim.set_hidden_jokers(live.hidden_joker_ids().clone());
+        sim.register_jokers();
+    }
 
-    let start_failures = diff_state(&live, &sim, DiffPolicy::Boss);
+    let mut start_failures = diff_state(&live, &sim, DiffPolicy::Boss);
+    if jokers_before_blind && live.hidden_joker_ids().len() != live.jokers.len() {
+        start_failures.push(format!(
+            "amber_hidden_set: {} of {} Jokers hidden",
+            live.hidden_joker_ids().len(),
+            live.jokers.len()
+        ));
+    }
 
     if scenario.steps.is_empty() {
         let detail = if start_failures.is_empty() {
@@ -1860,9 +1907,12 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     // through the same steps.
     let mut live = live;
     // Scenario Jokers join the forced boss state before any action so their
-    // live ids are mirrored by the simulator clone below.
-    for joker in &scenario.jokers {
-        live = bot.add(joker_json(joker)).await?;
+    // live ids are mirrored by the simulator clone below. Amber Acorn's Jokers
+    // were already added before `force_blind` so the client could hide them.
+    if !jokers_before_blind {
+        for joker in &scenario.jokers {
+            live = bot.add(joker_json(joker)).await?;
+        }
     }
     let mut sim = live.clone();
     let before_score = live.score;
@@ -2768,6 +2818,17 @@ fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
                     hidden_hand_ids(sim)
                 );
             }
+        }
+        // Amber Acorn's client shuffle is not seed-reproducible here, so
+        // `run_boss` mirrors the live hidden set/order into the simulator for
+        // this row. Comparing the id set still proves every Joker was flipped
+        // face down at blind start; the order itself is never compared.
+        if live.current_boss == Some(BossBlind::AmberAcorn) {
+            let mut live_hidden: Vec<usize> = live.hidden_joker_ids().iter().copied().collect();
+            live_hidden.sort_unstable();
+            let mut sim_hidden: Vec<usize> = sim.hidden_joker_ids().iter().copied().collect();
+            sim_hidden.sort_unstable();
+            cmp!("hidden_joker_ids", live_hidden, sim_hidden);
         }
         if policy == DiffPolicy::Boss {
             cmp!(

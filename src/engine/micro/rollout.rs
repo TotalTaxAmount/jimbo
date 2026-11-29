@@ -7,6 +7,7 @@ use balatro_rs::{
     card::{Card, Enhancement},
     deck::Deck,
     game::Game,
+    joker::Jokers,
     rank::HandRank,
     stage::Stage,
 };
@@ -26,6 +27,9 @@ const MAX_POLICY_STEPS: usize = 24;
 pub struct World {
     /// Sampled complete hand in slot order. `None` leaves the game's hand.
     pub hand: Option<Vec<Card>>,
+    /// Sampled Joker permutation in position order. `None` leaves the game's
+    /// lineup (the visible path).
+    pub jokers: Option<Vec<Jokers>>,
     /// Shuffled draw pile for this trial.
     pub deck: Vec<Card>,
 }
@@ -129,6 +133,11 @@ pub(crate) fn simulate(
             .iter()
             .map(|index| game.jokers[*index].clone())
             .collect();
+    }
+    // A sampled Joker permutation (Amber Acorn) supersedes any order: the true
+    // lineup order is hidden and must not leak into the rollout.
+    if let Some(jokers) = &world.jokers {
+        sim.jokers = jokers.clone();
     }
     sim.register_jokers();
 
@@ -369,6 +378,7 @@ mod tests {
             &action,
             &World {
                 hand: None,
+                jokers: None,
                 deck: Vec::new(),
             },
             &CandidateGenerator::new(),
@@ -446,6 +456,7 @@ mod tests {
             &action,
             &World {
                 hand: Some(vec![king]),
+                jokers: None,
                 deck: Vec::new(),
             },
             &generator,
@@ -463,6 +474,7 @@ mod tests {
             &action,
             &World {
                 hand: Some(vec![three]),
+                jokers: None,
                 deck: Vec::new(),
             },
             &generator,
