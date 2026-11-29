@@ -106,8 +106,10 @@ pub(crate) enum Strategy {
 pub struct Trial {
     pub cleared: bool,
     pub cash: usize,
-    pub margin: usize,
-    pub progress: usize,
+    /// Score above the blind target on a clear (0 otherwise).
+    pub margin: f64,
+    /// Score reached by the rollout.
+    pub progress: f64,
 }
 
 /// Simulate one root action in one sampled belief hand / draw-pile order, then
@@ -192,7 +194,7 @@ fn policy_loop(
         match sim.stage {
             Stage::PostBlind() => {
                 let cash = sim.money + sim.reward;
-                let margin = sim.last_score.saturating_sub(sim.required_score());
+                let margin = (sim.last_score - sim.required_score()).max(0.0);
                 return Some(Trial {
                     cleared: true,
                     cash,
@@ -204,7 +206,7 @@ fn policy_loop(
                 return Some(Trial {
                     cleared: false,
                     cash: 0,
-                    margin: 0,
+                    margin: 0.0,
                     progress: sim.last_score.max(sim.score),
                 });
             }
@@ -213,7 +215,7 @@ fn policy_loop(
                     return Some(Trial {
                         cleared: false,
                         cash: 0,
-                        margin: 0,
+                        margin: 0.0,
                         progress: sim.last_score.max(sim.score),
                     });
                 }
@@ -223,7 +225,7 @@ fn policy_loop(
                     return Some(Trial {
                         cleared: false,
                         cash: 0,
-                        margin: 0,
+                        margin: 0.0,
                         progress: sim.last_score.max(sim.score),
                     });
                 }
@@ -250,7 +252,7 @@ fn policy_loop(
                     return Some(Trial {
                         cleared: false,
                         cash: 0,
-                        margin: 0,
+                        margin: 0.0,
                         progress: sim.last_score.max(sim.score),
                     });
                 };
@@ -258,8 +260,8 @@ fn policy_loop(
                 // If the current hand cannot clear, preserve the made-hand
                 // cards and discard the kickers. This models the real value of
                 // using discards to save a hand (and the unused-hand bonus).
-                let remaining_score = sim.required_score().saturating_sub(sim.score);
-                if best_score < remaining_score as f64 && sim.discards_remaining > 0 {
+                let remaining_score = (sim.required_score() - sim.score).max(0.0);
+                if best_score < remaining_score && sim.discards_remaining > 0 {
                     let played_ids: HashSet<usize> = best.iter().map(|card| card.id).collect();
                     let mut kickers: Vec<usize> = (0..hand.len())
                         .filter(|index| {
@@ -287,7 +289,7 @@ fn policy_loop(
                 return Some(Trial {
                     cleared: false,
                     cash: 0,
-                    margin: 0,
+                    margin: 0.0,
                     progress: sim.last_score.max(sim.score),
                 });
             }
@@ -297,7 +299,7 @@ fn policy_loop(
     Some(Trial {
         cleared: false,
         cash: 0,
-        margin: 0,
+        margin: 0.0,
         progress: sim.last_score.max(sim.score),
     })
 }
@@ -362,7 +364,7 @@ mod tests {
         let mut game = Game::new(Config::new());
         game.stage = Stage::Blind(Blind::Small);
         game.blind = Some(Blind::Small);
-        game.required_score_override = Some(10);
+        game.required_score_override = Some(10.0);
         game.available = Available::from_cards(vec![(card, false)]);
         game.deck = Deck::new();
 
@@ -391,6 +393,27 @@ mod tests {
         assert!(trial.cleared);
         // $3 small-blind base + 3 unused hands * $1.
         assert_eq!(trial.cash, 6);
+        assert_eq!(trial.progress, 16.0);
+        assert_eq!(trial.margin, 6.0);
+    }
+
+    #[test]
+    fn endless_rollout_progress_never_nans() {
+        let card = Card::new(Value::Ace, Suit::Heart);
+        let mut game = Game::new(Config::new());
+        game.stage = Stage::Blind(Blind::Small);
+        game.blind = Some(Blind::Small);
+        game.required_score_override = Some(1e40);
+        game.plays = 1;
+        game.discards_remaining = 0;
+        game.available = Available::from_cards(vec![(card, false)]);
+        game.deck = Deck::new();
+
+        let trial = policy_value(&game, &CandidateGenerator::new(), &Strategy::Rush, 0, None)
+            .expect("simulation");
+        assert!(!trial.cleared);
+        assert_eq!(trial.progress, 16.0);
+        assert_eq!(trial.margin, 0.0);
     }
 
     /// The same root positions resolve to each world's own hidden identity,
@@ -436,7 +459,7 @@ mod tests {
         game.stage = Stage::Blind(Blind::Small);
         game.blind = Some(Blind::Small);
         game.plays = 1;
-        game.required_score_override = Some(10);
+        game.required_score_override = Some(10.0);
         game.available = Available::from_cards(vec![(placeholder, false)]);
         game.deck = Deck::new();
 
@@ -509,7 +532,7 @@ mod tests {
         let mut game = Game::new(Config::new());
         game.stage = Stage::Blind(Blind::Small);
         game.blind = Some(Blind::Small);
-        game.required_score_override = Some(100);
+        game.required_score_override = Some(100.0);
         game.plays = 5;
         game.available = Available::from_cards(cards.iter().map(|card| (*card, false)).collect());
         game.deck = Deck::new();

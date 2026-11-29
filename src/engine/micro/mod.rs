@@ -324,8 +324,8 @@ fn aggregate_evaluations(evaluations: Vec<ScoreEvaluation>) -> Option<ScoreEvalu
     let worlds = count as f64;
     let score = evaluations.iter().map(|e| e.score).sum::<f64>() / worlds;
     let money_delta = evaluations.iter().map(|e| e.money_delta).sum::<f64>() / worlds;
-    let min_score = evaluations.iter().map(|e| e.min_score).min()?;
-    let max_score = evaluations.iter().map(|e| e.max_score).max()?;
+    let min_score = evaluations.iter().map(|e| e.min_score).reduce(f64::min)?;
+    let max_score = evaluations.iter().map(|e| e.max_score).reduce(f64::max)?;
     let triggers = evaluations.iter().map(|e| e.triggers).sum();
     let exact = count == 1 && evaluations[0].exact;
     let jokers_after = evaluations[0].jokers_after.clone();
@@ -709,7 +709,7 @@ impl CandidateGenerator {
         game: &Game,
         hand: &[Card],
         set: &CandidateSet,
-        required: usize,
+        required: f64,
         reserve: &HashSet<usize>,
         limit: usize,
         worlds: Option<&ScoringWorlds>,
@@ -1716,11 +1716,11 @@ struct Stats {
 impl Stats {
     fn add(&mut self, trial: Trial) {
         self.trials += 1;
-        self.progress_sum += trial.progress as f64;
+        self.progress_sum += trial.progress;
         if trial.cleared {
             self.clears += 1;
             self.cash_sum += trial.cash as f64;
-            self.margin_sum += trial.margin as f64;
+            self.margin_sum += trial.margin;
         }
     }
 
@@ -2337,7 +2337,7 @@ impl Micro {
 
         let immediate = match &root.kind {
             RootKind::Play { evaluation, .. } => {
-                game.score as f64 + evaluation.score >= game.required_score() as f64
+                game.score + evaluation.score >= game.required_score()
             }
             RootKind::Discard { .. } => false,
         };
@@ -2370,7 +2370,7 @@ impl Micro {
         joint_deadline: Option<Instant>,
         joint_evals: Option<usize>,
     ) -> Option<(Plan, Vec<ClearLine>)> {
-        let remaining = game.required_score().saturating_sub(game.score);
+        let remaining = (game.required_score() - game.score).max(0.0);
         let mut candidates = Vec::new();
         let mut seen: HashSet<Vec<usize>> = HashSet::new();
 
@@ -2887,7 +2887,7 @@ impl Micro {
         game: &Game,
         hand: &[Card],
         base_set: &CandidateSet,
-        required: usize,
+        required: f64,
         reserve: &HashSet<usize>,
         finisher_rank: Option<HandRank>,
         money: Option<&Candidate>,
@@ -3067,7 +3067,7 @@ impl Micro {
         let mut seen: HashSet<(u8, Vec<usize>)> = HashSet::new();
 
         let base = &top[0];
-        let to_clear = game.score as f64 + base.evaluation.score >= game.required_score() as f64;
+        let to_clear = game.score + base.evaluation.score >= game.required_score();
         let discard_slots = if to_clear { 1 } else { 3 };
 
         // Discards preserve the hand (and therefore the unused-hand bonus), so
@@ -3381,7 +3381,7 @@ impl Micro {
                 .unwrap_or(Trial {
                     cleared: false,
                     cash: 0,
-                    margin: 0,
+                    margin: 0.0,
                     progress: game.score,
                 }),
         )
@@ -3481,8 +3481,8 @@ fn state_seed(game: &Game) -> u64 {
     hash = mix(hash, game.seed);
     hash = mix(hash, game.ante_current.value() as u64);
     hash = mix(hash, game.round as u64);
-    hash = mix(hash, game.score as u64);
-    hash = mix(hash, game.required_score() as u64);
+    hash = mix(hash, game.score.to_bits());
+    hash = mix(hash, game.required_score().to_bits());
     hash = mix(hash, game.plays as u64);
     hash = mix(hash, game.discards_remaining as u64);
     // Hidden hand slots contribute only a count: neither their ids nor their
@@ -3953,7 +3953,7 @@ mod tests {
         config.plays = 4;
         let mut game = Game::new(config);
         game.stage = Stage::Blind(Blind::Small);
-        game.required_score_override = Some(99_999);
+        game.required_score_override = Some(99_999.0);
         game.available = Available::from_cards(hand.iter().map(|card| (*card, false)).collect());
         game.deck = Deck::new();
         game.jokers = jokers;
@@ -4090,7 +4090,7 @@ mod tests {
                 Jokers::Splash(balatro_rs::joker::Splash::default()),
             ],
         );
-        game.required_score_override = Some(100);
+        game.required_score_override = Some(100.0);
         game.plays = 5;
         game.blind = Some(Blind::Small);
 
@@ -4131,7 +4131,7 @@ mod tests {
                 Jokers::Splash(balatro_rs::joker::Splash::default()),
             ],
         );
-        game.required_score_override = Some(100);
+        game.required_score_override = Some(100.0);
         game.plays = 5;
         game.blind = Some(Blind::Small);
 
@@ -4222,14 +4222,14 @@ mod tests {
                 Jokers::Splash(balatro_rs::joker::Splash::default()),
             ],
         );
-        game.required_score_override = Some(100);
+        game.required_score_override = Some(100.0);
 
         let reserve: HashSet<usize> = cards[..2].iter().map(|card| card.id).collect();
         let farm = CandidateGenerator::new()
             .best_farm_play(&game, &cards, &reserve, Some(HandRank::OnePair))
             .expect("a farm hand");
 
-        assert!(game.score + farm.evaluation.max_score < 100);
+        assert!(game.score + farm.evaluation.max_score < 100.0);
         assert!(
             !farm
                 .indices
@@ -4254,7 +4254,7 @@ mod tests {
         cards.push(Card::new(Value::Five, Suit::Club));
         cards.push(Card::new(Value::Six, Suit::Diamond));
         let mut game = game_with(cards, Vec::new());
-        game.required_score_override = Some(100);
+        game.required_score_override = Some(100.0);
         game.plays = 5;
         game.blind = Some(Blind::Small);
         game.config.discards = 4;
@@ -4284,7 +4284,7 @@ mod tests {
             Card::new(Value::Six, Suit::Diamond),
         ];
         let mut game = game_with(cards, Vec::new());
-        game.required_score_override = Some(100);
+        game.required_score_override = Some(100.0);
         game.plays = 5;
         game.blind = Some(Blind::Small);
         game.config.discards = 4;
@@ -4355,7 +4355,7 @@ mod tests {
         let king1 = Card::new(Value::King, Suit::Heart);
         let king2 = Card::new(Value::King, Suit::Diamond);
         let mut game = game_with(vec![king1, king2], Vec::new());
-        game.required_score_override = Some(10);
+        game.required_score_override = Some(10.0);
         game.blind = Some(Blind::Small);
 
         let plan = Micro::new().decide(&game);
@@ -4370,7 +4370,7 @@ mod tests {
         let king1 = Card::new(Value::King, Suit::Heart);
         let king2 = Card::new(Value::King, Suit::Diamond);
         let mut game = game_with(vec![king1, king2], Vec::new());
-        game.required_score_override = Some(10);
+        game.required_score_override = Some(10.0);
         game.blind = Some(Blind::Small);
         game.discards_remaining = 4;
 
@@ -4399,7 +4399,7 @@ mod tests {
         game.stage = Stage::Blind(Blind::Boss);
         game.blind = Some(Blind::Boss);
         game.current_boss = Some(BossBlind::Psychic);
-        game.required_score_override = Some(10);
+        game.required_score_override = Some(10.0);
 
         let plan = Micro::new().decide(&game);
 
@@ -4450,7 +4450,7 @@ mod tests {
         assert_eq!(first.len(), micro.worlds);
 
         let mut other = game.clone();
-        other.score += 1;
+        other.score += 1.0;
         assert_ne!(first, world_ids(&micro.rollout_worlds(&other, None)));
 
         let mut shuffled = first[0].clone();
@@ -4530,8 +4530,8 @@ mod tests {
 
         // High card: 5 base chips + the card's rank value.
         assert!((scored.evaluation.score - 11.5).abs() < 1e-9);
-        assert_eq!(scored.evaluation.min_score, 8);
-        assert_eq!(scored.evaluation.max_score, 15);
+        assert_eq!(scored.evaluation.min_score, 8.0);
+        assert_eq!(scored.evaluation.max_score, 15.0);
         assert!(
             !scored.evaluation.exact,
             "a multi-world expectation must not be reported as exact"
@@ -4551,8 +4551,8 @@ mod tests {
         let evaluation = |score: f64| ScoreEvaluation {
             score,
             money_delta: 0.0,
-            min_score: score as usize,
-            max_score: score as usize,
+            min_score: score,
+            max_score: score,
             triggers: 0,
             exact: true,
             jokers_after: Vec::new(),
@@ -4875,8 +4875,8 @@ mod tests {
         // [Blueprint, TheJoker] = 15 * (1 + 4 + 4) = 135.
         // [TheJoker, Blueprint] = 15 * (1 + 4) = 75.
         assert!((scored.evaluation.score - 105.0).abs() < 1e-9);
-        assert_eq!(scored.evaluation.min_score, 75);
-        assert_eq!(scored.evaluation.max_score, 135);
+        assert_eq!(scored.evaluation.min_score, 75.0);
+        assert_eq!(scored.evaluation.max_score, 135.0);
         assert!(
             !scored.evaluation.exact,
             "a multi-permutation expectation must not be exact"
@@ -4968,7 +4968,7 @@ mod tests {
         );
         game.plays = 1;
         game.discards_remaining = 0;
-        game.required_score_override = Some(100);
+        game.required_score_override = Some(100.0);
         game.seed = 424_242;
 
         let micro = joker_micro();
@@ -5011,7 +5011,7 @@ mod tests {
             ],
             vec![blueprint, the_joker],
         );
-        game.required_score_override = Some(100);
+        game.required_score_override = Some(100.0);
         game.seed = 987_654;
 
         let micro = joker_micro();
@@ -5042,7 +5042,7 @@ mod tests {
         );
         game.plays = 1;
         game.discards_remaining = 0;
-        game.required_score_override = Some(100);
+        game.required_score_override = Some(100.0);
         game.blind = Some(Blind::Small);
 
         let plan = joker_micro().decide(&game);
@@ -5073,7 +5073,7 @@ mod tests {
             Card::new(Value::Five, Suit::Heart),
             Card::new(Value::Nine, Suit::Diamond),
         ]);
-        game.required_score_override = Some(20);
+        game.required_score_override = Some(20.0);
         game.discards_remaining = 1;
         game.blind = Some(Blind::Small);
 
@@ -5101,7 +5101,7 @@ mod tests {
         game.blind = Some(Blind::Small);
         game.plays = 1;
         game.discards_remaining = 0;
-        game.required_score_override = Some(10);
+        game.required_score_override = Some(10.0);
         game.hide_card(9001);
 
         let mut king = Card::new(Value::King, Suit::Club);
@@ -5188,7 +5188,7 @@ mod tests {
         game.blind = Some(Blind::Small);
         game.plays = 1;
         game.discards_remaining = 0;
-        game.required_score_override = Some(10);
+        game.required_score_override = Some(10.0);
         game.hide_card(9001);
 
         // Both identities clear (King high card 15 >= 10); only the Gold copy
@@ -5291,7 +5291,7 @@ mod tests {
     fn decide_is_reproducible_for_a_fixed_seed() {
         let micro = Micro::new();
         let mut game = deterministic_game();
-        game.required_score_override = Some(40);
+        game.required_score_override = Some(40.0);
         game.discards_remaining = 2;
 
         let first = micro.decide(&game);
@@ -5339,7 +5339,7 @@ mod tests {
         };
 
         let mut game = deterministic_game();
-        game.required_score_override = Some(40);
+        game.required_score_override = Some(40.0);
         game.discards_remaining = 2;
 
         let serial_plan = Micro::with_config(serial).decide(&game);
@@ -5373,7 +5373,7 @@ mod tests {
             ],
         );
         game.blind = Some(Blind::Small);
-        game.required_score_override = Some(50_000);
+        game.required_score_override = Some(50_000.0);
         game.discards_remaining = 1;
         game.deck = Deck::from_cards(vec![
             Card::new(Value::Two, Suit::Spade),
@@ -5442,7 +5442,7 @@ mod tests {
             Card::new(Value::Nine, Suit::Spade),
         ]);
         game.blind = Some(Blind::Small);
-        game.required_score_override = Some(50_000);
+        game.required_score_override = Some(50_000.0);
         game.discards_remaining = 1;
 
         let serial = MicroConfig {
@@ -5587,7 +5587,7 @@ mod tests {
             .register_jokers(game.jokers.clone(), &game.clone());
         game.deck = Deck::from_cards(deck);
         game.blind = Some(Blind::Big);
-        game.required_score_override = Some(50_000);
+        game.required_score_override = Some(50_000.0);
         game.plays = 4;
         game.discards_remaining = 3;
         game.seed = 0x5EED;
@@ -5818,7 +5818,7 @@ mod tests {
 
         let mut game = game_with(cards, jokers);
         game.blind = Some(Blind::Small);
-        game.required_score_override = Some(10);
+        game.required_score_override = Some(10.0);
         game.plays = 4;
 
         let hand = game.available.cards();
@@ -5900,7 +5900,7 @@ mod tests {
 
         let mut game = game_with(cards, jokers);
         game.blind = Some(Blind::Small);
-        game.required_score_override = Some(99_999);
+        game.required_score_override = Some(99_999.0);
         let hand = game.available.cards();
         let generator = CandidateGenerator::new();
 
@@ -5937,7 +5937,7 @@ mod tests {
         lucky.enhancement = Some(Enhancement::Lucky);
         let mut game = game_with(vec![lucky], Vec::new());
         game.blind = Some(Blind::Small);
-        game.required_score_override = Some(1);
+        game.required_score_override = Some(1.0);
 
         let hand = game.available.cards();
         let choice = CandidateGenerator::new()
@@ -5979,7 +5979,7 @@ mod tests {
         game.stage = Stage::Blind(Blind::Boss);
         game.blind = Some(Blind::Boss);
         game.current_boss = Some(boss);
-        game.required_score_override = Some(1_000_000);
+        game.required_score_override = Some(1_000_000.0);
         game.plays = 4;
         game.discards_remaining = game.discards_per_round();
         game.available =
@@ -6203,5 +6203,67 @@ mod tests {
         play_card(&mut game, visible);
         assert_eq!(game.hidden_card_ids(), &hidden_before);
         belief_tracks_hidden(&game);
+    }
+
+    #[test]
+    fn endless_scores_aggregate_without_truncation_or_nan() {
+        let evaluation = |score: f64| ScoreEvaluation {
+            score,
+            money_delta: 0.0,
+            min_score: score,
+            max_score: score,
+            triggers: 0,
+            exact: true,
+            jokers_after: Vec::new(),
+        };
+
+        let aggregate =
+            aggregate_evaluations(vec![evaluation(1e17), evaluation(1e40)]).expect("aggregate");
+        assert!(aggregate.score.is_finite());
+        assert!(aggregate.score > 1e39);
+        assert_eq!(aggregate.min_score, 1e17);
+        assert_eq!(aggregate.max_score, 1e40);
+        assert!(!aggregate.exact);
+
+        // Clamped differences never produce NaN, even for infinities.
+        assert_eq!((1e17_f64 - 1e40_f64).max(0.0), 0.0);
+        assert_eq!((f64::INFINITY - f64::INFINITY).max(0.0), 0.0);
+    }
+
+    #[test]
+    fn high_ante_targets_compare_in_endless_scale() {
+        let mut game = game_with(vec![Card::new(Value::Ace, Suit::Heart)], Vec::new());
+        let hand = game.available.cards();
+
+        for target in [1e17, 1e40, f64::INFINITY] {
+            game.required_score_override = Some(target);
+            let farm = CandidateGenerator::new()
+                .best_farm_play(&game, &hand, &HashSet::new(), None)
+                .expect("a play below an endless target");
+            assert!(game.score + farm.evaluation.max_score < game.required_score());
+            assert!(!(game.required_score() - game.score).is_nan());
+        }
+    }
+
+    #[test]
+    fn stats_accumulate_endless_scores_without_truncation() {
+        let mut stats = Stats::default();
+        stats.add(Trial {
+            cleared: true,
+            cash: 5,
+            margin: 1e40 - 1e38,
+            progress: 1e40,
+        });
+        stats.add(Trial {
+            cleared: false,
+            cash: 0,
+            margin: 0.0,
+            progress: 1e17,
+        });
+
+        assert_eq!(stats.trials, 2);
+        assert_eq!(stats.clears, 1);
+        assert_eq!(stats.mean_progress(), (1e40 + 1e17) / 2.0);
+        assert_eq!(stats.mean_margin(), 1e40 - 1e38);
     }
 }

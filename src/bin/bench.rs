@@ -43,7 +43,10 @@ use balatro_types::{Ante, BossBlind};
 use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT, model::parse_gamestate},
     config::{Config as JimboConfig, MicroConfig},
-    engine::micro::{Action as MicroAction, Micro, Plan},
+    engine::{
+        micro::{Action as MicroAction, Micro, Plan},
+        score_delta_in_range, score_delta_matches,
+    },
 };
 use log::LevelFilter;
 use rand::{
@@ -395,7 +398,7 @@ struct CaseMeta {
     virtual_ante: usize,
     blind: Blind,
     boss: BossBlind,
-    target: usize,
+    target: f64,
     round: usize,
 }
 
@@ -409,8 +412,8 @@ struct RestoreSpec {
     round: usize,
     blind: Blind,
     boss: BossBlind,
-    target: usize,
-    score: usize,
+    target: f64,
+    score: f64,
     money: usize,
     plays: usize,
     discards: usize,
@@ -499,9 +502,9 @@ fn generate_case(
     game.required_score_override = Some(target);
 
     let score = if rng.random_bool(0.2) {
-        target.saturating_sub(1 + rng.random_range(0..=target / 3))
+        (target - 1.0 - rng.random_range(0.0..=target / 3.0)).max(0.0)
     } else {
-        rng.random_range(0..target)
+        rng.random_range(0.0..target)
     };
     game.score = score;
     game.money = if rng.random_bool(0.25) {
@@ -585,25 +588,25 @@ fn choose_boss(rng: &mut StdRng, virtual_ante: usize) -> BossBlind {
         .expect("boss blind choices are non-empty")
 }
 
-fn target_for(virtual_ante: usize, blind: Blind, boss: BossBlind) -> usize {
+fn target_for(virtual_ante: usize, blind: Blind, boss: BossBlind) -> f64 {
     let base = ante_base(virtual_ante);
     match blind {
         Blind::Small => base,
-        Blind::Big => base * 3 / 2,
+        Blind::Big => base * 1.5,
         Blind::Boss => base * boss_multiplier(boss),
     }
 }
 
-fn ante_base(ante: usize) -> usize {
+fn ante_base(ante: usize) -> f64 {
     Ante::new(u32::try_from(ante).unwrap_or(u32::MAX)).base()
 }
 
-fn boss_multiplier(boss: BossBlind) -> usize {
+fn boss_multiplier(boss: BossBlind) -> f64 {
     match boss {
-        BossBlind::Wall => 4,
-        BossBlind::VioletVessel => 6,
-        BossBlind::Needle => 1,
-        _ => 2,
+        BossBlind::Wall => 4.0,
+        BossBlind::VioletVessel => 6.0,
+        BossBlind::Needle => 1.0,
+        _ => 2.0,
     }
 }
 
@@ -1182,7 +1185,8 @@ impl std::fmt::Display for CheckError {
 
 struct ApplyOutcome {
     after: Game,
-    actual_score: i64,
+    score_before: f64,
+    actual_score: f64,
     actual_money: i64,
     cleared: bool,
     lost: bool,
@@ -1352,7 +1356,7 @@ fn apply_plan_only(game: &Game, plan: &Plan) -> Result<ApplyOutcome, CheckError>
 
     let cleared = matches!(sim.stage, Stage::PostBlind());
     let lost = matches!(sim.stage, Stage::End(_));
-    let actual_score = sim.score as i64 - game.score as i64;
+    let actual_score = sim.score - game.score;
     let actual_money = sim.money as i64 - game.money as i64;
 
     if !cleared && !lost {
@@ -1378,6 +1382,7 @@ fn apply_plan_only(game: &Game, plan: &Plan) -> Result<ApplyOutcome, CheckError>
 
     Ok(ApplyOutcome {
         after: sim,
+        score_before: game.score,
         actual_score,
         actual_money,
         cleared,
@@ -1391,10 +1396,14 @@ fn prediction_mismatch(plan: &Plan, outcome: &ApplyOutcome) -> Option<String> {
     }
     let prediction = plan.predicted.as_ref()?;
     let score_ok = if prediction.exact && prediction.triggers == 0 {
-        (prediction.score - outcome.actual_score as f64).abs() < 1e-6
+        score_delta_matches(outcome.score_before, prediction.score, outcome.actual_score)
     } else {
-        outcome.actual_score as f64 >= prediction.min_score as f64
-            && outcome.actual_score as f64 <= prediction.max_score as f64
+        score_delta_in_range(
+            outcome.score_before,
+            outcome.actual_score,
+            prediction.min_score,
+            prediction.max_score,
+        )
     };
     if !score_ok {
         return Some(format!(
@@ -1498,12 +1507,12 @@ fn plan_from_json(value: &JsonValue) -> Result<Plan, String> {
                 .unwrap_or(0.0),
             min_score: value
                 .get("predicted_min")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(score.max(0.0) as u64) as usize,
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(score.max(0.0)),
             max_score: value
                 .get("predicted_max")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(score.max(0.0) as u64) as usize,
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(score.max(0.0)),
             triggers: value
                 .get("triggers")
                 .and_then(JsonValue::as_u64)
@@ -2069,8 +2078,8 @@ fn replay_failure(path: &Path, micro: &Micro) -> Result<bool, Box<dyn Error + Se
             .unwrap_or("?"),
         record
             .get("target")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0)
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(0.0)
     );
     println!(
         "  hand: {}",
@@ -2157,7 +2166,7 @@ fn replay_mismatch(path: &Path, micro: &Micro) -> Result<(), Box<dyn Error + Sen
     let plan = plan_from_json(plan_value).map_err(boxed)?;
 
     let captured_prediction = record.get("predicted_score").and_then(JsonValue::as_f64);
-    let captured_live_actual = record.get("actual_score").and_then(JsonValue::as_i64);
+    let captured_live_actual = record.get("actual_score").and_then(JsonValue::as_f64);
     let captured_money = record.get("actual_money").and_then(JsonValue::as_i64);
 
     println!(
@@ -2251,7 +2260,7 @@ fn replay_mismatch(path: &Path, micro: &Micro) -> Result<(), Box<dyn Error + Sen
 
     let sim_matches_prediction = captured_prediction
         .zip(sim_actual)
-        .is_some_and(|(prediction, sim)| (prediction - sim as f64).abs() < 1e-6);
+        .is_some_and(|(prediction, sim)| score_delta_matches(before.score, prediction, sim));
     match (sim_actual, captured_live_actual) {
         (Some(sim), Some(live)) if sim == live && sim_matches_prediction => {
             println!(
@@ -2271,8 +2280,12 @@ fn replay_mismatch(path: &Path, micro: &Micro) -> Result<(), Box<dyn Error + Sen
         (Some(sim), Some(live)) => {
             let live_in_current_range = current_evaluation.as_ref().is_some_and(|evaluation| {
                 (evaluation.triggers > 0 || !evaluation.exact)
-                    && live >= evaluation.min_score as i64
-                    && live <= evaluation.max_score as i64
+                    && score_delta_in_range(
+                        before.score,
+                        live,
+                        evaluation.min_score,
+                        evaluation.max_score,
+                    )
             });
             if live_in_current_range {
                 println!(
@@ -2300,13 +2313,13 @@ fn replay_mismatch(path: &Path, micro: &Micro) -> Result<(), Box<dyn Error + Sen
 // ---------------------------------------------------------------------------
 
 fn live_ante_scaling(spec: &RestoreSpec) -> f64 {
-    let base = ante_base(spec.ante) as f64;
+    let base = ante_base(spec.ante);
     let multiplier = match spec.blind {
         Blind::Small => 1.0,
         Blind::Big => 1.5,
-        Blind::Boss => boss_multiplier(spec.boss) as f64,
+        Blind::Boss => boss_multiplier(spec.boss),
     };
-    spec.target as f64 / (base * multiplier).max(1.0)
+    spec.target / (base * multiplier).max(1.0)
 }
 
 async fn live_call<P: Serialize>(
@@ -2877,7 +2890,7 @@ async fn live_replay(
         }
     }
 
-    let before_score = before.score as i64;
+    let before_score = before.score;
     let before_money = before.money as i64;
     let after = match &plan.action {
         MicroAction::Play => {
@@ -2902,7 +2915,7 @@ async fn live_replay(
 
     let live_cleared = matches!(after.stage, Stage::PostBlind());
     let live_lost = matches!(after.stage, Stage::End(_));
-    let live_score = after.score as i64 - before_score;
+    let live_score = after.score - before_score;
     let live_money = after.money as i64 - before_money;
 
     let sim_outcome = match catch_unwind(AssertUnwindSafe(|| apply_plan_only(&before, &plan))) {
@@ -2925,10 +2938,14 @@ async fn live_replay(
                 } else if !live_cleared {
                     if let Some(eval) = &evaluation {
                         let score_ok = if eval.exact && eval.triggers == 0 {
-                            (eval.score - live_score as f64).abs() < 1e-6
+                            score_delta_matches(before.score, eval.score, live_score)
                         } else {
-                            live_score as f64 >= eval.min_score as f64
-                                && live_score as f64 <= eval.max_score as f64
+                            score_delta_in_range(
+                                before.score,
+                                live_score,
+                                eval.min_score,
+                                eval.max_score,
+                            )
                         };
                         let money_ok = (!eval.exact || eval.triggers > 0)
                             || (eval.money_delta - live_money as f64).abs() < 1e-6;
@@ -3368,7 +3385,7 @@ mod tests {
             assert!(!case.game.available.cards().is_empty());
             assert!(matches!(case.game.stage, Stage::Blind(_)));
             assert!(case.game.blind.is_some());
-            assert!(case.game.required_score() > 0);
+            assert!(case.game.required_score() > 0.0);
             assert!(case.game.available.cards().len() <= 12);
             let mut ids = HashSet::new();
             for joker in &case.game.jokers {
@@ -3436,10 +3453,10 @@ mod tests {
         let multiplier = match spec.blind {
             Blind::Small => 1.0,
             Blind::Big => 1.5,
-            Blind::Boss => boss_multiplier(spec.boss) as f64,
+            Blind::Boss => boss_multiplier(spec.boss),
         };
-        let live_target = (ante_base(spec.ante) as f64 * multiplier * scaling) as i64;
-        assert!((live_target - spec.target as i64).abs() <= 1);
+        let live_target = ante_base(spec.ante) * multiplier * scaling;
+        assert!((live_target - spec.target).abs() <= 1.0);
 
         let json = restore_json(&spec);
         assert!(json.get("jokers").expect("jokers").is_array());
@@ -3456,12 +3473,31 @@ mod tests {
 
     #[test]
     fn ante_base_uses_the_endless_formula() {
-        assert_eq!(ante_base(8), 50_000);
-        assert_eq!(ante_base(9), 110_000);
-        assert_eq!(ante_base(10), 560_000);
-        assert_eq!(ante_base(11), 7_200_000);
-        assert_eq!(ante_base(12), 300_000_000);
-        assert_eq!(ante_base(13), 47_000_000_000);
+        assert_eq!(ante_base(8), 50_000.0);
+        assert_eq!(ante_base(9), 110_000.0);
+        assert_eq!(ante_base(10), 560_000.0);
+        assert_eq!(ante_base(11), 7_200_000.0);
+        assert_eq!(ante_base(12), 300_000_000.0);
+        assert_eq!(ante_base(13), 47_000_000_000.0);
+    }
+
+    #[test]
+    fn generated_targets_stay_finite_through_ante_38() {
+        // Ante 15 is past u32 and ante 20 past u64; both must stay exact.
+        assert!((ante_base(15) / 7.7e16 - 1.0).abs() < 1e-9);
+        assert!(ante_base(20) > usize::MAX as f64);
+        assert!((ante_base(20) / 4.3e43 - 1.0).abs() < 1e-6);
+
+        // Boss multipliers stay finite through the last finite ante.
+        for blind in [Blind::Small, Blind::Big, Blind::Boss] {
+            let target = target_for(38, blind, BossBlind::VioletVessel);
+            assert!(target.is_finite(), "ante 38 {blind:?} target: {target:e}");
+            assert!(target > 0.0);
+        }
+
+        // Ante 39 overflows f64; infinity propagates rather than saturating.
+        assert_eq!(ante_base(39), f64::INFINITY);
+        assert!(target_for(39, Blind::Big, BossBlind::Wall).is_infinite());
     }
 
     #[test]
@@ -3494,8 +3530,8 @@ mod tests {
             predicted: Some(ScoreEvaluation {
                 score: 123.0,
                 money_delta: 2.0,
-                min_score: 100,
-                max_score: 140,
+                min_score: 100.0,
+                max_score: 140.0,
                 triggers: 2,
                 exact: false,
                 jokers_after: Vec::new(),

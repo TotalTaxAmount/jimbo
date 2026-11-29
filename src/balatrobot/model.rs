@@ -35,43 +35,51 @@ mod number {
     use serde::de::{self, Visitor};
     use std::fmt;
 
-    struct UsizeVisitor;
+    /// Scores stay in `f64` end to end so endless scaling is not truncated.
+    ///
+    /// Accepted: JSON integers, JSON floats, and numeric strings. A numeric
+    /// string above the finite `f64` range (e.g. `"1e400"`) becomes
+    /// [`f64::INFINITY`], matching the fork's ante-38 boundary (ante 38
+    /// ≈ 4.5e288 is the last finite base; ante 39 and beyond are infinite).
+    /// Negatives clamp to 0, and NaN (only reachable through strings like
+    /// `"NaN"`) is rejected.
+    struct F64Visitor;
 
-    impl Visitor<'_> for UsizeVisitor {
-        type Value = usize;
+    impl Visitor<'_> for F64Visitor {
+        type Value = f64;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a non-negative integer or integral float")
+            formatter.write_str("a non-negative score as a JSON number or numeric string")
         }
 
-        fn visit_u64<E: de::Error>(self, value: u64) -> Result<usize, E> {
-            usize::try_from(value).map_err(|_| E::custom("value does not fit in usize"))
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<f64, E> {
+            Ok(value as f64)
         }
 
-        fn visit_i64<E: de::Error>(self, value: i64) -> Result<usize, E> {
-            usize::try_from(value).map_err(|_| E::custom("value is negative or too large"))
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<f64, E> {
+            Ok((value as f64).max(0.0))
         }
 
-        fn visit_f64<E: de::Error>(self, value: f64) -> Result<usize, E> {
-            if !value.is_finite() || value < 0.0 {
-                return Err(E::custom("value is not a non-negative finite number"));
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<f64, E> {
+            if value.is_nan() {
+                return Err(E::custom("score is NaN"));
             }
-            Ok(value as usize)
+            Ok(value.max(0.0))
         }
 
-        fn visit_str<E: de::Error>(self, value: &str) -> Result<usize, E> {
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<f64, E> {
             let parsed = value
                 .parse::<f64>()
-                .map_err(|_| E::custom("value is not a number"))?;
+                .map_err(|_| E::custom("score is not a number"))?;
             self.visit_f64(parsed)
         }
     }
 
-    pub fn usize<'de, D>(deserializer: D) -> Result<usize, D::Error>
+    pub fn f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        deserializer.deserialize_any(UsizeVisitor)
+        deserializer.deserialize_any(F64Visitor)
     }
 
     struct I64Visitor;
@@ -143,8 +151,8 @@ where
 pub struct ActiveBlind {
     pub key: Option<String>,
     pub name: String,
-    #[serde(deserialize_with = "number::usize")]
-    pub chips: usize,
+    #[serde(deserialize_with = "number::f64")]
+    pub chips: f64,
     pub mult: f32,
     #[serde(default)]
     pub effect: serde_json::Value,
@@ -260,8 +268,8 @@ pub struct RoundInfo {
     pub discards_left: usize,
     pub discards_used: usize,
     pub reroll_cost: usize,
-    #[serde(deserialize_with = "number::usize")]
-    pub chips: usize,
+    #[serde(deserialize_with = "number::f64")]
+    pub chips: f64,
     /// The client's most-played poker hand for The Ox, when exposed.
     #[serde(default)]
     pub most_played_poker_hand: Option<String>,
@@ -272,8 +280,10 @@ pub struct RoundInfo {
 pub struct HandInfo {
     pub order: usize,
     pub level: usize,
-    pub chips: usize,
-    pub mult: usize,
+    #[serde(deserialize_with = "number::f64")]
+    pub chips: f64,
+    #[serde(deserialize_with = "number::f64")]
+    pub mult: f64,
     pub played: usize,
     pub played_this_round: usize,
 }
@@ -295,8 +305,8 @@ pub struct BlindInfo {
     pub name: String,
     pub key: Option<String>,
     pub effect: String,
-    #[serde(deserialize_with = "number::usize")]
-    pub score: usize,
+    #[serde(deserialize_with = "number::f64")]
+    pub score: f64,
     pub tag_name: String,
     pub tag_effect: String,
 }
@@ -363,7 +373,7 @@ fn build_game(obs: GameState) -> Game {
     game.stage = stage_for(&obs.state, blind, obs.won);
     game.required_score_override = active
         .map(|blind| blind.chips)
-        .filter(|chips| *chips > 0)
+        .filter(|chips| *chips > 0.0)
         .or_else(|| current_target(&obs.blinds));
     game.current_boss = boss;
 
@@ -630,7 +640,7 @@ fn current_blind(blinds: &Blinds) -> Option<Blind> {
     }
 }
 
-fn current_target(blinds: &Blinds) -> Option<usize> {
+fn current_target(blinds: &Blinds) -> Option<f64> {
     let all = [&blinds.small, &blinds.big, &blinds.boss];
     all.iter()
         .find(|blind| blind.status == "CURRENT")
@@ -1264,8 +1274,8 @@ fn planetarium(hands: &HashMap<String, HandInfo>) -> Planetarium {
         let hand = hands.get(name);
         json!({
             "level": hand.map(|h| h.level).unwrap_or(1),
-            "chips": hand.map(|h| h.chips).unwrap_or(0),
-            "mult": hand.map(|h| h.mult).unwrap_or(0),
+            "chips": hand.map(|h| h.chips).unwrap_or(0.0),
+            "mult": hand.map(|h| h.mult).unwrap_or(0.0),
             "plays": hand.map(|h| h.played).unwrap_or(0),
         })
     };
@@ -1544,9 +1554,107 @@ mod tests {
         state["money"] = json!(123.0);
 
         let game = parse_gamestate(state).expect("high-ante state should parse");
-        assert_eq!(game.required_score(), 667953313873920);
-        assert_eq!(game.score, 115500000000000000);
+        assert_eq!(game.required_score(), 667953313873920.0);
+        assert_eq!(game.score, 1.155e17);
         assert_eq!(game.money, 123);
+    }
+
+    #[test]
+    fn parses_endless_scripts_beyond_float_precision_and_usize() {
+        // Ante 20+ targets exceed `usize::MAX`; parsing must not saturate.
+        let mut state = sample_state();
+        state["ante_num"] = json!(20);
+        state["active_blind"] = json!({
+            "key": "bl_big",
+            "name": "Big Blind",
+            "chips": 1e40,
+            "mult": 1.5,
+            "effect": ""
+        });
+        state["round"]["chips"] = json!(1e40);
+
+        let game = parse_gamestate(state).expect("ante-20 state should parse");
+        assert_eq!(game.required_score(), 1e40);
+        assert_eq!(game.score, 1e40);
+        assert!(game.required_score() > usize::MAX as f64);
+
+        // Strings from the JSON encoder are accepted too.
+        let mut state = sample_state();
+        state["active_blind"] = json!({
+            "key": "bl_big",
+            "name": "Big Blind",
+            "chips": "1e40",
+            "mult": 1.5,
+            "effect": ""
+        });
+        state["hands"]["Pair"]["chips"] = json!("1e17");
+        let game = parse_gamestate(state).expect("string-encoded score should parse");
+        assert_eq!(game.required_score(), 1e40);
+        assert_eq!(game.planetarium.level(HandRank::OnePair).chips, 1e17);
+    }
+
+    #[test]
+    fn parses_out_of_range_scores_as_infinity() {
+        // `1e400` overflows f64. The fork treats ante 39+ the same way, so
+        // preserve infinity instead of saturating to a bogus finite integer.
+        let mut state = sample_state();
+        state["active_blind"] = json!({
+            "key": "bl_big",
+            "name": "Big Blind",
+            "chips": "1e400",
+            "mult": 1.5,
+            "effect": ""
+        });
+        state["round"]["chips"] = json!("1e400");
+
+        let game = parse_gamestate(state).expect("overflowing score should parse");
+        assert!(game.required_score().is_infinite());
+        assert!(game.score.is_infinite());
+        assert!(game.required_score() > 0.0);
+    }
+
+    #[test]
+    fn scores_high_ante_levels_without_overflow() {
+        let mut state = sample_state();
+        state["ante_num"] = json!(38);
+        state["active_blind"] = json!({
+            "key": "bl_big",
+            "name": "Big Blind",
+            "chips": 1e288,
+            "mult": 1.5,
+            "effect": ""
+        });
+        state["hands"]["High Card"]["chips"] = json!(1e17);
+        state["hands"]["High Card"]["mult"] = json!(1e20);
+
+        let mut game = parse_gamestate(state).expect("ante-38 state should parse");
+        assert_eq!(game.planetarium.level(HandRank::HighCard).chips, 1e17);
+        assert_eq!(game.planetarium.level(HandRank::HighCard).mult, 1e20);
+        assert!(game.required_score().is_finite());
+
+        let hand = balatro_rs::hand::SelectHand::new(vec![Card::new(Value::Ace, Suit::Heart)])
+            .best_hand()
+            .expect("ace high hand");
+        let score = game.calc_score(hand);
+        assert!(score.is_finite(), "score should stay finite: {score:e}");
+        assert!((score / 1e37 - 1.0).abs() < 1e-9, "score {score:e}");
+
+        let serialized = serde_json::to_value(&game).expect("state should serialize");
+        assert_eq!(serialized["score"].as_f64(), Some(120.0));
+        assert!(serialized["required_score_override"].as_f64().is_some());
+    }
+
+    #[test]
+    fn rejects_nan_scores() {
+        let mut state = sample_state();
+        state["active_blind"] = json!({
+            "key": "bl_big",
+            "name": "Big Blind",
+            "chips": "NaN",
+            "mult": 1.5,
+            "effect": ""
+        });
+        assert!(parse_gamestate(state).is_err());
     }
 
     #[test]
@@ -1564,7 +1672,7 @@ mod tests {
         let game = parse_gamestate(state).expect("endless state should parse");
         assert_eq!(game.ante_current.as_usize(), 9);
         assert_eq!(game.ante_end.as_usize(), u32::MAX as usize);
-        assert_eq!(game.required_score(), 165000);
+        assert_eq!(game.required_score(), 165000.0);
     }
 
     #[test]
@@ -1638,8 +1746,8 @@ mod tests {
     fn parses_selecting_hand_state() {
         let game = parse_gamestate(sample_state()).expect("sample state should parse");
 
-        assert_eq!(game.score, 120);
-        assert_eq!(game.required_score(), 300);
+        assert_eq!(game.score, 120.0);
+        assert_eq!(game.required_score(), 300.0);
         assert_eq!(game.plays, 3);
         assert_eq!(game.discards_remaining, 3);
         assert_eq!(game.money, 12);
@@ -2058,7 +2166,7 @@ mod tests {
     /// Parses `state` and scores a lone Ace high card, returning the final
     /// score. `calc_score` resets mult afterwards, so the score is the
     /// observable for game-level counters. Base: (5 + 11) * 1 = 16.
-    fn ace_high_score(state: serde_json::Value) -> usize {
+    fn ace_high_score(state: serde_json::Value) -> f64 {
         let mut game = parse_gamestate(state).expect("state should parse");
         let hand = balatro_rs::hand::SelectHand::new(vec![Card::new(Value::Ace, Suit::Heart)])
             .best_hand()
@@ -2076,7 +2184,7 @@ mod tests {
             json!({ "extra": 1, "mult": 3 })
         )]);
         // 3 prior face-free hands -> this hand makes 4 -> mult = 1 + 4.
-        assert_eq!(ace_high_score(state), 16 * 5);
+        assert_eq!(ace_high_score(state), 16.0 * 5.0);
     }
 
     #[test]
@@ -2092,7 +2200,7 @@ mod tests {
         // Obelisk streak advances instead of resetting.
         state["hands"]["Flush Five"]["played"] = json!(9);
         // 3 prior hands -> this one makes 4 -> X(1 + 0.2 * 4) = 1.8.
-        assert_eq!(ace_high_score(state), (16.0_f64 * 1.8).floor() as usize);
+        assert_eq!(ace_high_score(state), (16.0_f64 * 1.8).floor());
     }
 
     #[test]
@@ -2113,7 +2221,7 @@ mod tests {
         assert_eq!(game.jokers[0].state().counter, 3.0);
 
         // X2.5: 16 * 2.5 = 40.
-        assert_eq!(ace_high_score(state()), 40);
+        assert_eq!(ace_high_score(state()), 40.0);
     }
 
     #[test]
@@ -2130,7 +2238,7 @@ mod tests {
             })
         )]);
         // 2 completed cycles -> X3: 16 * 3 = 48.
-        assert_eq!(ace_high_score(state), 48);
+        assert_eq!(ace_high_score(state), 48.0);
     }
 
     #[test]

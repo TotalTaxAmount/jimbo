@@ -22,6 +22,25 @@ use crate::{
 
 pub mod micro;
 
+/// Compare a predicted hand score with the score delta the game reported.
+///
+/// Endless-mode totals outgrow the per-hand resolution of `f64`: adding 175
+/// to 4e87 leaves the total unchanged, so the observed delta is 0 and a
+/// plain delta comparison would call a correct prediction a mismatch. The
+/// game itself only sees the resulting total, so compare that.
+pub fn score_delta_matches(before: f64, predicted: f64, actual_delta: f64) -> bool {
+    if (predicted - actual_delta).abs() < 1e-6 {
+        return true;
+    }
+    before + predicted == before + actual_delta
+}
+
+/// Range form of [`score_delta_matches`] for probabilistic predictions.
+pub fn score_delta_in_range(before: f64, actual_delta: f64, min: f64, max: f64) -> bool {
+    let actual_after = before + actual_delta;
+    actual_after >= before + min && actual_after <= before + max
+}
+
 pub struct Engine {
     micro: Micro, // Macro later
     bot: Arc<BalatroBot>,
@@ -246,14 +265,18 @@ impl Engine {
             return;
         };
 
-        let actual_score = after.score as i64 - before.score as i64;
+        let actual_score = after.score - before.score;
         let actual_money = after.money as i64 - before.money as i64;
 
         let score_ok = if prediction.exact && prediction.triggers == 0 {
-            (prediction.score - actual_score as f64).abs() < 1e-6
+            score_delta_matches(before.score, prediction.score, actual_score)
         } else {
-            actual_score as f64 >= prediction.min_score as f64
-                && actual_score as f64 <= prediction.max_score as f64
+            score_delta_in_range(
+                before.score,
+                actual_score,
+                prediction.min_score,
+                prediction.max_score,
+            )
         };
         let money_ok = if prediction.exact && prediction.triggers == 0 {
             (prediction.money_delta - actual_money as f64).abs() < 1e-6
@@ -429,5 +452,34 @@ impl Engine {
         }
         warn!("{label}: step limit reached without reaching the shop");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_delta_matches_at_normal_scale() {
+        assert!(score_delta_matches(120.0, 175.0, 175.0));
+        assert!(!score_delta_matches(120.0, 175.0, 174.0));
+        assert!(!score_delta_matches(0.0, 175.0, 0.0));
+    }
+
+    #[test]
+    fn score_delta_matches_when_the_total_swallows_the_hand() {
+        // 4e87 + 175 == 4e87 in f64, so the game reports a zero delta. The
+        // prediction is still correct; only the total is observable.
+        let before = 4.024_486_665_169_19e87;
+        assert_eq!(before + 175.0, before);
+        assert!(score_delta_matches(before, 175.0, 0.0));
+        assert!(score_delta_in_range(before, 0.0, 175.0, 175.0));
+    }
+
+    #[test]
+    fn score_delta_in_range_keeps_exact_bounds_near_zero() {
+        assert!(score_delta_in_range(120.0, 300.0, 250.0, 350.0));
+        assert!(!score_delta_in_range(120.0, 200.0, 250.0, 350.0));
+        assert!(!score_delta_in_range(0.0, 200.0, 250.0, 350.0));
     }
 }

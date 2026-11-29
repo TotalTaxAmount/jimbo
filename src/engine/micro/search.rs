@@ -84,7 +84,7 @@ fn search(
         let mut chosen = best.clone();
 
         // Once a clear is reachable, prefer the play that pays the most cash.
-        if game.score as f64 + best.evaluation.score >= game.required_score() as f64 {
+        if game.score + best.evaluation.score >= game.required_score() {
             let mut cash_best: Option<(usize, Candidate)> = None;
             for candidate in generator.top_plays(game, &hand, 2) {
                 if let Some(cash) = super::cash_if_clears(game, &hand, &candidate.indices)
@@ -242,13 +242,13 @@ fn terminal(game: &Game) -> Option<Trial> {
         Stage::PostBlind() => Some(Trial {
             cleared: true,
             cash: game.money + game.reward,
-            margin: game.last_score.saturating_sub(game.required_score()),
+            margin: (game.last_score - game.required_score()).max(0.0),
             progress: game.last_score,
         }),
         Stage::End(_) => Some(Trial {
             cleared: false,
             cash: 0,
-            margin: 0,
+            margin: 0.0,
             progress: game.last_score.max(game.score),
         }),
         _ => None,
@@ -289,7 +289,7 @@ mod tests {
         game.stage = Stage::Blind(Blind::Small);
         game.blind = Some(Blind::Small);
         game.plays = plays;
-        game.required_score_override = Some(10);
+        game.required_score_override = Some(10.0);
         game.available = Available::from_cards(vec![(king1, false), (king2, false)]);
         game.deck = Deck::new();
         game
@@ -409,7 +409,7 @@ mod tests {
         permuted.register_jokers();
         let expected = permuted.calc_score_pure(&[card]).expect("score");
 
-        assert_eq!(trial.progress, expected.score as usize);
+        assert_eq!(trial.progress, expected.score);
     }
 
     #[test]

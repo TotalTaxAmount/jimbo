@@ -19,7 +19,10 @@ use balatro_rs::{
     stage::Stage,
 };
 use itertools::Itertools;
-use jimbo::balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT};
+use jimbo::{
+    balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
+    engine::{score_delta_in_range, score_delta_matches},
+};
 use serde_json::Value;
 
 type HarnessResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -175,7 +178,7 @@ async fn main() -> HarnessResult<()> {
         return Ok(());
     }
 
-    let actual_score = after.score as i64 - game.score as i64;
+    let actual_score = after.score - game.score;
     let actual_money = after.money as i64 - game.money as i64;
     println!("actual: score {actual_score}, money {actual_money:+}");
     println!(
@@ -187,12 +190,12 @@ async fn main() -> HarnessResult<()> {
     );
     println!(
         "diff:   score {:+.3}, money {:+.3}",
-        prediction.score - actual_score as f64,
+        prediction.score - actual_score,
         prediction.money_delta - actual_money as f64
     );
 
     if prediction.exact && prediction.triggers == 0 {
-        if prediction.score != actual_score as f64 {
+        if !score_delta_matches(game.score, prediction.score, actual_score) {
             return Err(format!(
                 "score mismatch: predicted {:.3}, actual {}",
                 prediction.score, actual_score
@@ -207,8 +210,12 @@ async fn main() -> HarnessResult<()> {
             .into());
         }
     } else {
-        let in_range = actual_score as f64 >= prediction.min_score as f64
-            && actual_score as f64 <= prediction.max_score as f64;
+        let in_range = score_delta_in_range(
+            game.score,
+            actual_score,
+            prediction.min_score,
+            prediction.max_score,
+        );
         if !in_range {
             return Err(format!(
                 "actual score {actual_score} outside predicted range {}..{}",

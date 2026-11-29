@@ -25,7 +25,10 @@ use balatro_types::BossBlind;
 use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
     config::Config,
-    engine::micro::{Action as MicroAction, Micro},
+    engine::{
+        micro::{Action as MicroAction, Micro},
+        score_delta_in_range, score_delta_matches,
+    },
 };
 use serde_json::{Value as JsonValue, json};
 use strum::IntoEnumIterator;
@@ -191,7 +194,7 @@ struct Scenario {
     steps: Vec<Step>,
     initial_money: Option<i64>,
     initial_discards: Option<usize>,
-    initial_chips: Option<usize>,
+    initial_chips: Option<f64>,
     diff: DiffPolicy,
     /// Set for `Suite::Boss` scenarios: the boss forced on the live client.
     boss: Option<BossBlind>,
@@ -260,7 +263,7 @@ impl Scenario {
         }
     }
 
-    fn with_chips(mut self, chips: usize) -> Self {
+    fn with_chips(mut self, chips: f64) -> Self {
         self.initial_chips = Some(chips);
         self
     }
@@ -331,14 +334,14 @@ impl Scenario {
 struct Row {
     name: String,
     status: String,
-    prediction: Option<(f64, usize, usize, f64, usize)>,
-    actual_score: i64,
+    prediction: Option<(f64, f64, f64, f64, usize)>,
+    actual_score: f64,
     actual_money: i64,
     detail: String,
     /// Boss name for `Suite::Boss` rows.
     boss: Option<String>,
     /// Required score the forced boss reported.
-    target: Option<usize>,
+    target: Option<f64>,
 }
 
 // --- card sets ---------------------------------------------------------
@@ -551,7 +554,7 @@ fn planner_scenarios() -> Vec<Scenario> {
                 c("H_K", "GOLD"),
             ],
         )
-        .with_chips(49_990)
+        .with_chips(49_990.0)
         .with_diff(DiffPolicy::Economy),
     ]
 }
@@ -1898,7 +1901,7 @@ async fn ensure_base(bot: &BalatroBot) -> MatrixResult<Game> {
     // `force_blind` requires BLIND_SELECT; keep a base at that stage too.
     bot.save(BASE_SELECT_SAVE).await?;
     let game = bot.select_blind().await?;
-    if game.required_score() < 10_000 {
+    if game.required_score() < 10_000.0 {
         return Err(format!(
             "base blind target is only {}; expected a high ante target",
             game.required_score()
@@ -2019,7 +2022,7 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
                 "FAIL".to_string()
             },
             prediction: None,
-            actual_score: 0,
+            actual_score: 0.0,
             actual_money: 0,
             detail,
             boss: Some(format!("{} ({})", boss.name(), boss.id())),
@@ -2033,7 +2036,7 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
             name: scenario.name.clone(),
             status: "FAIL".to_string(),
             prediction: None,
-            actual_score: 0,
+            actual_score: 0.0,
             actual_money: 0,
             detail: format!("start state: {}", start_failures.join("; ")),
             boss: Some(format!("{} ({})", boss.name(), boss.id())),
@@ -2064,7 +2067,7 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     let mut prediction: Option<ScoreEvaluation> = None;
     // Score/money when the predicted play starts; earlier steps (a Joker
     // sale) are outside what the play prediction models.
-    let mut play_before: Option<(usize, i64)> = None;
+    let mut play_before: Option<(f64, i64)> = None;
 
     for (index, step) in scenario.steps.iter().enumerate() {
         if let Some(played) = step_play_cards(step, &live) {
@@ -2076,7 +2079,7 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
                 name: scenario.name.clone(),
                 status: format!("ERROR: step {}: {error}", index + 1),
                 prediction: None,
-                actual_score: 0,
+                actual_score: 0.0,
                 actual_money: 0,
                 detail: String::new(),
                 boss: Some(format!("{} ({})", boss.name(), boss.id())),
@@ -2094,9 +2097,9 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
         }
     }
 
-    let actual_score = live.score as i64 - before_score as i64;
+    let actual_score = live.score - before_score;
     let actual_money = live.available_money() - before_money;
-    let sim_score = sim.score as i64 - before_score as i64;
+    let sim_score = sim.score - before_score;
     let sim_money = sim.available_money() - before_money;
     let mut failures = diff_state(&live, &sim, DiffPolicy::BossAction);
     if sim_score != actual_score {
@@ -2110,15 +2113,19 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     // These hands are deterministic, so the stored prediction must equal the
     // played hand's delta exactly unless a probabilistic trigger was reported.
     if let Some(evaluation) = prediction.as_ref() {
-        let played_score =
-            play_before.map_or(actual_score, |(score, _)| live.score as i64 - score as i64);
+        let score_before_play = play_before.map_or(before_score, |(score, _)| score);
+        let played_score = play_before.map_or(actual_score, |(score, _)| live.score - score);
         let played_money =
             play_before.map_or(actual_money, |(_, money)| live.available_money() - money);
         let score_ok = if evaluation.exact && evaluation.triggers == 0 {
-            evaluation.score == played_score as f64
+            score_delta_matches(score_before_play, evaluation.score, played_score)
         } else {
-            played_score as f64 >= evaluation.min_score as f64
-                && played_score as f64 <= evaluation.max_score as f64
+            score_delta_in_range(
+                score_before_play,
+                played_score,
+                evaluation.min_score,
+                evaluation.max_score,
+            )
         };
         if !score_ok {
             failures.push(format!(
@@ -2173,13 +2180,13 @@ async fn run_boss(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     })
 }
 
-fn live_only_row(scenario: &Scenario, status: &str, detail: String, target: Option<usize>) -> Row {
+fn live_only_row(scenario: &Scenario, status: &str, detail: String, target: Option<f64>) -> Row {
     let boss = BossBlind::Pillar;
     Row {
         name: scenario.name.clone(),
         status: status.to_string(),
         prediction: None,
-        actual_score: 0,
+        actual_score: 0.0,
         actual_money: 0,
         detail,
         boss: Some(format!("{} ({})", boss.name(), boss.id())),
@@ -2246,7 +2253,7 @@ async fn run_pillar(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> 
         let required = live.required_score();
         target = Some(required);
         live = bot
-            .set(json!({ "chips": required.saturating_sub(1) }))
+            .set(json!({ "chips": (required - 1.0).max(0.0) }))
             .await?;
         if live.available.cards().first().map(|card| card.id) != Some(marker) {
             return Ok(live_only_row(
@@ -2375,7 +2382,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
                     name: scenario.name.clone(),
                     status: "SKIP: unimplemented joker".to_string(),
                     prediction: None,
-                    actual_score: 0,
+                    actual_score: 0.0,
                     actual_money: 0,
                     detail: String::new(),
                     ..Row::default()
@@ -2386,7 +2393,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
                     name: scenario.name.clone(),
                     status: format!("ERROR: unknown joker {}", joker.key),
                     prediction: None,
-                    actual_score: 0,
+                    actual_score: 0.0,
                     actual_money: 0,
                     detail: String::new(),
                     ..Row::default()
@@ -2397,7 +2404,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
 
     bot.load(BASE_SAVE).await?;
     let mut setup = json!({
-        "chips": scenario.initial_chips.unwrap_or(0),
+        "chips": scenario.initial_chips.unwrap_or(0.0),
         "hands": scenario.hands,
         "discards": scenario.initial_discards.unwrap_or(4),
     });
@@ -2437,7 +2444,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
                     card_display(&expected)
                 ),
                 prediction: None,
-                actual_score: 0,
+                actual_score: 0.0,
                 actual_money: 0,
                 detail: String::new(),
                 ..Row::default()
@@ -2466,7 +2473,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
             name: scenario.name.clone(),
             status: format!("ERROR: play offset {bad} out of range"),
             prediction: None,
-            actual_score: 0,
+            actual_score: 0.0,
             actual_money: 0,
             detail: String::new(),
             ..Row::default()
@@ -2480,7 +2487,7 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
             name: scenario.name.clone(),
             status: "ERROR: illegal play".to_string(),
             prediction: None,
-            actual_score: 0,
+            actual_score: 0.0,
             actual_money: 0,
             detail: String::new(),
             ..Row::default()
@@ -2502,21 +2509,25 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
                 prediction.money_delta,
                 prediction.triggers,
             )),
-            actual_score: 0,
+            actual_score: 0.0,
             actual_money: 0,
             detail: String::new(),
             ..Row::default()
         });
     }
 
-    let actual_score = after.score as i64 - before_score as i64;
+    let actual_score = after.score - before_score;
     let actual_money = after.money as i64 - before_money as i64;
 
     let score_ok = if prediction.exact && prediction.triggers == 0 {
-        prediction.score == actual_score as f64
+        score_delta_matches(before_score, prediction.score, actual_score)
     } else {
-        actual_score as f64 >= prediction.min_score as f64
-            && actual_score as f64 <= prediction.max_score as f64
+        score_delta_in_range(
+            before_score,
+            actual_score,
+            prediction.min_score,
+            prediction.max_score,
+        )
     };
     let money_ok = if prediction.exact && prediction.triggers == 0 {
         prediction.money_delta == actual_money as f64
@@ -2695,13 +2706,17 @@ async fn play_and_check(bot: &BalatroBot, live: &mut Game, ids: &[usize]) -> Mat
     let after = bot.play_hand(&indices).await?;
 
     if !matches!(after.stage, Stage::PostBlind()) {
-        let actual_score = after.score as i64 - before_score as i64;
+        let actual_score = after.score - before_score;
         let actual_money = after.available_money() - before_money;
         let score_ok = if prediction.exact && prediction.triggers == 0 {
-            prediction.score == actual_score as f64
+            score_delta_matches(before_score, prediction.score, actual_score)
         } else {
-            actual_score as f64 >= prediction.min_score as f64
-                && actual_score as f64 <= prediction.max_score as f64
+            score_delta_in_range(
+                before_score,
+                actual_score,
+                prediction.min_score,
+                prediction.max_score,
+            )
         };
         let money_ok = if prediction.exact && prediction.triggers == 0 {
             prediction.money_delta == actual_money as f64
@@ -2942,7 +2957,7 @@ async fn execute_step(
             *live = bot
                 .set(json!({
                     "money": 0,
-                    "chips": target.saturating_sub(1),
+                    "chips": (target - 1.0).max(0.0),
                     "hands": 4,
                     "discards": 4,
                 }))
@@ -2950,7 +2965,7 @@ async fn execute_step(
             *live = bot.play_hand(&[0]).await?;
             sim.money = 0;
             sim.debt = 0;
-            sim.score = target.saturating_sub(1);
+            sim.score = (target - 1.0).max(0.0);
             sim.plays = 4;
             sim.discards_remaining = 4;
             sim.apply_live_action(LiveAction::Play(vec![first.id]))?;
@@ -3055,13 +3070,17 @@ async fn execute_step(
                     if !matches!(live.stage, Stage::PostBlind())
                         && let Some(prediction) = &plan.predicted
                     {
-                        let actual_score = live.score as i64 - before_score as i64;
+                        let actual_score = live.score - before_score;
                         let actual_money = live.money as i64 - before_money;
                         let score_ok = if prediction.exact && prediction.triggers == 0 {
-                            (prediction.score - actual_score as f64).abs() < 1e-6
+                            score_delta_matches(before_score, prediction.score, actual_score)
                         } else {
-                            actual_score as f64 >= prediction.min_score as f64
-                                && actual_score as f64 <= prediction.max_score as f64
+                            score_delta_in_range(
+                                before_score,
+                                actual_score,
+                                prediction.min_score,
+                                prediction.max_score,
+                            )
                         };
                         let money_ok = (!prediction.exact || prediction.triggers != 0)
                             || (prediction.money_delta - actual_money as f64).abs() < 1e-6;
@@ -3409,7 +3428,7 @@ async fn run_exotic(
                 name: scenario.name.clone(),
                 status: format!("ERROR: step {}: {error}", index + 1),
                 prediction: None,
-                actual_score: 0,
+                actual_score: 0.0,
                 actual_money: 0,
                 detail: String::new(),
                 ..Row::default()
@@ -3433,17 +3452,30 @@ async fn run_exotic(
             "FAIL".to_string()
         },
         prediction: None,
-        actual_score: live.score as i64 - before_score as i64,
+        actual_score: live.score - before_score,
         actual_money: live.money as i64 - before_money,
         detail,
         ..Row::default()
     })
 }
 
+/// Compact score text that stays readable in endless mode.
+fn score_text(score: f64) -> String {
+    if score == 0.0 {
+        "0".to_string()
+    } else if score.abs() >= 1e15 {
+        format!("{score:.3e}")
+    } else if score.fract() == 0.0 {
+        format!("{score:.0}")
+    } else {
+        format!("{score:.2}")
+    }
+}
+
 fn format_score(row: &Row) -> String {
     match &row.prediction {
-        Some((score, min, max, _, _)) if min == max => format!("{score:.0}"),
-        Some((_, min, max, _, _)) => format!("{min}..{max}"),
+        Some((score, min, max, _, _)) if min == max => score_text(*score),
+        Some((_, min, max, _, _)) => format!("{}..{}", score_text(*min), score_text(*max)),
         None => "-".to_string(),
     }
 }
@@ -3513,11 +3545,11 @@ fn format_report(rows: &[Row], skipped: &[String], base_hand: &str) -> String {
                 row.name,
                 row.boss.as_deref().unwrap_or("-"),
                 row.target
-                    .map(|target| target.to_string())
+                    .map(score_text)
                     .unwrap_or_else(|| "-".to_string()),
                 row.status,
                 format_score(row),
-                row.actual_score,
+                score_text(row.actual_score),
                 format_money(row),
                 row.actual_money,
                 format_triggers(row),
@@ -3542,11 +3574,11 @@ fn format_report(rows: &[Row], skipped: &[String], base_hand: &str) -> String {
             row.name,
             row.boss.as_deref().unwrap_or("-"),
             row.target
-                .map(|target| target.to_string())
+                .map(score_text)
                 .unwrap_or_else(|| "-".to_string()),
             row.status,
             format_score(row),
-            row.actual_score,
+            score_text(row.actual_score),
             format_money(row),
             row.actual_money,
             format_triggers(row),
@@ -3682,7 +3714,7 @@ async fn main() -> MatrixResult<()> {
                     "    {:<12} pred {:<12} actual {:<8} money pred {:<8} actual {:+}",
                     row.status,
                     format_score(&row),
-                    row.actual_score,
+                    score_text(row.actual_score),
                     format_money(&row),
                     row.actual_money
                 );
@@ -3697,7 +3729,7 @@ async fn main() -> MatrixResult<()> {
                     name: scenario.name.clone(),
                     status: format!("ERROR: {error}"),
                     prediction: None,
-                    actual_score: 0,
+                    actual_score: 0.0,
                     actual_money: 0,
                     detail: String::new(),
                     boss: scenario
@@ -3725,4 +3757,36 @@ async fn main() -> MatrixResult<()> {
     println!("{report}");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_text_keeps_low_scores_plain_and_high_scores_compact() {
+        assert_eq!(score_text(0.0), "0");
+        assert_eq!(score_text(120.0), "120");
+        assert_eq!(score_text(114.5), "114.50");
+        assert_eq!(score_text(1e17), "1.000e17");
+        assert_eq!(score_text(4.5e288), "4.500e288");
+        assert_eq!(score_text(f64::INFINITY), "inf");
+    }
+
+    #[test]
+    fn format_score_reports_low_and_endless_ranges() {
+        let exact = Row {
+            prediction: Some((300.0, 300.0, 300.0, 0.0, 0)),
+            ..Row::default()
+        };
+        assert_eq!(format_score(&exact), "300");
+
+        let range = Row {
+            prediction: Some((1.5e17, 1e17, 2e17, 0.0, 0)),
+            ..Row::default()
+        };
+        assert_eq!(format_score(&range), "1.000e17..2.000e17");
+
+        assert_eq!(format_score(&Row::default()), "-");
+    }
 }
