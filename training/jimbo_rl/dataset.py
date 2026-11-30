@@ -6,10 +6,15 @@ record-level split would leak a run's outcome into validation.
 
 Labeling rules
 --------------
-* ``win``: 1 for ``end_reason == "win"``, 0 for ``"lose"``.
+* ``win``: for v5 records, 1/0 from ``won_game`` when present. ``won_game`` is
+  game-relative: a loss at ante 9 still counts as a win because the ante-8 win
+  already happened, while a v5 record with ``won_game is None`` (including
+  ``ante_cap < 8``) has a masked win label. Version 3/4 records have no
+  ``won_game`` and fall back to the old cap-relative ``win`` flag.
 * ``depth``: terminal ``final_ante`` clamped into ``[DEPTH_MIN_ANTE,
   DEPTH_MAX_ANTE]`` (7..38). ``depth_label_exact`` says whether the raw value
-  was already inside that range. The model uses the clamped label.
+  was already inside that range. The model uses the clamped label. A non-step-cap
+  terminal that masks only its win label keeps this depth label.
 * ``step_cap`` terminal runs are excluded by default. ``include_step_cap=True``
   keeps their observations with masked labels.
 * Runs without a terminal record are excluded by default.
@@ -32,6 +37,7 @@ from .schema import (
     END_REASON_LOSE,
     END_REASON_STEP_CAP,
     END_REASON_WIN,
+    TRANSITION_SCHEMA_VERSION,
     Observation,
     SchemaError,
     TransitionRecord,
@@ -142,14 +148,17 @@ def _run_labels(
         return None, None, None, False, "incomplete"
 
     reason = terminal.end_reason
-    if reason == END_REASON_WIN:
-        win_label: int | None = 1
-    elif reason == END_REASON_LOSE:
-        win_label = 0
-    elif reason == END_REASON_STEP_CAP:
+    if reason == END_REASON_STEP_CAP:
+        win_label: int | None = None
+    elif terminal.won_game is not None:
+        # v5 game-relative label: independent of the configured ante cap.
+        win_label = 1 if terminal.won_game else 0
+    elif terminal.schema_version >= TRANSITION_SCHEMA_VERSION:
+        # v5 masks the win target when the cap is below the real win ante.
         win_label = None
     else:
-        win_label = None
+        # v3/v4 records have no `won_game`; keep the old cap-relative behavior.
+        win_label = None if terminal.win is None else int(terminal.win)
 
     raw = terminal.final_ante
     if raw is None:
@@ -162,7 +171,7 @@ def _run_labels(
     if reason == END_REASON_STEP_CAP:
         exclusion_reason = "step_cap"
     elif reason in (END_REASON_WIN, END_REASON_LOSE) and depth_label is not None:
-        exclusion_reason = None
+        exclusion_reason = None if win_label is not None else "masked_win"
     else:
         exclusion_reason = "unknown_terminal"
     return win_label, depth_label, raw, depth_exact, exclusion_reason
@@ -216,6 +225,13 @@ def build_runs(
             if not include_step_cap:
                 skipped.append(SkippedRun(run_id, len(ordered), "step_cap"))
                 continue
+        elif (
+            terminal.end_reason in (END_REASON_WIN, END_REASON_LOSE)
+            and depth_label is not None
+        ):
+            # A v5 run below the real win ante (cap < 8) keeps its depth label
+            # and only masks the win target; do not drop its observations.
+            pass
         elif win_label is None or depth_label is None:
             if not include_incomplete:
                 skipped.append(SkippedRun(run_id, len(ordered), "unlabeled_terminal"))

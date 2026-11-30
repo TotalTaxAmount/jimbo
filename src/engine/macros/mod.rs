@@ -29,11 +29,15 @@ pub use data::{
     TransitionRecord,
 };
 pub use exploration::{Choice, Exploration};
-pub use observation::{MacroObservation, observation_schema_name, observation_schema_version};
+pub use observation::{
+    CurrentBlindObs, LastBlindFeedback, LastBlindObs, MacroObservation, MicroContext,
+    MicroContextObs, MicroEstimate, observation_schema_name, observation_schema_version,
+};
 pub use policy::shop_action;
 pub use search::{
-    ActionSearchStats, MacroSearch, SearchConfig, SearchConfigSummary, SearchDecision,
-    SearchMicroSummary, SearchSummary, capped_action_indices, capped_actions, fast_micro_config,
+    ActionSearchStats, FAST_MICRO_PROFILE, FAST_MICRO_WORLDS, MacroSearch, SearchConfig,
+    SearchConfigSummary, SearchDecision, SearchMicroSummary, SearchSummary,
+    SuccessiveHalvingConfig, capped_action_indices, capped_actions, fast_micro_config,
     wilson_lower_bound,
 };
 

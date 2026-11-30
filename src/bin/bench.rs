@@ -50,7 +50,8 @@ use jimbo::{
         fixture::RunFixture,
         macros::{
             Exploration, MacroSearch, MicroConfigSummary, MicroOutcome, MicroSummary, SearchConfig,
-            SearchDecision, TransitionLogger, fast_micro_config, legal_macro_actions,
+            SearchDecision, SuccessiveHalvingConfig, TransitionLogger, fast_micro_config,
+            legal_macro_actions,
         },
         micro::{Action as MicroAction, Micro, Plan},
         run::{
@@ -317,6 +318,9 @@ struct Cli {
     log_transitions: Option<PathBuf>,
     explore: Option<f64>,
     search_rollouts: Option<usize>,
+    search_extra_rollouts: Option<usize>,
+    search_keep_fraction: Option<f64>,
+    no_search_halving: bool,
     search_fixture: Option<PathBuf>,
     search_fast: bool,
     search_serial: bool,
@@ -346,15 +350,21 @@ bench [options]
   --explore <epsilon>          with --mode run: sample a uniformly random
                                legal macro action with this probability
                                (default: 0.0, policy only)
-  --search-rollouts <n>        with --mode run or --search-fixture: evaluate
-                               each legal macro action with n Monte Carlo
-                               rollouts instead of the baseline heuristic
-                               (default: off for runs, 8 for fixtures)
+  --search-rollouts <n>        with --mode run or --search-fixture: stage-1
+                               Monte Carlo rollouts for every legal macro action
+                               instead of the baseline heuristic
+                               (default: off for runs, 2 for fixtures)
+  --search-extra-rollouts <n>  stage-2 rollouts added for the actions promoted
+                               after stage 1 (default: 2; 0 skips stage 2)
+  --search-keep-fraction <f>   fraction of stage-1 actions promoted to stage 2
+                               (default: 0.5, rounded up, at least one)
+  --no-search-halving          give every action --search-rollouts trials and
+                               skip stage 2; choose among all actions
   --search-fixture <path>      evaluate one fixture state with macro search and
                                print the chosen action plus per-action stats;
                                no full run is played
   --search-fast                use the cheap search-only Micro profile for
-                               rollouts (one world, no lookahead)
+                               rollouts (two belief worlds, no lookahead)
   --search-serial              evaluate search trials sequentially instead of
                                with Rayon (useful for timing comparisons)
   --search-actions <n>         maximum macro actions evaluated per search state
@@ -460,6 +470,30 @@ fn parse_cli() -> Result<Cli, String> {
                 }
                 cli.search_rollouts = Some(rollouts);
             }
+            "--search-extra-rollouts" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--search-extra-rollouts needs a value".to_string())?;
+                let rollouts: usize = value.parse().map_err(|_| {
+                    format!("--search-extra-rollouts must be a number, got {value}")
+                })?;
+                cli.search_extra_rollouts = Some(rollouts);
+            }
+            "--search-keep-fraction" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--search-keep-fraction needs a value".to_string())?;
+                let fraction: f64 = value
+                    .parse()
+                    .map_err(|_| format!("--search-keep-fraction must be a number, got {value}"))?;
+                if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+                    return Err(format!(
+                        "--search-keep-fraction must be within 0.0..=1.0, got {fraction}"
+                    ));
+                }
+                cli.search_keep_fraction = Some(fraction);
+            }
+            "--no-search-halving" => cli.no_search_halving = true,
             "--search-fixture" => {
                 cli.search_fixture =
                     Some(PathBuf::from(args.next().ok_or_else(|| {
@@ -2235,6 +2269,11 @@ struct FixtureRun<'a> {
 }
 
 fn build_search_config(cli: &Cli, rollouts: usize) -> SearchConfig {
+    let defaults = SuccessiveHalvingConfig::default();
+    let successive_halving = (!cli.no_search_halving).then(|| SuccessiveHalvingConfig {
+        keep_fraction: cli.search_keep_fraction.unwrap_or(defaults.keep_fraction),
+        extra_rollouts: cli.search_extra_rollouts.unwrap_or(defaults.extra_rollouts),
+    });
     SearchConfig {
         rollouts_per_action: rollouts.max(1),
         max_actions: cli
@@ -2242,7 +2281,19 @@ fn build_search_config(cli: &Cli, rollouts: usize) -> SearchConfig {
             .unwrap_or(SearchConfig::default().max_actions),
         parallel: !cli.search_serial,
         fast_micro: cli.search_fast.then(fast_micro_config),
+        successive_halving,
         ..SearchConfig::default()
+    }
+}
+
+/// Human-readable halving schedule for fixture/config output.
+fn halving_label(config: &SearchConfig) -> String {
+    match config.successive_halving {
+        Some(halving) => format!(
+            "keep={:.2},extra={}",
+            halving.keep_fraction, halving.extra_rollouts
+        ),
+        None => "off".to_string(),
     }
 }
 
@@ -2278,12 +2329,17 @@ fn run_search_fixture(
     );
     println!("stage: {:?}", game.stage);
     println!(
-        "search config: rollouts_per_action={} max_actions={} parallel={} crn={} fast_micro={}",
+        "search config: rollouts_per_action={} max_actions={} parallel={} crn={} fast_micro={} worlds={} halving={}",
         config.rollouts_per_action,
         config.max_actions,
         config.parallel,
         config.common_random_numbers,
-        config.fast_micro.is_some()
+        config.fast_micro.is_some(),
+        config
+            .fast_micro
+            .as_ref()
+            .map_or_else(|| micro.config().worlds, |fast| fast.worlds),
+        halving_label(&config)
     );
 
     if matches!(game.stage, Stage::Blind(_)) {
@@ -2315,6 +2371,17 @@ fn run_search_fixture(
         .iter()
         .map(|stats| stats.trials)
         .sum::<usize>();
+    let stage1_completed = decision
+        .stats
+        .iter()
+        .map(|stats| stats.stage1_trials)
+        .sum::<usize>();
+    let stage2_completed = decision
+        .stats
+        .iter()
+        .map(|stats| stats.stage2_trials)
+        .sum::<usize>();
+    let promoted = decision.stats.iter().filter(|stats| stats.promoted).count();
     let rate = if elapsed.as_secs_f64() > 0.0 {
         completed as f64 / elapsed.as_secs_f64()
     } else {
@@ -2333,28 +2400,44 @@ fn run_search_fixture(
             .unwrap_or(0)
     );
     println!(
-        "search: {} legal action(s), {} evaluated, {} completed trials in {:.3}s ({:.2} rollouts/s)",
+        "search: {} legal action(s), {} evaluated, {} promoted, {} completed trials (stage 1: {}, stage 2: {}) in {:.3}s ({:.2} rollouts/s)",
         decision.legal_action_count,
         decision.stats.len(),
+        promoted,
         completed,
+        stage1_completed,
+        stage2_completed,
         elapsed.as_secs_f64(),
         rate
     );
     println!(
-        "  {:<5} {:<28} {:>6} {:>5} {:>8} {:>8} {:>9} {:>9} antes",
-        "index", "action", "trials", "wins", "win_rate", "lower", "mean_ante", "mean_win"
+        "  {:<5} {:<28} {:>4} {:>4} {:>6} {:>5} {:>8} {:>8} {:>9} {:>9} {:<4} antes",
+        "index",
+        "action",
+        "s1",
+        "s2",
+        "trials",
+        "wins",
+        "win_rate",
+        "lower",
+        "mean_ante",
+        "mean_win",
+        "keep"
     );
     for stats in &decision.stats {
         println!(
-            "  {:<5} {:<28} {:>6} {:>5} {:>8.3} {:>8.3} {:>9.2} {:>9.2} {:?}",
+            "  {:<5} {:<28} {:>4} {:>4} {:>6} {:>5} {:>8.3} {:>8.3} {:>9.2} {:>9.2} {:<4} {:?}",
             stats.legal_index,
             stats.key,
+            stats.stage1_trials,
+            stats.stage2_trials,
             stats.trials,
             stats.wins,
             stats.win_rate,
             stats.win_lower_bound,
             stats.mean_final_ante,
             stats.mean_final_ante_on_win,
+            if stats.promoted { "yes" } else { "no" },
             stats.final_antes
         );
     }
@@ -2471,6 +2554,17 @@ fn run_runs(
                 let applied = catch_unwind(AssertUnwindSafe(|| apply_plan_only(state, &plan)));
                 match applied {
                     Ok(Ok(applied)) => {
+                        // A clear's margin is the planner's pre-action score
+                        // prediction above the blind target, clamped at zero.
+                        // It is an estimate, not a hidden-card reveal.
+                        let margin = if applied.cleared {
+                            let required_score = state.required_score();
+                            plan.predicted.as_ref().map(|prediction| {
+                                (applied.score_before + prediction.score - required_score).max(0.0)
+                            })
+                        } else {
+                            None
+                        };
                         let micro = MicroSummary {
                             action: match &plan.action {
                                 MicroAction::Play => "play".to_string(),
@@ -2486,6 +2580,7 @@ fn run_runs(
                                 score_delta: (!applied.cleared && !applied.lost)
                                     .then_some(applied.actual_score),
                                 money_delta: applied.actual_money,
+                                margin,
                             },
                         };
                         *state = applied.after;
@@ -4058,11 +4153,14 @@ async fn main() {
     if cli.save_fixture.is_some() && cli.seed_suite {
         main_error("--save-fixture cannot be combined with --seed-suite");
     }
-    if cli.search_rollouts.is_some()
+    if (cli.search_rollouts.is_some()
+        || cli.search_extra_rollouts.is_some()
+        || cli.search_keep_fraction.is_some()
+        || cli.no_search_halving)
         && config.mode != BenchMode::Run
         && cli.search_fixture.is_none()
     {
-        main_error("--search-rollouts requires --mode run or --search-fixture");
+        main_error("search rollout flags require --mode run or --search-fixture");
     }
     if cli.search_fixture.is_some() {
         if cli.fixture.is_some() {
@@ -4193,12 +4291,13 @@ async fn main() {
     }
     if let Some(search) = &search_config {
         println!(
-            "search: rollouts_per_action={} max_actions={} parallel={} crn={} fast_micro={}",
+            "search: rollouts_per_action={} max_actions={} parallel={} crn={} fast_micro={} halving={}",
             search.rollouts_per_action,
             search.max_actions,
             search.parallel,
             search.common_random_numbers,
-            search.fast_micro.is_some()
+            search.fast_micro.is_some(),
+            halving_label(search)
         );
     }
     if !deterministic {
@@ -4716,8 +4815,56 @@ mod tests {
             max_steps: 2,
             parallel: false,
             fast_micro: Some(fast_micro_config()),
+            successive_halving: Some(SuccessiveHalvingConfig {
+                keep_fraction: 0.5,
+                extra_rollouts: 2,
+            }),
             ..SearchConfig::default()
         }
+    }
+
+    #[test]
+    fn search_cli_defaults_match_search_config_defaults() {
+        let cli = Cli::default();
+        let config = build_search_config(&cli, SearchConfig::default().rollouts_per_action);
+        assert_eq!(config.rollouts_per_action, 2, "stage 1 is two rollouts");
+        assert_eq!(
+            config.successive_halving,
+            Some(SuccessiveHalvingConfig {
+                keep_fraction: 0.5,
+                extra_rollouts: 2
+            })
+        );
+        assert_eq!(halving_label(&config), "keep=0.50,extra=2");
+    }
+
+    #[test]
+    fn no_search_halving_gives_every_action_stage_one_only() {
+        let cli = Cli {
+            no_search_halving: true,
+            ..Cli::default()
+        };
+        let config = build_search_config(&cli, 4);
+        assert_eq!(config.rollouts_per_action, 4);
+        assert!(config.successive_halving.is_none());
+        assert_eq!(halving_label(&config), "off");
+    }
+
+    #[test]
+    fn search_halving_flags_override_defaults() {
+        let cli = Cli {
+            search_extra_rollouts: Some(3),
+            search_keep_fraction: Some(0.25),
+            ..Cli::default()
+        };
+        let config = build_search_config(&cli, 2);
+        assert_eq!(
+            config.successive_halving,
+            Some(SuccessiveHalvingConfig {
+                keep_fraction: 0.25,
+                extra_rollouts: 3
+            })
+        );
     }
 
     #[test]
@@ -4736,6 +4883,9 @@ mod tests {
                 assert!(legal.contains(&decision.chosen));
                 assert!(!decision.stats.is_empty());
                 assert_eq!(decision.legal_action_count, legal.len());
+                for stats in &decision.stats {
+                    assert_eq!(stats.stage1_trials + stats.stage2_trials, stats.trials);
+                }
             }
             SearchFixtureResult::NoMacroActions { blind } => {
                 panic!("expected a search decision, got no actions (blind={blind})")

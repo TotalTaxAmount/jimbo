@@ -24,6 +24,11 @@
 //! | lose the run | `-1.0` | `true` | `false` |
 //! | harness step cap | `0.0` | `true` | `null` |
 //!
+//! `win` is **cap-relative**: `true` means the Boss Blind of
+//! `RunConfig.ante_cap` was cleared, not necessarily the real game's ante-8
+//! win. Version 5 adds `won_game`, a game-relative label that is independent of
+//! the configured cap, plus `ante_cap` for provenance. Both are terminal-only.
+//!
 //! Depth and economy live in the observation and in `final_ante`; they are not
 //! folded into the scalar reward. `end_reason` distinguishes a real game
 //! outcome from a harness cap.
@@ -35,6 +40,22 @@
 //! sampler was active but lost its coin flip, and a Micro blind step is always
 //! `false` because no macro action was chosen. Version-2 records lack the
 //! field and deserialize as `false`.
+//!
+//! ## Terminal labels (version 5)
+//!
+//! Version 5 adds two terminal-only fields:
+//!
+//! - `ante_cap`: the configured `RunConfig.ante_cap` for the run.
+//! - `won_game`: whether the run cleared the real game's ante-8 win, without
+//!   regard to the configured cap. It is `Some(true)` when `final_ante > 8`, or
+//!   when `final_ante == 8` and `end == RunEnd::Win`. A loss on the ante-8 Boss
+//!   is therefore `Some(false)`, while a loss at ante 9 or later is
+//!   `Some(true)` because the ante-8 win already happened.
+//!
+//! A cap below the real win ante cannot establish a game win. For
+//! `ante_cap < 8`, and for every harness `step_cap`, `won_game` is `None` so
+//! downstream labelers mask it instead of teaching a false loss. `win` keeps
+//! its version-1 through version-4 cap-relative meaning for compatibility.
 //!
 //! ## Search targets
 //!
@@ -50,6 +71,16 @@
 //!   action stays in `chosen_action`, and `exploratory` remains `true`.
 //! - Plain heuristic run: `search` is absent.
 //! - Micro blind step: `search` is absent.
+//!
+//! ## Micro context (observation v2)
+//!
+//! Observation version 2 attaches the Micro planner's phase-gated survival
+//! feedback to `observation` and `next_observation`: last-blind
+//! `p_clear`/`expected_cash`/`margin`/`cleared` at macro stages, and the current
+//! blind's estimate while a blind is running. [`MicroOutcome::margin`] records
+//! the planner's pre-action estimate of the score above the blind target on a
+//! clear. All three values are belief-aware planner estimates, not hidden-card
+//! reveals.
 //!
 //! ## File format
 //!
@@ -74,10 +105,12 @@ use super::{
 /// Version of the transition JSONL schema.
 ///
 /// Version 2 added `next_observation`. Version 3 added `exploratory`. Version 4
-/// adds an optional `search` target summary, defaulted to `None`, so version-1
-/// through version-3 records still deserialize. The observation schema is
-/// unchanged.
-pub const SCHEMA_VERSION: u32 = 4;
+/// adds an optional `search` target summary, defaulted to `None`. Version 5 adds
+/// the terminal-only `ante_cap` and `won_game` fields, also defaulted to `None`,
+/// so version-1 through version-4 records still deserialize. The observation
+/// schema is versioned separately; observation v2 adds the optional
+/// `micro_context` block, and v1 observations default it to empty.
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Stable schema identifier for dataset manifests.
 pub const SCHEMA_NAME: &str = "jimbo.macro.transition";
@@ -114,11 +147,26 @@ pub struct TransitionRecord {
     pub exploratory: bool,
     pub reward: f64,
     pub done: bool,
+    /// Cap-relative outcome: did the run clear the Boss Blind of
+    /// `RunConfig.ante_cap`? Kept as-is for version-1 through version-4
+    /// compatibility. A cap-1 smoke win is `true` even though it did not win the
+    /// real game; use `won_game` for the game-relative label.
     pub win: Option<bool>,
     /// Set on the terminal record (`done == true`).
     pub final_ante: Option<usize>,
     /// `"win"`, `"lose"`, or `"step_cap"` on the terminal record.
     pub end_reason: Option<String>,
+    /// Configured `RunConfig.ante_cap` for the run. Set only on the terminal
+    /// record; defaulted and skipped when absent so version-1 through version-4
+    /// records still deserialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ante_cap: Option<usize>,
+    /// Game-relative outcome: did the run clear the real ante-8 win? `None`
+    /// when the configured cap was below 8 or the run hit the harness step cap,
+    /// because those cannot establish a game win. Set only on the terminal
+    /// record; defaulted and skipped when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub won_game: Option<bool>,
     /// Present on blind steps; `None` on run-controller steps.
     pub micro: Option<MicroSummary>,
     /// Search targets attached to a macro step when a [`MacroSearch`] chose or
@@ -163,6 +211,8 @@ impl TransitionRecord {
             win: None,
             final_ante: None,
             end_reason: None,
+            ante_cap: None,
+            won_game: None,
             micro: None,
             search: None,
         }
@@ -198,7 +248,7 @@ pub struct MicroConfigSummary {
 }
 
 /// Observed result of one Micro decision.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MicroOutcome {
     pub cleared_blind: bool,
     pub lost_run: bool,
@@ -206,6 +256,15 @@ pub struct MicroOutcome {
     /// resets the running score before this is observable).
     pub score_delta: Option<f64>,
     pub money_delta: i64,
+    /// Estimated score above the blind target on a clear, clamped at zero:
+    /// `max(0, score_before + predicted.score - required_score)`.
+    ///
+    /// This is the Micro planner's own prediction from the state before the
+    /// final action, not a post-hoc hidden-card reveal. It is `None` on a loss
+    /// and when the planner had no score prediction. Defaulted so earlier
+    /// records still deserialize.
+    #[serde(default)]
+    pub margin: Option<f64>,
 }
 
 /// Appends [`TransitionRecord`]s to a JSONL file.
@@ -367,6 +426,8 @@ mod tests {
         record.reward = -1.0;
         record.final_ante = Some(8);
         record.end_reason = Some("lose".to_string());
+        record.ante_cap = Some(8);
+        record.won_game = Some(false);
 
         let mut logger = TransitionLogger::create(&path).expect("create log");
         logger.append(&record).expect("append");
@@ -380,8 +441,115 @@ mod tests {
         assert_eq!(value["reward"], -1.0);
         assert_eq!(value["final_ante"], 8);
         assert_eq!(value["end_reason"], "lose");
+        assert_eq!(value["ante_cap"], 8);
+        assert_eq!(value["won_game"], false);
 
         fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn terminal_v5_labels_round_trip_through_jsonl() {
+        let path = temp_path("v5-terminal");
+        let game = shop_game();
+        let mut record = TransitionRecord::new(
+            "run-endless",
+            42,
+            120,
+            MacroObservation::from_game(&game),
+            legal_macro_actions(&game),
+        );
+        record.done = true;
+        record.win = Some(false);
+        record.reward = -1.0;
+        record.final_ante = Some(9);
+        record.end_reason = Some("lose".to_string());
+        record.ante_cap = Some(10);
+        record.won_game = Some(true);
+
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        logger.append(&record).expect("append");
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let lines = read_lines(&path);
+        let value: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid JSON");
+        assert_eq!(value["schema_version"], 5);
+        assert_eq!(value["win"], false);
+        assert_eq!(value["final_ante"], 9);
+        assert_eq!(value["ante_cap"], 10);
+        assert_eq!(value["won_game"], true);
+
+        let decoded: TransitionRecord = serde_json::from_str(&lines[0]).expect("deserialize");
+        assert_eq!(decoded, record);
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn cap_one_win_keeps_cap_relative_win_and_omits_won_game() {
+        let path = temp_path("v5-cap-one");
+        let game = shop_game();
+        let mut record = TransitionRecord::new(
+            "run-smoke",
+            1,
+            2,
+            MacroObservation::from_game(&game),
+            legal_macro_actions(&game),
+        );
+        record.done = true;
+        record.win = Some(true);
+        record.reward = 1.0;
+        record.final_ante = Some(1);
+        record.end_reason = Some("win".to_string());
+        record.ante_cap = Some(1);
+        record.won_game = None;
+
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        logger.append(&record).expect("append");
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let lines = read_lines(&path);
+        let value: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid JSON");
+        assert_eq!(value["win"], true);
+        assert_eq!(value["ante_cap"], 1);
+        assert!(
+            value.get("won_game").is_none(),
+            "a masked won_game must be omitted"
+        );
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn version_four_records_deserialize_without_terminal_labels() {
+        let game = shop_game();
+        let mut record = TransitionRecord::new(
+            "run-v4",
+            7,
+            3,
+            MacroObservation::from_game(&game),
+            legal_macro_actions(&game),
+        );
+        record.done = true;
+        record.win = Some(false);
+        record.reward = -1.0;
+        record.final_ante = Some(8);
+        record.end_reason = Some("lose".to_string());
+        record.ante_cap = Some(8);
+        record.won_game = Some(false);
+
+        let mut value = serde_json::to_value(&record).expect("json value");
+        value["schema_version"] = serde_json::json!(4);
+        value.as_object_mut().expect("object").remove("ante_cap");
+        value.as_object_mut().expect("object").remove("won_game");
+
+        let decoded: TransitionRecord = serde_json::from_value(value).expect("v4 record");
+        assert_eq!(decoded.schema_version, 4);
+        assert_eq!(decoded.ante_cap, None);
+        assert_eq!(decoded.won_game, None);
+        assert_eq!(decoded.win, Some(false));
+        assert_eq!(decoded.final_ante, Some(8));
     }
 
     #[test]
@@ -458,6 +626,9 @@ mod tests {
                 key: action.key(),
                 legal_index: index,
                 trials: 1,
+                stage1_trials: 1,
+                stage2_trials: 0,
+                promoted: true,
                 wins: usize::from(action == chosen),
                 win_rate: f64::from(action == chosen),
                 win_lower_bound: if action == chosen { 0.2 } else { 0.0 },
@@ -500,7 +671,7 @@ mod tests {
         let line = fs::read_to_string(&path).expect("read log");
         let decoded: TransitionRecord = serde_json::from_str(line.trim()).expect("deserialize");
         assert_eq!(decoded, record);
-        assert_eq!(decoded.schema_version, 4);
+        assert_eq!(decoded.schema_version, SCHEMA_VERSION);
         let search = decoded.search.expect("search target");
         assert!(search.chosen_by_search);
         assert_eq!(search.chosen, MacroAction::LeaveShop);
@@ -559,6 +730,12 @@ mod tests {
                 .iter()
                 .all(|record| record.schema_version == 3 && record.search.is_none()),
             "the committed v3 sample must stay readable as a pre-v4 record"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.ante_cap.is_none() && record.won_game.is_none()),
+            "pre-v5 records must default the terminal v5 labels to None"
         );
         assert!(
             records

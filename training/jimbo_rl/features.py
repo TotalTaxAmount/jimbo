@@ -1,9 +1,14 @@
 """Deterministic, versioned observation encoder for the value model.
 
-``encode_observation`` turns one ``jimbo.macro.observation`` v1 object into a
-fixed-size ``list[float]``. The layout is data independent: the same block and
-slot names are emitted for every observation, so ``FEATURE_DIM`` never changes
-with the contents of a run.
+``encode_observation`` turns one ``jimbo.macro.observation`` v1 or v2 object
+into a fixed-size ``list[float]``. The layout is data independent: the same
+block and slot names are emitted for every observation, so ``FEATURE_DIM``
+never changes with the contents of a run.
+
+The v2 ``micro`` block appends eight phase-gated survival features:
+last-blind ``p_clear``/expected cash/clear margin/cleared at macro stages, and
+the current blind's ``p_clear``/expected cash while a blind is running. These
+are belief-aware planner estimates, not hidden card identities or future draws.
 
 Hidden-information contract
 ---------------------------
@@ -153,6 +158,10 @@ PACK_CATEGORIES: tuple[str, ...] = ("arcana", "buffoon", "celestial", "standard"
 PACK_SIZES: tuple[str, ...] = ("normal", "jumbo", "mega")
 SELECTOR_KINDS: tuple[str, ...] = ("suit", "value", "rank_suit", "hand_rank", "none")
 
+# Stages where the previous blind's feedback is relevant to the next macro
+# decision. The current-blind estimate is only exposed while a blind runs.
+MICRO_LAST_STAGES = frozenset({"pre_blind", "post_blind", "shop", "pack_open"})
+
 # Base-game voucher and tag ids. These are stable save-file ids from
 # balatro-rs; appending new ids keeps old checkpoints valid only with a feature
 # version bump, so the list is frozen for FEATURE_VERSION 1.
@@ -277,6 +286,16 @@ def _ratio(numerator: Any, denominator: Any, default: float = 0.0) -> float:
     return max(0.0, min(1.0, num / den))
 
 
+def _clamp01(value: Any) -> float:
+    return max(0.0, min(1.0, _finite(value)))
+
+
+def _log10p1(value: Any) -> float:
+    """``log10(1 + max(0, x))``, already inside ``FEATURE_CLAMP``."""
+
+    return max(0.0, min(FEATURE_CLAMP, math.log10(1.0 + max(0.0, _finite(value)))))
+
+
 def _stable_bucket(namespace: str, key: Any, buckets: int) -> int:
     payload = f"{namespace}\x1f{_key(key)}".encode("utf-8")
     digest = hashlib.blake2b(payload, digest_size=8).digest()
@@ -303,6 +322,9 @@ class _Builder:
 
     def log_count(self, name: str, value: Any, *, scale: float = 5.0) -> None:
         self._add(name, _log_scaled(value, scale))
+
+    def log10p1(self, name: str, value: Any) -> None:
+        self._add(name, _log10p1(value))
 
     def ratio(self, name: str, numerator: Any, denominator: Any, *, default: float = 0.0) -> None:
         self._add(name, _ratio(numerator, denominator, default))
@@ -632,6 +654,45 @@ def _encode_deck(builder: _Builder, composition: Any, deck_size: Any) -> None:
         )
 
 
+def _encode_micro_context(builder: _Builder, obs: Any) -> None:
+    """Encode the phase-gated v2 Micro survival block.
+
+    The Rust encoder already gates by stage; this repeats the gate so an
+    older/malformed record cannot mix a past blind's outcome into a running
+    blind (or vice versa). Absent or out-of-phase context emits zeros with
+    ``present=0``.
+    """
+
+    stage = _key(_get(obs, "stage"))
+    context = _mapping(_get(obs, "micro_context"))
+    last = (
+        _mapping(context.get("last_blind"))
+        if stage in MICRO_LAST_STAGES
+        else {}
+    )
+    current = _mapping(context.get("current_blind")) if stage == "blind" else {}
+
+    builder.scalar("micro/last/present", 1 if last else 0)
+    builder.scalar("micro/last/p_clear", _clamp01(last.get("p_clear")) if last else 0.0)
+    builder.log10p1(
+        "micro/last/expected_cash_log10p1",
+        last.get("expected_cash", 0) if last else 0,
+    )
+    builder.log10p1(
+        "micro/last/margin_log10p1", last.get("margin", 0) if last else 0
+    )
+    builder.scalar("micro/last/cleared", last.get("cleared", False) if last else 0)
+
+    builder.scalar("micro/current/present", 1 if current else 0)
+    builder.scalar(
+        "micro/current/p_clear", _clamp01(current.get("p_clear")) if current else 0.0
+    )
+    builder.log10p1(
+        "micro/current/expected_cash_log10p1",
+        current.get("expected_cash", 0) if current else 0,
+    )
+
+
 # --- main encoder -----------------------------------------------------------
 
 
@@ -801,15 +862,19 @@ def _encode(obs: Any) -> _Builder:
         builder.scalar(prefix + "/identity_known", 1 if present and not hidden else 0)
         _encode_card_identity(builder, prefix + "/card", card, active=present and not hidden)
 
+    # --- Micro survival context (v2) ------------------------------------
+    _encode_micro_context(builder, obs)
+
     return builder
 
 
 # Build the manifest once from the encoder itself on an empty observation.
 # Every loop above is over fixed batches, so names are data independent.
 _EMPTY_OBSERVATION: dict[str, Any] = {
-    "schema_version": 1,
+    "schema_version": 2,
     "schema_name": "jimbo.macro.observation",
     "stage": "shop",
+    "micro_context": {},
     "ante": 1,
     "ante_end": 8,
     "round": 0,

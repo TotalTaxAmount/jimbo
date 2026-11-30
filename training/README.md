@@ -50,8 +50,11 @@ optional extra.
 ## Data generation
 
 Transitions are JSONL from `bench --mode run --log-transitions`, schema
-`jimbo.macro.transition` **v3/v4** (v4 adds optional search-target metadata),
-embedding observation schema `jimbo.macro.observation` **v1**.
+`jimbo.macro.transition` **v3/v4/v5** (v4 adds optional search-target metadata;
+v5 adds terminal-only, game-relative win labels), embedding observation schema
+`jimbo.macro.observation` **v1 or v2**. Observation v2 adds a phase-gated
+`micro_context` block with the Micro planner's survival estimates; v1 records
+load with an empty context.
 
 ```sh
 # From the repository root. One normal run.
@@ -87,13 +90,28 @@ one run) and is used by the stdlib tests.
 Each run is one `run_id`. Labels are attached at the run level; every record in
 a run gets the same terminal labels.
 
-| Terminal `end_reason` | `win` | `depth` | Default |
-|---|---|---|---|
-| `win` | 1 | `final_ante` clamped to 7..38 | included |
-| `lose` | 0 | `final_ante` clamped to 7..38 | included |
-| `step_cap` | masked | masked | excluded |
-| no terminal record | masked | masked | excluded |
+Schema v5 adds `won_game`, a **game-relative** label: did the run clear the real
+ante-8 win, regardless of the configured `ante_cap`? The older `win` flag is
+**cap-relative** (`end_reason == "win"` means the Boss Blind of `ante_cap` was
+cleared), so a cap-10 loss at ante 9 has `win=false` but `won_game=true`, and a
+cap-1 smoke win has `win=true` but `won_game=null`.
 
+| Terminal run | `won_game` (v5) | `win` label | `depth` | Default |
+|---|---|---|---|---|
+| `end_reason == "win"`, `ante_cap >= 8` | 1 | 1 | `final_ante` clamped to 7..38 | included |
+| `end_reason == "lose"`, `final_ante > 8` | 1 | 1 | `final_ante` clamped to 7..38 | included |
+| `end_reason == "lose"`, `final_ante == 8` | 0 | 0 | `final_ante` clamped to 7..38 | included |
+| `end_reason` win/lose with `ante_cap < 8` | `null` (masked) | masked | `final_ante` clamped to 7..38 | included, depth only |
+| `step_cap` | `null` (masked) | masked | masked | excluded |
+| no terminal record | masked | masked | masked | excluded |
+
+- `won_game` is `true` when `final_ante > 8`, or when `final_ante == 8` and the
+  run won. A loss on the ante-8 Boss is therefore `false`. A configured cap below
+  8 cannot establish a game win, so `won_game` is `null` and the win target is
+  masked instead of teaching a false loss; its depth target is kept.
+- Version 3/4 records have no `won_game`; the labeler falls back to their
+  cap-relative `win` flag. `step_cap` and incomplete runs keep their existing
+  masked-label behavior.
 - `depth_label_raw` keeps the unclamped `final_ante`; `depth_label_exact` is
   `true` iff it was already in 7..38. The committed sample loses at ante 5, so
   its depth label is 7 with `depth_label_exact == false`.
@@ -106,9 +124,9 @@ a run gets the same terminal labels.
 - `next_observation` is not a separate sample unless
   `--include-next-observation` is passed.
 
-## Feature schema (`FEATURE_VERSION = 1`)
+## Feature schema (`FEATURE_VERSION = 2`)
 
-`jimbo_rl/features.py` emits **`FEATURE_DIM = 2523`** finite floats clamped to
+`jimbo_rl/features.py` emits **`FEATURE_DIM = 2531`** finite floats clamped to
 `[-10, 10]`. The layout is data independent and built from stable vocabularies;
 unknown categorical values use an explicit `unknown` bucket. `FEATURE_NAMES`
 contains one name per dimension and `FEATURE_SLICES` maps each top-level block
@@ -126,9 +144,29 @@ to its `slice`.
 | `open_pack` | 354 | picks, aggregate kind counts, 5 fixed content slots with kind/identity/card identity |
 | `deck` | 61 | known/unknown counts and rank, suit, enhancement, edition, seal distributions |
 | `hand` | 372 | 8 fixed card slots with presence/hidden/known, rank/suit/enhancement/edition/seal, debuff, bonus chips |
+| `micro` | 8 | phase-gated last-blind `p_clear`/expected cash/clear margin/cleared and current-blind `p_clear`/expected cash |
 
 The manifest is exported through `FEATURE_MANIFEST` and written to
 `feature_manifest.json` in the output directory.
+
+### Micro survival features
+
+Observation v2's `micro_context` carries the Micro planner's belief-aware
+estimates, and the `micro` block encodes eight fixed dims:
+
+- Last blind: `present`, `p_clear` (clamped to `[0, 1]`), expected cash and
+  clear margin as `log10(1 + max(0, x))`, and `cleared`.
+- Current blind: `present`, `p_clear`, and expected cash as
+  `log10(1 + max(0, x))`.
+
+The encoder repeats the Rust phase gate: `last_blind` is read only at
+`pre_blind`, `post_blind`, `shop`, and `pack_open`; `current_blind` only at
+`blind`. At `end`, `tarot_hand`, and `spectral_hand`, or when the context is
+absent or invalid, the block is all zeros with `present=0`. These are survival
+and estimate features from sampled belief worlds, not hidden hand identities or
+future draw order. `margin` is the planner's pre-action estimate of the score
+above the blind target on a clear, clamped at zero; it is not a post-hoc reveal
+of hidden cards.
 
 ### Hidden-information contract
 
@@ -139,7 +177,10 @@ only sets `present` and `hidden`; its identity hash, edition, rarity, state,
 and costs are zero. `schema.py` also rejects incoming JSON where a hidden hand
 card carries an id/rank/suit/enhancement/edition/seal, or where a hidden Joker
 carries a key/name/edition/state/cost/rarity. Deck composition is already
-computed by the Rust encoder over visible cards only.
+computed by the Rust encoder over visible cards only. The `micro` estimates
+come from the planner's partial-information belief worlds, so they describe
+survival probability and margin without exposing hidden identities or future
+draws.
 
 ## Training
 
@@ -219,13 +260,17 @@ pytest -q
 The stdlib tests cover JSONL validation, hidden-leak rejection, run grouping,
 terminal verification, depth clamping, masked step-capped/incomplete runs,
 deterministic run-level splitting, manifest coverage, finite/clamped features,
-dict-order independence, unknown buckets, and hidden card/Joker masking. The
-small `ValueNet` shape test is skipped when PyTorch is unavailable.
+dict-order independence, unknown buckets, hidden card/Joker masking, and v2
+Micro-context validation and phase gating. The small `ValueNet` shape test is
+skipped when PyTorch is unavailable.
 
 ## Compatibility and limitations
 
-- Transition schema v3 and observation schema v1 are required; other versions
-  are rejected with a line-numbered error.
+- Transition schema v3, v4, and v5 are accepted; observation schema v1 and v2
+  are accepted. Other versions are rejected with a line-numbered error. v5
+  terminal records carry the game-relative `won_game` and its `ante_cap`;
+  earlier records keep deserializing with those fields absent. Observation v1
+  records have no `micro_context`, so their `micro` feature block is zero.
 - Depth targets are clamped to 7..38 as specified. Early losses therefore
   collapse to ante 7; `depth_label_exact` records which labels were clamped.
   A future batch may add a separate "lost before 7" outcome or a survival

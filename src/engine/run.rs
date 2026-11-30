@@ -36,7 +36,9 @@ use crate::engine::{
         Exploration,
         actions::{legal_action_index, legal_macro_actions},
         data::{MicroSummary, TransitionLogger, TransitionRecord},
-        observation::MacroObservation,
+        observation::{
+            LastBlindFeedback, MacroObservation, MicroContext, MicroEstimate, blind_key,
+        },
         search::{MacroSearch, SearchSummary},
     },
     micro::{Action as MicroAction, Micro, Plan},
@@ -274,8 +276,12 @@ struct MacroChoice {
 }
 
 impl PendingTransition {
-    fn capture(game: &Game, chosen: Option<&MacroAction>) -> Self {
-        let observation = MacroObservation::from_game(game);
+    fn capture(
+        game: &Game,
+        chosen: Option<&MacroAction>,
+        micro_context: Option<&MicroContext>,
+    ) -> Self {
+        let observation = MacroObservation::from_game_with_context(game, micro_context);
         let legal = legal_macro_actions(game);
         let chosen_index = chosen.and_then(|chosen| legal_action_index(&legal, chosen));
         Self {
@@ -298,8 +304,26 @@ fn terminal_end(game: &Game) -> Option<RunEnd> {
 fn capture_next_observation(
     logging: &Option<RunLogging<'_>>,
     game: &Game,
+    micro_context: Option<&MicroContext>,
 ) -> Option<MacroObservation> {
-    logging.as_ref().map(|_| MacroObservation::from_game(game))
+    logging
+        .as_ref()
+        .map(|_| MacroObservation::from_game_with_context(game, micro_context))
+}
+
+/// Game-relative win label for a terminal transition.
+///
+/// The real game is won by clearing the ante-8 Boss Blind. A run that later
+/// loses in endless mode still won the game, so any `final_ante > 8` implies
+/// the ante-8 win. At exactly ante 8 the outcome is ambiguous (win versus a loss
+/// on the Boss), so `end` decides. A configured cap below 8 cannot establish a
+/// game win, and a harness step cap is not a game outcome, so both are `None`
+/// and downstream labelers mask the win target.
+fn won_game(final_ante: usize, ante_cap: usize, end: RunEnd) -> Option<bool> {
+    if ante_cap < 8 || end == RunEnd::StepCap {
+        return None;
+    }
+    Some(final_ante > 8 || (final_ante == 8 && end == RunEnd::Win))
 }
 
 /// Append one record. A no-op when logging is disabled.
@@ -315,6 +339,7 @@ fn log_transition(
     search: Option<SearchSummary>,
     end: Option<RunEnd>,
     final_ante: usize,
+    ante_cap: usize,
 ) -> Result<(), RunError> {
     let (Some(logging), Some(pending)) = (logging.as_mut(), pending) else {
         return Ok(());
@@ -335,6 +360,8 @@ fn log_transition(
     if let Some(end) = end {
         record.done = true;
         record.final_ante = Some(final_ante);
+        record.ante_cap = Some(ante_cap);
+        record.won_game = won_game(final_ante, ante_cap, end);
         match end {
             RunEnd::Win => {
                 record.reward = 1.0;
@@ -601,11 +628,12 @@ pub fn play_run(
 ///
 /// Reward convention: intermediate steps are `0.0`; a win is `+1.0`, a loss is
 /// `-1.0`, and a harness step cap is `0.0` with `win = null`. `final_ante` is
-/// only set on the terminal record. Every executed step records the
-/// post-action observation in `next_observation`, including one that ends the
-/// run; synthetic harness terminations that execute no action leave it `None`.
-/// `exploratory` is set only on actions the sampler produced; policy macro
-/// actions and every Micro blind step are `false`.
+/// only set on the terminal record, along with the configured `ante_cap` and the
+/// game-relative `won_game`. Every executed step records the post-action
+/// observation in `next_observation`, including one that ends the run; synthetic
+/// harness terminations that execute no action leave it `None`. `exploratory` is
+/// set only on actions the sampler produced; policy macro actions and every Micro
+/// blind step are `false`.
 pub fn play_run_logged(
     game: &mut Game,
     config: &RunConfig,
@@ -709,11 +737,18 @@ fn play_run_inner(
     let mut steps = 0usize;
     let mut shops = 0usize;
     let mut blind_steps = 0usize;
+    let mut micro_context = MicroContext::default();
 
     let end = 'run: loop {
+        // The current-blind estimate is only meaningful while a blind is in
+        // progress. Any other stage clears it; last-blind feedback persists.
+        if !matches!(game.stage, Stage::Blind(_)) {
+            micro_context.current_blind = None;
+        }
+
         if steps >= config.max_steps {
             if logging.is_some() {
-                let pending = PendingTransition::capture(game, None);
+                let pending = PendingTransition::capture(game, None, Some(&micro_context));
                 log_transition(
                     &mut logging,
                     steps,
@@ -725,6 +760,7 @@ fn play_run_inner(
                     None,
                     Some(RunEnd::StepCap),
                     game.ante_current.as_usize(),
+                    config.ante_cap,
                 )?;
             }
             break RunEnd::StepCap;
@@ -746,11 +782,31 @@ fn play_run_inner(
             Stage::Blind(_) => {
                 let pending = logging
                     .is_some()
-                    .then(|| PendingTransition::capture(game, None));
+                    .then(|| PendingTransition::capture(game, None, Some(&micro_context)));
+                let blind_ante = game.ante_current.as_usize();
+                let blind_name = game.blind.map(|blind| blind_key(blind).to_string());
                 let micro = apply_blind_step(game).map_err(RunError::BlindFailed)?;
+                if let Some(summary) = micro.as_ref() {
+                    if summary.outcome.cleared_blind || summary.outcome.lost_run {
+                        micro_context.last_blind = Some(LastBlindFeedback {
+                            p_clear: summary.p_clear,
+                            expected_cash: summary.expected_cash,
+                            margin: summary.outcome.margin,
+                            cleared: summary.outcome.cleared_blind,
+                            ante: blind_ante,
+                            blind: blind_name,
+                        });
+                        micro_context.current_blind = None;
+                    } else {
+                        micro_context.current_blind = Some(MicroEstimate {
+                            p_clear: summary.p_clear,
+                            expected_cash: summary.expected_cash,
+                        });
+                    }
+                }
                 steps += 1;
                 let end = terminal_end(game);
-                let next = capture_next_observation(&logging, game);
+                let next = capture_next_observation(&logging, game, Some(&micro_context));
                 log_transition(
                     &mut logging,
                     steps,
@@ -762,6 +818,7 @@ fn play_run_inner(
                     None,
                     end,
                     game.ante_current.as_usize(),
+                    config.ante_cap,
                 )?;
                 if let Some(end) = end {
                     break end;
@@ -772,7 +829,8 @@ fn play_run_inner(
                 loop {
                     if steps >= config.max_steps {
                         if logging.is_some() {
-                            let pending = PendingTransition::capture(game, None);
+                            let pending =
+                                PendingTransition::capture(game, None, Some(&micro_context));
                             log_transition(
                                 &mut logging,
                                 steps,
@@ -784,19 +842,20 @@ fn play_run_inner(
                                 None,
                                 Some(RunEnd::StepCap),
                                 game.ante_current.as_usize(),
+                                config.ante_cap,
                             )?;
                         }
                         break 'run RunEnd::StepCap;
                     }
                     let choice = choose_macro(game, steps);
                     let action = choice.action.unwrap_or(MacroAction::LeaveShop);
-                    let pending = logging
-                        .is_some()
-                        .then(|| PendingTransition::capture(game, Some(&action)));
+                    let pending = logging.is_some().then(|| {
+                        PendingTransition::capture(game, Some(&action), Some(&micro_context))
+                    });
                     perform(game, action.clone(), &mut macro_counts)?;
                     steps += 1;
                     let end = terminal_end(game);
-                    let next = capture_next_observation(&logging, game);
+                    let next = capture_next_observation(&logging, game, Some(&micro_context));
                     log_transition(
                         &mut logging,
                         steps,
@@ -808,6 +867,7 @@ fn play_run_inner(
                         choice.search,
                         end,
                         game.ante_current.as_usize(),
+                        config.ante_cap,
                     )?;
                     if let Some(end) = end {
                         break 'run end;
@@ -829,11 +889,11 @@ fn play_run_inner(
                 };
                 let pending = logging
                     .is_some()
-                    .then(|| PendingTransition::capture(game, Some(&action)));
+                    .then(|| PendingTransition::capture(game, Some(&action), Some(&micro_context)));
                 perform(game, action.clone(), &mut macro_counts)?;
                 steps += 1;
                 let end = terminal_end(game);
-                let next = capture_next_observation(&logging, game);
+                let next = capture_next_observation(&logging, game, Some(&micro_context));
                 log_transition(
                     &mut logging,
                     steps,
@@ -845,6 +905,7 @@ fn play_run_inner(
                     choice.search,
                     end,
                     game.ante_current.as_usize(),
+                    config.ante_cap,
                 )?;
                 if let Some(end) = end {
                     break end;
@@ -862,7 +923,7 @@ fn play_run_inner(
                 RunEnd::Lose
             };
             if logging.is_some() {
-                let pending = PendingTransition::capture(game, None);
+                let pending = PendingTransition::capture(game, None, Some(&micro_context));
                 log_transition(
                     &mut logging,
                     steps,
@@ -874,6 +935,7 @@ fn play_run_inner(
                     None,
                     Some(end),
                     game.ante_current.as_usize(),
+                    config.ante_cap,
                 )?;
             }
             break end;
@@ -1015,6 +1077,22 @@ mod tests {
     }
 
     #[test]
+    fn won_game_is_game_relative_not_cap_relative() {
+        // A real ante-8 win or loss is decided by the terminal event.
+        assert_eq!(won_game(8, 8, RunEnd::Win), Some(true));
+        assert_eq!(won_game(8, 8, RunEnd::Lose), Some(false));
+        // Reaching beyond ante 8 already implies the ante-8 win.
+        assert_eq!(won_game(9, 10, RunEnd::Lose), Some(true));
+        assert_eq!(won_game(10, 10, RunEnd::Win), Some(true));
+        assert_eq!(won_game(8, 10, RunEnd::Lose), Some(false));
+        // A cap below the real win ante cannot establish a game win.
+        assert_eq!(won_game(1, 1, RunEnd::Win), None);
+        assert_eq!(won_game(7, 7, RunEnd::Lose), None);
+        // A harness step cap is not a game outcome.
+        assert_eq!(won_game(9, 10, RunEnd::StepCap), None);
+    }
+
+    #[test]
     fn macro_counts_cover_every_action_kind() {
         let actions = [
             MacroAction::SelectBlind(Blind::Small),
@@ -1099,6 +1177,7 @@ mod tests {
                         lost_run: true,
                         score_delta: None,
                         money_delta: 0,
+                        margin: None,
                     },
                 }))
             },
@@ -1164,12 +1243,126 @@ mod tests {
         assert_eq!(terminal["reward"], -1.0);
         assert_eq!(terminal["final_ante"], 1);
         assert_eq!(terminal["end_reason"], "lose");
+        assert_eq!(terminal["ante_cap"], 1);
+        assert!(
+            terminal.get("won_game").is_none(),
+            "a cap-1 run cannot establish the real game win"
+        );
 
         fs::remove_file(path).ok();
     }
 
     #[test]
-    fn searched_run_logs_v4_search_targets_for_every_legal_action() {
+    fn cleared_blind_feedback_reaches_the_next_shop_observation() {
+        let path = temp_log_path();
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        let mut game = new_run(0x5EED, 1);
+        // Start in the shop so the simple policy leaves it immediately.
+        game.stage = Stage::Shop();
+        let mut blind_count = 0usize;
+
+        play_run_logged(
+            &mut game,
+            &RunConfig::new(1),
+            &Macro::default(),
+            Exploration::disabled(),
+            Some(RunLogging {
+                logger: &mut logger,
+                run_id: "micro-context".to_string(),
+                seed: 0x5EED,
+            }),
+            |game| {
+                blind_count += 1;
+                let config = MicroConfigSummary {
+                    worlds: 1,
+                    risk_epsilon: 0.0,
+                    recursive_depth: 0,
+                    search_budget_ms: None,
+                    fast_scoring: true,
+                };
+                if blind_count == 1 {
+                    game.stage = Stage::PostBlind();
+                    Ok(Some(MicroSummary {
+                        action: "play".to_string(),
+                        predicted: Some(50.0),
+                        p_clear: Some(1.0),
+                        expected_cash: Some(3.0),
+                        config,
+                        outcome: MicroOutcome {
+                            cleared_blind: true,
+                            lost_run: false,
+                            score_delta: None,
+                            money_delta: 0,
+                            margin: Some(10.0),
+                        },
+                    }))
+                } else {
+                    game.stage = Stage::End(End::Lose);
+                    Ok(Some(MicroSummary {
+                        action: "play".to_string(),
+                        predicted: None,
+                        p_clear: Some(0.0),
+                        expected_cash: Some(0.0),
+                        config,
+                        outcome: MicroOutcome {
+                            cleared_blind: false,
+                            lost_run: true,
+                            score_delta: None,
+                            money_delta: 0,
+                            margin: None,
+                        },
+                    }))
+                }
+            },
+        )
+        .expect("logged run");
+
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let records = logged_records(&path);
+        let blind = records
+            .iter()
+            .find(|record| record["stage"] == "blind")
+            .expect("first blind record");
+        assert!(
+            blind["observation"]["micro_context"]["current_blind"].is_null(),
+            "the first blind has no prior estimate to show"
+        );
+        assert!(
+            blind["observation"]["micro_context"]["last_blind"].is_null(),
+            "blind stages never mix in the previous blind"
+        );
+
+        let next = &blind["next_observation"];
+        assert_eq!(next["stage"], "post_blind");
+        let last = &next["micro_context"]["last_blind"];
+        assert_eq!(last["cleared"], true);
+        assert_eq!(last["p_clear"], 1.0);
+        assert_eq!(last["expected_cash"], 3.0);
+        assert_eq!(last["margin"], 10.0);
+        assert_eq!(last["ante"], 1);
+        assert_eq!(last["blind"], "small");
+        assert!(next["micro_context"]["current_blind"].is_null());
+
+        let shop = records
+            .iter()
+            .find(|record| {
+                record["stage"] == "shop"
+                    && record["observation"]["micro_context"]["last_blind"]["cleared"] == true
+            })
+            .expect("a shop after the clear sees the feedback");
+        assert_eq!(
+            shop["observation"]["micro_context"]["last_blind"]["margin"],
+            10.0
+        );
+        assert!(shop["observation"]["micro_context"]["current_blind"].is_null());
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn searched_run_logs_search_targets_for_every_legal_action() {
         use std::collections::HashSet;
 
         let path = temp_log_path();
@@ -1203,8 +1396,8 @@ mod tests {
 
         let records = logged_records(&path);
         assert!(
-            records.iter().all(|record| record["schema_version"] == 4),
-            "searched records are v4"
+            records.iter().all(|record| record["schema_version"] == 5),
+            "searched records are v5"
         );
         let shop = records
             .iter()

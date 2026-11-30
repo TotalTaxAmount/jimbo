@@ -25,6 +25,13 @@
 //! can swap in a cheap rollout-only [`MicroConfig`], leaving the live planner
 //! unchanged.
 //!
+//! [`SearchConfig::successive_halving`] spends a small first stage on every
+//! action and a second stage only on the survivors. Stage 2 trial indices
+//! continue after the stage-1 range, so common random numbers still pair the
+//! survivors, and only promoted actions are eligible for the final choice.
+//! Halving is deterministic: ranking falls back to enumeration order and the
+//! parallel and serial paths run the same jobs.
+//!
 //! Rollouts are seeded deterministically from the game's seed and the action
 //! key, so the same state and configuration choose the same action. A Micro
 //! configuration with wall-clock budgets (`--quick`) is only approximately
@@ -50,10 +57,72 @@ use crate::{
 /// Number of standard deviations used by [`wilson_lower_bound`] (95%).
 const WILSON_Z: f64 = 1.96;
 
+/// Hidden-hand worlds used by [`fast_micro_config`].
+///
+/// One world resolves every rollout against the same hidden deck order, which
+/// is a single-draw peek: fragile builds that happen to line up look better
+/// than they are. Two is the cheapest setting that averages over more than one
+/// belief world without paying the full default profile's cost.
+pub const FAST_MICRO_WORLDS: usize = 2;
+
+/// Profile label stored in [`SearchConfigSummary::fast_micro_profile`] when
+/// the rollout profile is [`fast_micro_config`].
+pub const FAST_MICRO_PROFILE: &str = "fast_micro_worlds2";
+
+/// Deterministic successive halving for macro-search rollouts.
+///
+/// Stage 1 evaluates every action with
+/// [`SearchConfig::rollouts_per_action`] trials. The best
+/// `ceil(actions * keep_fraction)` actions (at least one), ranked by Wilson
+/// lower bound, then mean final ante, then enumeration order, get
+/// [`Self::extra_rollouts`] more trials with continuing common-random-number
+/// trial indices. Only promoted actions are eligible for the final choice, so
+/// an action pruned on a small sample cannot win on one lucky draw.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SuccessiveHalvingConfig {
+    /// Fraction of stage-1 actions promoted to stage 2, clamped to `0.0..=1.0`.
+    pub keep_fraction: f64,
+    /// Additional rollouts for promoted actions. `0` skips stage 2.
+    pub extra_rollouts: usize,
+}
+
+impl Default for SuccessiveHalvingConfig {
+    fn default() -> Self {
+        Self {
+            keep_fraction: 0.5,
+            extra_rollouts: 2,
+        }
+    }
+}
+
+impl SuccessiveHalvingConfig {
+    /// Actions promoted from `actions`: `ceil(actions * keep_fraction)`,
+    /// clamped to `1..=actions`. Zero actions promote none.
+    pub fn promoted_count(&self, actions: usize) -> usize {
+        if actions == 0 {
+            return 0;
+        }
+        let fraction = if self.keep_fraction.is_finite() {
+            self.keep_fraction.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        ((actions as f64 * fraction).ceil() as usize).clamp(1, actions)
+    }
+
+    /// Stage 2 needs at least two actions to compare and extra rollouts to
+    /// spend.
+    pub fn runs_stage_two(&self, actions: usize) -> bool {
+        actions >= 2 && self.extra_rollouts > 0
+    }
+}
+
 /// Tunables for one macro search decision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchConfig {
-    /// Rollouts per candidate action. At least one trial is always attempted.
+    /// Stage-1 rollouts per candidate action. At least one trial is always
+    /// attempted.
     pub rollouts_per_action: usize,
     /// Maximum actions evaluated at this state. The baseline policy's action
     /// is kept first, then the legal list in its stable order.
@@ -75,12 +144,20 @@ pub struct SearchConfig {
     /// configuration. A search-only profile keeps live decision quality
     /// unchanged while making data-generation rollouts much faster.
     pub fast_micro: Option<MicroConfig>,
+    /// Give every action stage 1 and only the survivors stage 2. `None` gives
+    /// every action `rollouts_per_action` trials and chooses among all of them.
+    #[serde(default = "default_successive_halving")]
+    pub successive_halving: Option<SuccessiveHalvingConfig>,
+}
+
+fn default_successive_halving() -> Option<SuccessiveHalvingConfig> {
+    Some(SuccessiveHalvingConfig::default())
 }
 
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
-            rollouts_per_action: 8,
+            rollouts_per_action: 2,
             max_actions: 8,
             max_steps: 500,
             risk_epsilon: 0.05,
@@ -88,19 +165,20 @@ impl Default for SearchConfig {
             common_random_numbers: true,
             parallel: true,
             fast_micro: None,
+            successive_halving: default_successive_halving(),
         }
     }
 }
 
 /// A deliberately small Micro profile for search rollouts.
 ///
-/// It keeps a single hidden-hand world, no recursive lookahead, and no
-/// wall-clock budgets. Search quality improves with more rollouts and a richer
-/// Micro profile, but this profile is roughly the cheapest configuration that
-/// still uses legal, belief-aware Micro decisions.
+/// It keeps two hidden-hand worlds, no recursive lookahead, and no wall-clock
+/// budgets. Two worlds remove the single-draw-order peek of a one-world
+/// profile without the full default cost; search quality still improves with
+/// more rollouts and a richer Micro profile.
 pub fn fast_micro_config() -> MicroConfig {
     MicroConfig {
-        worlds: 1,
+        worlds: FAST_MICRO_WORLDS,
         recursive_depth: 0,
         search_budget_ms: None,
         joint_budget_ms: None,
@@ -127,6 +205,17 @@ pub struct ActionSearchStats {
     /// Action execution errors are skipped, so this can be below the requested
     /// trial count.
     pub trials: usize,
+    /// Completed stage-1 rollouts before any promotion.
+    #[serde(default)]
+    pub stage1_trials: usize,
+    /// Additional stage-2 rollouts after promotion; `0` when not promoted.
+    #[serde(default)]
+    pub stage2_trials: usize,
+    /// Whether the action survived stage-1 promotion and was eligible for the
+    /// final choice. Search summaries written before successive halving
+    /// default to `true`.
+    #[serde(default = "default_promoted")]
+    pub promoted: bool,
     pub wins: usize,
     pub win_rate: f64,
     /// 95% Wilson lower bound on `win_rate`.
@@ -137,6 +226,10 @@ pub struct ActionSearchStats {
     pub mean_final_ante_on_win: f64,
     /// Final ante for each completed rollout, in trial order.
     pub final_antes: Vec<usize>,
+}
+
+fn default_promoted() -> bool {
+    true
 }
 
 /// The selected action and every evaluated action's statistics.
@@ -161,6 +254,14 @@ pub struct SearchConfigSummary {
     pub common_random_numbers: bool,
     pub parallel: bool,
     pub fast_micro: Option<SearchMicroSummary>,
+    /// Successive-halving schedule. Missing on pre-halving v4 summaries, so it
+    /// deserializes as `None` rather than inventing provenance.
+    #[serde(default)]
+    pub successive_halving: Option<SuccessiveHalvingConfig>,
+    /// Named rollout profile when `fast_micro` is set: `fast_micro_worlds2` for
+    /// [`fast_micro_config`], `custom` for another search-only override.
+    #[serde(default)]
+    pub fast_micro_profile: Option<String>,
 }
 
 impl From<&SearchConfig> for SearchConfigSummary {
@@ -174,8 +275,24 @@ impl From<&SearchConfig> for SearchConfigSummary {
             common_random_numbers: config.common_random_numbers,
             parallel: config.parallel,
             fast_micro: config.fast_micro.as_ref().map(SearchMicroSummary::from),
+            successive_halving: config.successive_halving,
+            fast_micro_profile: fast_micro_profile(config),
         }
     }
+}
+
+/// Readable rollout-profile label: the named fast profile, `custom` for any
+/// other search-only Micro override, or `None` when the planner's own
+/// configuration is reused.
+fn fast_micro_profile(config: &SearchConfig) -> Option<String> {
+    config.fast_micro.as_ref().map(|micro| {
+        if *micro == fast_micro_config() {
+            FAST_MICRO_PROFILE
+        } else {
+            "custom"
+        }
+        .to_string()
+    })
 }
 
 /// The parts of a rollout Micro profile that explain search cost/quality.
@@ -294,53 +411,135 @@ impl<'a> MacroSearch<'a> {
             return None;
         }
 
-        let rollouts = self.config.rollouts_per_action.max(1);
+        let stage1_rollouts = self.config.rollouts_per_action.max(1);
         let run_config = self.rollout_config(game);
-        let jobs: Vec<SearchJob<'_>> = actions
+        let mut per_action: Vec<Vec<(usize, bool)>> = vec![Vec::new(); actions.len()];
+        let all_actions: Vec<usize> = (0..actions.len()).collect();
+
+        // Stage 1: every action on the same trial range.
+        self.run_stage(
+            game,
+            &run_config,
+            &actions,
+            &all_actions,
+            0,
+            stage1_rollouts,
+            &mut per_action,
+        );
+        let stage1_counts: Vec<usize> = per_action.iter().map(Vec::len).collect();
+
+        // Stage 2: only the survivors, with trial indices continuing after
+        // stage 1 so CRN still pairs them.
+        let halving = self
+            .config
+            .successive_halving
+            .filter(|halving| halving.runs_stage_two(actions.len()));
+        let promoted = halving.map(|halving| {
+            let ranked = promotion_order(&actions, &per_action);
+            let keep = halving.promoted_count(ranked.len());
+            let promoted: Vec<usize> = ranked.into_iter().take(keep).collect();
+            if !promoted.is_empty() {
+                self.run_stage(
+                    game,
+                    &run_config,
+                    &actions,
+                    &promoted,
+                    stage1_rollouts,
+                    halving.extra_rollouts,
+                    &mut per_action,
+                );
+            }
+            promoted
+        });
+
+        let stats_with_action: Vec<(usize, ActionSearchStats)> = per_action
             .iter()
             .enumerate()
-            .flat_map(|(action_index, (legal_index, action))| {
-                (0..rollouts).map(move |trial| SearchJob {
-                    action_index,
-                    legal_index: *legal_index,
-                    action,
-                    trial,
-                })
+            .filter_map(|(action_index, outcomes)| {
+                let (legal_index, action) = &actions[action_index];
+                let stage1_trials = stage1_counts[action_index].min(outcomes.len());
+                let promoted_action = promoted
+                    .as_ref()
+                    .is_none_or(|promoted| promoted.contains(&action_index));
+                ActionSearchStats::from_staged_rollouts(
+                    action.clone(),
+                    *legal_index,
+                    outcomes,
+                    stage1_trials,
+                    promoted_action,
+                )
+                .map(|stats| (action_index, stats))
             })
             .collect();
 
-        let outcomes: Vec<Option<(usize, bool)>> = if self.config.parallel && jobs.len() > 1 {
-            jobs.par_iter()
-                .map(|job| self.run_trial(game, &run_config, job))
-                .collect()
-        } else {
-            jobs.iter()
-                .map(|job| self.run_trial(game, &run_config, job))
-                .collect()
-        };
-
-        let mut per_action: Vec<Vec<(usize, bool)>> = vec![Vec::new(); actions.len()];
-        for (job, outcome) in jobs.iter().zip(outcomes) {
-            if let Some(outcome) = outcome {
-                per_action[job.action_index].push(outcome);
-            }
-        }
-
-        let stats: Vec<ActionSearchStats> = per_action
-            .into_iter()
+        // Only promoted actions may win when halving is active. Non-promoted
+        // actions keep their stage-1 stats for logging.
+        let mut candidates: Vec<usize> = stats_with_action
+            .iter()
             .enumerate()
-            .filter_map(|(index, outcomes)| {
-                let (legal_index, action) = &actions[index];
-                ActionSearchStats::from_rollouts(action.clone(), *legal_index, &outcomes)
-            })
+            .filter(|(_, (_, stats))| stats.promoted)
+            .map(|(index, _)| index)
+            .collect();
+        if candidates.is_empty() {
+            candidates.extend(0..stats_with_action.len());
+        }
+        let stats: Vec<ActionSearchStats> = stats_with_action
+            .into_iter()
+            .map(|(_, stats)| stats)
             .collect();
 
-        let chosen_index = select_best_index(&stats, &self.config)?;
+        let chosen_index = select_best_index_among(&stats, &candidates, &self.config)?;
         Some(SearchDecision {
             chosen: stats[chosen_index].action.clone(),
             stats,
             legal_action_count: legal.len(),
         })
+    }
+
+    /// Run `trials` `(action, trial)` jobs for `action_indices`, appending
+    /// completed outcomes to `per_action` in deterministic job order.
+    #[allow(clippy::too_many_arguments)]
+    fn run_stage(
+        &self,
+        game: &Game,
+        run_config: &RunConfig,
+        actions: &[(usize, MacroAction)],
+        action_indices: &[usize],
+        first_trial: usize,
+        trials: usize,
+        per_action: &mut [Vec<(usize, bool)>],
+    ) {
+        let mut jobs: Vec<SearchJob<'_>> = Vec::with_capacity(action_indices.len() * trials);
+        for &action_index in action_indices {
+            let (legal_index, action) = &actions[action_index];
+            for offset in 0..trials {
+                jobs.push(SearchJob {
+                    action_index,
+                    legal_index: *legal_index,
+                    action,
+                    trial: first_trial + offset,
+                });
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+
+        let outcomes: Vec<Option<(usize, bool)>> = if self.config.parallel && jobs.len() > 1 {
+            jobs.par_iter()
+                .map(|job| self.run_trial(game, run_config, job))
+                .collect()
+        } else {
+            jobs.iter()
+                .map(|job| self.run_trial(game, run_config, job))
+                .collect()
+        };
+
+        for (job, outcome) in jobs.iter().zip(outcomes) {
+            if let Some(outcome) = outcome {
+                per_action[job.action_index].push(outcome);
+            }
+        }
     }
 
     fn run_trial(
@@ -413,10 +612,25 @@ impl ActionSearchStats {
         legal_index: usize,
         outcomes: &[(usize, bool)],
     ) -> Option<Self> {
+        Self::from_staged_rollouts(action, legal_index, outcomes, outcomes.len(), true)
+    }
+
+    /// Aggregate outcomes, recording how many completed before promotion.
+    ///
+    /// Stage-2 outcomes are appended after stage-1 outcomes, so the first
+    /// `stage1_trials` entries are the pre-promotion sample.
+    fn from_staged_rollouts(
+        action: MacroAction,
+        legal_index: usize,
+        outcomes: &[(usize, bool)],
+        stage1_trials: usize,
+        promoted: bool,
+    ) -> Option<Self> {
         if outcomes.is_empty() {
             return None;
         }
         let trials = outcomes.len();
+        let stage1_trials = stage1_trials.min(trials);
         let wins = outcomes.iter().filter(|(_, won)| *won).count();
         let win_rate = wins as f64 / trials as f64;
         let win_antes: Vec<usize> = outcomes
@@ -430,6 +644,9 @@ impl ActionSearchStats {
             action,
             legal_index,
             trials,
+            stage1_trials,
+            stage2_trials: trials - stage1_trials,
+            promoted,
             wins,
             win_rate,
             win_lower_bound: wilson_lower_bound(wins, trials),
@@ -511,29 +728,70 @@ pub fn capped_action_indices(
     actions
 }
 
-fn select_best_index(stats: &[ActionSearchStats], config: &SearchConfig) -> Option<usize> {
-    let best_bound = stats
+/// Rank completed stage-1 actions for promotion.
+///
+/// Order is the same as the final decision's first two criteria: higher Wilson
+/// lower bound, then higher mean final ante, then stable evaluation order.
+fn promotion_order(
+    actions: &[(usize, MacroAction)],
+    per_action: &[Vec<(usize, bool)>],
+) -> Vec<usize> {
+    let mut ranked: Vec<(usize, ActionSearchStats)> = per_action
         .iter()
-        .map(|stats| stats.win_lower_bound)
+        .enumerate()
+        .filter_map(|(action_index, outcomes)| {
+            let (legal_index, action) = &actions[action_index];
+            ActionSearchStats::from_rollouts(action.clone(), *legal_index, outcomes)
+                .map(|stats| (action_index, stats))
+        })
+        .collect();
+    ranked.sort_by(|(left_index, left), (right_index, right)| {
+        right
+            .win_lower_bound
+            .total_cmp(&left.win_lower_bound)
+            .then_with(|| right.mean_final_ante.total_cmp(&left.mean_final_ante))
+            .then_with(|| left_index.cmp(right_index))
+    });
+    ranked.into_iter().map(|(index, _)| index).collect()
+}
+
+#[cfg(test)]
+fn select_best_index(stats: &[ActionSearchStats], config: &SearchConfig) -> Option<usize> {
+    let candidates: Vec<usize> = (0..stats.len()).collect();
+    select_best_index_among(stats, &candidates, config)
+}
+
+/// [`select_best_index`] restricted to `candidates` (indices into `stats`).
+fn select_best_index_among(
+    stats: &[ActionSearchStats],
+    candidates: &[usize],
+    config: &SearchConfig,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let best_bound = candidates
+        .iter()
+        .map(|&index| stats[index].win_lower_bound)
         .fold(f64::NEG_INFINITY, f64::max);
     if !best_bound.is_finite() {
         return None;
     }
 
     let risk_window = best_bound - config.risk_epsilon.max(0.0);
-    let eligible: Vec<usize> = stats
+    let eligible: Vec<usize> = candidates
         .iter()
-        .enumerate()
-        .filter(|(_, stats)| stats.win_lower_bound + f64::EPSILON >= risk_window)
-        .map(|(index, _)| index)
+        .copied()
+        .filter(|&index| stats[index].win_lower_bound + f64::EPSILON >= risk_window)
         .collect();
     if eligible.is_empty() {
-        return Some(0);
+        return candidates.first().copied();
     }
 
     let best_depth = eligible
         .iter()
-        .map(|index| stats[*index].mean_final_ante_on_win)
+        .map(|&index| stats[index].mean_final_ante_on_win)
         .fold(f64::NEG_INFINITY, f64::max);
     let depth_window = best_depth - config.depth_tie_epsilon.max(0.0);
     let mut best: Option<usize> = None;
@@ -560,7 +818,7 @@ fn select_best_index(stats: &[ActionSearchStats], config: &SearchConfig) -> Opti
             }
         };
     }
-    best.or(Some(0))
+    best.or_else(|| candidates.first().copied())
 }
 
 /// Mix a base seed with a candidate action and trial index.
@@ -653,6 +911,9 @@ mod tests {
             action,
             legal_index: 0,
             trials: 8,
+            stage1_trials: 8,
+            stage2_trials: 0,
+            promoted: true,
             wins: (lower * 8.0).round() as usize,
             win_rate: lower,
             win_lower_bound: lower,
@@ -801,11 +1062,216 @@ mod tests {
     fn fast_micro_profile_is_cheaper_than_the_default() {
         let fast = fast_micro_config();
         let default = MicroConfig::default();
-        assert_eq!(fast.worlds, 1);
+        assert_eq!(fast.worlds, FAST_MICRO_WORLDS);
+        assert_eq!(
+            fast.worlds, 2,
+            "two belief worlds replace the one-draw peek"
+        );
         assert_eq!(fast.recursive_depth, 0);
         assert_eq!(fast.search_budget_ms, None);
         assert!(fast.worlds < default.worlds);
+        assert!(fast.worlds * 2 <= default.worlds);
         assert!(!fast.parallel);
+    }
+
+    #[test]
+    fn legacy_v4_search_config_summary_deserializes_without_halving_fields() {
+        let legacy = serde_json::json!({
+            "rollouts_per_action": 8,
+            "max_actions": 8,
+            "max_steps": 500,
+            "risk_epsilon": 0.05,
+            "depth_tie_epsilon": 0.5,
+            "common_random_numbers": true,
+            "parallel": true,
+            "fast_micro": null
+        });
+        let summary: SearchConfigSummary =
+            serde_json::from_value(legacy).expect("older v4 summary");
+        assert_eq!(summary.rollouts_per_action, 8);
+        assert_eq!(summary.successive_halving, None);
+        assert_eq!(summary.fast_micro_profile, None);
+    }
+
+    #[test]
+    fn halving_promoted_count_rounds_up_and_keeps_one() {
+        let halving = SuccessiveHalvingConfig::default();
+        assert_eq!(halving.promoted_count(0), 0);
+        assert_eq!(halving.promoted_count(1), 1);
+        assert_eq!(halving.promoted_count(2), 1);
+        assert_eq!(halving.promoted_count(3), 2);
+        assert_eq!(halving.promoted_count(4), 2);
+        assert_eq!(halving.promoted_count(5), 3);
+        assert_eq!(
+            SuccessiveHalvingConfig {
+                keep_fraction: 0.0,
+                extra_rollouts: 2
+            }
+            .promoted_count(4),
+            1,
+            "at least one action is always promoted"
+        );
+        assert_eq!(
+            SuccessiveHalvingConfig {
+                keep_fraction: 2.0,
+                extra_rollouts: 2
+            }
+            .promoted_count(4),
+            4,
+            "keep_fraction is clamped"
+        );
+        assert!(SuccessiveHalvingConfig::default().runs_stage_two(2));
+        assert!(!SuccessiveHalvingConfig::default().runs_stage_two(1));
+        assert!(
+            !SuccessiveHalvingConfig {
+                keep_fraction: 0.5,
+                extra_rollouts: 0,
+            }
+            .runs_stage_two(8),
+            "zero extra rollouts skip stage 2"
+        );
+    }
+
+    #[test]
+    fn promotion_ranks_by_bound_then_depth_then_order() {
+        let legal = vec![
+            (0, MacroAction::BuyJoker(0)),
+            (1, MacroAction::LeaveShop),
+            (2, MacroAction::Reroll),
+            (3, MacroAction::BuyJoker(1)),
+        ];
+        // BuyJoker(0): bound 0.5, ante 2. LeaveShop: bound 0.5, ante 5 -> first.
+        // Reroll/BuyJoker(1): bound 0.2, tie -> enumeration order.
+        let per_action: Vec<Vec<(usize, bool)>> = vec![
+            vec![(2, true), (2, false)],
+            vec![(5, true), (5, false)],
+            vec![(1, true), (1, false)],
+            vec![(1, true), (1, false)],
+        ];
+        assert_eq!(promotion_order(&legal, &per_action), vec![1, 0, 2, 3]);
+    }
+
+    #[test]
+    fn halving_promotes_the_top_half_and_extends_only_them() {
+        let game = shop_game(0x5EED);
+        let micro = micro();
+        let macros = Macro::default();
+        let config = SearchConfig {
+            rollouts_per_action: 2,
+            max_actions: 4,
+            max_steps: 2,
+            parallel: false,
+            successive_halving: Some(SuccessiveHalvingConfig {
+                keep_fraction: 0.5,
+                extra_rollouts: 2,
+            }),
+            ..SearchConfig::default()
+        };
+        let decision = MacroSearch::new(&micro, &macros, config)
+            .choose(&game)
+            .expect("shop has legal actions");
+
+        let promoted: Vec<&ActionSearchStats> = decision
+            .stats
+            .iter()
+            .filter(|stats| stats.promoted)
+            .collect();
+        assert_eq!(promoted.len(), promotion_count_for(&decision, 0.5));
+        assert!(promoted.len() >= 1 && promoted.len() < decision.stats.len());
+        for stats in &decision.stats {
+            assert_eq!(stats.stage1_trials + stats.stage2_trials, stats.trials);
+            assert_eq!(stats.final_antes.len(), stats.trials);
+            if stats.promoted {
+                assert_eq!(stats.stage1_trials, 2, "{}", stats.key);
+                assert_eq!(stats.stage2_trials, 2, "{}", stats.key);
+                assert_eq!(stats.trials, 4, "{}", stats.key);
+            } else {
+                assert_eq!(stats.stage1_trials, 2, "{}", stats.key);
+                assert_eq!(stats.stage2_trials, 0, "{}", stats.key);
+                assert_eq!(stats.trials, 2, "{}", stats.key);
+            }
+        }
+
+        // The choice comes from the promoted set.
+        let chosen = decision
+            .stats
+            .iter()
+            .find(|stats| stats.action == decision.chosen)
+            .expect("chosen action is logged");
+        assert!(chosen.promoted);
+    }
+
+    fn promotion_count_for(decision: &SearchDecision, keep_fraction: f64) -> usize {
+        SuccessiveHalvingConfig {
+            keep_fraction,
+            extra_rollouts: 2,
+        }
+        .promoted_count(decision.stats.len())
+    }
+
+    #[test]
+    fn halving_with_zero_extra_rollouts_keeps_stage_one_only() {
+        let game = shop_game(0x5EED);
+        let micro = micro();
+        let macros = Macro::default();
+        let config = SearchConfig {
+            rollouts_per_action: 2,
+            max_actions: 4,
+            max_steps: 2,
+            parallel: false,
+            successive_halving: Some(SuccessiveHalvingConfig {
+                keep_fraction: 0.5,
+                extra_rollouts: 0,
+            }),
+            ..SearchConfig::default()
+        };
+        let decision = MacroSearch::new(&micro, &macros, config)
+            .choose(&game)
+            .expect("shop has legal actions");
+        for stats in &decision.stats {
+            assert_eq!(stats.stage2_trials, 0);
+            assert_eq!(stats.stage1_trials, stats.trials);
+            assert!(
+                stats.promoted,
+                "no stage 2 means every completed action stays eligible"
+            );
+        }
+    }
+
+    #[test]
+    fn halving_disabled_keeps_every_action_eligible() {
+        let game = shop_game(0x5EED);
+        let micro = micro();
+        let macros = Macro::default();
+        let config = SearchConfig {
+            rollouts_per_action: 1,
+            max_actions: 4,
+            max_steps: 2,
+            parallel: false,
+            successive_halving: None,
+            ..SearchConfig::default()
+        };
+        let decision = MacroSearch::new(&micro, &macros, config)
+            .choose(&game)
+            .expect("shop has legal actions");
+        assert!(decision.stats.iter().all(|stats| stats.promoted));
+        assert!(decision.stats.iter().all(|stats| stats.stage2_trials == 0));
+    }
+
+    #[test]
+    fn selection_is_restricted_to_promoted_actions() {
+        let config = SearchConfig::default();
+        let stats = vec![
+            stats(MacroAction::BuyJoker(0), 0.95, 9.0, 9.0),
+            stats(MacroAction::LeaveShop, 0.20, 1.0, 1.0),
+        ];
+        assert_eq!(select_best_index(&stats, &config), Some(0));
+        assert_eq!(
+            select_best_index_among(&stats, &[1], &config),
+            Some(1),
+            "a pruned action cannot win even with a much better small sample"
+        );
+        assert_eq!(select_best_index_among(&stats, &[], &config), None);
     }
 
     #[test]
@@ -865,8 +1331,41 @@ mod tests {
         for (left, right) in parallel.stats.iter().zip(&serial.stats) {
             assert_eq!(left.action, right.action);
             assert_eq!(left.trials, right.trials);
+            assert_eq!(left.stage1_trials, right.stage1_trials);
+            assert_eq!(left.stage2_trials, right.stage2_trials);
+            assert_eq!(left.promoted, right.promoted);
             assert_eq!(left.wins, right.wins);
             assert_eq!(left.final_antes, right.final_antes);
+        }
+        assert!(
+            parallel.stats.iter().any(|stats| stats.stage2_trials > 0),
+            "the default config exercises stage 2"
+        );
+        assert!(
+            parallel.stats.iter().any(|stats| !stats.promoted),
+            "the default config prunes at least one action"
+        );
+    }
+
+    #[test]
+    fn common_random_numbers_pair_stage_two_trials_across_survivors() {
+        let base = 0xC0FFEE;
+        let buy = MacroAction::BuyJoker(0);
+        let leave = MacroAction::LeaveShop;
+        let stage1_rollouts = SearchConfig::default().rollouts_per_action;
+        let extra = SuccessiveHalvingConfig::default().extra_rollouts;
+        for offset in 0..extra {
+            let trial = stage1_rollouts + offset;
+            assert_eq!(
+                trial_seed(base, &buy, 0, trial, true),
+                trial_seed(base, &leave, 4, trial, true),
+                "stage-2 trial {trial} must pair survivors"
+            );
+            assert_ne!(
+                trial_seed(base, &buy, 0, trial, true),
+                trial_seed(base, &buy, 0, trial - 1, true),
+                "stage-2 trials continue rather than repeat stage 1"
+            );
         }
     }
 

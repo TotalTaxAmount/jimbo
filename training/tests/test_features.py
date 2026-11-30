@@ -187,6 +187,133 @@ class FeatureTestCase(unittest.TestCase):
         for name in identity_names:
             self.assertEqual(_value_for(baseline, name), 0.0)
 
+    def _micro_names(self) -> list[str]:
+        return [name for name in FEATURE_NAMES if name.startswith("micro/")]
+
+    def test_v1_observation_encodes_zero_micro_block(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw["observation"])
+        self.assertEqual(raw["schema_version"], 1)
+        features = encode_observation(raw)
+        names = self._micro_names()
+        self.assertEqual(len(names), 8)
+        for name in names:
+            self.assertEqual(_value_for(features, name), 0.0, name)
+
+    def test_v2_shop_observation_encodes_last_blind(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw["observation"])
+        self.assertEqual(raw["stage"], "shop")
+        raw["schema_version"] = 2
+        raw["micro_context"] = {
+            "last_blind": {
+                "p_clear": 0.25,
+                "expected_cash": 9.0,
+                "margin": 99.0,
+                "cleared": True,
+                "ante": 2,
+                "blind": "big",
+            },
+            "current_blind": {"p_clear": 0.9, "expected_cash": 7.0},
+        }
+        features = encode_observation(raw)
+
+        self.assertEqual(_value_for(features, "micro/last/present"), 1.0)
+        self.assertEqual(_value_for(features, "micro/last/p_clear"), 0.25)
+        self.assertAlmostEqual(
+            _value_for(features, "micro/last/expected_cash_log10p1"),
+            math.log10(10.0),
+        )
+        self.assertAlmostEqual(
+            _value_for(features, "micro/last/margin_log10p1"),
+            math.log10(100.0),
+        )
+        self.assertEqual(_value_for(features, "micro/last/cleared"), 1.0)
+
+        self.assertEqual(_value_for(features, "micro/current/present"), 0.0)
+        self.assertEqual(_value_for(features, "micro/current/p_clear"), 0.0)
+        self.assertEqual(
+            _value_for(features, "micro/current/expected_cash_log10p1"), 0.0
+        )
+
+    def test_v2_blind_observation_encodes_current_blind(self) -> None:
+        raw = copy.deepcopy(self.records[2].raw["observation"])
+        self.assertEqual(raw["stage"], "blind")
+        raw["schema_version"] = 2
+        raw["micro_context"] = {
+            "last_blind": {
+                "p_clear": 1.0,
+                "expected_cash": 9.0,
+                "margin": 99.0,
+                "cleared": True,
+                "ante": 2,
+                "blind": "big",
+            },
+            "current_blind": {"p_clear": 0.6, "expected_cash": 4.0},
+        }
+        features = encode_observation(raw)
+
+        self.assertEqual(_value_for(features, "micro/current/present"), 1.0)
+        self.assertEqual(_value_for(features, "micro/current/p_clear"), 0.6)
+        self.assertAlmostEqual(
+            _value_for(features, "micro/current/expected_cash_log10p1"),
+            math.log10(5.0),
+        )
+
+        self.assertEqual(_value_for(features, "micro/last/present"), 0.0)
+        self.assertEqual(_value_for(features, "micro/last/p_clear"), 0.0)
+        self.assertEqual(_value_for(features, "micro/last/cleared"), 0.0)
+
+    def test_micro_block_is_phase_gated(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw["observation"])
+        raw["schema_version"] = 2
+        raw["micro_context"] = {
+            "last_blind": {
+                "p_clear": 1.0,
+                "expected_cash": 9.0,
+                "margin": 99.0,
+                "cleared": True,
+                "ante": 2,
+                "blind": "big",
+            },
+            "current_blind": {"p_clear": 0.6, "expected_cash": 4.0},
+        }
+
+        for stage in ("end", "tarot_hand", "spectral_hand"):
+            raw["stage"] = stage
+            features = encode_observation(raw)
+            for name in self._micro_names():
+                self.assertEqual(_value_for(features, name), 0.0, f"{stage} {name}")
+
+        # At a blind only the current estimate survives.
+        raw["stage"] = "blind"
+        features = encode_observation(raw)
+        self.assertEqual(_value_for(features, "micro/last/present"), 0.0)
+        self.assertEqual(_value_for(features, "micro/current/present"), 1.0)
+
+    def test_micro_values_are_clamped_and_finite(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw["observation"])
+        raw["schema_version"] = 2
+        raw["micro_context"] = {
+            "last_blind": {
+                "p_clear": 4.0,
+                "expected_cash": -50.0,
+                "margin": 1e12,
+                "cleared": True,
+                "ante": 1,
+                "blind": "small",
+            },
+            "current_blind": {"p_clear": -2.0, "expected_cash": -1.0},
+        }
+        features = encode_observation(raw)
+        self.assertEqual(_value_for(features, "micro/last/p_clear"), 1.0)
+        self.assertEqual(_value_for(features, "micro/last/expected_cash_log10p1"), 0.0)
+        self.assertEqual(
+            _value_for(features, "micro/last/margin_log10p1"), FEATURE_CLAMP
+        )
+        for name in self._micro_names():
+            value = _value_for(features, name)
+            self.assertTrue(math.isfinite(value), name)
+            self.assertLessEqual(abs(value), FEATURE_CLAMP, name)
+
 
 @unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")
 class ModelTestCase(unittest.TestCase):

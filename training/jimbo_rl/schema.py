@@ -1,10 +1,12 @@
 """Transition/observation schema constants and JSONL validation.
 
 The Rust encoder emits one compact JSON object per line with
-``schema_name == "jimbo.macro.transition"`` and ``schema_version`` is 3 or 4.
-Version 4 adds optional search-target metadata; version 3 remains readable. Each
-record embeds a ``jimbo.macro.observation`` v1 object before the action and,
-for real steps, another one after it.
+``schema_name == "jimbo.macro.transition"`` and ``schema_version`` is 3, 4, or 5.
+Version 4 adds optional search-target metadata. Version 5 adds the terminal-only
+``ante_cap`` and ``won_game`` fields, a game-relative win label that is
+independent of the configured ante cap; older records still omit them. Each
+record embeds a ``jimbo.macro.observation`` v1 or v2 object before the action
+and, for real steps, another one after it.
 
 This module deliberately uses only the standard library. It validates the
 parts the supervised pipeline relies on and enforces the hidden-information
@@ -14,6 +16,11 @@ contract:
   or seal;
 * a hidden Joker must not carry a key, name, edition, state, cost, or rarity;
 * hidden flags are preserved on the parsed dataclasses.
+
+Observation schema v2 adds an optional ``micro_context`` block with
+belief-aware Micro planner estimates (``p_clear``, ``expected_cash``, and the
+estimated clear ``margin``). These are survival estimates, not hidden-card
+identities or future draws; v1 records still load with ``micro_context=None``.
 
 Rejecting leakage here keeps a malformed or future encoder from silently
 teaching the value model hidden card identities.
@@ -30,15 +37,16 @@ from typing import Any, Iterator, Mapping, Sequence
 # --- versions ---------------------------------------------------------------
 
 TRANSITION_SCHEMA_NAME = "jimbo.macro.transition"
-TRANSITION_SCHEMA_VERSION = 4
-SUPPORTED_TRANSITION_SCHEMA_VERSIONS = (3, 4)
+TRANSITION_SCHEMA_VERSION = 5
+SUPPORTED_TRANSITION_SCHEMA_VERSIONS = (3, 4, 5)
 
 OBSERVATION_SCHEMA_NAME = "jimbo.macro.observation"
-OBSERVATION_SCHEMA_VERSION = 1
+OBSERVATION_SCHEMA_VERSION = 2
+SUPPORTED_OBSERVATION_SCHEMA_VERSIONS = (1, 2)
 
 # Version of the deterministic observation feature layout in ``features.py``.
 # Bump this whenever FEATURE_NAMES changes meaning or order.
-FEATURE_VERSION = 1
+FEATURE_VERSION = 2
 
 # Run outcome reasons emitted by the Rust run controller.
 END_REASON_WIN = "win"
@@ -63,16 +71,18 @@ class SchemaError(ValueError):
 
 @dataclass(frozen=True)
 class Observation:
-    """Validated ``jimbo.macro.observation`` v1 record.
+    """Validated ``jimbo.macro.observation`` v1/v2 record.
 
     Scalar fields mirror the JSON. Nested entities stay as read-only mappings
     because the feature encoder only reads them; keeping them raw avoids a
-    second, lossy model of the Rust structures.
+    second, lossy model of the Rust structures. ``micro_context`` is ``None``
+    for v1 records.
     """
 
     schema_version: int
     schema_name: str
     stage: str
+    micro_context: Mapping[str, Any] | None
     ante: int
     ante_end: int
     round: int
@@ -124,7 +134,7 @@ class Observation:
 
 @dataclass(frozen=True)
 class TransitionRecord:
-    """Validated ``jimbo.macro.transition`` v3/v4 record."""
+    """Validated ``jimbo.macro.transition`` v3/v4/v5 record."""
 
     schema_version: int
     schema_name: str
@@ -146,6 +156,8 @@ class TransitionRecord:
     win: bool | None
     final_ante: int | None
     end_reason: str | None
+    ante_cap: int | None
+    won_game: bool | None
     micro: Mapping[str, Any] | None
     search: Mapping[str, Any] | None
     raw: Mapping[str, Any]
@@ -217,6 +229,18 @@ def _require_optional_int(value: Any, path: str, *, minimum: int = 0) -> int | N
     if value is None:
         return None
     return _require_int(value, path, minimum=minimum)
+
+
+def _require_optional_bool(value: Any, path: str) -> bool | None:
+    if value is None:
+        return None
+    return _require_bool(value, path)
+
+
+def _require_optional_float(value: Any, path: str) -> float | None:
+    if value is None:
+        return None
+    return _require_float(value, path)
 
 
 def _check_finite_tree(value: Any, path: str) -> None:
@@ -440,6 +464,34 @@ def _validate_run_stats(stats: Any, path: str) -> None:
         _require_str(planet, f"{path}.planets_used[{index}]")
 
 
+def _validate_micro_context(value: Any, path: str) -> Mapping[str, Any] | None:
+    """Validate the optional v2 Micro survival-context block."""
+
+    if value is None:
+        return None
+    obj = _require_mapping(value, path)
+
+    last = obj.get("last_blind")
+    if last is not None:
+        last_path = f"{path}.last_blind"
+        last_obj = _require_mapping(last, last_path)
+        for key in ("p_clear", "expected_cash", "margin"):
+            _require_optional_float(last_obj.get(key), f"{last_path}.{key}")
+        if "cleared" in last_obj:
+            _require_bool(last_obj["cleared"], f"{last_path}.cleared")
+        _require_optional_int(last_obj.get("ante"), f"{last_path}.ante")
+        _require_optional_str(last_obj.get("blind"), f"{last_path}.blind")
+
+    current = obj.get("current_blind")
+    if current is not None:
+        current_path = f"{path}.current_blind"
+        current_obj = _require_mapping(current, current_path)
+        for key in ("p_clear", "expected_cash"):
+            _require_optional_float(current_obj.get(key), f"{current_path}.{key}")
+
+    return obj
+
+
 def validate_observation(data: Any, *, path: str = "observation") -> Observation:
     """Validate and parse an observation object."""
 
@@ -447,16 +499,17 @@ def validate_observation(data: Any, *, path: str = "observation") -> Observation
     _check_finite_tree(obj, path)
 
     version = _require_int(_require(obj, "schema_version", path), f"{path}.schema_version")
-    if version != OBSERVATION_SCHEMA_VERSION:
+    if version not in SUPPORTED_OBSERVATION_SCHEMA_VERSIONS:
         _fail(
             f"{path}.schema_version",
-            f"expected {OBSERVATION_SCHEMA_VERSION}, got {version}",
+            f"expected one of {SUPPORTED_OBSERVATION_SCHEMA_VERSIONS}, got {version}",
         )
     name = _require_str(_require(obj, "schema_name", path), f"{path}.schema_name")
     if name != OBSERVATION_SCHEMA_NAME:
         _fail(f"{path}.schema_name", f"expected {OBSERVATION_SCHEMA_NAME!r}, got {name!r}")
 
     stage = _require_str(_require(obj, "stage", path), f"{path}.stage")
+    micro_context = _validate_micro_context(obj.get("micro_context"), f"{path}.micro_context")
 
     hand_levels = _require_sequence(_require(obj, "hand_levels", path), f"{path}.hand_levels")
     for index, level in enumerate(hand_levels):
@@ -534,6 +587,7 @@ def validate_observation(data: Any, *, path: str = "observation") -> Observation
         schema_version=version,
         schema_name=name,
         stage=stage,
+        micro_context=micro_context,
         ante=_require_int(_require(obj, "ante", path), f"{path}.ante"),
         ante_end=_require_int(_require(obj, "ante_end", path), f"{path}.ante_end"),
         round=_require_int(_require(obj, "round", path), f"{path}.round"),
@@ -709,6 +763,8 @@ def validate_transition(data: Any, *, path: str = "record") -> TransitionRecord:
     end_reason = _require_optional_str(
         _require(obj, "end_reason", path), f"{path}.end_reason"
     )
+    ante_cap = _require_optional_int(obj.get("ante_cap"), f"{path}.ante_cap")
+    won_game = _require_optional_bool(obj.get("won_game"), f"{path}.won_game")
 
     if done:
         if end_reason not in END_REASONS:
@@ -766,6 +822,8 @@ def validate_transition(data: Any, *, path: str = "record") -> TransitionRecord:
         win=win,
         final_ante=final_ante,
         end_reason=end_reason,
+        ante_cap=ante_cap,
+        won_game=won_game,
         micro=micro,
         search=search,
         raw=obj,
@@ -814,6 +872,7 @@ __all__ = [
     "FEATURE_VERSION",
     "OBSERVATION_SCHEMA_NAME",
     "OBSERVATION_SCHEMA_VERSION",
+    "SUPPORTED_OBSERVATION_SCHEMA_VERSIONS",
     "Observation",
     "SchemaError",
     "TRANSITION_SCHEMA_NAME",

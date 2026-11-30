@@ -17,6 +17,19 @@
 //!
 //! Scores and targets reach `f64` range in endless play, so derived fields use
 //! `log10(1 + x)` (finite at zero) and clamped ratios instead of raw values.
+//!
+//! ## Micro context (version 2)
+//!
+//! Version 2 adds [`MicroContextObs`], the Micro planner's survival estimate
+//! for the blind just played and, during a blind, for the current blind. These
+//! are belief-aware planner estimates: a probability of clearing, expected
+//! cash, and (on a clear) the estimated score margin over the target. They are
+//! derived from the planner's sampled belief worlds, so they never reveal
+//! hidden hand identities, deck order, or future draws. The current estimate is
+//! only exposed while `stage == "blind"`; the last-blind feedback is only
+//! exposed at `pre_blind`, `post_blind`, `shop`, and `pack_open`, where it is
+//! still relevant to the next decision. Version-1 observations deserialize with
+//! an empty context.
 
 use std::collections::BTreeMap;
 
@@ -33,7 +46,10 @@ use balatro_rs::{
 use serde::{Deserialize, Serialize};
 
 /// Version of the observation JSON schema.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 adds the optional [`MicroContextObs`] block. Version-1 records
+/// lack the field and deserialize with an empty context.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Stable schema identifier for logs and dataset manifests.
 pub const SCHEMA_NAME: &str = "jimbo.macro.observation";
@@ -136,13 +152,155 @@ pub struct MacroObservation {
     pub hidden_hand_count: usize,
     pub hidden_card_count: usize,
     pub hidden_joker_count: usize,
+
+    // --- Micro planner context (version 2) ------------------------------
+    /// Phase-gated survival feedback from the Micro planner. Empty for
+    /// version-1 records and for stages where it is not meaningful.
+    #[serde(default)]
+    pub micro_context: MicroContextObs,
+}
+
+/// Phase-gated Micro planner feedback attached to a macro observation.
+///
+/// Both halves are optional. The structural plan is:
+///
+/// | `stage` | `last_blind` | `current_blind` |
+/// |---|---|---|
+/// | `pre_blind`, `post_blind`, `shop`, `pack_open` | yes | no |
+/// | `blind` | no | yes |
+/// | `end`, `tarot_hand`, `spectral_hand` | no | no |
+///
+/// This keeps the past blind's outcome available to the macro decision that
+/// follows it without mixing it into the running blind's current estimate.
+/// Every value is a belief-aware planner estimate, not a hidden-card reveal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MicroContextObs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_blind: Option<LastBlindObs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_blind: Option<CurrentBlindObs>,
+}
+
+/// Outcome and estimate for the blind just played.
+///
+/// `p_clear`, `expected_cash`, and `margin` are planner estimates from before
+/// the final Micro decision of that blind. `margin` is the estimated score
+/// above the blind target on a clear, clamped at zero. None of them encode
+/// hidden identities or future draw order.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LastBlindObs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_clear: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_cash: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<f64>,
+    #[serde(default)]
+    pub cleared: bool,
+    #[serde(default)]
+    pub ante: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind: Option<String>,
+}
+
+/// Estimate for the blind currently in progress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CurrentBlindObs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_clear: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_cash: Option<f64>,
+}
+
+/// Raw Micro feedback the run loop carries between observations.
+///
+/// This is the unencoded form of [`MicroContextObs`]; [`MacroObservation`]
+/// applies the stage gating when it encodes a state. The raw fields come
+/// straight from [`MicroSummary`](super::data::MicroSummary) and
+/// [`MicroOutcome`](super::data::MicroOutcome).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MicroContext {
+    pub last_blind: Option<LastBlindFeedback>,
+    pub current_blind: Option<MicroEstimate>,
+}
+
+/// Feedback from the blind that just ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LastBlindFeedback {
+    pub p_clear: Option<f64>,
+    pub expected_cash: Option<f64>,
+    pub margin: Option<f64>,
+    pub cleared: bool,
+    pub ante: usize,
+    pub blind: Option<String>,
+}
+
+/// Feedback from a decision inside the current blind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MicroEstimate {
+    pub p_clear: Option<f64>,
+    pub expected_cash: Option<f64>,
+}
+
+impl MicroContext {
+    /// Encode the context for `stage`, applying the phase gate.
+    fn observation_for(&self, stage: &Stage) -> MicroContextObs {
+        let stage = stage_key(stage);
+        let include_last = matches!(stage, "pre_blind" | "post_blind" | "shop" | "pack_open");
+        let include_current = stage == "blind";
+        MicroContextObs {
+            last_blind: if include_last {
+                self.last_blind.as_ref().map(LastBlindObs::from)
+            } else {
+                None
+            },
+            current_blind: if include_current {
+                self.current_blind.as_ref().map(CurrentBlindObs::from)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+impl From<&LastBlindFeedback> for LastBlindObs {
+    fn from(feedback: &LastBlindFeedback) -> Self {
+        Self {
+            p_clear: feedback.p_clear.map(|value| finite(value).clamp(0.0, 1.0)),
+            expected_cash: feedback.expected_cash.map(finite),
+            margin: feedback.margin.map(finite),
+            cleared: feedback.cleared,
+            ante: feedback.ante,
+            blind: feedback.blind.clone(),
+        }
+    }
+}
+
+impl From<&MicroEstimate> for CurrentBlindObs {
+    fn from(estimate: &MicroEstimate) -> Self {
+        Self {
+            p_clear: estimate.p_clear.map(|value| finite(value).clamp(0.0, 1.0)),
+            expected_cash: estimate.expected_cash.map(finite),
+        }
+    }
 }
 
 impl MacroObservation {
     /// Encode `game` for planning and logging.
     ///
     /// Hidden hand identities are masked through `Game::masked_for_planner()`.
+    /// This is the context-free form; use [`Self::from_game_with_context`] when
+    /// Micro survival feedback is available.
     pub fn from_game(game: &Game) -> Self {
+        Self::from_game_with_context(game, None)
+    }
+
+    /// Encode `game` with the run loop's current [`MicroContext`].
+    ///
+    /// `micro_context` is phase-gated here: the current-blind estimate appears
+    /// only at `blind`, and last-blind feedback only at the macro stages that
+    /// can act on it. Passing `None` is identical to [`Self::from_game`].
+    pub fn from_game_with_context(game: &Game, micro_context: Option<&MicroContext>) -> Self {
         let masked = game.masked_for_planner();
         let hand_cards = masked.available.cards();
         let hidden_hand_count = hand_cards
@@ -233,6 +391,9 @@ impl MacroObservation {
             hidden_hand_count,
             hidden_card_count: game.hidden_card_ids().len(),
             hidden_joker_count: game.hidden_joker_ids().len(),
+            micro_context: micro_context
+                .map(|context| context.observation_for(&game.stage))
+                .unwrap_or_default(),
         }
     }
 
@@ -974,6 +1135,23 @@ mod tests {
         game
     }
 
+    fn sample_context() -> MicroContext {
+        MicroContext {
+            last_blind: Some(LastBlindFeedback {
+                p_clear: Some(0.75),
+                expected_cash: Some(4.0),
+                margin: Some(12.5),
+                cleared: true,
+                ante: 1,
+                blind: Some("small".to_string()),
+            }),
+            current_blind: Some(MicroEstimate {
+                p_clear: Some(0.5),
+                expected_cash: Some(2.0),
+            }),
+        }
+    }
+
     fn shop_game() -> Game {
         let mut game = Game::new(Config::new());
         game.stage = Stage::Shop();
@@ -1003,6 +1181,83 @@ mod tests {
         assert_eq!(decoded, observation);
         assert_eq!(observation.schema_version, SCHEMA_VERSION);
         assert_eq!(observation.schema_name, SCHEMA_NAME);
+        assert_eq!(observation.micro_context, MicroContextObs::default());
+    }
+
+    #[test]
+    fn observation_v2_round_trips_with_micro_context() {
+        let game = shop_game();
+        let observation = MacroObservation::from_game_with_context(&game, Some(&sample_context()));
+        assert_eq!(observation.schema_version, 2);
+        let last = observation
+            .micro_context
+            .last_blind
+            .as_ref()
+            .expect("shop exposes last blind");
+        assert_eq!(last.p_clear, Some(0.75));
+        assert_eq!(last.expected_cash, Some(4.0));
+        assert_eq!(last.margin, Some(12.5));
+        assert!(last.cleared);
+        assert_eq!(last.ante, 1);
+        assert_eq!(last.blind.as_deref(), Some("small"));
+        assert!(observation.micro_context.current_blind.is_none());
+
+        let line = observation.to_json_line().expect("serialize");
+        let decoded: MacroObservation = serde_json::from_str(&line).expect("deserialize");
+        assert_eq!(decoded, observation);
+        assert_eq!(
+            decoded.micro_context.last_blind,
+            observation.micro_context.last_blind
+        );
+    }
+
+    #[test]
+    fn version_one_observation_without_micro_context_is_empty() {
+        let game = shop_game();
+        let observation = MacroObservation::from_game_with_context(&game, Some(&sample_context()));
+        let mut value = serde_json::to_value(&observation).expect("json value");
+        value["schema_version"] = serde_json::json!(1);
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("micro_context");
+
+        let decoded: MacroObservation = serde_json::from_value(value).expect("v1 observation");
+        assert_eq!(decoded.schema_version, 1);
+        assert_eq!(decoded.micro_context, MicroContextObs::default());
+        assert!(decoded.micro_context.last_blind.is_none());
+        assert!(decoded.micro_context.current_blind.is_none());
+    }
+
+    #[test]
+    fn micro_context_is_phase_gated() {
+        let context = sample_context();
+
+        let shop = MacroObservation::from_game_with_context(&shop_game(), Some(&context));
+        assert!(shop.micro_context.last_blind.is_some());
+        assert!(shop.micro_context.current_blind.is_none());
+
+        let mut pre_blind_game = Game::new(Config::new());
+        pre_blind_game.stage = Stage::PreBlind();
+        let pre_blind = MacroObservation::from_game_with_context(&pre_blind_game, Some(&context));
+        assert!(pre_blind.micro_context.last_blind.is_some());
+        assert!(pre_blind.micro_context.current_blind.is_none());
+
+        let blind = MacroObservation::from_game_with_context(&blind_game(), Some(&context));
+        assert!(blind.micro_context.last_blind.is_none());
+        let current = blind
+            .micro_context
+            .current_blind
+            .as_ref()
+            .expect("blind exposes current estimate");
+        assert_eq!(current.p_clear, Some(0.5));
+        assert_eq!(current.expected_cash, Some(2.0));
+
+        let mut end_game = shop_game();
+        end_game.stage = Stage::End(balatro_rs::stage::End::Lose);
+        let end = MacroObservation::from_game_with_context(&end_game, Some(&context));
+        assert!(end.micro_context.last_blind.is_none());
+        assert!(end.micro_context.current_blind.is_none());
     }
 
     #[test]

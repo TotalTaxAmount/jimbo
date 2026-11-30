@@ -68,6 +68,61 @@ class FixtureTestCase(unittest.TestCase):
         with self.assertRaisesRegex(SchemaError, "leaked"):
             validate_transition(raw)
 
+    def test_transition_v5_accepts_observation_v1_and_v2(self) -> None:
+        base = copy.deepcopy(self.records[0].raw)
+        base["schema_version"] = 5
+
+        v1 = validate_transition(copy.deepcopy(base))
+        self.assertEqual(v1.schema_version, 5)
+        self.assertEqual(v1.observation.schema_version, 1)
+        self.assertIsNone(v1.observation.micro_context)
+
+        raw = copy.deepcopy(base)
+        raw["observation"]["schema_version"] = 2
+        raw["observation"]["micro_context"] = {
+            "last_blind": {
+                "p_clear": 0.75,
+                "expected_cash": 4.0,
+                "margin": 12.5,
+                "cleared": True,
+                "ante": 1,
+                "blind": "small",
+            }
+        }
+        raw["next_observation"]["schema_version"] = 2
+        raw["next_observation"]["micro_context"] = {
+            "current_blind": {"p_clear": 0.5, "expected_cash": 2.0}
+        }
+        v2 = validate_transition(raw)
+        self.assertEqual(v2.observation.schema_version, 2)
+        last = v2.observation.micro_context["last_blind"]
+        self.assertEqual(last["p_clear"], 0.75)
+        self.assertEqual(last["margin"], 12.5)
+        self.assertTrue(last["cleared"])
+        current = v2.next_observation.micro_context["current_blind"]
+        self.assertEqual(current["expected_cash"], 2.0)
+
+    def test_v2_micro_context_rejects_bad_fields(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw)
+        raw["observation"]["schema_version"] = 2
+
+        raw["observation"]["micro_context"] = {"last_blind": {"p_clear": "high"}}
+        with self.assertRaisesRegex(SchemaError, "expected finite number"):
+            validate_transition(raw)
+
+        raw["observation"]["micro_context"] = {"last_blind": {"cleared": "yes"}}
+        with self.assertRaisesRegex(SchemaError, "expected boolean"):
+            validate_transition(raw)
+
+        raw["observation"]["micro_context"] = {"last_blind": {"ante": -1}}
+        with self.assertRaisesRegex(SchemaError, "must be >= 0"):
+            validate_transition(raw)
+
+        raw["observation"]["micro_context"] = {"current_blind": {"p_clear": float("nan")}}
+        with self.assertRaisesRegex(SchemaError, "non-finite"):
+            validate_transition(raw)
+
+
     def test_build_runs_attaches_terminal_labels(self) -> None:
         build = build_runs(self.records)
         self.assertEqual(len(build.runs), 1)
@@ -208,11 +263,171 @@ class FixtureTestCase(unittest.TestCase):
         self.assertEqual(record.schema_version, 4)
         self.assertEqual(record.search["chosen_key"], "leave_shop")
 
+    def test_v5_terminal_labels_are_accepted_and_typed(self) -> None:
+        raw = copy.deepcopy(self.records[-1].raw)
+        raw["schema_version"] = 5
+        raw["final_ante"] = 9
+        raw["ante_cap"] = 10
+        raw["won_game"] = True
+        record = validate_transition(raw)
+        self.assertEqual(record.schema_version, 5)
+        self.assertEqual(record.ante_cap, 10)
+        self.assertTrue(record.won_game)
+
+        negative = copy.deepcopy(raw)
+        negative["ante_cap"] = -1
+        with self.assertRaisesRegex(SchemaError, "ante_cap"):
+            validate_transition(negative)
+
+        wrong_type = copy.deepcopy(raw)
+        wrong_type["won_game"] = "yes"
+        with self.assertRaisesRegex(SchemaError, "won_game"):
+            validate_transition(wrong_type)
+
+    def _v5_terminal(
+        self,
+        run_id: str,
+        *,
+        final_ante: int,
+        end_reason: str,
+        win: bool | None,
+        won_game: bool | None,
+        ante_cap: int,
+    ):
+        return dataclasses.replace(
+            self.records[-1],
+            run_id=run_id,
+            seed=100,
+            schema_version=5,
+            final_ante=final_ante,
+            end_reason=end_reason,
+            win=win,
+            won_game=won_game,
+            ante_cap=ante_cap,
+        )
+
+    def test_v5_endless_loss_at_nine_is_a_game_win(self) -> None:
+        terminal = self._v5_terminal(
+            "endless-9",
+            final_ante=9,
+            end_reason="lose",
+            win=False,
+            won_game=True,
+            ante_cap=10,
+        )
+        run = build_runs([terminal]).runs[0]
+        self.assertEqual(run.win_label, 1)
+        self.assertEqual(run.depth_label_raw, 9)
+        self.assertTrue(run.labeled)
+
+    def test_v5_loss_at_eight_is_a_game_loss(self) -> None:
+        terminal = self._v5_terminal(
+            "loss-8",
+            final_ante=8,
+            end_reason="lose",
+            win=False,
+            won_game=False,
+            ante_cap=10,
+        )
+        run = build_runs([terminal]).runs[0]
+        self.assertEqual(run.win_label, 0)
+        self.assertEqual(run.depth_label_raw, 8)
+        self.assertTrue(run.labeled)
+
+    def test_v5_win_at_eight_is_a_game_win(self) -> None:
+        terminal = self._v5_terminal(
+            "win-8",
+            final_ante=8,
+            end_reason="win",
+            win=True,
+            won_game=True,
+            ante_cap=8,
+        )
+        run = build_runs([terminal]).runs[0]
+        self.assertEqual(run.win_label, 1)
+        self.assertTrue(run.labeled)
+
+    def test_v5_cap_below_eight_masks_win_but_keeps_depth(self) -> None:
+        terminal = self._v5_terminal(
+            "cap-1",
+            final_ante=1,
+            end_reason="win",
+            win=True,
+            won_game=None,
+            ante_cap=1,
+        )
+        build = build_runs([terminal])
+        self.assertEqual(build.skipped, ())
+        run = build.runs[0]
+        self.assertIsNone(run.win_label)
+        self.assertEqual(run.depth_label_raw, 1)
+        self.assertEqual(run.depth_label, DEPTH_MIN_ANTE)
+        self.assertFalse(run.labeled)
+        self.assertEqual(run.exclusion_reason, "masked_win")
+
+    def test_v4_falls_back_to_the_cap_relative_win_flag(self) -> None:
+        terminal = dataclasses.replace(
+            self.records[-1],
+            run_id="v4-cap-1",
+            schema_version=4,
+            final_ante=1,
+            end_reason="win",
+            win=True,
+            won_game=None,
+            ante_cap=None,
+        )
+        run = build_runs([terminal]).runs[0]
+        self.assertEqual(run.win_label, 1)
+        self.assertTrue(run.labeled)
+
+    def test_dataset_summary_reflects_v5_game_labels(self) -> None:
+        records = [
+            self._v5_terminal(
+                "win-8",
+                final_ante=8,
+                end_reason="win",
+                win=True,
+                won_game=True,
+                ante_cap=8,
+            ),
+            self._v5_terminal(
+                "endless-9",
+                final_ante=9,
+                end_reason="lose",
+                win=False,
+                won_game=True,
+                ante_cap=10,
+            ),
+            self._v5_terminal(
+                "loss-8",
+                final_ante=8,
+                end_reason="lose",
+                win=False,
+                won_game=False,
+                ante_cap=10,
+            ),
+            self._v5_terminal(
+                "masked-cap-1",
+                final_ante=1,
+                end_reason="win",
+                win=True,
+                won_game=None,
+                ante_cap=1,
+            ),
+        ]
+        summary = dataset_summary(build_runs(records).runs)
+        self.assertEqual(summary["runs"], 4)
+        self.assertEqual(summary["labeled_runs"], 3)
+        self.assertEqual(summary["wins"], 2)
+        self.assertEqual(summary["losses"], 1)
+        self.assertEqual(summary["masked_runs"], 1)
+
     def test_unknown_top_level_version_is_rejected(self) -> None:
-        raw = copy.deepcopy(self.records[0].raw)
-        raw["schema_version"] = 2
-        with self.assertRaisesRegex(SchemaError, "schema_version"):
-            validate_transition(raw)
+        for version in (2, 6):
+            raw = copy.deepcopy(self.records[0].raw)
+            raw["schema_version"] = version
+            with self.assertRaisesRegex(SchemaError, "schema_version"):
+                validate_transition(raw)
 
     def test_legal_mask_and_nonfinite_values_are_rejected(self) -> None:
         raw = copy.deepcopy(self.records[0].raw)
