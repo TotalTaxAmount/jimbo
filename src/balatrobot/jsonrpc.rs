@@ -63,7 +63,19 @@ impl RpcClient {
             .await?;
 
         if let Some(err) = res.error {
-            return Err(format!("RPC Method '{}' returned error: {}", method, err).into());
+            // The client sends `{ "name": "...", "message": "..." }`; surface
+            // those fields instead of an opaque JSON blob so callers can log
+            // or match on the client's own reason.
+            let name = err
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("RPC_ERROR");
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| err.to_string());
+            return Err(format!("{method}: {name}: {message}").into());
         }
 
         Ok(res.result.unwrap_or(Value::Null))

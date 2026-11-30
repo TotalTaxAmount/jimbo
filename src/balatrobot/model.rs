@@ -214,6 +214,27 @@ pub struct Area {
     pub limit: usize,
     pub highlighted_limit: usize,
     pub cards: Vec<CardInfo>,
+    /// Picks remaining in an open booster (`G.GAME.pack_choices`). Mega packs
+    /// start at 2 and decrement after each pick. Absent when the client does
+    /// not expose the counter or no pack is open.
+    pub pack_choices: Option<usize>,
+    /// Card count of an open booster (`G.GAME.pack_size`).
+    pub pack_size: Option<usize>,
+    /// Metadata for the booster that was opened, when the client can report
+    /// it (the game itself drops the booster card on open).
+    pub booster: Option<BoosterInfo>,
+}
+
+/// The booster pack currently open, as recorded when the client opened it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct BoosterInfo {
+    /// Save id, e.g. `p_arcana_mega_1`.
+    pub key: Option<String>,
+    /// Display name, e.g. `Mega Arcana Pack`.
+    pub name: Option<String>,
+    /// Number of cards in the pack (`ability.extra`).
+    pub size: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1203,19 +1224,24 @@ fn parse_vouchers(used: &HashMap<String, String>) -> Vouchers {
 /// offer (Coupon tag and similar); the model cannot distinguish a missing
 /// price from a zero price, so zero always means free.
 fn import_shop(game: &mut Game, obs: &GameState) {
-    for info in &obs.shop.cards {
-        import_shop_card(game, info);
+    // The client addresses jokers, consumables, and playing cards through one
+    // mixed `shop.cards` order, so every imported card offer keeps its index
+    // in that order. Vouchers and packs have their own areas and indices.
+    // Simulated offers keep `client_index == None`; the live wrappers require
+    // an offer imported from a live shop.
+    for (index, info) in obs.shop.cards.iter().enumerate() {
+        import_shop_card(game, info, index);
     }
-    for info in &obs.vouchers.cards {
-        import_voucher_offer(game, info);
+    for (index, info) in obs.vouchers.cards.iter().enumerate() {
+        import_voucher_offer(game, info, index);
     }
-    for info in &obs.packs.cards {
-        import_pack_offer(game, info);
+    for (index, info) in obs.packs.cards.iter().enumerate() {
+        import_pack_offer(game, info, index);
     }
     import_open_pack(game, obs);
 }
 
-fn import_shop_card(game: &mut Game, info: &CardInfo) {
+fn import_shop_card(game: &mut Game, info: &CardInfo, client_index: usize) {
     let cost = info.cost.buy.max(0) as usize;
     let free = cost == 0;
     // The client classifies the card via `ability.set`; fall back to the key
@@ -1237,25 +1263,27 @@ fn import_shop_card(game: &mut Game, info: &CardInfo) {
             Some(joker) => game
                 .shop
                 .jokers
-                .push(JokerOffer::with_cost(joker, cost, free)),
+                .push(JokerOffer::with_cost(joker, cost, free).at_client_index(client_index)),
             None => warn!("skipping unknown shop joker {}", info.key),
         },
         "CONSUMABLE" | "TAROT" | "PLANET" | "SPECTRAL" => match parse_consumable(info) {
-            Some(consumable) => game
-                .shop
-                .consumables
-                .push(ConsumableOffer::with_cost(consumable, cost, free)),
+            Some(consumable) => game.shop.consumables.push(
+                ConsumableOffer::with_cost(consumable, cost, free).at_client_index(client_index),
+            ),
             None => warn!("skipping unknown shop consumable {}", info.key),
         },
         "DEFAULT" | "ENHANCED" => match parse_playing_card(info) {
-            Some(card) => game.shop.cards.push(CardOffer::with_cost(card, cost, free)),
+            Some(card) => game
+                .shop
+                .cards
+                .push(CardOffer::with_cost(card, cost, free).at_client_index(client_index)),
             None => warn!("skipping unparseable shop playing card {}", info.key),
         },
         other => warn!("unknown shop card set {other} for key {}", info.key),
     }
 }
 
-fn import_voucher_offer(game: &mut Game, info: &CardInfo) {
+fn import_voucher_offer(game: &mut Game, info: &CardInfo, client_index: usize) {
     let voucher = Voucher::from_id(&info.key)
         .or_else(|| Voucher::iter().find(|voucher| voucher.name() == info.label));
     let Some(voucher) = voucher else {
@@ -1269,7 +1297,7 @@ fn import_voucher_offer(game: &mut Game, info: &CardInfo) {
     let owned = game.vouchers.has(voucher);
     game.shop
         .vouchers
-        .push(VoucherOffer::with_owned(voucher, cost, free, owned));
+        .push(VoucherOffer::with_owned(voucher, cost, free, owned).at_client_index(client_index));
 }
 
 /// Booster pack center keys are `p_<category>_<size>_<variant>`.
@@ -1293,7 +1321,7 @@ fn pack_kind(key: &str) -> Option<(PackCategory, PackSize)> {
     Some((category, size))
 }
 
-fn import_pack_offer(game: &mut Game, info: &CardInfo) {
+fn import_pack_offer(game: &mut Game, info: &CardInfo, client_index: usize) {
     let Some((category, size)) = pack_kind(&info.key) else {
         warn!("unknown shop pack key {}", info.key);
         return;
@@ -1307,7 +1335,7 @@ fn import_pack_offer(game: &mut Game, info: &CardInfo) {
     };
     game.shop
         .packs
-        .push(PackOffer::with_cost(pack, cost, cost == 0));
+        .push(PackOffer::with_cost(pack, cost, cost == 0).at_client_index(client_index));
 }
 
 fn pack_content(info: &CardInfo) -> Option<PackContent> {
@@ -1328,11 +1356,17 @@ fn pack_content(info: &CardInfo) -> Option<PackContent> {
 
 /// Import the contents of an open booster (`SMODS_BOOSTER_OPENED`).
 ///
-/// The client does not report which pack size was bought, and a 5-card (or
-/// 4-Joker) Jumbo and Mega pack are indistinguishable by contents alone, so
-/// the pick count defaults to the conservative single pick. Target
-/// requirements (hand-touching Tarots/Spectrals) are carried by the imported
-/// `Consumable` variants and enforced by the normal pack-pick flow.
+/// The client exposes the picks-remaining counter as `G.GAME.pack_choices`
+/// (Mega packs start at 2 and decrement after each pick) and the content count
+/// as `G.GAME.pack_size`. When the client also records which booster was
+/// opened, its key supplies the exact size. Older clients expose neither, so
+/// the import falls back to the conservative single pick; a Mega pack then
+/// reports one pick and the caller must re-read the gamestate after the first
+/// pick instead of trusting `picks_remaining` alone.
+///
+/// Target requirements (hand-touching Tarots/Spectrals) are carried by the
+/// imported `Consumable` variants and enforced by the normal pack-pick flow;
+/// the client requires target indices for those cards.
 fn import_open_pack(game: &mut Game, obs: &GameState) {
     if obs.pack.cards.is_empty() {
         return;
@@ -1341,13 +1375,60 @@ fn import_open_pack(game: &mut Game, obs: &GameState) {
     if contents.is_empty() {
         return;
     }
-    let picks_remaining = 1;
-    let description = format!("Choose {picks_remaining} of {} cards", contents.len());
+
+    let booster = obs
+        .pack
+        .booster
+        .as_ref()
+        .and_then(|booster| booster.key.as_deref())
+        .and_then(pack_kind);
+    // `G.GAME.pack_choices` is authoritative; without it, a known Mega
+    // booster still implies two picks, otherwise stay conservative.
+    let picks_remaining = obs
+        .pack
+        .pack_choices
+        .filter(|picks| *picks > 0)
+        .unwrap_or_else(|| {
+            if booster.map(|(_, size)| size) == Some(PackSize::Mega) {
+                2
+            } else {
+                1
+            }
+        });
+    let category = booster
+        .map(|(category, _)| category)
+        .or_else(|| contents.first().map(pack_category));
+    let item = category
+        .map(pack_item_label)
+        .unwrap_or("cards to choose from");
+    let description = format!("Choose {picks_remaining} of {} {item}", contents.len());
+
     game.open_pack = Some(OpenPackState {
         contents,
         picks_remaining,
         description,
     });
+}
+
+fn pack_category(content: &PackContent) -> PackCategory {
+    match content {
+        PackContent::Tarot(_) => PackCategory::Arcana,
+        PackContent::Joker(_) => PackCategory::Buffoon,
+        PackContent::Planet(_) => PackCategory::Celestial,
+        PackContent::PlayingCard(_) => PackCategory::Standard,
+        PackContent::Spectral(_) => PackCategory::Spectral,
+    }
+}
+
+/// The item wording `Pack::description` uses for each category.
+fn pack_item_label(category: PackCategory) -> &'static str {
+    match category {
+        PackCategory::Arcana => "Tarot cards to use immediately",
+        PackCategory::Celestial => "Planet cards to use immediately",
+        PackCategory::Buffoon => "Jokers",
+        PackCategory::Standard => "Playing Cards to add to your deck",
+        PackCategory::Spectral => "Spectral cards to use immediately",
+    }
 }
 
 /// The client's effect text is the authoritative description of its ruleset.
@@ -2589,6 +2670,15 @@ mod tests {
             .map(|offer| offer.item.id())
             .collect();
         assert_eq!(jokers, vec!["j_joker", "j_blueprint"]);
+        // The client addresses all shop cards through one mixed order; the
+        // imported offers keep their index in `shop.cards`.
+        let joker_indices: Vec<Option<usize>> = game
+            .shop
+            .jokers
+            .iter()
+            .map(|offer| offer.client_index())
+            .collect();
+        assert_eq!(joker_indices, vec![Some(0), Some(4)]);
         let offer = &game.shop.jokers[0];
         assert_eq!(offer.item.id(), "j_joker");
         assert_eq!(offer.cost, 5);
@@ -2609,12 +2699,20 @@ mod tests {
             .map(|offer| offer.item.name())
             .collect();
         assert_eq!(consumables, vec!["Mercury", "The Fool"]);
+        let consumable_indices: Vec<Option<usize>> = game
+            .shop
+            .consumables
+            .iter()
+            .map(|offer| offer.client_index())
+            .collect();
+        assert_eq!(consumable_indices, vec![Some(1), Some(2)]);
         assert_eq!(game.shop.consumables[0].cost, 3);
         // A zero buy price is the client's signal for a free offer.
         assert_eq!(game.shop.consumables[1].cost, 0);
         assert!(game.shop.consumables[1].free);
 
         assert_eq!(game.shop.cards.len(), 1);
+        assert_eq!(game.shop.cards[0].client_index(), Some(3));
         assert_eq!(game.shop.cards[0].item.value, Value::Ace);
         assert_eq!(game.shop.cards[0].item.suit, Suit::Spade);
         assert_eq!(game.shop.cards[0].cost, 1);
@@ -2697,6 +2795,13 @@ mod tests {
                 (Voucher::Grabber, 10, false, false),
             ]
         );
+        let indices: Vec<Option<usize>> = game
+            .shop
+            .vouchers
+            .iter()
+            .map(|offer| offer.client_index())
+            .collect();
+        assert_eq!(indices, vec![Some(0), Some(1)]);
         assert!(game.vouchers.has(Voucher::Overstock));
     }
 
@@ -2721,6 +2826,7 @@ mod tests {
 
         assert_eq!(game.shop.packs.len(), 1);
         let pack = &game.shop.packs[0];
+        assert_eq!(pack.client_index(), Some(0));
         assert_eq!(pack.item.category, PackCategory::Arcana);
         assert_eq!(pack.item.size, PackSize::Mega);
         assert_eq!(pack.cost, 8);
@@ -2741,10 +2847,120 @@ mod tests {
                 ..
             })
         ));
-        // The client does not expose the bought pack's size, so Jumbo and
-        // Mega are indistinguishable and the import conservatively allows
-        // one pick.
+        // This older payload exposes neither `pack_choices` nor the booster
+        // key, so the import conservatively allows one pick; the caller must
+        // re-read the gamestate after a pick instead of trusting this count.
         assert_eq!(open.picks_remaining, 1);
+    }
+
+    #[test]
+    fn imports_mega_pack_picks_and_booster_metadata() {
+        let mut state = sample_state();
+        state["state"] = json!("SMODS_BOOSTER_OPENED");
+        state["pack"]["cards"] = json!([
+            shop_card(71, "c_fool", "TAROT", "The Fool", 0),
+            shop_card(72, "c_magician", "TAROT", "The Magician", 0),
+            shop_card(73, "c_hermit", "TAROT", "The Hermit", 0),
+            shop_card(74, "c_strength", "TAROT", "Strength", 0),
+            shop_card(75, "c_death", "TAROT", "Death", 0),
+        ]);
+        // The live client exposes `G.GAME.pack_choices` (picks remaining) and
+        // the center recorded by the `Card:open` hook.
+        state["pack"]["pack_choices"] = json!(2);
+        state["pack"]["pack_size"] = json!(5);
+        state["pack"]["booster"] = json!({
+            "key": "p_arcana_mega_1",
+            "name": "Mega Arcana Pack",
+            "size": 5,
+        });
+
+        let game = parse_gamestate(state).expect("mega pack state should parse");
+        let open = game.open_pack.as_ref().expect("open pack contents");
+        assert_eq!(open.contents.len(), 5);
+        assert_eq!(open.picks_remaining, 2);
+        assert_eq!(
+            open.description,
+            "Choose 2 of 5 Tarot cards to use immediately"
+        );
+
+        // After the first pick the client reports one choice left; the pack
+        // stays open and can be picked again.
+        let mut state = sample_state();
+        state["state"] = json!("SMODS_BOOSTER_OPENED");
+        state["pack"]["cards"] = json!([
+            shop_card(71, "c_fool", "TAROT", "The Fool", 0),
+            shop_card(72, "c_magician", "TAROT", "The Magician", 0),
+            shop_card(73, "c_hermit", "TAROT", "The Hermit", 0),
+            shop_card(74, "c_strength", "TAROT", "Strength", 0),
+        ]);
+        state["pack"]["pack_choices"] = json!(1);
+        state["pack"]["pack_size"] = json!(5);
+        state["pack"]["booster"] = json!({
+            "key": "p_arcana_mega_1",
+            "name": "Mega Arcana Pack",
+            "size": 5,
+        });
+        let game = parse_gamestate(state).expect("mega pack second pick should parse");
+        let open = game.open_pack.as_ref().expect("open pack contents");
+        assert_eq!(open.picks_remaining, 1);
+        assert_eq!(
+            open.description,
+            "Choose 1 of 4 Tarot cards to use immediately"
+        );
+    }
+
+    #[test]
+    fn infers_mega_picks_from_booster_key_when_choices_are_missing() {
+        let mut state = sample_state();
+        state["state"] = json!("SMODS_BOOSTER_OPENED");
+        state["pack"]["cards"] = json!([
+            shop_card(71, "S_A", "DEFAULT", "Ace of Spades", 0),
+            shop_card(72, "H_K", "DEFAULT", "King of Hearts", 0),
+            shop_card(73, "D_Q", "DEFAULT", "Queen of Diamonds", 0),
+            shop_card(74, "C_J", "DEFAULT", "Jack of Clubs", 0),
+            shop_card(75, "S_T", "DEFAULT", "Ten of Spades", 0),
+        ]);
+        state["pack"]["booster"] = json!({
+            "key": "p_standard_mega_1",
+            "name": "Mega Standard Pack",
+            "size": 5,
+        });
+
+        let game = parse_gamestate(state).expect("standard mega pack should parse");
+        let open = game.open_pack.as_ref().expect("open pack contents");
+        assert_eq!(open.picks_remaining, 2);
+        assert_eq!(
+            open.description,
+            "Choose 2 of 5 Playing Cards to add to your deck"
+        );
+    }
+
+    #[test]
+    fn imports_target_bearing_pack_tarots_for_the_targets_flow() {
+        let mut state = sample_state();
+        state["state"] = json!("SMODS_BOOSTER_OPENED");
+        state["pack"]["cards"] = json!([
+            shop_card(71, "c_lovers", "TAROT", "The Lovers", 0),
+            shop_card(72, "c_hermit", "TAROT", "The Hermit", 0),
+        ]);
+        state["pack"]["pack_choices"] = json!(1);
+
+        let game = parse_gamestate(state).expect("tarot pack should parse");
+        let open = game.open_pack.as_ref().expect("open pack contents");
+        // `pick_pack(card, targets)` must supply hand targets for the first
+        // card; the second is usable without them.
+        match &open.contents[0] {
+            PackContent::Tarot(tarot) => {
+                assert!(tarot.requires_targets(), "The Lovers takes a target")
+            }
+            other => panic!("expected a Tarot, got {other:?}"),
+        }
+        match &open.contents[1] {
+            PackContent::Tarot(tarot) => {
+                assert!(!tarot.requires_targets(), "The Hermit takes no target")
+            }
+            other => panic!("expected a Tarot, got {other:?}"),
+        }
     }
 
     #[test]
