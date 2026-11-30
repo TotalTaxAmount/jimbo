@@ -2,6 +2,9 @@
 /target
 /docs
 
+# Generated datasets live outside target/ so `cargo clean` cannot delete them.
+/datasets/
+
 __pycache__/
 *.py[cod]
 .venv/

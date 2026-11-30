@@ -57,21 +57,25 @@ embedding observation schema `jimbo.macro.observation` **v1**.
 # From the repository root. One normal run.
 cargo run --release --bin bench -- \
   --mode run --cases 1 --seed 0x5EED --quick \
-  --log-transitions /tmp/opencode/jimbo_transitions.jsonl
+  --log-transitions datasets/transitions/jimbo_transitions.jsonl
 
 # A deterministic fixture run that starts at ante 8.
 cargo run --release --bin bench -- \
   --mode run --fixture src/engine/macros/fixtures/ante8_flush_five_win.json \
-  --quick --log-transitions /tmp/opencode/jimbo_fixture_win.jsonl
+  --quick --log-transitions datasets/transitions/jimbo_fixture_win.jsonl
 
 # A batch of runs; pass the same glob to the trainer.
-mkdir -p /tmp/opencode/jimbo_dataset
+mkdir -p datasets/transitions
 for seed in 1 2 3 4 5; do
   cargo run --release --bin bench -- \
     --mode run --cases 10 --seed "$seed" --quick \
-    --log-transitions "/tmp/opencode/jimbo_dataset/seed_${seed}.jsonl"
+    --log-transitions "datasets/transitions/seed_${seed}.jsonl"
 done
 ```
+
+Generated datasets belong under `datasets/`, which is git-ignored and outside
+`target/`, so `cargo clean` does not delete them. The pilot set from search
+bootstrap lives in `datasets/pilot/`.
 
 `--quick` uses wall-clock search budgets. It is fine for dataset collection,
 but not bit-reproducible across processes. The committed sample at
@@ -142,7 +146,7 @@ computed by the Rust encoder over visible cards only.
 ```sh
 cd training
 python -m jimbo_rl.train \
-  --data '/tmp/opencode/jimbo_dataset/*.jsonl' \
+  --data 'datasets/transitions/*.jsonl' \
   --val-fraction 0.1 \
   --test-fraction 0.1 \
   --seed 0 \
@@ -182,7 +186,7 @@ Useful flags:
 cd training
 python -m jimbo_rl.evaluate \
   --checkpoint runs/value_batch31/best.pt \
-  --data '/tmp/opencode/jimbo_dataset/*.jsonl' \
+  --data 'datasets/transitions/*.jsonl' \
   --split test
 ```
 
