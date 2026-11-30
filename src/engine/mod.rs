@@ -6,7 +6,7 @@ use std::time::Duration;
 use balatro_rs::{
     card::{Card, card_display},
     game::Game,
-    stage::Stage,
+    stage::{Blind, BlindExt, Stage},
 };
 use log::{debug, info, warn};
 use tokio::time::sleep;
@@ -68,24 +68,47 @@ impl Engine {
 
         match game.stage {
             Stage::PreBlind() => {
-                let game = self.bot.select_blind().await?;
+                let blind = game.blind.map(|blind| blind.next()).unwrap_or(Blind::Small);
+                let after = MacroAction::SelectBlind(blind)
+                    .execute_live(self.bot.as_ref(), &game)
+                    .await?;
                 info!(
-                    "selected blind: target {} (ante {:?}, round {})",
-                    game.required_score(),
-                    game.ante_current,
-                    game.round
+                    "selected {:?}: target {} (ante {:?}, round {})",
+                    blind,
+                    after.required_score(),
+                    after.ante_current,
+                    after.round
                 );
                 Ok(())
             }
             Stage::Blind(_) => self.play_micro(&game).await,
             Stage::PostBlind() => {
-                let game = self.bot.cash_out().await?;
-                info!("cashed out: money {}", game.money);
+                let after = MacroAction::CashOut
+                    .execute_live(self.bot.as_ref(), &game)
+                    .await?;
+                info!("cashed out: money {}", after.money);
                 Ok(())
             }
             Stage::Shop() => {
-                self.bot.next_round().await?;
-                info!("left shop");
+                // Reuse the full-run shop policy. `play` performs one macro
+                // action; repeated `auto` steps buy until the policy stops,
+                // then leave the shop.
+                let action = run::shop_action(&game).unwrap_or(MacroAction::LeaveShop);
+                let after = action.execute_live(self.bot.as_ref(), &game).await?;
+                match &action {
+                    MacroAction::BuyJoker(index) => {
+                        info!("bought joker offer {index}: money {}", after.money)
+                    }
+                    MacroAction::LeaveShop => info!("left shop: money {}", after.money),
+                    other => info!("shop action {other:?}: money {}", after.money),
+                }
+                Ok(())
+            }
+            Stage::PackOpen() => {
+                let after = MacroAction::SkipPack
+                    .execute_live(self.bot.as_ref(), &game)
+                    .await?;
+                info!("skipped pack: stage {:?}", after.stage);
                 Ok(())
             }
             Stage::End(end) => {
@@ -93,7 +116,7 @@ impl Engine {
                 Ok(())
             }
             other => {
-                warn!("no micro step for stage {other:?}");
+                warn!("no macro step for stage {other:?}");
                 Ok(())
             }
         }

@@ -62,10 +62,12 @@ async fn main() {
                         warn!("auto blind failed: {error}");
                     }
                 } else {
+                    // No argument drives the full run; an explicit count caps
+                    // the number of macro/micro steps.
                     let steps = args
                         .get(1)
                         .and_then(|value| value.parse::<usize>().ok())
-                        .unwrap_or(100);
+                        .unwrap_or(1000);
                     if let Err(error) = engine.run(steps).await {
                         warn!("auto run failed: {error}");
                     }
@@ -77,7 +79,7 @@ async fn main() {
                 }
             }
             "help" | "?" => info!(
-                "commands: state, raw, health, start [stake] [deck], play, auto [steps], auto blind (alias n), quit"
+                "commands: state, raw, health, start [stake] [deck], play, auto [steps] (default 1000), auto blind (alias n), quit"
             ),
             "quit" | "exit" | "q" => break,
             other => warn!("unknown command: {other}"),
