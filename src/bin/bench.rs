@@ -47,8 +47,9 @@ use jimbo::{
     config::{Config as JimboConfig, MicroConfig},
     engine::{
         Macro,
+        macros::{MicroConfigSummary, MicroOutcome, MicroSummary, TransitionLogger},
         micro::{Action as MicroAction, Micro, Plan},
-        run::{MacroCounts, RunConfig, RunEnd, RunError, new_run, play_run},
+        run::{MacroCounts, RunConfig, RunEnd, RunError, RunLogging, new_run, play_run_logged},
         score_delta_in_range, score_delta_matches,
     },
 };
@@ -291,6 +292,7 @@ struct Cli {
     deep: bool,
     replay: Option<PathBuf>,
     replay_mismatch: Option<Option<PathBuf>>,
+    log_transitions: Option<PathBuf>,
 }
 
 const USAGE: &str = "\
@@ -307,6 +309,8 @@ bench [options]
   --deep                       use jimbo.yaml's live micro budgets
   --replay <file>              rerun a saved target/bench_failures case
   --replay-mismatch [file]     replay a live shadow mismatch capture
+  --log-transitions <path>     with --mode run: append macro/observation/
+                               legal-action transition records as JSONL
   --live                       with --replay/--replay-mismatch: restore the
                                decision in the live game and play it back
   --help                       show this help
@@ -368,6 +372,12 @@ fn parse_cli() -> Result<Cli, String> {
                         .parse()
                         .map_err(|_| format!("--ante-cap must be a number, got {value}"))?,
                 );
+            }
+            "--log-transitions" => {
+                cli.log_transitions =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        "--log-transitions needs a file".to_string()
+                    })?));
             }
             "--live" => cli.live = true,
             "--quick" => cli.quick = true,
@@ -1986,6 +1996,7 @@ fn run_runs(
     config: &BenchConfig,
     micro: &Micro,
     campaign_seed: u64,
+    transition_path: Option<&Path>,
 ) -> Result<Summary, Box<dyn Error + Send + Sync>> {
     let mut summary = Summary {
         mode: "run",
@@ -1995,13 +2006,28 @@ fn run_runs(
     let total = config.cases;
     let run_config = RunConfig::new(config.ante_cap);
     let macros = Macro::default();
+    let micro_config = MicroConfigSummary {
+        worlds: micro.log_worlds(),
+        risk_epsilon: micro.log_risk_epsilon(),
+        recursive_depth: micro.log_recursive_depth(),
+        search_budget_ms: micro.log_search_budget_ms(),
+        fast_scoring: micro.log_fast_scoring(),
+    };
+    let mut transition_logger = match transition_path {
+        Some(path) => Some(
+            TransitionLogger::create(path)
+                .map_err(|error| format!("create transition log {}: {error}", path.display()))?,
+        ),
+        None => None,
+    };
 
     for index in 0..total {
         summary.cases += 1;
-        let mut game = new_run(case_seed(campaign_seed, index), config.ante_cap);
+        let seed = case_seed(campaign_seed, index);
+        let mut game = new_run(seed, config.ante_cap);
 
         let outcome = {
-            let mut blind_step = |state: &mut Game| -> Result<(), String> {
+            let mut blind_step = |state: &mut Game| -> Result<Option<MicroSummary>, String> {
                 let start = Instant::now();
                 let decision = catch_unwind(AssertUnwindSafe(|| micro.decide(state)));
                 summary.latencies.push(start.elapsed());
@@ -2025,8 +2051,25 @@ fn run_runs(
                 let applied = catch_unwind(AssertUnwindSafe(|| apply_plan_only(state, &plan)));
                 match applied {
                     Ok(Ok(applied)) => {
+                        let micro = MicroSummary {
+                            action: match &plan.action {
+                                MicroAction::Play => "play".to_string(),
+                                MicroAction::Discard(_) => "discard".to_string(),
+                            },
+                            predicted: plan.predicted.as_ref().map(|prediction| prediction.score),
+                            p_clear: plan.p_clear,
+                            expected_cash: plan.expected_cash,
+                            config: micro_config.clone(),
+                            outcome: MicroOutcome {
+                                cleared_blind: applied.cleared,
+                                lost_run: applied.lost,
+                                score_delta: (!applied.cleared && !applied.lost)
+                                    .then_some(applied.actual_score),
+                                money_delta: applied.actual_money,
+                            },
+                        };
                         *state = applied.after;
-                        Ok(())
+                        Ok(Some(micro))
                     }
                     Ok(Err(error)) => {
                         record_failure(
@@ -2055,7 +2098,12 @@ fn run_runs(
                     }
                 }
             };
-            play_run(&mut game, &run_config, &macros, &mut blind_step)
+            let logging = transition_logger.as_mut().map(|logger| RunLogging {
+                logger,
+                run_id: format!("{campaign_seed}-{index}"),
+                seed,
+            });
+            play_run_logged(&mut game, &run_config, &macros, logging, &mut blind_step)
         };
 
         match outcome {
@@ -3553,7 +3601,12 @@ async fn main() {
         let summary = match config.mode {
             BenchMode::States => run_states(&config, &micro, campaign_seed, deterministic),
             BenchMode::Blind => run_blind(&config, &micro, campaign_seed),
-            BenchMode::Run => run_runs(&config, &micro, campaign_seed),
+            BenchMode::Run => run_runs(
+                &config,
+                &micro,
+                campaign_seed,
+                cli.log_transitions.as_deref(),
+            ),
         };
         match summary {
             Ok(summary) => {
@@ -3575,6 +3628,8 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    use jimbo::engine::run::play_run;
+
     use super::*;
 
     fn card_fingerprint(card: &Card) -> String {

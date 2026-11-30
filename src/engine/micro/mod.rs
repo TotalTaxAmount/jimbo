@@ -1913,6 +1913,33 @@ impl Micro {
         Self::with_config(MicroConfig::default())
     }
 
+    /// Sampled draw-pile worlds per decision (for transition logging).
+    pub fn log_worlds(&self) -> usize {
+        self.worlds
+    }
+
+    /// Risk tolerance used to break score ties (for transition logging).
+    pub fn log_risk_epsilon(&self) -> f64 {
+        self.risk_epsilon
+    }
+
+    /// Recursive lookahead depth (for transition logging).
+    pub fn log_recursive_depth(&self) -> usize {
+        self.recursive_depth
+    }
+
+    /// Rollout wall-clock budget in milliseconds (for transition logging).
+    pub fn log_search_budget_ms(&self) -> Option<u64> {
+        self.search_budget
+            .map(|budget| budget.as_millis().min(u64::MAX as u128) as u64)
+    }
+
+    /// Whether the fast probabilistic scorer is in use (for transition
+    /// logging).
+    pub fn log_fast_scoring(&self) -> bool {
+        self.fast_scoring
+    }
+
     pub fn with_config(config: MicroConfig) -> Self {
         Self {
             inner: CandidateGenerator::from_config(&config),

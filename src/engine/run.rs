@@ -23,7 +23,14 @@ use balatro_rs::{
     stage::{Blind, End, Stage},
 };
 
-use crate::engine::{Macro, MacroAction};
+use crate::engine::{
+    Macro, MacroAction,
+    macros::{
+        actions::{legal_action_index, legal_macro_actions},
+        data::{MicroSummary, TransitionLogger, TransitionRecord},
+        observation::MacroObservation,
+    },
+};
 
 /// Hard limits for one simulated run.
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +138,8 @@ pub enum RunError {
     BlindStepCap { blind: Blind, steps: usize },
     /// The policy has no answer for this stage.
     UnsupportedStage(Stage),
+    /// Writing a transition record failed.
+    Logging(String),
 }
 
 impl fmt::Display for RunError {
@@ -152,6 +161,7 @@ impl fmt::Display for RunError {
             Self::UnsupportedStage(stage) => {
                 write!(formatter, "no run policy for stage {stage:?}")
             }
+            Self::Logging(message) => write!(formatter, "transition logging failed: {message}"),
         }
     }
 }
@@ -176,6 +186,95 @@ pub fn new_run(seed: u64, ante_cap: usize) -> Game {
     game
 }
 
+/// Optional per-step transition logging for [`play_run_logged`].
+pub struct RunLogging<'a> {
+    pub logger: &'a mut TransitionLogger,
+    /// Stable id for this run within the campaign/file.
+    pub run_id: String,
+    /// The run seed (the value passed to [`new_run`]).
+    pub seed: u64,
+}
+
+/// One captured pre-action snapshot. Only built when logging is enabled.
+struct PendingTransition {
+    observation: MacroObservation,
+    legal: Vec<MacroAction>,
+    chosen_index: Option<usize>,
+}
+
+impl PendingTransition {
+    fn capture(game: &Game, chosen: Option<&MacroAction>) -> Self {
+        let observation = MacroObservation::from_game(game);
+        let legal = legal_macro_actions(game);
+        let chosen_index = chosen.and_then(|chosen| legal_action_index(&legal, chosen));
+        Self {
+            observation,
+            legal,
+            chosen_index,
+        }
+    }
+}
+
+fn terminal_end(game: &Game) -> Option<RunEnd> {
+    match game.stage {
+        Stage::End(End::Win) => Some(RunEnd::Win),
+        Stage::End(End::Lose) => Some(RunEnd::Lose),
+        _ => None,
+    }
+}
+
+/// Append one record. A no-op when logging is disabled.
+#[allow(clippy::too_many_arguments)]
+fn log_transition(
+    logging: &mut Option<RunLogging<'_>>,
+    step: usize,
+    pending: Option<PendingTransition>,
+    chosen: Option<&MacroAction>,
+    micro: Option<MicroSummary>,
+    end: Option<RunEnd>,
+    final_ante: usize,
+) -> Result<(), RunError> {
+    let (Some(logging), Some(pending)) = (logging.as_mut(), pending) else {
+        return Ok(());
+    };
+    let mut record = TransitionRecord::new(
+        logging.run_id.clone(),
+        logging.seed,
+        step,
+        pending.observation,
+        pending.legal,
+    );
+    record.chosen_action_index = pending.chosen_index;
+    record.chosen_action = chosen.cloned();
+    record.micro = micro;
+    if let Some(end) = end {
+        record.done = true;
+        record.final_ante = Some(final_ante);
+        match end {
+            RunEnd::Win => {
+                record.reward = 1.0;
+                record.win = Some(true);
+                record.end_reason = Some("win".to_string());
+            }
+            RunEnd::Lose => {
+                record.reward = -1.0;
+                record.win = Some(false);
+                record.end_reason = Some("lose".to_string());
+            }
+            RunEnd::StepCap => {
+                // Harness termination, not a game outcome.
+                record.reward = 0.0;
+                record.win = None;
+                record.end_reason = Some("step_cap".to_string());
+            }
+        }
+    }
+    logging
+        .logger
+        .append(&record)
+        .map_err(|error| RunError::Logging(error.to_string()))
+}
+
 /// Play one run from ante 1 until it wins, loses, or hits a cap.
 ///
 /// `apply_blind_step` must play or discard exactly once in the current blind
@@ -187,6 +286,26 @@ pub fn play_run(
     macros: &Macro,
     mut apply_blind_step: impl FnMut(&mut Game) -> Result<(), String>,
 ) -> Result<RunOutcome, RunError> {
+    play_run_logged(game, config, macros, None, move |game| {
+        apply_blind_step(game).map(|()| None)
+    })
+}
+
+/// [`play_run`] with optional JSONL transition logging.
+///
+/// The blind callback may return a [`MicroSummary`] for the blind-step record;
+/// return `None` when logging is disabled or no summary is available.
+///
+/// Reward convention: intermediate steps are `0.0`; a win is `+1.0`, a loss is
+/// `-1.0`, and a harness step cap is `0.0` with `win = null`. `final_ante` is
+/// only set on the terminal record.
+pub fn play_run_logged(
+    game: &mut Game,
+    config: &RunConfig,
+    macros: &Macro,
+    mut logging: Option<RunLogging<'_>>,
+    mut apply_blind_step: impl FnMut(&mut Game) -> Result<Option<MicroSummary>, String>,
+) -> Result<RunOutcome, RunError> {
     let started = Instant::now();
     let mut macro_counts = MacroCounts::default();
     let mut steps = 0usize;
@@ -195,6 +314,18 @@ pub fn play_run(
 
     let end = 'run: loop {
         if steps >= config.max_steps {
+            if logging.is_some() {
+                let pending = PendingTransition::capture(game, None);
+                log_transition(
+                    &mut logging,
+                    steps,
+                    Some(pending),
+                    None,
+                    None,
+                    Some(RunEnd::StepCap),
+                    game.ante_current.as_usize(),
+                )?;
+            }
             break RunEnd::StepCap;
         }
 
@@ -212,32 +343,67 @@ pub fn play_run(
 
         match game.stage {
             Stage::Blind(_) => {
-                apply_blind_step(game).map_err(RunError::BlindFailed)?;
+                let pending = logging
+                    .is_some()
+                    .then(|| PendingTransition::capture(game, None));
+                let micro = apply_blind_step(game).map_err(RunError::BlindFailed)?;
                 steps += 1;
+                let end = terminal_end(game);
+                log_transition(
+                    &mut logging,
+                    steps,
+                    pending,
+                    None,
+                    micro,
+                    end,
+                    game.ante_current.as_usize(),
+                )?;
+                if let Some(end) = end {
+                    break end;
+                }
             }
             Stage::Shop() => {
                 shops += 1;
                 loop {
                     if steps >= config.max_steps {
+                        if logging.is_some() {
+                            let pending = PendingTransition::capture(game, None);
+                            log_transition(
+                                &mut logging,
+                                steps,
+                                Some(pending),
+                                None,
+                                None,
+                                Some(RunEnd::StepCap),
+                                game.ante_current.as_usize(),
+                            )?;
+                        }
                         break 'run RunEnd::StepCap;
                     }
-                    match macros.shop_action(game) {
-                        Some(action) => {
-                            perform(game, action, &mut macro_counts)?;
-                            steps += 1;
-                            // Buying a pack moves to PackOpen; let the outer
-                            // loop resolve it instead of leaving the shop from
-                            // the wrong stage.
-                            if !matches!(game.stage, Stage::Shop()) {
-                                break;
-                            }
-                        }
-                        None => {
-                            // Always leave, even if nothing was affordable.
-                            perform(game, MacroAction::LeaveShop, &mut macro_counts)?;
-                            steps += 1;
-                            break;
-                        }
+                    let action = macros.shop_action(game).unwrap_or(MacroAction::LeaveShop);
+                    let pending = logging
+                        .is_some()
+                        .then(|| PendingTransition::capture(game, Some(&action)));
+                    perform(game, action.clone(), &mut macro_counts)?;
+                    steps += 1;
+                    let end = terminal_end(game);
+                    log_transition(
+                        &mut logging,
+                        steps,
+                        pending,
+                        Some(&action),
+                        None,
+                        end,
+                        game.ante_current.as_usize(),
+                    )?;
+                    if let Some(end) = end {
+                        break 'run end;
+                    }
+                    // Buying a pack moves to PackOpen; let the outer loop
+                    // resolve it instead of leaving the shop from the wrong
+                    // stage.
+                    if !matches!(game.stage, Stage::Shop()) {
+                        break;
                     }
                 }
             }
@@ -247,8 +413,24 @@ pub fn play_run(
                 let Some(action) = macros.run_action(game) else {
                     return Err(RunError::UnsupportedStage(other));
                 };
-                perform(game, action, &mut macro_counts)?;
+                let pending = logging
+                    .is_some()
+                    .then(|| PendingTransition::capture(game, Some(&action)));
+                perform(game, action.clone(), &mut macro_counts)?;
                 steps += 1;
+                let end = terminal_end(game);
+                log_transition(
+                    &mut logging,
+                    steps,
+                    pending,
+                    Some(&action),
+                    None,
+                    end,
+                    game.ante_current.as_usize(),
+                )?;
+                if let Some(end) = end {
+                    break end;
+                }
             }
         }
 
@@ -256,13 +438,33 @@ pub fn play_run(
             // Defensive: a cap mismatch must not let the loop walk into
             // endless antes. Beating the capped Boss normally ends in
             // `Stage::End(Win)` instead.
-            break if matches!(game.stage, Stage::End(End::Win)) {
+            let end = if matches!(game.stage, Stage::End(End::Win)) {
                 RunEnd::Win
             } else {
                 RunEnd::Lose
             };
+            if logging.is_some() {
+                let pending = PendingTransition::capture(game, None);
+                log_transition(
+                    &mut logging,
+                    steps,
+                    Some(pending),
+                    None,
+                    None,
+                    Some(end),
+                    game.ante_current.as_usize(),
+                )?;
+            }
+            break end;
         }
     };
+
+    if let Some(logging) = logging.as_mut() {
+        logging
+            .logger
+            .flush()
+            .map_err(|error| RunError::Logging(error.to_string()))?;
+    }
 
     Ok(RunOutcome {
         end,
@@ -294,12 +496,34 @@ fn perform(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
     use balatro_rs::{
         joker::{Jokers, TheJoker},
         shop::ShopOffer,
     };
 
     use super::*;
+    use crate::engine::macros::data::{MicroConfigSummary, MicroOutcome, MicroSummary};
+
+    static NEXT_LOG: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_log_path() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let unique = NEXT_LOG.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "jimbo-run-transition-{}-{nanos}-{unique}.jsonl",
+            std::process::id()
+        ))
+    }
 
     fn shop_game(money: usize) -> Game {
         let mut game = Game::new(GameConfig::new());
@@ -324,6 +548,89 @@ mod tests {
         assert_eq!(game.money, 4);
         assert!(matches!(game.stage, Stage::PreBlind()));
         assert!(game.current_boss.is_some());
+    }
+
+    #[test]
+    fn logged_run_writes_shop_blind_and_terminal_records() {
+        let path = temp_log_path();
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        let mut game = new_run(0x5EED, 1);
+        // Start in the shop so the simple policy leaves it immediately.
+        game.stage = Stage::Shop();
+
+        let outcome = play_run_logged(
+            &mut game,
+            &RunConfig::new(1),
+            &Macro::default(),
+            Some(RunLogging {
+                logger: &mut logger,
+                run_id: "test-run".to_string(),
+                seed: 0x5EED,
+            }),
+            |game| {
+                game.stage = Stage::End(End::Lose);
+                Ok(Some(MicroSummary {
+                    action: "play".to_string(),
+                    predicted: Some(120.0),
+                    p_clear: Some(0.5),
+                    expected_cash: Some(3.0),
+                    config: MicroConfigSummary {
+                        worlds: 1,
+                        risk_epsilon: 0.0,
+                        recursive_depth: 0,
+                        search_budget_ms: None,
+                        fast_scoring: true,
+                    },
+                    outcome: MicroOutcome {
+                        cleared_blind: false,
+                        lost_run: true,
+                        score_delta: None,
+                        money_delta: 0,
+                    },
+                }))
+            },
+        )
+        .expect("logged run");
+        assert_eq!(outcome.end, RunEnd::Lose);
+        assert!(outcome.steps > 0);
+
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let lines: Vec<String> = fs::read_to_string(&path)
+            .expect("read log")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(!lines.is_empty());
+        let records: Vec<serde_json::Value> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("valid JSONL"))
+            .collect();
+        assert!(records.iter().all(|record| record["schema_version"] == 1));
+
+        let shop = records
+            .iter()
+            .find(|record| record["stage"] == "shop")
+            .expect("shop record");
+        assert_eq!(shop["chosen_action"], "LeaveShop");
+        assert!(shop["chosen_action_index"].is_u64());
+
+        let blind = records
+            .iter()
+            .find(|record| record["stage"] == "blind")
+            .expect("blind record");
+        assert_eq!(blind["micro"]["action"], "play");
+        assert_eq!(blind["micro"]["p_clear"], 0.5);
+
+        let terminal = records.last().expect("terminal record");
+        assert_eq!(terminal["done"], true);
+        assert_eq!(terminal["win"], false);
+        assert_eq!(terminal["reward"], -1.0);
+        assert_eq!(terminal["final_ante"], 1);
+        assert_eq!(terminal["end_reason"], "lose");
+
+        fs::remove_file(path).ok();
     }
 
     #[test]

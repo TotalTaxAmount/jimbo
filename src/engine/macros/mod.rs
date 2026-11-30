@@ -3,11 +3,28 @@
 //! `Macro` chooses run and blind decisions; `action` maps those decisions to
 //! the simulator and the live client. It does not execute Micro itself — the
 //! engine and the simulation run loop orchestrate the two layers.
+//!
+//! Around the policy:
+//!
+//! - `observation` encodes a versioned, hidden-safe macro observation,
+//! - `actions` enumerates legal macro actions with stable indices,
+//! - `data` defines the versioned JSONL transition record and logger.
 
 mod action;
+pub mod actions;
+pub mod data;
+pub mod observation;
 pub mod policy;
 
 pub use action::{MacroAction, consumable_target_range};
+pub use actions::{
+    LegalActionRecord, legal_action_index, legal_action_records, legal_macro_actions, legal_mask,
+};
+pub use data::{
+    MicroConfigSummary, MicroOutcome, MicroSummary, SCHEMA_NAME, SCHEMA_VERSION, TransitionLogger,
+    TransitionRecord,
+};
+pub use observation::{MacroObservation, observation_schema_name, observation_schema_version};
 pub use policy::shop_action;
 
 use balatro_rs::{game::Game, stage::Stage};
@@ -48,9 +65,7 @@ impl Macro {
             Stage::PreBlind() => Some(MacroAction::SelectBlind(game.next_blind())),
             Stage::PostBlind() => Some(MacroAction::CashOut),
             Stage::Shop() => Some(self.shop_action(game).unwrap_or(MacroAction::LeaveShop)),
-            Stage::PackOpen() => Some(
-                policy::pack_action(game).unwrap_or(MacroAction::SkipPack),
-            ),
+            Stage::PackOpen() => Some(policy::pack_action(game).unwrap_or(MacroAction::SkipPack)),
             Stage::Blind(_) | Stage::TarotHand(_) | Stage::SpectralHand(_) | Stage::End(_) => None,
         }
     }

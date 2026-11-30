@@ -1,0 +1,387 @@
+//! Versioned transition records and the JSONL logger.
+//!
+//! A [`TransitionRecord`] captures one macro step: the observation *before*
+//! the action, the legal action list and mask, the chosen action, and the
+//! reward/terminal metadata *after* it. Micro blind steps are recorded too,
+//! with no macro action and a [`MicroSummary`] instead.
+//!
+//! ## Reward convention
+//!
+//! The macro reward is deliberately sparse:
+//!
+//! | Outcome | Reward | `done` | `win` |
+//! |---|---|---|---|
+//! | intermediate step | `0.0` | `false` | `null` |
+//! | win the run | `+1.0` | `true` | `true` |
+//! | lose the run | `-1.0` | `true` | `false` |
+//! | harness step cap | `0.0` | `true` | `null` |
+//!
+//! Depth and economy live in the observation and in `final_ante`; they are not
+//! folded into the scalar reward. `end_reason` distinguishes a real game
+//! outcome from a harness cap.
+//!
+//! ## File format
+//!
+//! One compact JSON object per line, UTF-8, no ordering guarantees across
+//! processes. Every record carries [`SCHEMA_VERSION`].
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    MacroAction,
+    actions::{LegalActionRecord, legal_action_records, legal_mask},
+    observation::MacroObservation,
+};
+
+/// Version of the transition JSONL schema.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Stable schema identifier for dataset manifests.
+pub const SCHEMA_NAME: &str = "jimbo.macro.transition";
+
+/// One logged macro/micro step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitionRecord {
+    pub schema_version: u32,
+    pub schema_name: String,
+    /// Stable id for one run within a campaign/file.
+    pub run_id: String,
+    pub seed: u64,
+    /// Number of steps completed in the run when this record was written.
+    pub step: usize,
+    /// Stage the observation was taken in.
+    pub stage: String,
+    pub ante: usize,
+    pub blind: Option<String>,
+    pub observation: MacroObservation,
+    pub legal_actions: Vec<LegalActionRecord>,
+    /// All-ones mask over `legal_actions`; length is the action-space size.
+    pub legal_mask: Vec<u8>,
+    pub chosen_action_index: Option<usize>,
+    pub chosen_action: Option<MacroAction>,
+    pub reward: f64,
+    pub done: bool,
+    pub win: Option<bool>,
+    /// Set on the terminal record (`done == true`).
+    pub final_ante: Option<usize>,
+    /// `"win"`, `"lose"`, or `"step_cap"` on the terminal record.
+    pub end_reason: Option<String>,
+    /// Present on blind steps; `None` on run-controller steps.
+    pub micro: Option<MicroSummary>,
+}
+
+impl TransitionRecord {
+    /// Build a record from a captured pre-action observation and its legal set.
+    pub fn new(
+        run_id: impl Into<String>,
+        seed: u64,
+        step: usize,
+        observation: MacroObservation,
+        legal_actions: Vec<MacroAction>,
+    ) -> Self {
+        let chosen_action_index = None;
+        let legal_mask = legal_mask(&legal_actions);
+        let legal_actions = legal_action_records(&legal_actions);
+        Self {
+            schema_version: SCHEMA_VERSION,
+            schema_name: SCHEMA_NAME.to_string(),
+            run_id: run_id.into(),
+            seed,
+            step,
+            stage: observation.stage.clone(),
+            ante: observation.ante,
+            blind: observation.blind.clone(),
+            observation,
+            legal_actions,
+            legal_mask,
+            chosen_action_index,
+            chosen_action: None,
+            reward: 0.0,
+            done: false,
+            win: None,
+            final_ante: None,
+            end_reason: None,
+            micro: None,
+        }
+    }
+
+    /// Compact one-line JSON, suitable for JSONL.
+    pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
+/// A micro (blind) decision summary attached to a blind-step record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MicroSummary {
+    /// `"play"` or `"discard"`.
+    pub action: String,
+    pub predicted: Option<f64>,
+    pub p_clear: Option<f64>,
+    pub expected_cash: Option<f64>,
+    pub config: MicroConfigSummary,
+    pub outcome: MicroOutcome,
+}
+
+/// The Micro configuration used for a decision, so train/eval mismatch is
+/// visible in the data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MicroConfigSummary {
+    pub worlds: usize,
+    pub risk_epsilon: f64,
+    pub recursive_depth: usize,
+    pub search_budget_ms: Option<u64>,
+    pub fast_scoring: bool,
+}
+
+/// Observed result of one Micro decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MicroOutcome {
+    pub cleared_blind: bool,
+    pub lost_run: bool,
+    /// Score gained by the hand, when the blind did not end (a cleared blind
+    /// resets the running score before this is observable).
+    pub score_delta: Option<f64>,
+    pub money_delta: i64,
+}
+
+/// Appends [`TransitionRecord`]s to a JSONL file.
+#[derive(Debug)]
+pub struct TransitionLogger {
+    path: PathBuf,
+    writer: BufWriter<File>,
+}
+
+impl TransitionLogger {
+    /// Create or append to `path`, creating parent directories as needed.
+    pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        Ok(Self {
+            path,
+            writer: BufWriter::new(file),
+        })
+    }
+
+    /// Path this logger writes to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append one record as a JSON line.
+    pub fn append(&mut self, record: &TransitionRecord) -> io::Result<()> {
+        self.append_json(record)
+    }
+
+    /// Append any serialisable value as one JSON line.
+    pub fn append_json<T: Serialize>(&mut self, value: &T) -> io::Result<()> {
+        let line = serde_json::to_string(value).map_err(io::Error::other)?;
+        debug_assert!(!line.contains('\n'), "JSONL records must be one line");
+        self.writer.write_all(line.as_bytes())?;
+        self.writer.write_all(b"\n")
+    }
+
+    /// Flush buffered bytes to the file.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use balatro_rs::{
+        available::Available,
+        card::{Card, Suit, Value},
+        config::Config,
+        deck::Deck,
+        game::Game,
+        stage::{Blind, Stage},
+    };
+
+    use super::*;
+    use crate::engine::macros::actions::legal_macro_actions;
+
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let unique = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "jimbo-transition-{label}-{}-{nanos}-{unique}.jsonl",
+            std::process::id()
+        ))
+    }
+
+    fn shop_game() -> Game {
+        let mut game = Game::new(Config::new());
+        game.stage = Stage::Shop();
+        game.money = 10;
+        game
+    }
+
+    fn hidden_hand_game() -> Game {
+        let hidden = Card::new(Value::Ace, Suit::Heart);
+        let visible = Card::new(Value::Two, Suit::Club);
+        let mut game = Game::new(Config::new());
+        game.stage = Stage::Blind(Blind::Small);
+        game.blind = Some(Blind::Small);
+        game.deck = Deck::new();
+        game.available = Available::from_cards(vec![(hidden, false), (visible, false)]);
+        game.hide_card(hidden.id);
+        game
+    }
+
+    fn read_lines(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .expect("read log")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn logger_writes_one_valid_json_object_per_line() {
+        let path = temp_path("basic");
+        let game = shop_game();
+        let observation = MacroObservation::from_game(&game);
+        let legal = legal_macro_actions(&game);
+        let chosen_index = legal
+            .iter()
+            .position(|action| *action == MacroAction::LeaveShop);
+        let mut record = TransitionRecord::new("run-0", 0x1234, 7, observation, legal);
+        record.chosen_action = Some(MacroAction::LeaveShop);
+        record.chosen_action_index = chosen_index;
+
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        logger.append(&record).expect("append");
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let lines = read_lines(&path);
+        assert_eq!(lines.len(), 1);
+        let value: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid JSON");
+        assert_eq!(value["schema_version"], SCHEMA_VERSION);
+        assert_eq!(value["schema_name"], SCHEMA_NAME);
+        assert_eq!(value["stage"], "shop");
+        assert_eq!(value["chosen_action"], "LeaveShop");
+        assert!(
+            value["legal_actions"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
+        assert_eq!(value["reward"], 0.0);
+        assert_eq!(value["done"], false);
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn terminal_record_carries_outcome_and_final_ante() {
+        let path = temp_path("terminal");
+        let game = shop_game();
+        let mut record = TransitionRecord::new(
+            "run-0",
+            42,
+            99,
+            MacroObservation::from_game(&game),
+            legal_macro_actions(&game),
+        );
+        record.done = true;
+        record.win = Some(false);
+        record.reward = -1.0;
+        record.final_ante = Some(8);
+        record.end_reason = Some("lose".to_string());
+
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        logger.append(&record).expect("append");
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let lines = read_lines(&path);
+        let value: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid JSON");
+        assert_eq!(value["done"], true);
+        assert_eq!(value["win"], false);
+        assert_eq!(value["reward"], -1.0);
+        assert_eq!(value["final_ante"], 8);
+        assert_eq!(value["end_reason"], "lose");
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn hidden_hand_identity_is_absent_from_the_log() {
+        let path = temp_path("hidden");
+        let game = hidden_hand_game();
+        let record = TransitionRecord::new(
+            "run-hidden",
+            7,
+            1,
+            MacroObservation::from_game(&game),
+            legal_macro_actions(&game),
+        );
+
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        logger.append(&record).expect("append");
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("\"ace\""), "leaked rank: {text}");
+        assert!(!text.contains("\"heart\""), "leaked suit: {text}");
+        let value: serde_json::Value = serde_json::from_str(text.trim()).expect("valid JSON");
+        assert_eq!(value["stage"], "blind");
+        assert_eq!(value["observation"]["hidden_hand_count"], 1);
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn step_cap_is_terminal_without_a_win_flag() {
+        let path = temp_path("cap");
+        let game = shop_game();
+        let mut record = TransitionRecord::new(
+            "run-cap",
+            1,
+            2,
+            MacroObservation::from_game(&game),
+            legal_macro_actions(&game),
+        );
+        record.done = true;
+        record.win = None;
+        record.reward = 0.0;
+        record.final_ante = Some(1);
+        record.end_reason = Some("step_cap".to_string());
+
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        logger.append(&record).expect("append");
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let lines = read_lines(&path);
+        let value: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid JSON");
+        assert_eq!(value["done"], true);
+        assert_eq!(value["end_reason"], "step_cap");
+        assert!(value["win"].is_null());
+
+        fs::remove_file(path).ok();
+    }
+}

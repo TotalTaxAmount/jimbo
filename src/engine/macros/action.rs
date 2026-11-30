@@ -50,13 +50,16 @@ use balatro_rs::{
     stage::{Blind, Stage},
 };
 use log::debug;
+use serde::{Deserialize, Serialize};
 
 use crate::balatrobot::{BalatroBot, BotResult};
+
+use super::observation::blind_key;
 
 /// One run-level action, addressable in the simulator and the live client.
 ///
 /// See the [module docs](self) for the index conventions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MacroAction {
     // --- blind select ----------------------------------------------------
     SelectBlind(Blind),
@@ -87,6 +90,34 @@ pub enum MacroAction {
 }
 
 impl MacroAction {
+    /// Stable, human-readable encoding used by logs and dataset manifests.
+    ///
+    /// The key is independent of Rust's `Debug` output, so it can be compared
+    /// across runs and schema versions.
+    pub fn key(&self) -> String {
+        match self {
+            Self::SelectBlind(blind) => format!("select_blind:{}", blind_key(*blind)),
+            Self::SkipBlind(blind) => format!("skip_blind:{}", blind_key(*blind)),
+            Self::BuyJoker(index) => format!("buy_joker:{index}"),
+            Self::BuyConsumable(index) => format!("buy_consumable:{index}"),
+            Self::BuyVoucher(index) => format!("buy_voucher:{index}"),
+            Self::BuyPlayingCard(index) => format!("buy_playing_card:{index}"),
+            Self::BuyPack(index) => format!("buy_pack:{index}"),
+            Self::SellJoker(index) => format!("sell_joker:{index}"),
+            Self::SellConsumable(index) => format!("sell_consumable:{index}"),
+            Self::UseConsumable { index, targets } => {
+                format!("use_consumable:{index}:{}", target_key(targets))
+            }
+            Self::Reroll => "reroll".to_string(),
+            Self::LeaveShop => "leave_shop".to_string(),
+            Self::PickPackCard { index, targets } => {
+                format!("pick_pack_card:{index}:{}", target_key(targets))
+            }
+            Self::SkipPack => "skip_pack".to_string(),
+            Self::CashOut => "cash_out".to_string(),
+        }
+    }
+
     /// Apply the action to a simulator game.
     ///
     /// The action is resolved against the current state and handed to
@@ -352,6 +383,15 @@ impl MacroAction {
     }
 }
 
+fn target_key(targets: &[usize]) -> String {
+    let inner = targets
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{inner}]")
+}
+
 /// The `(min, max)` target range of a shop/inventory consumable.
 pub fn consumable_target_range(consumable: &Consumable) -> (usize, usize) {
     match consumable {
@@ -362,7 +402,7 @@ pub fn consumable_target_range(consumable: &Consumable) -> (usize, usize) {
 }
 
 /// The `(min, max)` target range of a pack content.
-fn content_targets(content: &PackContent) -> (usize, usize) {
+pub(crate) fn content_targets(content: &PackContent) -> (usize, usize) {
     match content {
         PackContent::Tarot(tarot) => (tarot.min_targets(), tarot.max_targets()),
         PackContent::Spectral(spectral) => (spectral.min_targets(), spectral.max_targets()),

@@ -171,10 +171,10 @@ fn best_joker(game: &Game, floor: usize) -> Option<usize> {
 
 fn joker_score(joker: &Jokers) -> i32 {
     let key = match joker.id() {
-        "j_blueprint" | "j_brainstorm" | "j_baron" | "j_mime" | "j_hologram"
-        | "j_campfire" | "j_obelisk" | "j_constellation" | "j_flash" | "j_supernova"
-        | "j_hit_the_road" | "j_loyalty_card" | "j_lucky_cat" | "j_glass" | "j_steel_joker"
-        | "j_ancient" | "j_idol" | "j_triboulet" | "j_yorick" | "j_stencil" => 200,
+        "j_blueprint" | "j_brainstorm" | "j_baron" | "j_mime" | "j_hologram" | "j_campfire"
+        | "j_obelisk" | "j_constellation" | "j_flash" | "j_supernova" | "j_hit_the_road"
+        | "j_loyalty_card" | "j_lucky_cat" | "j_glass" | "j_steel_joker" | "j_ancient"
+        | "j_idol" | "j_triboulet" | "j_yorick" | "j_stencil" => 200,
         "j_egg" | "j_rocket" | "j_to_the_moon" | "j_golden" | "j_business" | "j_bull"
         | "j_bootstraps" | "j_ceremonial" | "j_green_joker" | "j_ride_the_bus"
         | "j_spare_trousers" | "j_fortune_teller" | "j_midas_mask" | "j_trading" => 160,
