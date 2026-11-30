@@ -7,13 +7,10 @@
 mod action;
 pub mod policy;
 
-pub use action::MacroAction;
+pub use action::{MacroAction, consumable_target_range};
 pub use policy::shop_action;
 
-use balatro_rs::{
-    game::Game,
-    stage::{Blind, BlindExt, Stage},
-};
+use balatro_rs::{game::Game, stage::Stage};
 
 /// Tunables for the run-level policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,10 +45,7 @@ impl Macro {
     /// controller) and stop at End.
     pub fn run_action(&self, game: &Game) -> Option<MacroAction> {
         match game.stage {
-            Stage::PreBlind() => {
-                let blind = game.blind.map(|blind| blind.next()).unwrap_or(Blind::Small);
-                Some(MacroAction::SelectBlind(blind))
-            }
+            Stage::PreBlind() => Some(MacroAction::SelectBlind(game.next_blind())),
             Stage::PostBlind() => Some(MacroAction::CashOut),
             Stage::Shop() => Some(self.shop_action(game).unwrap_or(MacroAction::LeaveShop)),
             Stage::PackOpen() => Some(MacroAction::SkipPack),

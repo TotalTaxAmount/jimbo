@@ -180,6 +180,14 @@ pub struct GameState {
     pub ante_num: usize,
     #[serde(default)]
     pub skips: usize,
+    /// The client's `G.GAME.blind_on_deck` at BLIND_SELECT (`Small`, `Big`,
+    /// `Boss`). Optional so older payloads keep parsing.
+    #[serde(default)]
+    pub blind_on_deck: Option<String>,
+    /// Run-level unused-discard total (`G.GAME.unused_discards`), used by the
+    /// Garbage tag. Optional so older payloads keep parsing.
+    #[serde(default)]
+    pub unused_discards: Option<usize>,
     #[serde(deserialize_with = "number::i64")]
     pub money: i64,
     pub deck: Option<String>,
@@ -423,7 +431,23 @@ fn build_game(obs: GameState) -> Game {
     game.reroll_cost = obs.round.reroll_cost;
     game.ante_current = ante(obs.ante_num);
     game.blind = blind;
+    game.unused_discards = obs.unused_discards.unwrap_or(0);
+    game.unused_discards_observed = obs.unused_discards.is_some();
+    // Run-level hands played feed the Handy tag. The per-hand `played`
+    // counters are the only import source; their sum is the run total.
+    game.total_hands_played = obs.hands.values().map(|hand| hand.played).sum();
     game.stage = stage_for(&obs.state, blind, obs.won);
+    // The client exposes the on-deck blind directly; older payloads can be
+    // recovered from the blind panes' SELECT status. It is only meaningful at
+    // BLIND_SELECT, and the simulator derives it from `blind` everywhere else.
+    game.blind_on_deck = if matches!(game.stage, Stage::PreBlind()) {
+        obs.blind_on_deck
+            .as_deref()
+            .and_then(blind_from_client)
+            .or_else(|| select_blind(&obs.blinds))
+    } else {
+        None
+    };
     game.required_score_override = active
         .map(|blind| blind.chips)
         .filter(|chips| *chips > 0.0)
@@ -691,6 +715,30 @@ fn current_blind(blinds: &Blinds) -> Option<Blind> {
         Some(Blind::Boss)
     } else {
         None
+    }
+}
+
+/// The blind whose pane is selectable at BLIND_SELECT. This is the fallback
+/// for older payloads that do not expose `G.GAME.blind_on_deck`.
+fn select_blind(blinds: &Blinds) -> Option<Blind> {
+    if blinds.small.status == "SELECT" {
+        Some(Blind::Small)
+    } else if blinds.big.status == "SELECT" {
+        Some(Blind::Big)
+    } else if blinds.boss.status == "SELECT" {
+        Some(Blind::Boss)
+    } else {
+        None
+    }
+}
+
+/// Parse `G.GAME.blind_on_deck` (`Small`, `Big`, `Boss`).
+fn blind_from_client(name: &str) -> Option<Blind> {
+    match name.to_ascii_lowercase().as_str() {
+        "small" => Some(Blind::Small),
+        "big" => Some(Blind::Big),
+        "boss" => Some(Blind::Boss),
+        _ => None,
     }
 }
 
@@ -2094,6 +2142,64 @@ mod tests {
         assert_eq!(game.jokers.len(), 1);
         assert_eq!(game.jokers[0].id(), "j_joker");
         assert!(matches!(game.stage, Stage::Blind(Blind::Small)));
+    }
+
+    #[test]
+    fn parses_blind_on_deck_at_blind_select() {
+        let mut state = sample_state();
+        state["state"] = json!("BLIND_SELECT");
+        state["blinds"]["small"]["status"] = json!("DEFEATED");
+        state["blinds"]["big"]["status"] = json!("SELECT");
+        state["blinds"]["boss"]["status"] = json!("UPCOMING");
+        state["blind_on_deck"] = json!("Big");
+
+        let game = parse_gamestate(state).expect("blind select state should parse");
+        assert!(matches!(game.stage, Stage::PreBlind()));
+        assert_eq!(game.blind, None);
+        assert_eq!(game.blind_on_deck, Some(Blind::Big));
+        assert_eq!(game.next_blind(), Blind::Big);
+    }
+
+    #[test]
+    fn derives_blind_on_deck_from_select_panes_for_older_payloads() {
+        let mut state = sample_state();
+        state["state"] = json!("BLIND_SELECT");
+        state["blinds"]["small"]["status"] = json!("SKIPPED");
+        state["blinds"]["big"]["status"] = json!("SELECT");
+        state["blinds"]["boss"]["status"] = json!("UPCOMING");
+
+        let game = parse_gamestate(state).expect("blind select state should parse");
+        assert_eq!(game.blind_on_deck, Some(Blind::Big));
+        assert_eq!(game.next_blind(), Blind::Big);
+
+        // Outside BLIND_SELECT the current blind is authoritative.
+        let mut state = sample_state();
+        state["blind_on_deck"] = json!("Boss");
+        let game = parse_gamestate(state).expect("selecting hand state should parse");
+        assert!(matches!(game.stage, Stage::Blind(Blind::Small)));
+        assert_eq!(game.blind_on_deck, None);
+        assert_eq!(game.next_blind(), Blind::Big);
+    }
+
+    #[test]
+    fn imports_unused_discards_and_total_hands_played() {
+        let mut state = sample_state();
+        state["unused_discards"] = json!(7);
+        state["hands"]["High Card"]["played"] = json!(2);
+        state["hands"]["Pair"]["played"] = json!(3);
+
+        let game = parse_gamestate(state).expect("tag counters should parse");
+        assert_eq!(game.unused_discards, 7);
+        assert!(game.unused_discards_observed);
+        assert_eq!(game.total_hands_played, 5);
+
+        // Older payloads omit the counter; keep the value but mark it
+        // unobserved so the differential harness does not compare zeros.
+        let mut state = sample_state();
+        state["unused_discards"] = serde_json::Value::Null;
+        let game = parse_gamestate(state).expect("legacy state should parse");
+        assert_eq!(game.unused_discards, 0);
+        assert!(!game.unused_discards_observed);
     }
 
     #[test]

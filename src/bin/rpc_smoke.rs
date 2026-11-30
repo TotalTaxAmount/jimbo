@@ -28,7 +28,7 @@ use balatro_rs::{
     consumable::Consumable,
     game::Game,
     pack::{PackCategory, PackContent, PackSize},
-    stage::{Blind, BlindExt, Stage},
+    stage::Stage,
     voucher::Voucher,
 };
 use jimbo::{
@@ -439,7 +439,7 @@ async fn smoke_shop(bot: &BalatroBot, checks: &mut Checks) -> SmokeResult<()> {
         matches!(before.stage, Stage::PreBlind()),
         format!("stage {:?}", before.stage),
     );
-    let blind = next_blind(&before);
+    let blind = before.next_blind();
     let skips = before.skips;
     let after = MacroAction::SkipBlind(blind)
         .execute_live(bot, &before)
@@ -452,7 +452,7 @@ async fn smoke_shop(bot: &BalatroBot, checks: &mut Checks) -> SmokeResult<()> {
             after.skips, after.stage
         ),
     );
-    let blind = next_blind(&after);
+    let blind = after.next_blind();
     let game = MacroAction::SelectBlind(blind)
         .execute_live(bot, &after)
         .await?;
@@ -567,11 +567,6 @@ fn affordable_joker_shelf(game: &Game) -> Option<usize> {
         .jokers
         .iter()
         .position(|offer| offer.free || offer.cost as i64 <= game.money as i64)
-}
-
-/// The blind a blind-select/skip action must name: the client's next blind.
-fn next_blind(game: &Game) -> Blind {
-    game.blind.map(|blind| blind.next()).unwrap_or(Blind::Small)
 }
 
 /// Poll the client until the shop is reached, fast-forwarding the first blind.

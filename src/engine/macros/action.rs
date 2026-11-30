@@ -47,7 +47,7 @@ use balatro_rs::{
     game::Game,
     pack::PackContent,
     shop::ShopOffer,
-    stage::{Blind, BlindExt, Stage},
+    stage::{Blind, Stage},
 };
 use log::debug;
 
@@ -156,7 +156,7 @@ impl MacroAction {
                     .ok_or(GameError::InvalidAction)?;
                 validate_targets(
                     game.available.cards().len(),
-                    consumable_targets(&consumable),
+                    consumable_target_range(&consumable),
                     targets,
                 )
                 .map_err(|_| GameError::InvalidAction)?;
@@ -298,7 +298,7 @@ impl MacroAction {
                 })?;
                 validate_targets(
                     game.available.cards().len(),
-                    consumable_targets(&consumable),
+                    consumable_target_range(&consumable),
                     targets,
                 )
                 .map_err(|reason| bot_error_string(format!("use consumable {index}: {reason}")))?;
@@ -353,7 +353,7 @@ impl MacroAction {
 }
 
 /// The `(min, max)` target range of a shop/inventory consumable.
-fn consumable_targets(consumable: &Consumable) -> (usize, usize) {
+pub fn consumable_target_range(consumable: &Consumable) -> (usize, usize) {
     match consumable {
         Consumable::Tarot(tarot) => (tarot.min_targets(), tarot.max_targets()),
         Consumable::Spectral(spectral) => (spectral.min_targets(), spectral.max_targets()),
@@ -438,7 +438,7 @@ fn require_stage(game: &Game, action: &str, allowed: impl Fn(&Stage) -> bool) ->
 /// that blind. This prevents a stale plan from skipping or entering the
 /// wrong one.
 fn require_next_blind(game: &Game, blind: Blind) -> BotResult<()> {
-    let expected = game.blind.map(|blind| blind.next()).unwrap_or(Blind::Small);
+    let expected = game.next_blind();
     if blind == expected {
         Ok(())
     } else {
@@ -906,6 +906,14 @@ mod tests {
 
         game.blind = Some(Blind::Small);
         assert!(require_next_blind(&game, Blind::Big).is_ok());
+        assert!(require_next_blind(&game, Blind::Small).is_err());
+
+        // At BLIND_SELECT the client can clear the current blind while the
+        // on-deck value remains authoritative.
+        game.blind = None;
+        game.stage = Stage::PreBlind();
+        game.blind_on_deck = Some(Blind::Boss);
+        assert!(require_next_blind(&game, Blind::Boss).is_ok());
         assert!(require_next_blind(&game, Blind::Small).is_err());
     }
 }
