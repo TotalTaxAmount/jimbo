@@ -18,7 +18,8 @@ pub struct BalatroBot {
     rpc: RpcClient,
 }
 
-type BotResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+/// Result type for live client calls: the post-action state or a boxed error.
+pub type BotResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 impl BalatroBot {
     pub fn new(ip: &str, port: u16) -> Self {

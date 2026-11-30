@@ -20,7 +20,10 @@ use crate::{
     },
 };
 
+pub mod macro_action;
 pub mod micro;
+
+pub use macro_action::MacroAction;
 
 /// Compare a predicted hand score with the score delta the game reported.
 ///

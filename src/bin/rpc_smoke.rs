@@ -1,10 +1,13 @@
-//! Live-only smoke test for the shop and pack RPC wrappers.
+//! Live-only smoke test for the shop, pack, and macro action mapping.
 //!
 //! Starts a fresh Red/White run, fast-forwards the first blind into a shop, and
-//! exercises the wrappers that macro actions will use: `reroll`, the typed
+//! exercises the wrappers that macro actions use: `reroll`, the typed
 //! `buy_*` calls, `sell_joker`/`sell_consumable`, `use_consumable` (with and
 //! without hand targets), and `buy_pack` + `pick_pack`/`skip_pack`, followed by
-//! `skip_blind`.
+//! `skip_blind`. It also drives `MacroAction::execute_live`, which resolves
+//! model shelf indices to the client's offer indices, for a buy/sell/reroll,
+//! then leaves the shop through the macro mapping and skips/selects a blind
+//! the same way.
 //!
 //! Assertions look at post-state only (stage, money, offer and inventory
 //! counts, deck size) so a balance patch or a different hand cannot break the
@@ -25,10 +28,13 @@ use balatro_rs::{
     consumable::Consumable,
     game::Game,
     pack::{PackCategory, PackContent, PackSize},
-    stage::Stage,
+    stage::{Blind, BlindExt, Stage},
     voucher::Voucher,
 };
-use jimbo::balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT};
+use jimbo::{
+    balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
+    engine::MacroAction,
+};
 use serde_json::json;
 use tokio::time::sleep;
 
@@ -401,7 +407,10 @@ async fn smoke_shop(bot: &BalatroBot, checks: &mut Checks) -> SmokeResult<()> {
     // The shelf only holds two packs, so free a slot with an added Standard
     // Mega pack. Its contents are always playing cards, which never need
     // targets.
-    let game = check_mega_pack(bot, game, checks).await?;
+    check_mega_pack(bot, game, checks).await?;
+
+    // --- macro action mapping --------------------------------------------
+    let game = check_macro_shop_actions(bot, checks).await?;
 
     // --- voucher (last: discounts can change later prices) ---------------
     if let Some((index, voucher, cost)) = affordable_voucher(&game) {
@@ -422,23 +431,31 @@ async fn smoke_shop(bot: &BalatroBot, checks: &mut Checks) -> SmokeResult<()> {
         checks.skip("buy voucher", "no affordable unowned voucher on the shelf");
     }
 
-    // --- leave the shop and skip a blind --------------------------------
-    let before = bot.next_round().await?;
+    // --- leave the shop, skip and select a blind (macro mapping) ---------
+    let game = bot.get_gamestate().await?;
+    let before = MacroAction::LeaveShop.execute_live(bot, &game).await?;
     checks.check(
-        "leave shop",
+        "macro leave shop",
         matches!(before.stage, Stage::PreBlind()),
         format!("stage {:?}", before.stage),
     );
+    let blind = next_blind(&before);
     let skips = before.skips;
-    let after = bot.skip_blind().await?;
+    let after = MacroAction::SkipBlind(blind)
+        .execute_live(bot, &before)
+        .await?;
     checks.check(
-        "skip blind",
+        "macro skip blind",
         matches!(after.stage, Stage::PreBlind()) && after.skips == skips + 1,
-        format!("stage {:?}, skips {skips} -> {}", after.stage, after.skips),
+        format!(
+            "{blind:?}: skips {skips} -> {}, stage {:?}",
+            after.skips, after.stage
+        ),
     );
-
-    // --- use a target-bearing consumable in SELECTING_HAND ---------------
-    let game = bot.select_blind().await?;
+    let blind = next_blind(&after);
+    let game = MacroAction::SelectBlind(blind)
+        .execute_live(bot, &after)
+        .await?;
     if !matches!(game.stage, Stage::Blind(_)) {
         checks.skip(
             "use consumable with targets",
@@ -473,6 +490,88 @@ async fn smoke_shop(bot: &BalatroBot, checks: &mut Checks) -> SmokeResult<()> {
     }
 
     Ok(())
+}
+
+/// Exercise the macro mapping on the live client.
+///
+/// Every action here is chosen from ordinary model indices: the shelf slot a
+/// joker sits in, the last inventory slot, the open shop. `MacroAction` is
+/// responsible for resolving those to the client's offer indices and calling
+/// the typed wrappers.
+async fn check_macro_shop_actions(bot: &BalatroBot, checks: &mut Checks) -> SmokeResult<Game> {
+    // Deterministic budget for the buy/sell/reroll checks; this is the
+    // test-only `set` endpoint.
+    let game = bot.set(json!({ "money": 30 })).await?;
+
+    if let Some(shelf) = affordable_joker_shelf(&game) {
+        let offer = &game.shop.jokers[shelf];
+        let (cost, free, client) = (offer.cost, offer.free, offer.client_index());
+        let (money, count) = (game.money as i64, game.jokers.len());
+        let after = MacroAction::BuyJoker(shelf)
+            .execute_live(bot, &game)
+            .await?;
+        let expected = if free { 0 } else { cost as i64 };
+        checks.check(
+            "macro buy joker",
+            matches!(after.stage, Stage::Shop())
+                && money - after.money as i64 == expected
+                && after.jokers.len() == count + 1,
+            format!(
+                "shelf {shelf} (client {client:?}), money {money} -> {}, jokers {count} -> {}",
+                after.money,
+                after.jokers.len()
+            ),
+        );
+
+        if let Some(sell) = after.jokers.len().checked_sub(1) {
+            let (money, count) = (after.money as i64, after.jokers.len());
+            let sold = MacroAction::SellJoker(sell)
+                .execute_live(bot, &after)
+                .await?;
+            checks.check(
+                "macro sell joker",
+                matches!(sold.stage, Stage::Shop())
+                    && sold.money as i64 > money
+                    && sold.jokers.len() + 1 == count,
+                format!(
+                    "slot {sell}, money {money} -> {}, jokers {count} -> {}",
+                    sold.money,
+                    sold.jokers.len()
+                ),
+            );
+        }
+    } else {
+        checks.skip("macro buy joker", "no affordable joker on the shelf");
+    }
+
+    // Reroll through the macro mapping. The mapping reads the shop state it
+    // is given, so re-read it after the buy/sell.
+    let game = bot.get_gamestate().await?;
+    let (money, cost) = (game.money as i64, game.reroll_cost as i64);
+    let after = MacroAction::Reroll.execute_live(bot, &game).await?;
+    let paid = money - after.money as i64;
+    checks.check(
+        "macro reroll",
+        matches!(after.stage, Stage::Shop()) && (cost == 0 || paid == cost),
+        format!(
+            "money {money} -> {} (cost {cost}), reroll cost now {}",
+            after.money, after.reroll_cost
+        ),
+    );
+    Ok(after)
+}
+
+/// The model shelf index of the first affordable joker.
+fn affordable_joker_shelf(game: &Game) -> Option<usize> {
+    game.shop
+        .jokers
+        .iter()
+        .position(|offer| offer.free || offer.cost as i64 <= game.money as i64)
+}
+
+/// The blind a blind-select/skip action must name: the client's next blind.
+fn next_blind(game: &Game) -> Blind {
+    game.blind.map(|blind| blind.next()).unwrap_or(Blind::Small)
 }
 
 /// Poll the client until the shop is reached, fast-forwarding the first blind.
