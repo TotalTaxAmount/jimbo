@@ -103,8 +103,15 @@ enum Suite {
     Exotic,
     Planner,
     Boss,
-    /// Live-only ante progression: Small -> Big -> Pillar in one run.
-    Pillar,
+}
+
+/// Boss rows normally force one blind. The Pillar ante-walk is the exception:
+/// it starts at Small and clears through Big to reach the boss.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ScenarioRunner {
+    #[default]
+    Boss,
+    PillarAnte,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -198,6 +205,8 @@ struct Scenario {
     diff: DiffPolicy,
     /// Set for `Suite::Boss` scenarios: the boss forced on the live client.
     boss: Option<BossBlind>,
+    /// Which boss runner executes this row.
+    runner: ScenarioRunner,
 }
 
 impl Scenario {
@@ -221,6 +230,7 @@ impl Scenario {
             initial_chips: None,
             diff: DiffPolicy::Exact,
             boss: None,
+            runner: ScenarioRunner::Boss,
         }
     }
 
@@ -243,6 +253,7 @@ impl Scenario {
             initial_chips: None,
             diff: DiffPolicy::Exact,
             boss: None,
+            runner: ScenarioRunner::Boss,
         }
     }
 
@@ -260,6 +271,7 @@ impl Scenario {
             initial_chips: None,
             diff: DiffPolicy::Exact,
             boss: None,
+            runner: ScenarioRunner::Boss,
         }
     }
 
@@ -282,6 +294,7 @@ impl Scenario {
             initial_chips: None,
             diff: DiffPolicy::Boss,
             boss: Some(boss),
+            runner: ScenarioRunner::Boss,
         }
     }
 
@@ -303,13 +316,14 @@ impl Scenario {
             cards: Vec::new(),
             play: Vec::new(),
             hands: 4,
-            suite: Suite::Pillar,
+            suite: Suite::Boss,
             steps: Vec::new(),
             initial_money: None,
             initial_discards: None,
             initial_chips: None,
             diff: DiffPolicy::Exact,
             boss: Some(BossBlind::Pillar),
+            runner: ScenarioRunner::PillarAnte,
         }
     }
 
@@ -559,10 +573,6 @@ fn planner_scenarios() -> Vec<Scenario> {
     ]
 }
 
-fn pillar_scenarios() -> Vec<Scenario> {
-    vec![Scenario::pillar("pillar:small_big_boss")]
-}
-
 fn boss_scenarios() -> Vec<Scenario> {
     let mut out: Vec<Scenario> = BossBlind::iter().map(Scenario::boss).collect();
     // Start-state only: the Needle must clamp the round to a single play.
@@ -779,7 +789,9 @@ fn boss_scenarios() -> Vec<Scenario> {
             "boss:amber:jokers",
             vec![Step::PlayIndices(vec![0])],
         )
-        .with_jokers(&[j("j_joker"), j("j_blueprint"), j("j_baron")])
+        // One Joker keeps the live score independent of Amber's random lineup
+        // order. Multi-Joker permutation scoring is covered by unit tests.
+        .with_jokers(&[j("j_joker")])
         .with_diff(DiffPolicy::BossAction),
     );
     // Verdant Leaf debuffs every playing card; selling any Joker disables it.
@@ -809,6 +821,9 @@ fn boss_scenarios() -> Vec<Scenario> {
         )
         .with_jokers(&[j("j_joker")]),
     );
+    // Cross-blind Pillar case: Small -> Big -> Boss in one ante. Kept last
+    // because it starts a fresh run and is live-only.
+    out.push(Scenario::pillar("pillar:small_big_boss"));
     out
 }
 
@@ -1519,7 +1534,6 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
     out.extend(exotic_scenarios());
     out.extend(planner_scenarios());
     out.extend(boss_scenarios());
-    out.extend(pillar_scenarios());
 
     (out, skipped)
 }
@@ -2369,10 +2383,10 @@ async fn run_pillar(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> 
 
 async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
     if scenario.suite == Suite::Boss {
-        return run_boss(bot, scenario).await;
-    }
-    if scenario.suite == Suite::Pillar {
-        return run_pillar(bot, scenario).await;
+        return match scenario.runner {
+            ScenarioRunner::Boss => run_boss(bot, scenario).await,
+            ScenarioRunner::PillarAnte => run_pillar(bot, scenario).await,
+        };
     }
     for joker in &scenario.jokers {
         match Jokers::from_id(joker.key) {
@@ -3656,11 +3670,10 @@ async fn main() -> MatrixResult<()> {
                     "exotic" => Some(Suite::Exotic),
                     "planner" => Some(Suite::Planner),
                     "boss" => Some(Suite::Boss),
-                    "pillar" | "ante" => Some(Suite::Pillar),
                     "all" => None,
                     other => {
                         return Err(format!(
-                            "unknown suite {other}; expected score, exotic, planner, boss, pillar, ante, or all"
+                            "unknown suite {other}; expected score, exotic, planner, boss, or all"
                         )
                         .into());
                     }
@@ -3668,7 +3681,7 @@ async fn main() -> MatrixResult<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "matrix [--suite score|exotic|planner|boss|pillar|ante|all] [--boss bl_id|short_name] [--filter substring] [--limit N]"
+                    "matrix [--suite score|exotic|planner|boss|all] [--boss bl_id|short_name] [--filter substring] [--limit N]"
                 );
                 return Ok(());
             }
@@ -3741,7 +3754,7 @@ async fn main() -> MatrixResult<()> {
         }
     }
 
-    if suite == Some(Suite::Boss) || suite == Some(Suite::Pillar) || boss_filter.is_some() {
+    if suite == Some(Suite::Boss) || boss_filter.is_some() {
         // Leave the client in a usable blind-select state after boss forcing.
         if let Err(error) = bot.load(BASE_SELECT_SAVE).await {
             eprintln!("cleanup: could not restore the blind-select base: {error}");
