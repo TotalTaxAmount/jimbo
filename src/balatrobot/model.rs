@@ -14,8 +14,10 @@ use balatro_rs::{
     deck::Deck,
     game::Game,
     joker::{JokerEffects, Jokers, Stickers},
+    pack::{OpenPackState, Pack, PackCategory, PackContent, PackSize},
     planet::Planetarium,
     rank::HandRank,
+    shop::{CardOffer, ConsumableOffer, JokerOffer, PackOffer, VoucherOffer},
     stage::{Blind, End, Stage},
     tag::{Tag, TagInstance},
     voucher::{Voucher, Vouchers},
@@ -491,6 +493,7 @@ fn build_game(obs: GameState) -> Game {
     game.config.consumable_slots = obs.consumables.limit.max(2);
 
     game.vouchers = parse_vouchers(&obs.used_vouchers);
+    import_shop(&mut game, &obs);
     // `Game::interest_max()` already adds the voucher bonus on top of the
     // config base, so keep the base at 5 here.
     game.config.interest_max = 5;
@@ -1193,6 +1196,160 @@ fn parse_vouchers(used: &HashMap<String, String>) -> Vouchers {
     Vouchers::from_owned(owned)
 }
 
+/// Import the live shop shelves into `Game.shop`.
+///
+/// The client's card order is preserved, and each offer keeps the reported
+/// buy price. A reported buy price of zero is treated as a free/couponed
+/// offer (Coupon tag and similar); the model cannot distinguish a missing
+/// price from a zero price, so zero always means free.
+fn import_shop(game: &mut Game, obs: &GameState) {
+    for info in &obs.shop.cards {
+        import_shop_card(game, info);
+    }
+    for info in &obs.vouchers.cards {
+        import_voucher_offer(game, info);
+    }
+    for info in &obs.packs.cards {
+        import_pack_offer(game, info);
+    }
+    import_open_pack(game, obs);
+}
+
+fn import_shop_card(game: &mut Game, info: &CardInfo) {
+    let cost = info.cost.buy.max(0) as usize;
+    let free = cost == 0;
+    // The client classifies the card via `ability.set`; fall back to the key
+    // prefix for older payloads that omit it.
+    let kind = if info.set.is_empty() {
+        if info.key.starts_with("j_") {
+            "JOKER"
+        } else if info.key.starts_with('c') {
+            "CONSUMABLE"
+        } else {
+            "DEFAULT"
+        }
+    } else {
+        info.set.as_str()
+    };
+
+    match kind {
+        "JOKER" => match parse_joker(info) {
+            Some(joker) => game
+                .shop
+                .jokers
+                .push(JokerOffer::with_cost(joker, cost, free)),
+            None => warn!("skipping unknown shop joker {}", info.key),
+        },
+        "CONSUMABLE" | "TAROT" | "PLANET" | "SPECTRAL" => match parse_consumable(info) {
+            Some(consumable) => game
+                .shop
+                .consumables
+                .push(ConsumableOffer::with_cost(consumable, cost, free)),
+            None => warn!("skipping unknown shop consumable {}", info.key),
+        },
+        "DEFAULT" | "ENHANCED" => match parse_playing_card(info) {
+            Some(card) => game.shop.cards.push(CardOffer::with_cost(card, cost, free)),
+            None => warn!("skipping unparseable shop playing card {}", info.key),
+        },
+        other => warn!("unknown shop card set {other} for key {}", info.key),
+    }
+}
+
+fn import_voucher_offer(game: &mut Game, info: &CardInfo) {
+    let voucher = Voucher::from_id(&info.key)
+        .or_else(|| Voucher::iter().find(|voucher| voucher.name() == info.label));
+    let Some(voucher) = voucher else {
+        warn!("unknown shop voucher key {}", info.key);
+        return;
+    };
+    let cost = info.cost.buy.max(0) as usize;
+    let free = cost == 0;
+    // A shop should never re-offer a redeemed voucher, but the client is
+    // authoritative: keep the offer and flag it rather than inventing one.
+    let owned = game.vouchers.has(voucher);
+    game.shop
+        .vouchers
+        .push(VoucherOffer::with_owned(voucher, cost, free, owned));
+}
+
+/// Booster pack center keys are `p_<category>_<size>_<variant>`.
+fn pack_kind(key: &str) -> Option<(PackCategory, PackSize)> {
+    let rest = key.strip_prefix("p_")?;
+    let mut parts = rest.split('_');
+    let category = match parts.next()? {
+        "arcana" => PackCategory::Arcana,
+        "buffoon" => PackCategory::Buffoon,
+        "celestial" => PackCategory::Celestial,
+        "standard" => PackCategory::Standard,
+        "spectral" => PackCategory::Spectral,
+        _ => return None,
+    };
+    let size = match parts.next()? {
+        "normal" => PackSize::Normal,
+        "jumbo" => PackSize::Jumbo,
+        "mega" => PackSize::Mega,
+        _ => return None,
+    };
+    Some((category, size))
+}
+
+fn import_pack_offer(game: &mut Game, info: &CardInfo) {
+    let Some((category, size)) = pack_kind(&info.key) else {
+        warn!("unknown shop pack key {}", info.key);
+        return;
+    };
+    let cost = info.cost.buy.max(0) as usize;
+    let pack = Pack {
+        category,
+        size,
+        // Shelf packs hide their contents until bought/opened.
+        contents: Vec::new(),
+    };
+    game.shop
+        .packs
+        .push(PackOffer::with_cost(pack, cost, cost == 0));
+}
+
+fn pack_content(info: &CardInfo) -> Option<PackContent> {
+    match info.set.as_str() {
+        "JOKER" => parse_joker(info).map(PackContent::Joker),
+        "TAROT" | "PLANET" | "SPECTRAL" => match parse_consumable(info)? {
+            Consumable::Tarot(tarot) => Some(PackContent::Tarot(tarot)),
+            Consumable::Planet(planet) => Some(PackContent::Planet(planet)),
+            Consumable::Spectral(spectral) => Some(PackContent::Spectral(spectral)),
+        },
+        "DEFAULT" | "ENHANCED" => parse_playing_card(info).map(PackContent::PlayingCard),
+        other => {
+            warn!("unknown pack card set {other} for key {}", info.key);
+            None
+        }
+    }
+}
+
+/// Import the contents of an open booster (`SMODS_BOOSTER_OPENED`).
+///
+/// The client does not report which pack size was bought, and a 5-card (or
+/// 4-Joker) Jumbo and Mega pack are indistinguishable by contents alone, so
+/// the pick count defaults to the conservative single pick. Target
+/// requirements (hand-touching Tarots/Spectrals) are carried by the imported
+/// `Consumable` variants and enforced by the normal pack-pick flow.
+fn import_open_pack(game: &mut Game, obs: &GameState) {
+    if obs.pack.cards.is_empty() {
+        return;
+    }
+    let contents: Vec<PackContent> = obs.pack.cards.iter().filter_map(pack_content).collect();
+    if contents.is_empty() {
+        return;
+    }
+    let picks_remaining = 1;
+    let description = format!("Choose {picks_remaining} of {} cards", contents.len());
+    game.open_pack = Some(OpenPackState {
+        contents,
+        picks_remaining,
+        description,
+    });
+}
+
 /// The client's effect text is the authoritative description of its ruleset.
 /// Glass has been X2 in vanilla Balatro but some versions/modpacks use X1.5,
 /// so read the multiplier from any Glass card we can see.
@@ -1465,6 +1622,19 @@ mod tests {
             "modifier": {},
             "state": {},
             "cost": { "sell": 0, "buy": 0 }
+        })
+    }
+
+    fn shop_card(id: usize, key: &str, set: &str, label: &str, buy: i64) -> serde_json::Value {
+        json!({
+            "id": id,
+            "key": key,
+            "set": set,
+            "label": label,
+            "value": { "effect": "" },
+            "modifier": {},
+            "state": {},
+            "cost": { "sell": 0, "buy": buy }
         })
     }
 
@@ -2387,5 +2557,169 @@ mod tests {
                 TagInstance::new(Tag::Orbital),
             ]
         );
+    }
+
+    #[test]
+    fn imports_shop_offers_in_order_with_costs_and_modifiers() {
+        let mut state = sample_state();
+        state["state"] = json!("SHOP");
+        let mut joker = shop_card(50, "j_joker", "JOKER", "Joker", 5);
+        joker["modifier"] = json!({
+            "edition": "NEGATIVE",
+            "eternal": true,
+            "perishable": 2,
+            "rental": true
+        });
+        joker["state"] = json!({ "ability": { "extra": 1 } });
+        state["shop"]["cards"] = json!([
+            joker,
+            shop_card(51, "c_mercury", "PLANET", "Mercury", 3),
+            shop_card(52, "c_fool", "TAROT", "The Fool", 0),
+            shop_card(53, "S_A", "DEFAULT", "Ace of Spades", 1),
+            // An unaffordable offer is still imported; the caller decides.
+            shop_card(54, "j_blueprint", "JOKER", "Blueprint", 999),
+        ]);
+
+        let game = parse_gamestate(state).expect("shop state should parse");
+
+        let jokers: Vec<&str> = game
+            .shop
+            .jokers
+            .iter()
+            .map(|offer| offer.item.id())
+            .collect();
+        assert_eq!(jokers, vec!["j_joker", "j_blueprint"]);
+        let offer = &game.shop.jokers[0];
+        assert_eq!(offer.item.id(), "j_joker");
+        assert_eq!(offer.cost, 5);
+        assert!(!offer.free);
+        assert_eq!(offer.item.edition(), Edition::Negative);
+        let stickers = offer.item.stickers();
+        assert!(stickers.eternal);
+        assert!(stickers.perishable);
+        assert!(stickers.rental);
+        assert_eq!(game.shop.jokers[1].cost, 999);
+        assert!(!game.shop.jokers[1].free);
+
+        // Shop consumable order is preserved exactly.
+        let consumables: Vec<&str> = game
+            .shop
+            .consumables
+            .iter()
+            .map(|offer| offer.item.name())
+            .collect();
+        assert_eq!(consumables, vec!["Mercury", "The Fool"]);
+        assert_eq!(game.shop.consumables[0].cost, 3);
+        // A zero buy price is the client's signal for a free offer.
+        assert_eq!(game.shop.consumables[1].cost, 0);
+        assert!(game.shop.consumables[1].free);
+
+        assert_eq!(game.shop.cards.len(), 1);
+        assert_eq!(game.shop.cards[0].item.value, Value::Ace);
+        assert_eq!(game.shop.cards[0].item.suit, Suit::Spade);
+        assert_eq!(game.shop.cards[0].cost, 1);
+        assert!(!game.shop.cards[0].free);
+    }
+
+    #[test]
+    fn imports_multiple_voucher_offers_with_owned_state() {
+        let mut state = sample_state();
+        state["state"] = json!("SHOP");
+        state["used_vouchers"] = json!({ "v_overstock_norm": "Overstock" });
+        state["vouchers"]["cards"] = json!([
+            shop_card(60, "v_overstock_norm", "VOUCHER", "Overstock", 10),
+            shop_card(61, "v_grabber", "VOUCHER", "Grabber", 10),
+        ]);
+
+        let game = parse_gamestate(state).expect("voucher shop state should parse");
+
+        let offers: Vec<(Voucher, usize, bool, bool)> = game
+            .shop
+            .vouchers
+            .iter()
+            .map(|offer| (offer.item, offer.cost, offer.free, offer.owned))
+            .collect();
+        assert_eq!(
+            offers,
+            vec![
+                (Voucher::Overstock, 10, false, true),
+                (Voucher::Grabber, 10, false, false),
+            ]
+        );
+        assert!(game.vouchers.has(Voucher::Overstock));
+    }
+
+    #[test]
+    fn imports_shelf_packs_and_open_pack_contents() {
+        let mut state = sample_state();
+        state["state"] = json!("SMODS_BOOSTER_OPENED");
+        state["packs"]["cards"] = json!([shop_card(
+            70,
+            "p_arcana_mega_1",
+            "BOOSTER",
+            "Mega Arcana Pack",
+            8
+        )]);
+        state["pack"]["cards"] = json!([
+            shop_card(71, "c_fool", "TAROT", "The Fool", 0),
+            shop_card(72, "j_joker", "JOKER", "Joker", 0),
+            shop_card(73, "S_A", "DEFAULT", "Ace of Spades", 0),
+        ]);
+
+        let game = parse_gamestate(state).expect("open pack state should parse");
+
+        assert_eq!(game.shop.packs.len(), 1);
+        let pack = &game.shop.packs[0];
+        assert_eq!(pack.item.category, PackCategory::Arcana);
+        assert_eq!(pack.item.size, PackSize::Mega);
+        assert_eq!(pack.cost, 8);
+        assert!(!pack.free);
+        // Shelf packs hide their contents until opened.
+        assert!(pack.item.contents.is_empty());
+
+        let open = game.open_pack.as_ref().expect("open pack contents");
+        assert_eq!(open.contents.len(), 3);
+        assert_eq!(open.contents[0].name(), "The Fool");
+        assert!(matches!(open.contents[0], PackContent::Tarot(_)));
+        assert!(matches!(open.contents[1], PackContent::Joker(_)));
+        assert!(matches!(
+            open.contents[2],
+            PackContent::PlayingCard(Card {
+                value: Value::Ace,
+                suit: Suit::Spade,
+                ..
+            })
+        ));
+        // The client does not expose the bought pack's size, so Jumbo and
+        // Mega are indistinguishable and the import conservatively allows
+        // one pick.
+        assert_eq!(open.picks_remaining, 1);
+    }
+
+    #[test]
+    fn skips_unknown_shop_items_without_inventing_them() {
+        let mut state = sample_state();
+        state["state"] = json!("SHOP");
+        state["shop"]["cards"] = json!([
+            shop_card(80, "j_not_a_joker", "JOKER", "Mystery Joker", 4),
+            shop_card(81, "c_not_a_consumable", "TAROT", "Mystery Tarot", 3),
+            shop_card(82, "X_9", "DEFAULT", "Mystery Card", 1),
+        ]);
+        state["vouchers"]["cards"] =
+            json!([shop_card(83, "v_not_a_voucher", "VOUCHER", "Mystery", 10)]);
+        state["packs"]["cards"] = json!([shop_card(
+            84,
+            "p_unknown_normal_1",
+            "BOOSTER",
+            "Mystery Pack",
+            4
+        )]);
+
+        let game = parse_gamestate(state).expect("unknown shop items should not fail parsing");
+        assert!(game.shop.jokers.is_empty());
+        assert!(game.shop.consumables.is_empty());
+        assert!(game.shop.cards.is_empty());
+        assert!(game.shop.vouchers.is_empty());
+        assert!(game.shop.packs.is_empty());
     }
 }
