@@ -12,6 +12,11 @@
 //! 3. If two depths are within `depth_tie_epsilon`, fall back to the higher
 //!    lower bound, then to enumeration order.
 //!
+//! When the rollout cap is at least [`GAME_WIN_ANTE`] (8), steps 1-2 use the
+//! game-relative win: clearing the real ante-8 Boss counts even if the run
+//! later loses inside a higher cap. Caps below 8 keep the cap-relative fields,
+//! and at exactly 8 the two classifications coincide for valid outcomes.
+//!
 //! Actions are deduplicated by their stable key, capped at `max_actions`, and
 //! probed once on a clone so an action the simulator rejects never spends
 //! trials. Independent `(action, trial)` jobs run in parallel with Rayon; the
@@ -56,6 +61,10 @@ use crate::{
 
 /// Number of standard deviations used by [`wilson_lower_bound`] (95%).
 const WILSON_Z: f64 = 1.96;
+
+/// Ante whose Boss Blind wins the real game. A cap at or above this ante is
+/// deep enough to observe a game-relative win.
+pub const GAME_WIN_ANTE: usize = 8;
 
 /// Hidden-hand worlds used by [`fast_micro_config`].
 ///
@@ -130,9 +139,12 @@ pub struct SearchConfig {
     /// Total macro/micro step cap for one rollout.
     pub max_steps: usize,
     /// How much win-lower-bound a candidate may give up to be considered
-    /// for a deeper final ante.
+    /// for a deeper final ante. At a cap of [`GAME_WIN_ANTE`] or above this
+    /// applies to the game-relative lower bound.
     pub risk_epsilon: f64,
-    /// Final-ante difference treated as a tie when comparing depth.
+    /// Final-ante difference treated as a tie when comparing depth. At a cap
+    /// of [`GAME_WIN_ANTE`] or above selection compares the mean ante on game
+    /// wins.
     pub depth_tie_epsilon: f64,
     /// Pair every action on the same trial seed and Micro world seed, so
     /// differences come from the action rather than rollout luck.
@@ -216,14 +228,29 @@ pub struct ActionSearchStats {
     /// default to `true`.
     #[serde(default = "default_promoted")]
     pub promoted: bool,
+    /// Cap-relative wins: rollouts that ended with [`RunEnd::Win`].
     pub wins: usize,
     pub win_rate: f64,
     /// 95% Wilson lower bound on `win_rate`.
     pub win_lower_bound: f64,
     /// Mean final ante across all completed rollouts.
     pub mean_final_ante: f64,
-    /// Mean final ante among winning rollouts; `0.0` when nothing won.
+    /// Mean final ante among cap-relative winning rollouts; `0.0` when nothing
+    /// won.
     pub mean_final_ante_on_win: f64,
+    /// Game-relative wins: rollouts that cleared the real ante-8 Boss Blind,
+    /// even when the run later lost inside a higher cap. Zero when the decision
+    /// cap is below [`GAME_WIN_ANTE`].
+    #[serde(default)]
+    pub game_wins: usize,
+    #[serde(default)]
+    pub game_win_rate: f64,
+    /// 95% Wilson lower bound on `game_win_rate`.
+    #[serde(default)]
+    pub game_win_lower_bound: f64,
+    /// Mean final ante among game-relative wins; `0.0` when nothing won.
+    #[serde(default)]
+    pub mean_final_ante_on_game_win: f64,
     /// Final ante for each completed rollout, in trial order.
     pub final_antes: Vec<usize>,
 }
@@ -241,6 +268,9 @@ pub struct SearchDecision {
     pub stats: Vec<ActionSearchStats>,
     /// Number of legal macro actions at the decision state before capping.
     pub legal_action_count: usize,
+    /// Ante cap used for the rollouts. At [`GAME_WIN_ANTE`] or above, selection
+    /// ranks by the game-relative win fields.
+    pub ante_cap: usize,
 }
 
 /// Config provenance stored on every search-labelled transition.
@@ -262,6 +292,14 @@ pub struct SearchConfigSummary {
     /// [`fast_micro_config`], `custom` for another search-only override.
     #[serde(default)]
     pub fast_micro_profile: Option<String>,
+    /// Ante whose Boss Blind wins the real game, recorded so old summaries can
+    /// be interpreted with today's game-relative rule.
+    #[serde(default = "default_game_win_ante")]
+    pub game_win_ante: usize,
+}
+
+fn default_game_win_ante() -> usize {
+    GAME_WIN_ANTE
 }
 
 impl From<&SearchConfig> for SearchConfigSummary {
@@ -277,6 +315,7 @@ impl From<&SearchConfig> for SearchConfigSummary {
             fast_micro: config.fast_micro.as_ref().map(SearchMicroSummary::from),
             successive_halving: config.successive_halving,
             fast_micro_profile: fast_micro_profile(config),
+            game_win_ante: GAME_WIN_ANTE,
         }
     }
 }
@@ -330,6 +369,10 @@ pub struct SearchSummary {
     pub chosen_by_search: bool,
     pub legal_action_count: usize,
     pub evaluated_action_count: usize,
+    /// Ante cap the search rolled out under. Old v4 summaries default to `0`,
+    /// which makes their stats unambiguously cap-relative.
+    #[serde(default)]
+    pub ante_cap: usize,
     pub config: SearchConfigSummary,
     pub stats: Vec<ActionSearchStats>,
 }
@@ -353,6 +396,7 @@ impl SearchSummary {
             chosen_by_search,
             legal_action_count: decision.legal_action_count,
             evaluated_action_count: decision.stats.len(),
+            ante_cap: decision.ante_cap,
             config: SearchConfigSummary::from(config),
             stats: decision.stats.clone(),
         }
@@ -413,6 +457,7 @@ impl<'a> MacroSearch<'a> {
 
         let stage1_rollouts = self.config.rollouts_per_action.max(1);
         let run_config = self.rollout_config(game);
+        let ante_cap = run_config.ante_cap;
         let mut per_action: Vec<Vec<(usize, bool)>> = vec![Vec::new(); actions.len()];
         let all_actions: Vec<usize> = (0..actions.len()).collect();
 
@@ -435,7 +480,7 @@ impl<'a> MacroSearch<'a> {
             .successive_halving
             .filter(|halving| halving.runs_stage_two(actions.len()));
         let promoted = halving.map(|halving| {
-            let ranked = promotion_order(&actions, &per_action);
+            let ranked = promotion_order(&actions, &per_action, ante_cap);
             let keep = halving.promoted_count(ranked.len());
             let promoted: Vec<usize> = ranked.into_iter().take(keep).collect();
             if !promoted.is_empty() {
@@ -467,6 +512,7 @@ impl<'a> MacroSearch<'a> {
                     outcomes,
                     stage1_trials,
                     promoted_action,
+                    ante_cap,
                 )
                 .map(|stats| (action_index, stats))
             })
@@ -488,11 +534,12 @@ impl<'a> MacroSearch<'a> {
             .map(|(_, stats)| stats)
             .collect();
 
-        let chosen_index = select_best_index_among(&stats, &candidates, &self.config)?;
+        let chosen_index = select_best_index_among(&stats, &candidates, &self.config, ante_cap)?;
         Some(SearchDecision {
             chosen: stats[chosen_index].action.clone(),
             stats,
             legal_action_count: legal.len(),
+            ante_cap,
         })
     }
 
@@ -611,20 +658,31 @@ impl ActionSearchStats {
         action: MacroAction,
         legal_index: usize,
         outcomes: &[(usize, bool)],
+        ante_cap: usize,
     ) -> Option<Self> {
-        Self::from_staged_rollouts(action, legal_index, outcomes, outcomes.len(), true)
+        Self::from_staged_rollouts(
+            action,
+            legal_index,
+            outcomes,
+            outcomes.len(),
+            true,
+            ante_cap,
+        )
     }
 
     /// Aggregate outcomes, recording how many completed before promotion.
     ///
     /// Stage-2 outcomes are appended after stage-1 outcomes, so the first
-    /// `stage1_trials` entries are the pre-promotion sample.
+    /// `stage1_trials` entries are the pre-promotion sample. `outcomes` holds
+    /// `(final_ante, cap_win)`; the game-relative win is derived against
+    /// `ante_cap`.
     fn from_staged_rollouts(
         action: MacroAction,
         legal_index: usize,
         outcomes: &[(usize, bool)],
         stage1_trials: usize,
         promoted: bool,
+        ante_cap: usize,
     ) -> Option<Self> {
         if outcomes.is_empty() {
             return None;
@@ -636,6 +694,15 @@ impl ActionSearchStats {
         let win_antes: Vec<usize> = outcomes
             .iter()
             .filter(|(_, won)| *won)
+            .map(|(ante, _)| *ante)
+            .collect();
+        let game_wins = outcomes
+            .iter()
+            .filter(|(ante, cap_win)| game_win(*ante, ante_cap, *cap_win))
+            .count();
+        let game_win_antes: Vec<usize> = outcomes
+            .iter()
+            .filter(|(ante, cap_win)| game_win(*ante, ante_cap, *cap_win))
             .map(|(ante, _)| *ante)
             .collect();
         let final_antes: Vec<usize> = outcomes.iter().map(|(ante, _)| *ante).collect();
@@ -656,8 +723,33 @@ impl ActionSearchStats {
             } else {
                 mean(&win_antes)
             },
+            game_wins,
+            game_win_rate: game_wins as f64 / trials as f64,
+            game_win_lower_bound: wilson_lower_bound(game_wins, trials),
+            mean_final_ante_on_game_win: mean(&game_win_antes),
             final_antes,
         })
+    }
+
+    /// Primary risk statistic for a decision at `ante_cap`.
+    ///
+    /// A cap below [`GAME_WIN_ANTE`] cannot observe a game-relative win, so
+    /// selection falls back to the cap-relative bounds.
+    fn primary_win_lower_bound(&self, ante_cap: usize) -> f64 {
+        if ante_cap >= GAME_WIN_ANTE {
+            self.game_win_lower_bound
+        } else {
+            self.win_lower_bound
+        }
+    }
+
+    /// Primary depth statistic among winning rollouts at `ante_cap`.
+    fn primary_mean_final_ante_on_win(&self, ante_cap: usize) -> f64 {
+        if ante_cap >= GAME_WIN_ANTE {
+            self.mean_final_ante_on_game_win
+        } else {
+            self.mean_final_ante_on_win
+        }
     }
 }
 
@@ -667,6 +759,18 @@ fn mean(values: &[usize]) -> f64 {
     } else {
         values.iter().sum::<usize>() as f64 / values.len() as f64
     }
+}
+
+/// Game-relative win for one completed rollout.
+///
+/// The real game is won by clearing the ante-8 Boss Blind, so reaching an ante
+/// beyond 8 already implies the win. At exactly ante 8 the cap-relative
+/// terminal event decides whether the Boss was cleared or the run lost. A cap
+/// below 8 cannot establish a game win, so every rollout there is a game loss
+/// (the full harness label masks the target instead).
+fn game_win(final_ante: usize, ante_cap: usize, cap_win: bool) -> bool {
+    ante_cap >= GAME_WIN_ANTE
+        && (final_ante > GAME_WIN_ANTE || (final_ante == GAME_WIN_ANTE && cap_win))
 }
 
 /// 95% Wilson score interval lower bound for `wins / trials`.
@@ -730,42 +834,72 @@ pub fn capped_action_indices(
 
 /// Rank completed stage-1 actions for promotion.
 ///
-/// Order is the same as the final decision's first two criteria: higher Wilson
-/// lower bound, then higher mean final ante, then stable evaluation order.
+/// At a cap of [`GAME_WIN_ANTE`] or above, the primary key is the
+/// game-relative Wilson lower bound. Deeper caps also use the mean final ante
+/// among game wins; at exactly the win ante every game win ends at 8, so the
+/// old all-rollout mean is kept as the tie-break to leave cap-8 promotion
+/// identical to v4. Below the win ante the cap-relative fields are used.
 fn promotion_order(
     actions: &[(usize, MacroAction)],
     per_action: &[Vec<(usize, bool)>],
+    ante_cap: usize,
 ) -> Vec<usize> {
     let mut ranked: Vec<(usize, ActionSearchStats)> = per_action
         .iter()
         .enumerate()
         .filter_map(|(action_index, outcomes)| {
             let (legal_index, action) = &actions[action_index];
-            ActionSearchStats::from_rollouts(action.clone(), *legal_index, outcomes)
+            ActionSearchStats::from_rollouts(action.clone(), *legal_index, outcomes, ante_cap)
                 .map(|stats| (action_index, stats))
         })
         .collect();
     ranked.sort_by(|(left_index, left), (right_index, right)| {
         right
-            .win_lower_bound
-            .total_cmp(&left.win_lower_bound)
-            .then_with(|| right.mean_final_ante.total_cmp(&left.mean_final_ante))
+            .primary_win_lower_bound(ante_cap)
+            .total_cmp(&left.primary_win_lower_bound(ante_cap))
+            .then_with(|| {
+                promotion_depth(right, ante_cap).total_cmp(&promotion_depth(left, ante_cap))
+            })
             .then_with(|| left_index.cmp(right_index))
     });
     ranked.into_iter().map(|(index, _)| index).collect()
 }
 
+/// Depth key used to break promotion ties.
+///
+/// At a cap above the real win ante, the mean final ante among game wins
+/// separates a run that merely won the game from one that kept going. At or
+/// below it, the pre-game-relative all-rollout mean is retained so cap-8
+/// promotion is unchanged.
+fn promotion_depth(stats: &ActionSearchStats, ante_cap: usize) -> f64 {
+    if ante_cap > GAME_WIN_ANTE {
+        stats.mean_final_ante_on_game_win
+    } else {
+        stats.mean_final_ante
+    }
+}
+
 #[cfg(test)]
-fn select_best_index(stats: &[ActionSearchStats], config: &SearchConfig) -> Option<usize> {
+fn select_best_index(
+    stats: &[ActionSearchStats],
+    config: &SearchConfig,
+    ante_cap: usize,
+) -> Option<usize> {
     let candidates: Vec<usize> = (0..stats.len()).collect();
-    select_best_index_among(stats, &candidates, config)
+    select_best_index_among(stats, &candidates, config, ante_cap)
 }
 
 /// [`select_best_index`] restricted to `candidates` (indices into `stats`).
+///
+/// At a cap of [`GAME_WIN_ANTE`] or above the risk/depth window ranks by
+/// game-relative wins, so a cap-10 run that wins ante 8 and loses at 9 still
+/// beats an action that only wins the capped ante without reaching the real
+/// game win. Below the win ante the cap-relative fields are used.
 fn select_best_index_among(
     stats: &[ActionSearchStats],
     candidates: &[usize],
     config: &SearchConfig,
+    ante_cap: usize,
 ) -> Option<usize> {
     if candidates.is_empty() {
         return None;
@@ -773,7 +907,7 @@ fn select_best_index_among(
 
     let best_bound = candidates
         .iter()
-        .map(|&index| stats[index].win_lower_bound)
+        .map(|&index| stats[index].primary_win_lower_bound(ante_cap))
         .fold(f64::NEG_INFINITY, f64::max);
     if !best_bound.is_finite() {
         return None;
@@ -783,7 +917,9 @@ fn select_best_index_among(
     let eligible: Vec<usize> = candidates
         .iter()
         .copied()
-        .filter(|&index| stats[index].win_lower_bound + f64::EPSILON >= risk_window)
+        .filter(|&index| {
+            stats[index].primary_win_lower_bound(ante_cap) + f64::EPSILON >= risk_window
+        })
         .collect();
     if eligible.is_empty() {
         return candidates.first().copied();
@@ -791,12 +927,12 @@ fn select_best_index_among(
 
     let best_depth = eligible
         .iter()
-        .map(|&index| stats[index].mean_final_ante_on_win)
+        .map(|&index| stats[index].primary_mean_final_ante_on_win(ante_cap))
         .fold(f64::NEG_INFINITY, f64::max);
     let depth_window = best_depth - config.depth_tie_epsilon.max(0.0);
     let mut best: Option<usize> = None;
     for index in eligible {
-        if stats[index].mean_final_ante_on_win + f64::EPSILON < depth_window {
+        if stats[index].primary_mean_final_ante_on_win(ante_cap) + f64::EPSILON < depth_window {
             continue;
         }
         best = match best {
@@ -804,10 +940,10 @@ fn select_best_index_among(
             Some(current) => {
                 let candidate = &stats[index];
                 let incumbent = &stats[current];
-                let higher_bound =
-                    candidate.win_lower_bound > incumbent.win_lower_bound + f64::EPSILON;
-                let same_bound =
-                    (candidate.win_lower_bound - incumbent.win_lower_bound).abs() <= f64::EPSILON;
+                let candidate_bound = candidate.primary_win_lower_bound(ante_cap);
+                let incumbent_bound = incumbent.primary_win_lower_bound(ante_cap);
+                let higher_bound = candidate_bound > incumbent_bound + f64::EPSILON;
+                let same_bound = (candidate_bound - incumbent_bound).abs() <= f64::EPSILON;
                 if higher_bound
                     || (same_bound && candidate.mean_final_ante > incumbent.mean_final_ante)
                 {
@@ -906,6 +1042,17 @@ mod tests {
     }
 
     fn stats(action: MacroAction, lower: f64, mean_win: f64, mean_all: f64) -> ActionSearchStats {
+        stats_with_game(action, lower, mean_win, mean_all, lower, mean_win)
+    }
+
+    fn stats_with_game(
+        action: MacroAction,
+        lower: f64,
+        mean_win: f64,
+        mean_all: f64,
+        game_lower: f64,
+        game_mean_win: f64,
+    ) -> ActionSearchStats {
         ActionSearchStats {
             key: action.key(),
             action,
@@ -919,6 +1066,10 @@ mod tests {
             win_lower_bound: lower,
             mean_final_ante: mean_all,
             mean_final_ante_on_win: mean_win,
+            game_wins: (game_lower * 8.0).round() as usize,
+            game_win_rate: game_lower,
+            game_win_lower_bound: game_lower,
+            mean_final_ante_on_game_win: game_mean_win,
             final_antes: vec![mean_all as usize; 8],
         }
     }
@@ -932,18 +1083,82 @@ mod tests {
     }
 
     #[test]
+    fn game_win_is_relative_to_the_real_win_ante() {
+        // Ante-8 Boss cleared at a cap of 8: a game win.
+        assert!(game_win(8, 8, true));
+        // Lost on the ante-8 Boss at a cap of 8: not a game win.
+        assert!(!game_win(8, 8, false));
+        // A cap above 8 that stops at 8 did not clear the real Boss.
+        assert!(!game_win(8, 10, false));
+        // Reaching ante 9 implies the ante-8 win even if the run later lost.
+        assert!(game_win(9, 10, false));
+        // Winning the cap-10 Boss also won the real game.
+        assert!(game_win(10, 10, true));
+        // A cap below 8 cannot establish a game win.
+        assert!(!game_win(1, 1, true));
+    }
+
+    #[test]
     fn failed_trials_are_skipped_and_do_not_emit_stats() {
         assert!(
-            ActionSearchStats::from_rollouts(MacroAction::LeaveShop, 0, &[]).is_none(),
+            ActionSearchStats::from_rollouts(MacroAction::LeaveShop, 0, &[], 1).is_none(),
             "an action whose every trial failed must not produce a zero-trial stat"
         );
-        let stats =
-            ActionSearchStats::from_rollouts(MacroAction::LeaveShop, 0, &[(1, false), (1, true)])
-                .expect("one completed trial");
+        let stats = ActionSearchStats::from_rollouts(
+            MacroAction::LeaveShop,
+            0,
+            &[(1, false), (1, true)],
+            1,
+        )
+        .expect("one completed trial");
         assert_eq!(stats.trials, 2);
         assert_eq!(stats.wins, 1);
         assert_eq!(stats.final_antes, vec![1, 1]);
         assert_eq!(stats.mean_final_ante_on_win, 1.0);
+    }
+
+    #[test]
+    fn cap_ten_loss_at_ante_nine_counts_as_a_game_win() {
+        let stats = ActionSearchStats::from_staged_rollouts(
+            MacroAction::LeaveShop,
+            0,
+            &[(9, false), (9, false), (10, true)],
+            3,
+            true,
+            10,
+        )
+        .expect("completed trials");
+        assert_eq!(stats.wins, 1, "only the cap-10 Boss is a cap-relative win");
+        assert_eq!(stats.game_wins, 3, "two ante-9 losses still won the game");
+        assert!((stats.win_rate - 1.0 / 3.0).abs() < 1e-12);
+        assert!((stats.game_win_rate - 1.0).abs() < 1e-12);
+        assert!(stats.game_win_rate > stats.win_rate);
+        assert!(
+            stats.game_win_lower_bound > stats.win_lower_bound,
+            "game-relative evidence must raise the lower bound"
+        );
+        assert!((stats.mean_final_ante_on_win - 10.0).abs() < 1e-12);
+        assert!((stats.mean_final_ante_on_game_win - 28.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cap_eight_game_relative_matches_cap_relative() {
+        let stats = ActionSearchStats::from_staged_rollouts(
+            MacroAction::LeaveShop,
+            0,
+            &[(8, true), (8, false), (7, false)],
+            3,
+            true,
+            8,
+        )
+        .expect("completed trials");
+        assert_eq!(stats.wins, stats.game_wins);
+        assert_eq!(stats.win_rate, stats.game_win_rate);
+        assert_eq!(stats.win_lower_bound, stats.game_win_lower_bound);
+        assert_eq!(
+            stats.mean_final_ante_on_win,
+            stats.mean_final_ante_on_game_win
+        );
     }
 
     #[test]
@@ -978,7 +1193,7 @@ mod tests {
             stats(MacroAction::LeaveShop, 0.86, 5.0, 5.0),
         ];
         assert_eq!(
-            select_best_index(&candidates, &config),
+            select_best_index(&candidates, &config, 1),
             Some(1),
             "depth inside the risk window should win"
         );
@@ -987,7 +1202,7 @@ mod tests {
             stats(MacroAction::BuyJoker(0), 0.90, 2.0, 2.0),
             stats(MacroAction::LeaveShop, 0.70, 9.0, 9.0),
         ];
-        assert_eq!(select_best_index(&outside, &config), Some(0));
+        assert_eq!(select_best_index(&outside, &config, 1), Some(0));
     }
 
     #[test]
@@ -997,7 +1212,49 @@ mod tests {
             stats(MacroAction::BuyJoker(0), 0.60, 4.0, 4.0),
             stats(MacroAction::LeaveShop, 0.80, 4.1, 4.1),
         ];
-        assert_eq!(select_best_index(&candidates, &config), Some(1));
+        assert_eq!(select_best_index(&candidates, &config, 1), Some(1));
+    }
+
+    #[test]
+    fn cap_ten_selection_prefers_the_action_that_wins_the_game() {
+        let config = SearchConfig::default();
+        // Action 0 wins the capped Boss often but never reaches ante 8; action
+        // 1 loses the cap-10 Boss but reaches ante 9, which won the real game.
+        let candidates = vec![
+            stats_with_game(MacroAction::BuyJoker(0), 0.90, 3.0, 3.0, 0.10, 0.0),
+            stats_with_game(MacroAction::LeaveShop, 0.20, 0.0, 8.0, 0.80, 9.0),
+        ];
+        assert_eq!(
+            select_best_index(&candidates, &config, 10),
+            Some(1),
+            "game-relative wins must outrank cap-relative wins at cap 10"
+        );
+        assert_eq!(
+            select_best_index(&candidates, &config, 1),
+            Some(0),
+            "below the win ante selection falls back to cap-relative stats"
+        );
+    }
+
+    #[test]
+    fn cap_ten_promotion_prefers_the_game_win() {
+        let legal = vec![(0, MacroAction::BuyJoker(0)), (1, MacroAction::LeaveShop)];
+        let per_action = vec![
+            // Cap-relative wins at ante 7 never reached the real win ante.
+            vec![(7, true), (7, true)],
+            // A loss at ante 9 already won the game.
+            vec![(9, false), (9, false)],
+        ];
+        assert_eq!(
+            promotion_order(&legal, &per_action, 10),
+            vec![1, 0],
+            "promotion ranks game-relative wins first at cap 10"
+        );
+        assert_eq!(
+            promotion_order(&legal, &per_action, 1),
+            vec![0, 1],
+            "below the win ante promotion keeps cap-relative ordering"
+        );
     }
 
     #[test]
@@ -1091,6 +1348,52 @@ mod tests {
         assert_eq!(summary.rollouts_per_action, 8);
         assert_eq!(summary.successive_halving, None);
         assert_eq!(summary.fast_micro_profile, None);
+        assert_eq!(summary.game_win_ante, GAME_WIN_ANTE);
+    }
+
+    #[test]
+    fn legacy_v4_search_summary_deserializes_with_default_game_fields() {
+        let stats = ActionSearchStats::from_staged_rollouts(
+            MacroAction::LeaveShop,
+            0,
+            &[(8, true)],
+            1,
+            true,
+            8,
+        )
+        .expect("completed trial");
+        let decision = SearchDecision {
+            chosen: MacroAction::LeaveShop,
+            stats: vec![stats],
+            legal_action_count: 1,
+            ante_cap: 8,
+        };
+        let modern = SearchSummary::from_decision(&decision, true, &SearchConfig::default());
+        let mut legacy = serde_json::to_value(&modern).expect("summary json");
+        let summary = legacy.as_object_mut().expect("summary object");
+        summary.remove("ante_cap");
+        summary["config"]
+            .as_object_mut()
+            .expect("config object")
+            .remove("game_win_ante");
+        for stat in summary["stats"].as_array_mut().expect("stats array") {
+            let stat = stat.as_object_mut().expect("stat object");
+            stat.remove("game_wins");
+            stat.remove("game_win_rate");
+            stat.remove("game_win_lower_bound");
+            stat.remove("mean_final_ante_on_game_win");
+        }
+
+        let decoded: SearchSummary =
+            serde_json::from_value(legacy).expect("v4 search summary without game fields");
+        assert_eq!(decoded.ante_cap, 0, "an old summary has no known cap");
+        assert_eq!(decoded.config.game_win_ante, GAME_WIN_ANTE);
+        let stat = &decoded.stats[0];
+        assert_eq!(stat.wins, 1, "cap-relative fields are preserved");
+        assert_eq!(stat.game_wins, 0);
+        assert_eq!(stat.game_win_rate, 0.0);
+        assert_eq!(stat.game_win_lower_bound, 0.0);
+        assert_eq!(stat.mean_final_ante_on_game_win, 0.0);
     }
 
     #[test]
@@ -1148,7 +1451,7 @@ mod tests {
             vec![(1, true), (1, false)],
             vec![(1, true), (1, false)],
         ];
-        assert_eq!(promotion_order(&legal, &per_action), vec![1, 0, 2, 3]);
+        assert_eq!(promotion_order(&legal, &per_action, 1), vec![1, 0, 2, 3]);
     }
 
     #[test]
@@ -1265,13 +1568,13 @@ mod tests {
             stats(MacroAction::BuyJoker(0), 0.95, 9.0, 9.0),
             stats(MacroAction::LeaveShop, 0.20, 1.0, 1.0),
         ];
-        assert_eq!(select_best_index(&stats, &config), Some(0));
+        assert_eq!(select_best_index(&stats, &config, 1), Some(0));
         assert_eq!(
-            select_best_index_among(&stats, &[1], &config),
+            select_best_index_among(&stats, &[1], &config, 1),
             Some(1),
             "a pruned action cannot win even with a much better small sample"
         );
-        assert_eq!(select_best_index_among(&stats, &[], &config), None);
+        assert_eq!(select_best_index_among(&stats, &[], &config, 1), None);
     }
 
     #[test]

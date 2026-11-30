@@ -634,6 +634,10 @@ mod tests {
                 win_lower_bound: if action == chosen { 0.2 } else { 0.0 },
                 mean_final_ante: 1.0,
                 mean_final_ante_on_win: if action == chosen { 1.0 } else { 0.0 },
+                game_wins: usize::from(action == chosen),
+                game_win_rate: f64::from(action == chosen),
+                game_win_lower_bound: if action == chosen { 0.2 } else { 0.0 },
+                mean_final_ante_on_game_win: if action == chosen { 1.0 } else { 0.0 },
                 final_antes: vec![1],
             })
             .collect();
@@ -641,6 +645,7 @@ mod tests {
             chosen: chosen.clone(),
             stats,
             legal_action_count: legal.len(),
+            ante_cap: 8,
         };
         SearchSummary::from_decision(&decision, true, &config)
     }
@@ -692,6 +697,17 @@ mod tests {
                 .iter()
                 .all(|stats| stats.key == stats.action.key())
         );
+        assert_eq!(search.ante_cap, 8);
+        assert_eq!(search.config.game_win_ante, 8);
+        let chosen_stats = search
+            .stats
+            .iter()
+            .find(|stats| stats.action == MacroAction::LeaveShop)
+            .expect("chosen action stats");
+        assert_eq!(chosen_stats.game_wins, 1);
+        assert_eq!(chosen_stats.game_win_rate, 1.0);
+        assert_eq!(chosen_stats.game_win_lower_bound, 0.2);
+        assert_eq!(chosen_stats.mean_final_ante_on_game_win, 1.0);
 
         fs::remove_file(path).ok();
     }

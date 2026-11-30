@@ -2400,18 +2400,19 @@ fn run_search_fixture(
             .unwrap_or(0)
     );
     println!(
-        "search: {} legal action(s), {} evaluated, {} promoted, {} completed trials (stage 1: {}, stage 2: {}) in {:.3}s ({:.2} rollouts/s)",
+        "search: {} legal action(s), {} evaluated, {} promoted, {} completed trials (stage 1: {}, stage 2: {}) at cap {} in {:.3}s ({:.2} rollouts/s)",
         decision.legal_action_count,
         decision.stats.len(),
         promoted,
         completed,
         stage1_completed,
         stage2_completed,
+        decision.ante_cap,
         elapsed.as_secs_f64(),
         rate
     );
     println!(
-        "  {:<5} {:<28} {:>4} {:>4} {:>6} {:>5} {:>8} {:>8} {:>9} {:>9} {:<4} antes",
+        "  {:<5} {:<28} {:>4} {:>4} {:>6} {:>5} {:>8} {:>8} {:>5} {:>9} {:>8} {:>9} {:>9} {:>9} {:<4} antes",
         "index",
         "action",
         "s1",
@@ -2420,13 +2421,20 @@ fn run_search_fixture(
         "wins",
         "win_rate",
         "lower",
+        "gwin",
+        "gwin_rate",
+        "glower",
         "mean_ante",
         "mean_win",
+        "gmean_win",
         "keep"
+    );
+    println!(
+        "  legend: wins/win_rate/lower/mean_win are cap-relative (RunEnd::Win); gwin/gwin_rate/glower/gmean_win are game-relative to the real ante-8 win"
     );
     for stats in &decision.stats {
         println!(
-            "  {:<5} {:<28} {:>4} {:>4} {:>6} {:>5} {:>8.3} {:>8.3} {:>9.2} {:>9.2} {:<4} {:?}",
+            "  {:<5} {:<28} {:>4} {:>4} {:>6} {:>5} {:>8.3} {:>8.3} {:>5} {:>9.3} {:>8.3} {:>9.2} {:>9.2} {:>9.2} {:<4} {:?}",
             stats.legal_index,
             stats.key,
             stats.stage1_trials,
@@ -2435,8 +2443,12 @@ fn run_search_fixture(
             stats.wins,
             stats.win_rate,
             stats.win_lower_bound,
+            stats.game_wins,
+            stats.game_win_rate,
+            stats.game_win_lower_bound,
             stats.mean_final_ante,
             stats.mean_final_ante_on_win,
+            stats.mean_final_ante_on_game_win,
             if stats.promoted { "yes" } else { "no" },
             stats.final_antes
         );
@@ -4883,8 +4895,17 @@ mod tests {
                 assert!(legal.contains(&decision.chosen));
                 assert!(!decision.stats.is_empty());
                 assert_eq!(decision.legal_action_count, legal.len());
+                assert_eq!(
+                    decision.ante_cap, 1,
+                    "the fixture starts and caps at ante 1"
+                );
                 for stats in &decision.stats {
                     assert_eq!(stats.stage1_trials + stats.stage2_trials, stats.trials);
+                    assert_eq!(
+                        stats.game_wins, 0,
+                        "a cap below the real win ante cannot record a game win"
+                    );
+                    assert_eq!(stats.game_win_lower_bound, 0.0);
                 }
             }
             SearchFixtureResult::NoMacroActions { blind } => {

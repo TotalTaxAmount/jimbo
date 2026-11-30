@@ -1434,9 +1434,18 @@ mod tests {
             assert!(stat["win_lower_bound"].as_f64().is_some());
             assert!(stat["mean_final_ante"].as_f64().is_some());
             assert!(stat["mean_final_ante_on_win"].as_f64().is_some());
+            assert!(stat["game_wins"].as_u64().is_some());
+            assert!(stat["game_win_rate"].as_f64().is_some());
+            assert!(stat["game_win_lower_bound"].as_f64().is_some());
+            assert!(stat["mean_final_ante_on_game_win"].as_f64().is_some());
             assert!(stat["final_antes"].is_array());
             assert!(stat["legal_index"].as_u64().is_some());
         }
+        assert_eq!(
+            shop["search"]["ante_cap"], 1,
+            "the searched run used a cap of 1"
+        );
+        assert_eq!(shop["search"]["config"]["game_win_ante"], 8);
         let blind = records
             .iter()
             .find(|record| record["stage"] == "blind")

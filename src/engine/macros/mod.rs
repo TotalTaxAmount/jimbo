@@ -35,8 +35,8 @@ pub use observation::{
 };
 pub use policy::shop_action;
 pub use search::{
-    ActionSearchStats, FAST_MICRO_PROFILE, FAST_MICRO_WORLDS, MacroSearch, SearchConfig,
-    SearchConfigSummary, SearchDecision, SearchMicroSummary, SearchSummary,
+    ActionSearchStats, FAST_MICRO_PROFILE, FAST_MICRO_WORLDS, GAME_WIN_ANTE, MacroSearch,
+    SearchConfig, SearchConfigSummary, SearchDecision, SearchMicroSummary, SearchSummary,
     SuccessiveHalvingConfig, capped_action_indices, capped_actions, fast_micro_config,
     wilson_lower_bound,
 };
