@@ -56,10 +56,15 @@ END_REASONS = frozenset({END_REASON_WIN, END_REASON_LOSE, END_REASON_STEP_CAP})
 
 # The terminal ante distribution used by ``V_depth``. The Rust ``ante_end`` is
 # normally 8; endless runs can go higher. Values are clamped into this range
-# when labeled (``depth_label_exact`` records whether clamping happened).
-DEPTH_MIN_ANTE = 7
+# when labeled (``depth_label_exact`` records whether clamping happened). The
+# range starts at ante 1 so early losses keep their real terminal ante instead
+# of collapsing onto the first winning ante.
+DEPTH_MIN_ANTE = 1
 DEPTH_MAX_ANTE = 38
-DEPTH_BINS = DEPTH_MAX_ANTE - DEPTH_MIN_ANTE + 1  # 32
+DEPTH_BINS = DEPTH_MAX_ANTE - DEPTH_MIN_ANTE + 1  # 38
+
+# Class index for an ante is ``ante - DEPTH_INDEX_OFFSET``.
+DEPTH_INDEX_OFFSET = 1
 
 
 class SchemaError(ValueError):
@@ -863,6 +868,7 @@ def load_jsonl(path: str | Path, *, validate: bool = True) -> list[TransitionRec
 
 __all__ = [
     "DEPTH_BINS",
+    "DEPTH_INDEX_OFFSET",
     "DEPTH_MAX_ANTE",
     "DEPTH_MIN_ANTE",
     "END_REASON_LOSE",

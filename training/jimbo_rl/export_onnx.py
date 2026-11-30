@@ -5,7 +5,7 @@ ONNX is not required to train or evaluate. Install the optional extra
 script. The graph exposes the shared encoder's two heads:
 
 * ``win_logit``: ``[batch]``
-* ``depth_logits``: ``[batch, 32]`` over terminal antes 7..38
+* ``depth_logits``: ``[batch, 38]`` over terminal antes 1..38
 """
 
 from __future__ import annotations

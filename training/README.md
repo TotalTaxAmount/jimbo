@@ -4,7 +4,7 @@ This directory trains a small, fully supervised value model from macro
 transition logs. It predicts:
 
 - **`V_win`** - one logit for the probability that the run is won.
-- **`V_depth`** - a 32-way distribution over terminal antes **7..38**, plus a
+- **`V_depth`** - a 38-way distribution over terminal antes **1..38**, plus a
   differentiable expected ante `sum(p(ante) * ante)`.
 
 This batch intentionally only scaffolds and validates the pipeline. **No
@@ -98,10 +98,10 @@ cap-1 smoke win has `win=true` but `won_game=null`.
 
 | Terminal run | `won_game` (v5) | `win` label | `depth` | Default |
 |---|---|---|---|---|
-| `end_reason == "win"`, `ante_cap >= 8` | 1 | 1 | `final_ante` clamped to 7..38 | included |
-| `end_reason == "lose"`, `final_ante > 8` | 1 | 1 | `final_ante` clamped to 7..38 | included |
-| `end_reason == "lose"`, `final_ante == 8` | 0 | 0 | `final_ante` clamped to 7..38 | included |
-| `end_reason` win/lose with `ante_cap < 8` | `null` (masked) | masked | `final_ante` clamped to 7..38 | included, depth only |
+| `end_reason == "win"`, `ante_cap >= 8` | 1 | 1 | `final_ante` clamped to 1..38 | included |
+| `end_reason == "lose"`, `final_ante > 8` | 1 | 1 | `final_ante` clamped to 1..38 | included |
+| `end_reason == "lose"`, `final_ante == 8` | 0 | 0 | `final_ante` clamped to 1..38 | included |
+| `end_reason` win/lose with `ante_cap < 8` | `null` (masked) | masked | `final_ante` clamped to 1..38 | included, depth only |
 | `step_cap` | `null` (masked) | masked | masked | excluded |
 | no terminal record | masked | masked | masked | excluded |
 
@@ -113,8 +113,8 @@ cap-1 smoke win has `win=true` but `won_game=null`.
   cap-relative `win` flag. `step_cap` and incomplete runs keep their existing
   masked-label behavior.
 - `depth_label_raw` keeps the unclamped `final_ante`; `depth_label_exact` is
-  `true` iff it was already in 7..38. The committed sample loses at ante 5, so
-  its depth label is 7 with `depth_label_exact == false`.
+  `true` iff it was already in 1..38. The committed sample loses at ante 5, so
+  its depth label is 5 with `depth_label_exact == true`.
 - `--include-step-cap` and `--include-incomplete` keep those runs with masked
   win/depth targets. Masked samples contribute to neither loss.
 - Splits are by `run_id`, never by record, so a run cannot leak across
@@ -245,7 +245,7 @@ python -m jimbo_rl.export_onnx \
   --out runs/value_batch31/value_net.onnx
 ```
 
-The graph exposes `win_logit: [batch]` and `depth_logits: [batch, 32]`.
+The graph exposes `win_logit: [batch]` and `depth_logits: [batch, 38]`.
 
 ## Tests and static checks
 
@@ -271,10 +271,10 @@ skipped when PyTorch is unavailable.
   terminal records carry the game-relative `won_game` and its `ante_cap`;
   earlier records keep deserializing with those fields absent. Observation v1
   records have no `micro_context`, so their `micro` feature block is zero.
-- Depth targets are clamped to 7..38 as specified. Early losses therefore
-  collapse to ante 7; `depth_label_exact` records which labels were clamped.
-  A future batch may add a separate "lost before 7" outcome or a survival
-  head.
+- Depth targets cover terminal antes 1..38, so early losses keep their exact
+  ante instead of collapsing onto ante 7; `depth_label_exact` records the rare
+  clamped cases (antes outside 1..38). A future batch may still add a separate
+  "lost before the first win" outcome or a survival head.
 - Joker/consumable identity is a bounded hash bucket, not a full one-hot over
   every modded Joker. Slot overflow is summarized by counts, not individual
   entities.

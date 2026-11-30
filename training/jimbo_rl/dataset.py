@@ -12,9 +12,10 @@ Labeling rules
   ``ante_cap < 8``) has a masked win label. Version 3/4 records have no
   ``won_game`` and fall back to the old cap-relative ``win`` flag.
 * ``depth``: terminal ``final_ante`` clamped into ``[DEPTH_MIN_ANTE,
-  DEPTH_MAX_ANTE]`` (7..38). ``depth_label_exact`` says whether the raw value
-  was already inside that range. The model uses the clamped label. A non-step-cap
-  terminal that masks only its win label keeps this depth label.
+  DEPTH_MAX_ANTE]`` (1..38). ``depth_label_exact`` says whether the raw value
+  was already inside that range, so every real ante 1..38 is exact. The model
+  uses the clamped label. A non-step-cap terminal that masks only its win label
+  keeps this depth label.
 * ``step_cap`` terminal runs are excluded by default. ``include_step_cap=True``
   keeps their observations with masked labels.
 * Runs without a terminal record are excluded by default.

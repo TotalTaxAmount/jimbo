@@ -1,7 +1,7 @@
 """Shared-encoder value network with win and terminal-depth heads.
 
 ``V_win`` is a single logit trained with binary cross-entropy. ``V_depth`` is a
-32-way distribution over terminal antes 7..38 trained with cross-entropy.
+38-way distribution over terminal antes 1..38 trained with cross-entropy.
 Expected ante is derived differentiably as ``sum(p(ante) * ante)``, so it can be
 reported and used for metrics without a separate regression head.
 
@@ -19,7 +19,12 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .features import FEATURE_DIM
-from .schema import DEPTH_BINS, DEPTH_MAX_ANTE, DEPTH_MIN_ANTE
+from .schema import (
+    DEPTH_BINS,
+    DEPTH_INDEX_OFFSET,
+    DEPTH_MAX_ANTE,
+    DEPTH_MIN_ANTE,
+)
 
 
 @dataclass(frozen=True)
@@ -180,21 +185,23 @@ class ValueNet(nn.Module):
         return cls(config=ValueNetConfig.from_dict(data))
 
 
-def ante_to_index(ante: int, *, depth_min: int = DEPTH_MIN_ANTE) -> int:
-    """Map an ante to its ``V_depth`` class index."""
+def ante_to_index(ante: int) -> int:
+    """Map an ante to its ``V_depth`` class index (``ante - 1``)."""
 
-    index = int(ante) - depth_min
+    index = int(ante) - DEPTH_INDEX_OFFSET
     if not 0 <= index < DEPTH_BINS:
-        raise ValueError(f"ante {ante} is outside [{depth_min}, {depth_min + DEPTH_BINS - 1}]")
+        raise ValueError(
+            f"ante {ante} is outside [{DEPTH_MIN_ANTE}, {DEPTH_MAX_ANTE}]"
+        )
     return index
 
 
-def index_to_ante(index: int, *, depth_min: int = DEPTH_MIN_ANTE) -> int:
-    """Map a ``V_depth`` class index back to an ante."""
+def index_to_ante(index: int) -> int:
+    """Map a ``V_depth`` class index back to an ante (``index + 1``)."""
 
     if not 0 <= index < DEPTH_BINS:
         raise ValueError(f"depth index {index} is outside [0, {DEPTH_BINS})")
-    return depth_min + index
+    return DEPTH_INDEX_OFFSET + index
 
 
 __all__ = [

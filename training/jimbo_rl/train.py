@@ -42,7 +42,7 @@ from .model import (
     ValueNetConfig,
     ante_to_index,
 )
-from .schema import DEPTH_BINS, DEPTH_MAX_ANTE, DEPTH_MIN_ANTE
+from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET, DEPTH_MAX_ANTE, DEPTH_MIN_ANTE
 
 LABEL_MAPPING: dict[str, Any] = {
     "win": {"lose": 0, "win": 1},
@@ -50,8 +50,11 @@ LABEL_MAPPING: dict[str, Any] = {
         "min_ante": DEPTH_MIN_ANTE,
         "max_ante": DEPTH_MAX_ANTE,
         "bins": DEPTH_BINS,
-        "index_offset": DEPTH_MIN_ANTE,
-        "clamping": "clamp terminal final_ante into [min_ante, max_ante]",
+        "index_offset": DEPTH_INDEX_OFFSET,
+        "clamping": (
+            "clamp terminal final_ante into [min_ante, max_ante]; "
+            "class index = ante - index_offset"
+        ),
     },
     "excluded_by_default": ["step_cap", "incomplete"],
 }

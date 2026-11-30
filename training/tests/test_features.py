@@ -35,7 +35,13 @@ except Exception:  # pragma: no cover - depends on the host environment
     _HAS_TORCH = False
 
 if _HAS_TORCH:
-    from jimbo_rl.model import ValueNet  # noqa: E402
+    from jimbo_rl.model import (  # noqa: E402
+        ValueNet,
+        ante_to_index,
+        index_to_ante,
+    )
+    from jimbo_rl.schema import DEPTH_BINS  # noqa: E402
+    from jimbo_rl.train import LABEL_MAPPING  # noqa: E402
 
 
 def _reverse_mapping(value: Any) -> Any:
@@ -323,11 +329,25 @@ class ModelTestCase(unittest.TestCase):
         features = torch.zeros((2, FEATURE_DIM), dtype=torch.float32)
         win_logits, depth_logits = model(features)
         self.assertEqual(tuple(win_logits.shape), (2,))
-        self.assertEqual(tuple(depth_logits.shape), (2, 32))
+        self.assertEqual(DEPTH_BINS, 38)
+        self.assertEqual(tuple(depth_logits.shape), (2, 38))
         probabilities = model.depth_probabilities(depth_logits)
         self.assertTrue(torch.allclose(probabilities.sum(dim=-1), torch.ones(2)))
         expected = model.expected_ante(depth_logits)
-        self.assertTrue(bool(((expected >= 7) & (expected <= 38)).all()))
+        self.assertTrue(bool(((expected >= 1) & (expected <= 38)).all()))
+
+    def test_ante_index_round_trip(self) -> None:
+        for ante in (1, 7, 38):
+            self.assertEqual(ante_to_index(ante), ante - 1)
+            self.assertEqual(index_to_ante(ante_to_index(ante)), ante)
+            self.assertEqual(index_to_ante(ante - 1), ante)
+
+    def test_label_mapping_uses_full_depth_range(self) -> None:
+        depth = LABEL_MAPPING["depth"]
+        self.assertEqual(depth["min_ante"], 1)
+        self.assertEqual(depth["max_ante"], 38)
+        self.assertEqual(depth["bins"], 38)
+        self.assertEqual(depth["index_offset"], 1)
 
 
 if __name__ == "__main__":

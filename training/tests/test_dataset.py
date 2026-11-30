@@ -20,6 +20,7 @@ from jimbo_rl.dataset import (  # noqa: E402
     split_run_groups,
 )
 from jimbo_rl.schema import (  # noqa: E402
+    DEPTH_BINS,
     DEPTH_MAX_ANTE,
     DEPTH_MIN_ANTE,
     SchemaError,
@@ -132,8 +133,8 @@ class FixtureTestCase(unittest.TestCase):
         self.assertEqual(run.terminal.end_reason, "lose")
         self.assertEqual(run.win_label, 0)
         self.assertEqual(run.depth_label_raw, 5)
-        self.assertEqual(run.depth_label, DEPTH_MIN_ANTE)  # clamped 5 -> 7
-        self.assertFalse(run.depth_label_exact)
+        self.assertEqual(run.depth_label, 5)  # ante 5 stays exact
+        self.assertTrue(run.depth_label_exact)
         self.assertTrue(run.labeled)
         self.assertEqual(run.exclusion_reason, None)
 
@@ -144,10 +145,18 @@ class FixtureTestCase(unittest.TestCase):
         self.assertEqual(summary["labeled_runs"], 1)
 
     def test_clamp_depth_bounds(self) -> None:
-        self.assertEqual(clamp_depth(1), 7)
+        self.assertEqual(clamp_depth(1), 1)
+        self.assertEqual(clamp_depth(3), 3)
+        self.assertEqual(clamp_depth(6), 6)
         self.assertEqual(clamp_depth(7), 7)
         self.assertEqual(clamp_depth(38), 38)
         self.assertEqual(clamp_depth(99), DEPTH_MAX_ANTE)
+        self.assertEqual(clamp_depth(0), DEPTH_MIN_ANTE)
+
+    def test_depth_constants_cover_the_full_terminal_range(self) -> None:
+        self.assertEqual(DEPTH_MIN_ANTE, 1)
+        self.assertEqual(DEPTH_MAX_ANTE, 38)
+        self.assertEqual(DEPTH_BINS, 38)
 
     def test_incomplete_run_is_excluded_by_default(self) -> None:
         terminal = self.records[-1]
@@ -318,6 +327,8 @@ class FixtureTestCase(unittest.TestCase):
         run = build_runs([terminal]).runs[0]
         self.assertEqual(run.win_label, 1)
         self.assertEqual(run.depth_label_raw, 9)
+        self.assertEqual(run.depth_label, 9)
+        self.assertTrue(run.depth_label_exact)
         self.assertTrue(run.labeled)
 
     def test_v5_loss_at_eight_is_a_game_loss(self) -> None:
@@ -332,6 +343,8 @@ class FixtureTestCase(unittest.TestCase):
         run = build_runs([terminal]).runs[0]
         self.assertEqual(run.win_label, 0)
         self.assertEqual(run.depth_label_raw, 8)
+        self.assertEqual(run.depth_label, 8)
+        self.assertTrue(run.depth_label_exact)
         self.assertTrue(run.labeled)
 
     def test_v5_win_at_eight_is_a_game_win(self) -> None:
@@ -345,7 +358,41 @@ class FixtureTestCase(unittest.TestCase):
         )
         run = build_runs([terminal]).runs[0]
         self.assertEqual(run.win_label, 1)
+        self.assertEqual(run.depth_label, 8)
+        self.assertTrue(run.depth_label_exact)
         self.assertTrue(run.labeled)
+
+    def test_v5_endless_win_at_ten_keeps_depth_ten(self) -> None:
+        terminal = self._v5_terminal(
+            "win-10",
+            final_ante=10,
+            end_reason="win",
+            win=True,
+            won_game=True,
+            ante_cap=10,
+        )
+        run = build_runs([terminal]).runs[0]
+        self.assertEqual(run.win_label, 1)
+        self.assertEqual(run.depth_label, 10)
+        self.assertTrue(run.depth_label_exact)
+        self.assertTrue(run.labeled)
+
+    def test_early_losses_keep_exact_depth_labels(self) -> None:
+        for ante in (1, 3, 6):
+            with self.subTest(ante=ante):
+                terminal = self._v5_terminal(
+                    f"early-loss-{ante}",
+                    final_ante=ante,
+                    end_reason="lose",
+                    win=False,
+                    won_game=False,
+                    ante_cap=10,
+                )
+                run = build_runs([terminal]).runs[0]
+                self.assertEqual(run.depth_label_raw, ante)
+                self.assertEqual(run.depth_label, ante)
+                self.assertTrue(run.depth_label_exact)
+                self.assertTrue(run.labeled)
 
     def test_v5_cap_below_eight_masks_win_but_keeps_depth(self) -> None:
         terminal = self._v5_terminal(
@@ -361,7 +408,8 @@ class FixtureTestCase(unittest.TestCase):
         run = build.runs[0]
         self.assertIsNone(run.win_label)
         self.assertEqual(run.depth_label_raw, 1)
-        self.assertEqual(run.depth_label, DEPTH_MIN_ANTE)
+        self.assertEqual(run.depth_label, 1)
+        self.assertTrue(run.depth_label_exact)
         self.assertFalse(run.labeled)
         self.assertEqual(run.exclusion_reason, "masked_win")
 
