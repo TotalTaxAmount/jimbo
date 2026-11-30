@@ -16,11 +16,14 @@
 //! where Micro owns the decision.
 
 use std::{
+    collections::HashSet,
     fmt,
     time::{Duration, Instant},
 };
 
 use balatro_rs::{
+    action::Action,
+    available::Available,
     config::Config as GameConfig,
     error::GameError,
     game::Game,
@@ -34,7 +37,9 @@ use crate::engine::{
         actions::{legal_action_index, legal_macro_actions},
         data::{MicroSummary, TransitionLogger, TransitionRecord},
         observation::MacroObservation,
+        search::MacroSearch,
     },
+    micro::{Action as MicroAction, Micro, Plan},
 };
 
 /// Hard limits for one simulated run.
@@ -345,6 +350,212 @@ fn log_transition(
         .map_err(|error| RunError::Logging(error.to_string()))
 }
 
+/// Result of applying a Micro [`Plan`] to a cloned game.
+#[derive(Debug, Clone)]
+pub struct AppliedMicroPlan {
+    pub game: Game,
+    /// The plan cleared the blind and moved to `PostBlind`.
+    pub cleared: bool,
+    /// The plan ended the run.
+    pub lost: bool,
+    /// Score change caused by the action.
+    pub score_delta: f64,
+    /// Money change caused by the action.
+    pub money_delta: i64,
+}
+
+/// A Micro plan could not be applied to this game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicroPlanError {
+    message: String,
+}
+
+impl MicroPlanError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for MicroPlanError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MicroPlanError {}
+
+/// Apply a Micro plan exactly as the bench does.
+///
+/// Joker order is applied first and the Joker registry is rebuilt so copied
+/// effects (Blueprint/Brainstorm) see their new positions. A play puts the
+/// selected cards first in `available` and then calls the simulator's
+/// `Action::Play`; a discard marks the selected positions and calls
+/// `Action::Discard`. Card-order plans (`hand_order`) cannot be expressed as a
+/// separate simulator action, so the selected-first ordering is the closest
+/// equivalent and matches `bench`'s application path.
+///
+/// The plan is bounds-checked before indexing. `bench` performs its richer
+/// shape/prediction validation separately and shares this application step.
+pub fn apply_micro_plan(game: &Game, plan: &Plan) -> Result<AppliedMicroPlan, MicroPlanError> {
+    let hand_len = game.available.cards().len();
+    let mut sim = game.clone();
+
+    if let Some(order) = &plan.joker_order {
+        let joker_len = game.jokers.len();
+        if order.len() != joker_len {
+            return Err(MicroPlanError::new(format!(
+                "joker_order has {} entries for {joker_len} jokers",
+                order.len()
+            )));
+        }
+        let mut seen = vec![false; joker_len];
+        for &index in order {
+            if index >= joker_len {
+                return Err(MicroPlanError::new(format!(
+                    "joker_order index {index} out of range {joker_len}"
+                )));
+            }
+            if seen[index] {
+                return Err(MicroPlanError::new(format!(
+                    "joker_order repeats index {index}"
+                )));
+            }
+            seen[index] = true;
+        }
+        sim.jokers = order
+            .iter()
+            .map(|index| game.jokers[*index].clone())
+            .collect();
+        sim.register_jokers();
+    }
+
+    match &plan.action {
+        MicroAction::Play => {
+            if plan.play_count == 0 || plan.play_count > 5 {
+                return Err(MicroPlanError::new(format!(
+                    "play_count {} is outside 1..=5",
+                    plan.play_count
+                )));
+            }
+            if plan.fallback_play.len() != plan.play_count {
+                return Err(MicroPlanError::new(format!(
+                    "fallback has {} cards but play_count is {}",
+                    plan.fallback_play.len(),
+                    plan.play_count
+                )));
+            }
+            let mut selected = HashSet::new();
+            for &index in &plan.fallback_play {
+                if index >= hand_len {
+                    return Err(MicroPlanError::new(format!(
+                        "fallback_play index {index} out of range {hand_len}"
+                    )));
+                }
+                if !selected.insert(index) {
+                    return Err(MicroPlanError::new(format!(
+                        "fallback_play repeats index {index}"
+                    )));
+                }
+            }
+
+            let hand = game.available.cards();
+            let mut ordered: Vec<(balatro_rs::card::Card, bool)> = Vec::with_capacity(hand.len());
+            for &index in &plan.fallback_play {
+                ordered.push((hand[index], true));
+            }
+            for (index, card) in hand.iter().enumerate() {
+                if !selected.contains(&index) {
+                    ordered.push((*card, false));
+                }
+            }
+            sim.available = Available::from_cards(ordered);
+            sim.handle_action(Action::Play())
+                .map_err(|error| MicroPlanError::new(format!("sim rejected play: {error:?}")))?;
+        }
+        MicroAction::Discard(indices) => {
+            if indices.is_empty() {
+                return Err(MicroPlanError::new("discard plan is empty"));
+            }
+            if indices.len() > 5 {
+                return Err(MicroPlanError::new(format!(
+                    "discard plan has {} cards (max 5)",
+                    indices.len()
+                )));
+            }
+            let mut selected = HashSet::new();
+            for &index in indices {
+                if index >= hand_len {
+                    return Err(MicroPlanError::new(format!(
+                        "discard index {index} out of range {hand_len}"
+                    )));
+                }
+                if !selected.insert(index) {
+                    return Err(MicroPlanError::new(format!(
+                        "discard repeats index {index}"
+                    )));
+                }
+            }
+
+            let hand = game.available.cards();
+            let ordered: Vec<(balatro_rs::card::Card, bool)> = hand
+                .iter()
+                .enumerate()
+                .map(|(index, card)| (*card, selected.contains(&index)))
+                .collect();
+            sim.available = Available::from_cards(ordered);
+            sim.handle_action(Action::Discard())
+                .map_err(|error| MicroPlanError::new(format!("sim rejected discard: {error:?}")))?;
+        }
+    }
+
+    let cleared = matches!(sim.stage, Stage::PostBlind());
+    let lost = matches!(sim.stage, Stage::End(_));
+    let score_delta = sim.score - game.score;
+    let money_delta = sim.money as i64 - game.money as i64;
+    Ok(AppliedMicroPlan {
+        game: sim,
+        cleared,
+        lost,
+        score_delta,
+        money_delta,
+    })
+}
+
+/// Roll a run out from `game` under the baseline macro policy and Micro.
+///
+/// The input is cloned, so the caller's state is untouched. Blind decisions
+/// use [`Micro::decide`] and [`apply_micro_plan`], while every non-blind
+/// decision uses `macros.run_action`. The rollout stops at `End`, `ante_cap`,
+/// or the step caps in `config`.
+pub fn rollout(
+    game: &Game,
+    config: &RunConfig,
+    micro: &Micro,
+    macros: &Macro,
+) -> Result<RunOutcome, RunError> {
+    let mut sim = game.clone();
+    play_run_logged(
+        &mut sim,
+        config,
+        macros,
+        Exploration::disabled(),
+        None,
+        |state| {
+            let plan = micro.decide(state);
+            let applied =
+                apply_micro_plan(state, &plan).map_err(|error| error.message().to_string())?;
+            *state = applied.game;
+            Ok(None)
+        },
+    )
+}
+
 /// Play one run from ante 1 until it wins, loses, or hits a cap.
 ///
 /// `apply_blind_step` must play or discard exactly once in the current blind
@@ -390,10 +601,68 @@ pub fn play_run_logged(
     config: &RunConfig,
     macros: &Macro,
     exploration: Exploration,
+    logging: Option<RunLogging<'_>>,
+    apply_blind_step: impl FnMut(&mut Game) -> Result<Option<MicroSummary>, String>,
+) -> Result<RunOutcome, RunError> {
+    play_run_inner(
+        game,
+        config,
+        macros,
+        exploration,
+        logging,
+        None,
+        apply_blind_step,
+    )
+}
+
+/// [`play_run_logged`] with a [`MacroSearch`] for non-blind decisions.
+///
+/// Every macro stage asks the search for its action instead of using
+/// `macros.run_action` directly. Exploration still wins when it samples an
+/// action; search is the fallback. Blind stages remain with Micro.
+pub fn play_run_searched(
+    game: &mut Game,
+    config: &RunConfig,
+    macros: &Macro,
+    exploration: Exploration,
+    logging: Option<RunLogging<'_>>,
+    search: &MacroSearch<'_>,
+    apply_blind_step: impl FnMut(&mut Game) -> Result<Option<MicroSummary>, String>,
+) -> Result<RunOutcome, RunError> {
+    play_run_inner(
+        game,
+        config,
+        macros,
+        exploration,
+        logging,
+        Some(search),
+        apply_blind_step,
+    )
+}
+
+fn play_run_inner(
+    game: &mut Game,
+    config: &RunConfig,
+    macros: &Macro,
+    exploration: Exploration,
     mut logging: Option<RunLogging<'_>>,
+    search: Option<&MacroSearch<'_>>,
     mut apply_blind_step: impl FnMut(&mut Game) -> Result<Option<MicroSummary>, String>,
 ) -> Result<RunOutcome, RunError> {
     let started = Instant::now();
+    let choose_macro = |game: &Game, step: usize| {
+        let choice = exploration.choose_labeled(game, macros.run_action(game), step);
+        if choice.exploratory {
+            return choice;
+        }
+        match search.and_then(|search| search.choose(game)) {
+            Some(decision) => crate::engine::macros::Choice {
+                action: Some(decision.chosen),
+                exploratory: false,
+            },
+            None => choice,
+        }
+    };
     let mut macro_counts = MacroCounts::default();
     let mut steps = 0usize;
     let mut shops = 0usize;
@@ -474,7 +743,7 @@ pub fn play_run_logged(
                         }
                         break 'run RunEnd::StepCap;
                     }
-                    let choice = exploration.choose_labeled(game, macros.run_action(game), steps);
+                    let choice = choose_macro(game, steps);
                     let action = choice.action.unwrap_or(MacroAction::LeaveShop);
                     let pending = logging
                         .is_some()
@@ -508,7 +777,7 @@ pub fn play_run_logged(
             Stage::End(End::Win) => break RunEnd::Win,
             Stage::End(End::Lose) => break RunEnd::Lose,
             other => {
-                let choice = exploration.choose_labeled(game, macros.run_action(game), steps);
+                let choice = choose_macro(game, steps);
                 let Some(action) = choice.action else {
                     return Err(RunError::UnsupportedStage(other));
                 };

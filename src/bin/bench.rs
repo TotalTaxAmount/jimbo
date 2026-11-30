@@ -32,7 +32,6 @@ use std::{
 };
 
 use balatro_rs::{
-    action::Action,
     available::Available,
     card::{Card, Edition, Enhancement, Seal, Suit, Value, card_display},
     config::Config as GameConfig,
@@ -49,9 +48,15 @@ use jimbo::{
     engine::{
         Macro,
         fixture::RunFixture,
-        macros::{Exploration, MicroConfigSummary, MicroOutcome, MicroSummary, TransitionLogger},
+        macros::{
+            Exploration, MacroSearch, MicroConfigSummary, MicroOutcome, MicroSummary, SearchConfig,
+            TransitionLogger,
+        },
         micro::{Action as MicroAction, Micro, Plan},
-        run::{MacroCounts, RunConfig, RunEnd, RunError, RunLogging, new_run, play_run_logged},
+        run::{
+            MacroCounts, RunConfig, RunEnd, RunError, RunLogging, apply_micro_plan, new_run,
+            play_run_logged, play_run_searched,
+        },
         score_delta_in_range, score_delta_matches,
     },
 };
@@ -311,6 +316,7 @@ struct Cli {
     replay_mismatch: Option<Option<PathBuf>>,
     log_transitions: Option<PathBuf>,
     explore: Option<f64>,
+    search_rollouts: Option<usize>,
     fixture: Option<PathBuf>,
     save_fixture: Option<PathBuf>,
     save_fixture_ante: Option<usize>,
@@ -336,6 +342,9 @@ bench [options]
   --explore <epsilon>          with --mode run: sample a uniformly random
                                legal macro action with this probability
                                (default: 0.0, policy only)
+  --search-rollouts <n>        with --mode run: evaluate each legal macro
+                               action with n Monte Carlo rollouts instead of
+                               the baseline heuristic (default: off)
   --fixture <path>             with --mode run: start from a saved-run JSON
                                fixture instead of ante 1 (runs once)
   --save-fixture <path>        with --mode run: write a playable blind state as
@@ -424,6 +433,18 @@ fn parse_cli() -> Result<Cli, String> {
                     return Err(format!("--explore must be within 0.0..=1.0, got {epsilon}"));
                 }
                 cli.explore = Some(epsilon);
+            }
+            "--search-rollouts" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--search-rollouts needs a value".to_string())?;
+                let rollouts: usize = value
+                    .parse()
+                    .map_err(|_| format!("--search-rollouts must be a number, got {value}"))?;
+                if rollouts == 0 {
+                    return Err("--search-rollouts must be at least 1".to_string());
+                }
+                cli.search_rollouts = Some(rollouts);
             }
             "--live" => cli.live = true,
             "--quick" => cli.quick = true,
@@ -1417,68 +1438,24 @@ fn validate_plan_shape(game: &Game, plan: &Plan) -> Result<(), CheckError> {
 
 fn apply_plan_only(game: &Game, plan: &Plan) -> Result<ApplyOutcome, CheckError> {
     validate_plan_shape(game, plan)?;
+    let applied =
+        apply_micro_plan(game, plan).map_err(|error| CheckError::Apply(error.to_string()))?;
 
-    let mut sim = game.clone();
-    if let Some(order) = &plan.joker_order {
-        sim.jokers = order
-            .iter()
-            .map(|index| game.jokers[*index].clone())
-            .collect();
-        sim.register_jokers();
-    }
-
-    match &plan.action {
-        MicroAction::Play => {
-            let hand = game.available.cards();
-            let mut ordered: Vec<(Card, bool)> = Vec::with_capacity(hand.len());
-            let mut selected = HashSet::new();
-            for &index in &plan.fallback_play {
-                selected.insert(index);
-                ordered.push((hand[index], true));
-            }
-            for (index, card) in hand.iter().enumerate() {
-                if !selected.contains(&index) {
-                    ordered.push((*card, false));
-                }
-            }
-            sim.available = Available::from_cards(ordered);
-            sim.handle_action(Action::Play())
-                .map_err(|error| CheckError::Apply(format!("sim rejected play: {error:?}")))?;
-        }
-        MicroAction::Discard(indices) => {
-            let hand = game.available.cards();
-            let selected: HashSet<usize> = indices.iter().copied().collect();
-            let ordered: Vec<(Card, bool)> = hand
-                .iter()
-                .enumerate()
-                .map(|(index, card)| (*card, selected.contains(&index)))
-                .collect();
-            sim.available = Available::from_cards(ordered);
-            sim.handle_action(Action::Discard())
-                .map_err(|error| CheckError::Apply(format!("sim rejected discard: {error:?}")))?;
-        }
-    }
-
-    let cleared = matches!(sim.stage, Stage::PostBlind());
-    let lost = matches!(sim.stage, Stage::End(_));
-    let actual_score = sim.score - game.score;
-    let actual_money = sim.money as i64 - game.money as i64;
-
-    if !cleared && !lost {
+    if !applied.cleared && !applied.lost {
         match &plan.action {
             MicroAction::Play => {
-                if sim.plays + 1 != game.plays {
+                if applied.game.plays + 1 != game.plays {
                     return Err(CheckError::Apply(format!(
                         "play counter changed {} -> {}",
-                        game.plays, sim.plays
+                        game.plays, applied.game.plays
                     )));
                 }
             }
             MicroAction::Discard(_) => {
-                if sim.discards_remaining + 1 != game.discards_remaining {
+                if applied.game.discards_remaining + 1 != game.discards_remaining {
                     return Err(CheckError::Apply(format!(
                         "discard counter changed {} -> {}",
-                        game.discards_remaining, sim.discards_remaining
+                        game.discards_remaining, applied.game.discards_remaining
                     )));
                 }
             }
@@ -1486,12 +1463,12 @@ fn apply_plan_only(game: &Game, plan: &Plan) -> Result<ApplyOutcome, CheckError>
     }
 
     Ok(ApplyOutcome {
-        after: sim,
+        after: applied.game,
         score_before: game.score,
-        actual_score,
-        actual_money,
-        cleared,
-        lost,
+        actual_score: applied.score_delta,
+        actual_money: applied.money_delta,
+        cleared: applied.cleared,
+        lost: applied.lost,
     })
 }
 
@@ -2230,6 +2207,7 @@ fn run_runs(
     micro: &Micro,
     campaign_seed: u64,
     explore: f64,
+    search_rollouts: Option<usize>,
     transition_path: Option<&Path>,
     fixture_run: FixtureRun<'_>,
 ) -> Result<Summary, Box<dyn Error + Send + Sync>> {
@@ -2246,6 +2224,16 @@ fn run_runs(
     let total = if fixture.is_some() { 1 } else { config.cases };
     let run_config = RunConfig::new(config.ante_cap);
     let macros = Macro::default();
+    let search = search_rollouts.map(|rollouts| {
+        MacroSearch::new(
+            micro,
+            &macros,
+            SearchConfig {
+                rollouts_per_action: rollouts,
+                ..SearchConfig::default()
+            },
+        )
+    });
     let save_ante = save_fixture_ante.unwrap_or(config.ante_cap);
     let micro_config = MicroConfigSummary {
         worlds: micro.log_worlds(),
@@ -2382,14 +2370,25 @@ fn run_runs(
                 run_id,
                 seed,
             });
-            play_run_logged(
-                &mut game,
-                &run_config,
-                &macros,
-                exploration,
-                logging,
-                &mut blind_step,
-            )
+            match &search {
+                Some(search) => play_run_searched(
+                    &mut game,
+                    &run_config,
+                    &macros,
+                    exploration,
+                    logging,
+                    search,
+                    &mut blind_step,
+                ),
+                None => play_run_logged(
+                    &mut game,
+                    &run_config,
+                    &macros,
+                    exploration,
+                    logging,
+                    &mut blind_step,
+                ),
+            }
         };
 
         match outcome {
@@ -3879,6 +3878,9 @@ async fn main() {
     if cli.save_fixture.is_some() && cli.seed_suite {
         main_error("--save-fixture cannot be combined with --seed-suite");
     }
+    if cli.search_rollouts.is_some() && config.mode != BenchMode::Run {
+        main_error("--search-rollouts requires --mode run");
+    }
 
     if let Some(path) = &cli.replay {
         if cli.live {
@@ -3983,6 +3985,9 @@ async fn main() {
     if explore > 0.0 {
         println!("explore: epsilon={explore}");
     }
+    if let Some(rollouts) = cli.search_rollouts {
+        println!("search: rollouts_per_action={rollouts}");
+    }
     if !deterministic {
         println!(
             "note: wall-clock Micro budgets are enabled; action sequences are not guaranteed bit-identical across runs"
@@ -4004,6 +4009,7 @@ async fn main() {
                 &micro,
                 seed,
                 explore,
+                cli.search_rollouts,
                 cli.log_transitions.as_deref(),
                 FixtureRun::default(),
             ) {
@@ -4025,6 +4031,7 @@ async fn main() {
                 &micro,
                 campaign_seed,
                 explore,
+                cli.search_rollouts,
                 cli.log_transitions.as_deref(),
                 FixtureRun {
                     fixture: fixture.as_ref(),
