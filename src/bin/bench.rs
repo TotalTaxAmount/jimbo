@@ -267,6 +267,36 @@ impl BenchConfig {
     }
 }
 
+/// Apply the CLI's Micro-profile flags to a loaded config.
+///
+/// `--quick` keeps its wall-clock budgets. `--micro-fast` replaces the whole
+/// planner profile with [`fast_micro_config`] and clears `quick`, so a config
+/// file that enabled `quick` cannot leave non-deterministic budgets on.
+fn apply_micro_flags(cli: &Cli, config: &mut BenchConfig) -> Result<(), String> {
+    if cli.quick {
+        config.quick = true;
+    }
+    if cli.deep {
+        config.deep = true;
+    }
+    if cli.quick && cli.micro_fast {
+        return Err("--micro-fast and --quick are mutually exclusive".to_string());
+    }
+    if config.quick && config.deep {
+        return Err("--quick and --deep are mutually exclusive".to_string());
+    }
+    if cli.micro_fast && config.deep {
+        return Err("--micro-fast and --deep are mutually exclusive".to_string());
+    }
+    if cli.micro_fast {
+        config.micro = fast_micro_config();
+        config.quick = false;
+    } else if config.quick {
+        config.apply_quick();
+    }
+    Ok(())
+}
+
 fn boxed(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
     Box::new(std::io::Error::other(message.into()))
 }
@@ -312,6 +342,7 @@ struct Cli {
     ante_cap: Option<usize>,
     live: bool,
     quick: bool,
+    micro_fast: bool,
     deep: bool,
     replay: Option<PathBuf>,
     replay_mismatch: Option<Option<PathBuf>>,
@@ -342,6 +373,12 @@ bench [options]
   --ante-cap <n>               highest ante a full run plays (default: 8);
                                beating that ante's Boss Blind wins
   --quick                      cap search budgets for a faster campaign
+                               (wall-clock, so not reproducible)
+  --micro-fast                 use the fixed two-world deterministic Micro
+                               profile (no lookahead, no wall-clock budgets)
+                               for the planner; intended for reproducible
+                               --mode run data generation (mutually exclusive
+                               with --quick)
   --deep                       use jimbo.yaml's live micro budgets
   --replay <file>              rerun a saved target/bench_failures case
   --replay-mismatch [file]     replay a live shadow mismatch capture
@@ -384,13 +421,20 @@ bench [options]
 ";
 
 fn parse_cli() -> Result<Cli, String> {
+    parse_cli_from(std::env::args().skip(1))
+}
+
+fn parse_cli_from<I>(args: I) -> Result<Cli, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut cli = Cli {
         config_path: std::env::var_os(BENCH_CONFIG_ENV)
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_BENCH_CONFIG)),
         ..Cli::default()
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => {
@@ -516,6 +560,7 @@ fn parse_cli() -> Result<Cli, String> {
             }
             "--live" => cli.live = true,
             "--quick" => cli.quick = true,
+            "--micro-fast" => cli.micro_fast = true,
             "--deep" => cli.deep = true,
             "--seed-suite" => cli.seed_suite = true,
             "--fixture" => {
@@ -4057,17 +4102,8 @@ async fn main() {
     if let Some(ante_cap) = cli.ante_cap {
         config.ante_cap = ante_cap;
     }
-    if cli.quick {
-        config.quick = true;
-    }
-    if cli.deep {
-        config.deep = true;
-    }
-    if config.quick && config.deep {
-        main_error("--quick and --deep are mutually exclusive");
-    }
-    if config.quick {
-        config.apply_quick();
+    if let Err(error) = apply_micro_flags(&cli, &mut config) {
+        main_error(error);
     }
     if let Err(error) = config.validate() {
         main_error(error);
@@ -4833,6 +4869,59 @@ mod tests {
             }),
             ..SearchConfig::default()
         }
+    }
+
+    #[test]
+    fn micro_fast_parses_and_applies_the_deterministic_profile() {
+        let cli = parse_cli_from(["--micro-fast".to_string()]).expect("parse --micro-fast");
+        assert!(cli.micro_fast);
+
+        let mut config = BenchConfig::default();
+        apply_micro_flags(&cli, &mut config).expect("apply flags");
+        assert_eq!(config.micro, fast_micro_config());
+        assert_eq!(config.micro.worlds, 2);
+        assert_eq!(config.micro.recursive_depth, 0);
+        assert_eq!(config.micro.search_budget_ms, None);
+        assert_eq!(config.micro.joint_budget_ms, None);
+        assert_eq!(config.micro.order_budget_ms, None);
+        assert!(!config.micro.parallel);
+        assert!(!config.quick, "--micro-fast clears quick");
+        assert!(budgets_unlimited(&config.micro), "profile is deterministic");
+    }
+
+    #[test]
+    fn micro_fast_overrides_a_config_file_quick() {
+        let cli = parse_cli_from(["--micro-fast".to_string()]).expect("parse --micro-fast");
+        let mut config = BenchConfig {
+            quick: true,
+            ..BenchConfig::default()
+        };
+        apply_micro_flags(&cli, &mut config).expect("apply flags");
+        assert!(!config.quick);
+        assert_eq!(config.micro, fast_micro_config());
+        assert!(budgets_unlimited(&config.micro));
+    }
+
+    #[test]
+    fn quick_and_micro_fast_are_mutually_exclusive() {
+        let cli = parse_cli_from(["--quick".to_string(), "--micro-fast".to_string()])
+            .expect("parse both flags");
+        let mut config = BenchConfig::default();
+        let error = apply_micro_flags(&cli, &mut config).expect_err("flags conflict");
+        assert!(error.contains("--micro-fast"), "{error}");
+        assert!(error.contains("--quick"), "{error}");
+    }
+
+    #[test]
+    fn quick_still_applies_wall_clock_budgets() {
+        let cli = parse_cli_from(["--quick".to_string()]).expect("parse --quick");
+        let mut config = BenchConfig::default();
+        apply_micro_flags(&cli, &mut config).expect("apply flags");
+        assert!(config.quick);
+        assert_eq!(config.micro.search_budget_ms, Some(100));
+        assert_eq!(config.micro.joint_budget_ms, Some(100));
+        assert_eq!(config.micro.order_budget_ms, Some(50));
+        assert!(!budgets_unlimited(&config.micro));
     }
 
     #[test]

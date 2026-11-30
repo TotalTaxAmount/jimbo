@@ -59,19 +59,19 @@ load with an empty context.
 ```sh
 # From the repository root. One normal run.
 cargo run --release --bin bench -- \
-  --mode run --cases 1 --seed 0x5EED --quick \
+  --mode run --cases 1 --seed 0x5EED --micro-fast \
   --log-transitions datasets/transitions/jimbo_transitions.jsonl
 
 # A deterministic fixture run that starts at ante 8.
 cargo run --release --bin bench -- \
   --mode run --fixture src/engine/macros/fixtures/ante8_flush_five_win.json \
-  --quick --log-transitions datasets/transitions/jimbo_fixture_win.jsonl
+  --micro-fast --log-transitions datasets/transitions/jimbo_fixture_win.jsonl
 
 # A batch of runs; pass the same glob to the trainer.
 mkdir -p datasets/transitions
 for seed in 1 2 3 4 5; do
   cargo run --release --bin bench -- \
-    --mode run --cases 10 --seed "$seed" --quick \
+    --mode run --cases 10 --seed "$seed" --micro-fast \
     --log-transitions "datasets/transitions/seed_${seed}.jsonl"
 done
 ```
@@ -80,8 +80,13 @@ Generated datasets belong under `datasets/`, which is git-ignored and outside
 `target/`, so `cargo clean` does not delete them. The pilot set from search
 bootstrap lives in `datasets/pilot/`.
 
-`--quick` uses wall-clock search budgets. It is fine for dataset collection,
-but not bit-reproducible across processes. The committed sample at
+`--micro-fast` is the preferred profile for reproducible observation features:
+it uses the fixed two-world deterministic Micro profile (`worlds=2`,
+`recursive_depth=0`, no wall-clock budgets), so the generated `micro_context`
+does not depend on machine speed or load. `--quick` instead sets wall-clock
+search budgets, so its results vary across processes and machines; use it for
+throwaway campaigns, not training data. Search rollouts already use the same
+fixed profile under `--search-fast`. The committed sample at
 `src/engine/macros/fixtures/transitions_v3_sample.jsonl` is small (4 records,
 one run) and is used by the stdlib tests.
 
