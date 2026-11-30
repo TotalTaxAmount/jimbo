@@ -1,0 +1,799 @@
+{
+  "schema_version": 1,
+  "schema_name": "jimbo.run.fixture",
+  "name": "ante8_flush_five_win",
+  "seed": 2401235441,
+  "ante": 8,
+  "cap": 8,
+  "notes": "Constructed ante-8 Violet Vessel state: level-9 Flush Five (five Polychrome King of Hearts) with The Duo/Trio/Family/Tribe + Joker. One hand wins.",
+  "game": {
+    "config": {
+      "round_start": 1,
+      "plays": 4,
+      "discards": 4,
+      "money_start": 4,
+      "money_max": 500,
+      "reward_base": 0,
+      "money_per_hand": 1,
+      "interest_rate": 0.2,
+      "interest_max": 5,
+      "base_mult": 0.0,
+      "base_chips": 0.0,
+      "base_score": 0.0,
+      "ante_start": 1,
+      "ante_end": 8,
+      "joker_slots": 5,
+      "joker_slots_max": 10,
+      "selected_max": 5,
+      "available": 8,
+      "available_max": 24,
+      "store_consumable_slots_max": 4,
+      "consumable_slots": 2,
+      "deck_max": 100,
+      "discarded_max": 100,
+      "seed": 2401235441,
+      "seed_str": null,
+      "rng_mode": "Fast"
+    },
+    "shop": {
+      "jokers": [],
+      "consumables": [],
+      "cards": [],
+      "packs": [],
+      "vouchers": []
+    },
+    "planetarium": {
+      "highcard": {
+        "level": 1,
+        "chips": 5.0,
+        "mult": 1.0,
+        "plays": 0
+      },
+      "onepair": {
+        "level": 1,
+        "chips": 10.0,
+        "mult": 2.0,
+        "plays": 0
+      },
+      "twopair": {
+        "level": 1,
+        "chips": 20.0,
+        "mult": 2.0,
+        "plays": 0
+      },
+      "threeofkind": {
+        "level": 1,
+        "chips": 30.0,
+        "mult": 3.0,
+        "plays": 0
+      },
+      "straight": {
+        "level": 1,
+        "chips": 30.0,
+        "mult": 4.0,
+        "plays": 0
+      },
+      "flush": {
+        "level": 1,
+        "chips": 35.0,
+        "mult": 4.0,
+        "plays": 0
+      },
+      "fullhouse": {
+        "level": 1,
+        "chips": 40.0,
+        "mult": 4.0,
+        "plays": 0
+      },
+      "fourofkind": {
+        "level": 1,
+        "chips": 60.0,
+        "mult": 7.0,
+        "plays": 0
+      },
+      "straightflush": {
+        "level": 1,
+        "chips": 100.0,
+        "mult": 8.0,
+        "plays": 0
+      },
+      "fiveofkind": {
+        "level": 1,
+        "chips": 120.0,
+        "mult": 12.0,
+        "plays": 0
+      },
+      "flushhouse": {
+        "level": 1,
+        "chips": 140.0,
+        "mult": 14.0,
+        "plays": 0
+      },
+      "flushfive": {
+        "level": 9,
+        "chips": 560.0,
+        "mult": 40.0,
+        "plays": 0
+      }
+    },
+    "deck": {
+      "cards": [
+        {
+          "value": "Two",
+          "suit": "Heart",
+          "id": 57,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Two",
+          "suit": "Diamond",
+          "id": 58,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Two",
+          "suit": "Club",
+          "id": 59,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Two",
+          "suit": "Spade",
+          "id": 60,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Three",
+          "suit": "Heart",
+          "id": 61,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Three",
+          "suit": "Diamond",
+          "id": 62,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Three",
+          "suit": "Club",
+          "id": 63,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Three",
+          "suit": "Spade",
+          "id": 64,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Four",
+          "suit": "Heart",
+          "id": 65,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Four",
+          "suit": "Diamond",
+          "id": 66,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Four",
+          "suit": "Club",
+          "id": 67,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Four",
+          "suit": "Spade",
+          "id": 68,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Five",
+          "suit": "Heart",
+          "id": 69,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Five",
+          "suit": "Diamond",
+          "id": 70,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Five",
+          "suit": "Club",
+          "id": 71,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Five",
+          "suit": "Spade",
+          "id": 72,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Six",
+          "suit": "Heart",
+          "id": 73,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Six",
+          "suit": "Diamond",
+          "id": 74,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Six",
+          "suit": "Club",
+          "id": 75,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Six",
+          "suit": "Spade",
+          "id": 76,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Seven",
+          "suit": "Heart",
+          "id": 77,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Seven",
+          "suit": "Diamond",
+          "id": 78,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Seven",
+          "suit": "Club",
+          "id": 79,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Seven",
+          "suit": "Spade",
+          "id": 80,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Eight",
+          "suit": "Heart",
+          "id": 81,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Eight",
+          "suit": "Diamond",
+          "id": 82,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Eight",
+          "suit": "Club",
+          "id": 83,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Eight",
+          "suit": "Spade",
+          "id": 84,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Nine",
+          "suit": "Heart",
+          "id": 85,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Nine",
+          "suit": "Diamond",
+          "id": 86,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Nine",
+          "suit": "Club",
+          "id": 87,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Nine",
+          "suit": "Spade",
+          "id": 88,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Ten",
+          "suit": "Heart",
+          "id": 89,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Ten",
+          "suit": "Diamond",
+          "id": 90,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Ten",
+          "suit": "Club",
+          "id": 91,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Ten",
+          "suit": "Spade",
+          "id": 92,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Jack",
+          "suit": "Heart",
+          "id": 93,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Jack",
+          "suit": "Diamond",
+          "id": 94,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Jack",
+          "suit": "Club",
+          "id": 95,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Jack",
+          "suit": "Spade",
+          "id": 96,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Queen",
+          "suit": "Heart",
+          "id": 97,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Queen",
+          "suit": "Diamond",
+          "id": 98,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Queen",
+          "suit": "Club",
+          "id": 99,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        },
+        {
+          "value": "Queen",
+          "suit": "Spade",
+          "id": 100,
+          "edition": "Base",
+          "enhancement": null,
+          "seal": null,
+          "bonus_chips": 0
+        }
+      ]
+    },
+    "available": {
+      "cards": [
+        [
+          {
+            "value": "King",
+            "suit": "Heart",
+            "id": 52,
+            "edition": "Polychrome",
+            "enhancement": null,
+            "seal": null,
+            "bonus_chips": 0
+          },
+          false
+        ],
+        [
+          {
+            "value": "King",
+            "suit": "Heart",
+            "id": 53,
+            "edition": "Polychrome",
+            "enhancement": null,
+            "seal": null,
+            "bonus_chips": 0
+          },
+          false
+        ],
+        [
+          {
+            "value": "King",
+            "suit": "Heart",
+            "id": 54,
+            "edition": "Polychrome",
+            "enhancement": null,
+            "seal": null,
+            "bonus_chips": 0
+          },
+          false
+        ],
+        [
+          {
+            "value": "King",
+            "suit": "Heart",
+            "id": 55,
+            "edition": "Polychrome",
+            "enhancement": null,
+            "seal": null,
+            "bonus_chips": 0
+          },
+          false
+        ],
+        [
+          {
+            "value": "King",
+            "suit": "Heart",
+            "id": 56,
+            "edition": "Polychrome",
+            "enhancement": null,
+            "seal": null,
+            "bonus_chips": 0
+          },
+          false
+        ]
+      ]
+    },
+    "discarded": [],
+    "tags": [],
+    "small_blind_tag": "Foil",
+    "big_blind_tag": "Holographic",
+    "next_shop_forced_rarities": [],
+    "next_shop_free_initial": false,
+    "next_shop_free_joker_editions": [],
+    "next_shop_extra_vouchers": 0,
+    "next_shop_free_packs": [],
+    "next_shop_free_rerolls": false,
+    "next_shop_coupon": false,
+    "next_round_hand_size_bonus": 0,
+    "unused_discards": 0,
+    "unused_discards_observed": false,
+    "blind": "Boss",
+    "blind_on_deck": null,
+    "current_boss": "VioletVessel",
+    "stage": {
+      "Blind": "Boss"
+    },
+    "ante_start": "Eight",
+    "ante_end": "Eight",
+    "ante_current": "Eight",
+    "action_history": [],
+    "round": 23,
+    "vouchers": {
+      "owned": []
+    },
+    "voucher_ante": null,
+    "jokers": [
+      {
+        "TheDuo": {
+          "edition": "Base",
+          "stickers": {
+            "eternal": false,
+            "perishable": false,
+            "rental": false
+          },
+          "instance_id": 1,
+          "state": {
+            "counter": 0.0,
+            "aux": 0.0,
+            "selector": null,
+            "sell_bonus": 0
+          }
+        }
+      },
+      {
+        "TheTrio": {
+          "edition": "Base",
+          "stickers": {
+            "eternal": false,
+            "perishable": false,
+            "rental": false
+          },
+          "instance_id": 2,
+          "state": {
+            "counter": 0.0,
+            "aux": 0.0,
+            "selector": null,
+            "sell_bonus": 0
+          }
+        }
+      },
+      {
+        "TheFamily": {
+          "edition": "Base",
+          "stickers": {
+            "eternal": false,
+            "perishable": false,
+            "rental": false
+          },
+          "instance_id": 3,
+          "state": {
+            "counter": 0.0,
+            "aux": 0.0,
+            "selector": null,
+            "sell_bonus": 0
+          }
+        }
+      },
+      {
+        "TheTribe": {
+          "edition": "Base",
+          "stickers": {
+            "eternal": false,
+            "perishable": false,
+            "rental": false
+          },
+          "instance_id": 4,
+          "state": {
+            "counter": 0.0,
+            "aux": 0.0,
+            "selector": null,
+            "sell_bonus": 0
+          }
+        }
+      },
+      {
+        "TheJoker": {
+          "edition": "Base",
+          "stickers": {
+            "eternal": false,
+            "perishable": false,
+            "rental": false
+          },
+          "instance_id": 5,
+          "state": {
+            "counter": 0.0,
+            "aux": 0.0,
+            "selector": null,
+            "sell_bonus": 0
+          }
+        }
+      }
+    ],
+    "consumables": [],
+    "plays": 4,
+    "discards": 3,
+    "reward": 0,
+    "money": 34,
+    "chips": 0.0,
+    "mult": 0.0,
+    "glass_x_mult": 2.0,
+    "score": 0.0,
+    "prob_mult": 1,
+    "required_score_override": null,
+    "hand_ranks_played_this_round": [],
+    "eye_hands": null,
+    "last_hand_rank": null,
+    "consecutive_hands_without_face_card": 0,
+    "consecutive_hands_not_most_played_type": 0,
+    "total_cards_discarded": 0,
+    "boss_disabled_by_luchador": false,
+    "boss_disabled_by_sale": false,
+    "boss_triggered_this_hand": false,
+    "mouth_only_hand": null,
+    "boss_start_most_played_hand": null,
+    "debuffed_cards": [],
+    "debuffed_jokers": [],
+    "played_this_ante": [],
+    "forced_card_id": null,
+    "hidden_cards": [],
+    "hidden_jokers": [],
+    "total_hands_played": 0,
+    "hands_played_this_round": 0,
+    "skips": 0,
+    "rerolls_this_shop": 0,
+    "packs_skipped": 0,
+    "cards_sold": 0,
+    "jokers_sold": 0,
+    "cards_added": 0,
+    "cards_destroyed": 0,
+    "bosses_defeated": 0,
+    "tarots_used": 0,
+    "planets_used": [],
+    "consumable_sell_bonus": 0,
+    "debt": 0,
+    "negative_consumables": [],
+    "free_rerolls": 0,
+    "last_consumable_used": null,
+    "last_score": 0.0,
+    "reroll_cost": 5,
+    "seed": 2401235441,
+    "seed_str": null,
+    "backend": {
+      "Fast": {
+        "rng": {
+          "seed": [
+            75,
+            146,
+            62,
+            249,
+            42,
+            14,
+            62,
+            15,
+            238,
+            13,
+            151,
+            152,
+            50,
+            92,
+            165,
+            103,
+            17,
+            138,
+            73,
+            40,
+            95,
+            242,
+            16,
+            204,
+            152,
+            94,
+            74,
+            140,
+            94,
+            225,
+            133,
+            232
+          ],
+          "stream": 0,
+          "word_pos": 3
+        },
+        "joker_gen": {
+          "showman": false
+        },
+        "consumable_gen": {},
+        "pack_gen": {}
+      }
+    },
+    "tarot_prev_stage": null,
+    "spectral_prev_stage": null,
+    "open_pack": null
+  }
+}

@@ -24,6 +24,7 @@ use std::{
     any::Any,
     collections::HashSet,
     error::Error,
+    ffi::OsStr,
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -47,6 +48,7 @@ use jimbo::{
     config::{Config as JimboConfig, MicroConfig},
     engine::{
         Macro,
+        fixture::RunFixture,
         macros::{Exploration, MicroConfigSummary, MicroOutcome, MicroSummary, TransitionLogger},
         micro::{Action as MicroAction, Micro, Plan},
         run::{MacroCounts, RunConfig, RunEnd, RunError, RunLogging, new_run, play_run_logged},
@@ -67,6 +69,21 @@ const BENCH_CONFIG_ENV: &str = "JIMBO_BENCH_CONFIG";
 const DEFAULT_BENCH_CONFIG: &str = "bench.yaml";
 const DEFAULT_MISMATCH_PATH: &str = "target/fidelity_mismatch_latest.json";
 const MAX_BLIND_STEPS: usize = 200;
+
+/// Fixed campaign seeds used by `--seed-suite`.
+///
+/// Documented in `docs/dataset-manifest-2.4c1.md`. Keep this list stable:
+/// changing it invalidates comparisons between suite runs.
+const SEED_SUITE: [u64; 8] = [
+    0x5EED,
+    0xC0FFEE,
+    0xBADF00D,
+    0xFEEDFACE,
+    0xDEADBEEF,
+    0x1234_5678,
+    0x0BAD_CAFE,
+    0x5EED_2024,
+];
 
 const SUITS: [Suit; 4] = [Suit::Spade, Suit::Club, Suit::Heart, Suit::Diamond];
 const VALUES: [Value; 13] = [
@@ -294,6 +311,10 @@ struct Cli {
     replay_mismatch: Option<Option<PathBuf>>,
     log_transitions: Option<PathBuf>,
     explore: Option<f64>,
+    fixture: Option<PathBuf>,
+    save_fixture: Option<PathBuf>,
+    save_fixture_ante: Option<usize>,
+    seed_suite: bool,
 }
 
 const USAGE: &str = "\
@@ -315,6 +336,15 @@ bench [options]
   --explore <epsilon>          with --mode run: sample a uniformly random
                                legal macro action with this probability
                                (default: 0.0, policy only)
+  --fixture <path>             with --mode run: start from a saved-run JSON
+                               fixture instead of ante 1 (runs once)
+  --save-fixture <path>        with --mode run: write a playable blind state as
+                               a fixture on a win
+  --save-fixture-ante <n>      with --save-fixture: snapshot the first blind at
+                               ante n even if the run later loses (default: the
+                               ante cap, saving the winning blind)
+  --seed-suite                 run the fixed seed suite and print per-seed
+                               plus aggregate metrics
   --live                       with --replay/--replay-mismatch: restore the
                                decision in the live game and play it back
   --help                       show this help
@@ -398,6 +428,28 @@ fn parse_cli() -> Result<Cli, String> {
             "--live" => cli.live = true,
             "--quick" => cli.quick = true,
             "--deep" => cli.deep = true,
+            "--seed-suite" => cli.seed_suite = true,
+            "--fixture" => {
+                cli.fixture = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--fixture needs a file".to_string())?,
+                ));
+            }
+            "--save-fixture" => {
+                cli.save_fixture = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--save-fixture needs a file".to_string())?,
+                ));
+            }
+            "--save-fixture-ante" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--save-fixture-ante needs a value".to_string())?;
+                cli.save_fixture_ante =
+                    Some(value.parse().map_err(|_| {
+                        format!("--save-fixture-ante must be a number, got {value}")
+                    })?);
+            }
             "--replay" => {
                 cli.replay = Some(PathBuf::from(
                     args.next()
@@ -1669,6 +1721,32 @@ impl Summary {
         self.invalid + self.mismatches + self.panics
     }
 
+    /// Accumulate another summary, used by the seed suite.
+    fn merge(&mut self, other: &Self) {
+        self.cases += other.cases;
+        self.ok += other.ok;
+        self.invalid += other.invalid;
+        self.mismatches += other.mismatches;
+        self.panics += other.panics;
+        self.setup_errors += other.setup_errors;
+        self.clears += other.clears;
+        self.losses += other.losses;
+        self.reached_shop += other.reached_shop;
+        self.money_total += other.money_total;
+        self.money_cases += other.money_cases;
+        self.latencies.extend_from_slice(&other.latencies);
+        self.failures.extend(other.failures.iter().cloned());
+        self.wins += other.wins;
+        self.ante_cap = self.ante_cap.max(other.ante_cap);
+        self.run_antes.extend_from_slice(&other.run_antes);
+        self.run_ends.extend_from_slice(&other.run_ends);
+        self.win_antes.extend_from_slice(&other.win_antes);
+        self.run_decisions += other.run_decisions;
+        self.run_shops += other.run_shops;
+        self.macro_counts.merge(other.macro_counts);
+        self.run_time += other.run_time;
+    }
+
     fn print(&self) {
         println!();
         println!(
@@ -2112,22 +2190,63 @@ fn run_meta(campaign_seed: u64, index: usize, game: &Game) -> CaseMeta {
     }
 }
 
-/// Run full simulated runs from ante 1 to `config.ante_cap`.
+fn fixture_name(path: &Path) -> String {
+    path.file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or("fixture")
+        .to_string()
+}
+
+fn write_saved_fixture(
+    path: &Path,
+    name: &str,
+    seed: u64,
+    cap: usize,
+    game: Game,
+    final_ante: usize,
+) -> Result<(), String> {
+    let notes = format!(
+        "Saved by bench --mode run at final ante {final_ante}. Starts at ante {}.",
+        game.ante_current.as_usize()
+    );
+    RunFixture::from_game(name, seed, cap, game, notes).save(path)
+}
+
+/// Fixture inputs for one `run_runs` invocation.
+#[derive(Clone, Copy, Default)]
+struct FixtureRun<'a> {
+    /// Start state instead of ante 1.
+    fixture: Option<&'a RunFixture>,
+    /// Write a playable blind state here.
+    save: Option<&'a Path>,
+    /// Ante at which to snapshot. Defaults to the ante cap.
+    save_ante: Option<usize>,
+}
+
+/// Run full simulated runs from ante 1 (or a saved fixture) to
+/// `config.ante_cap`.
 fn run_runs(
     config: &BenchConfig,
     micro: &Micro,
     campaign_seed: u64,
     explore: f64,
     transition_path: Option<&Path>,
+    fixture_run: FixtureRun<'_>,
 ) -> Result<Summary, Box<dyn Error + Send + Sync>> {
+    let FixtureRun {
+        fixture,
+        save: save_fixture,
+        save_ante: save_fixture_ante,
+    } = fixture_run;
     let mut summary = Summary {
         mode: "run",
         ante_cap: config.ante_cap,
         ..Summary::default()
     };
-    let total = config.cases;
+    let total = if fixture.is_some() { 1 } else { config.cases };
     let run_config = RunConfig::new(config.ante_cap);
     let macros = Macro::default();
+    let save_ante = save_fixture_ante.unwrap_or(config.ante_cap);
     let micro_config = MicroConfigSummary {
         worlds: micro.log_worlds(),
         risk_epsilon: micro.log_risk_epsilon(),
@@ -2143,15 +2262,51 @@ fn run_runs(
         None => None,
     };
 
+    if let Some(fixture) = fixture {
+        println!(
+            "fixture: {} (seed {}, ante {}, cap {}, {})",
+            fixture.name,
+            fixture.seed,
+            fixture.ante,
+            fixture.cap,
+            if fixture.notes.trim().is_empty() {
+                "no notes"
+            } else {
+                fixture.notes.trim()
+            }
+        );
+    }
+
     for index in 0..total {
         summary.cases += 1;
-        let seed = case_seed(campaign_seed, index);
-        let run_id = format!("{campaign_seed}-{index}");
+        let seed = fixture
+            .map(|fixture| fixture.seed)
+            .unwrap_or_else(|| case_seed(campaign_seed, index));
+        let run_id = fixture
+            .map(|fixture| format!("fixture-{}-{index}", fixture.name))
+            .unwrap_or_else(|| format!("{campaign_seed}-{index}"));
         let exploration = Exploration::new(explore, seed, run_id.clone());
-        let mut game = new_run(seed, config.ante_cap);
+        let mut game = match fixture {
+            Some(fixture) => fixture.game.clone(),
+            None => new_run(seed, config.ante_cap),
+        };
+        let mut save_snapshot: Option<Game> = None;
 
         let outcome = {
             let mut blind_step = |state: &mut Game| -> Result<Option<MicroSummary>, String> {
+                if save_fixture.is_some() && state.ante_current.as_usize() >= save_ante {
+                    if save_fixture_ante.is_some() {
+                        // An explicit ante pins the first state reached there;
+                        // the run may later lose.
+                        if save_snapshot.is_none() {
+                            save_snapshot = Some(state.clone());
+                        }
+                    } else {
+                        // Default: keep the latest state at the cap so a win
+                        // saves the winning blind's starting position.
+                        save_snapshot = Some(state.clone());
+                    }
+                }
                 let start = Instant::now();
                 let decision = catch_unwind(AssertUnwindSafe(|| micro.decide(state)));
                 summary.latencies.push(start.elapsed());
@@ -2282,6 +2437,36 @@ fn run_runs(
                     outcome.elapsed.as_secs_f64(),
                     macro_summary(outcome.macro_counts)
                 );
+                if let Some(path) = save_fixture {
+                    let should_save = outcome.end == RunEnd::Win || save_fixture_ante.is_some();
+                    match (should_save, save_snapshot.take()) {
+                        (true, Some(snapshot)) => {
+                            if let Err(error) = write_saved_fixture(
+                                path,
+                                &fixture_name(path),
+                                seed,
+                                config.ante_cap,
+                                snapshot,
+                                outcome.final_ante,
+                            ) {
+                                return Err(boxed(format!(
+                                    "save fixture {}: {error}",
+                                    path.display()
+                                )));
+                            } else {
+                                println!(
+                                    "saved fixture {} at ante {}",
+                                    path.display(),
+                                    outcome.final_ante
+                                );
+                            }
+                        }
+                        (true, None) => println!(
+                            "save-fixture: run ended before reaching ante {save_ante}; nothing written"
+                        ),
+                        (false, _) => {}
+                    }
+                }
                 if outcome.end != RunEnd::StepCap {
                     summary.ok += 1;
                 }
@@ -3641,6 +3826,60 @@ async fn main() {
     let deterministic = budgets_unlimited(&micro_config);
     let micro = Micro::with_config(micro_config.clone());
 
+    let fixture = cli
+        .fixture
+        .as_ref()
+        .map(|path| match RunFixture::load(path) {
+            Ok(fixture) => fixture,
+            Err(error) => main_error(error),
+        });
+    if fixture.is_some() && (cli.replay.is_some() || cli.replay_mismatch.is_some()) {
+        main_error("--fixture cannot be combined with --replay or --replay-mismatch");
+    }
+    if fixture.is_some() && config.mode != BenchMode::Run {
+        main_error("--fixture requires --mode run");
+    }
+    if fixture.is_some() && cli.seed.is_some() {
+        main_error("--fixture cannot be combined with --seed; the fixture carries its seed");
+    }
+    if let Some(fixture) = &fixture {
+        if let Some(cap) = cli.ante_cap
+            && cap != fixture.cap
+        {
+            main_error(format!(
+                "--ante-cap {cap} does not match fixture cap {}",
+                fixture.cap
+            ));
+        }
+        config.ante_cap = fixture.cap;
+        // A fixture run is one run; repeating the same deterministic state
+        // across cases only inflates counts.
+        config.cases = 1;
+    }
+    if cli.seed_suite {
+        if cli.seed.is_some() {
+            main_error("--seed-suite cannot be combined with --seed");
+        }
+        if fixture.is_some() {
+            main_error("--seed-suite cannot be combined with --fixture");
+        }
+        if config.mode != BenchMode::Run {
+            main_error("--seed-suite requires --mode run");
+        }
+    }
+    if cli.save_fixture.is_some() && config.mode != BenchMode::Run {
+        main_error("--save-fixture requires --mode run");
+    }
+    if cli.save_fixture_ante.is_some() && cli.save_fixture.is_none() {
+        main_error("--save-fixture-ante requires --save-fixture");
+    }
+    if cli.save_fixture_ante == Some(0) {
+        main_error("--save-fixture-ante must be at least 1");
+    }
+    if cli.save_fixture.is_some() && cli.seed_suite {
+        main_error("--save-fixture cannot be combined with --seed-suite");
+    }
+
     if let Some(path) = &cli.replay {
         if cli.live {
             let (game, stored_plan, _) = match load_bench_replay(path) {
@@ -3716,24 +3955,68 @@ async fn main() {
         main_error("--live requires --replay <file> or --replay-mismatch [file]");
     }
 
-    let campaign_seed = config.seed.unwrap_or_else(|| rand::rng().random::<u64>());
+    let campaign_seed = fixture
+        .as_ref()
+        .map(|fixture| fixture.seed)
+        .or(config.seed)
+        .unwrap_or_else(|| rand::rng().random::<u64>());
     let explore = cli.explore.unwrap_or(0.0);
-    println!(
-        "bench: mode={} seed={} (0x{campaign_seed:x}) cases={} config={}",
-        config.mode.as_str(),
-        campaign_seed,
-        config.cases,
-        cli.config_path.display()
-    );
+    if cli.seed_suite {
+        println!(
+            "bench: mode={} seed-suite ({} seeds) cases={} config={}",
+            config.mode.as_str(),
+            SEED_SUITE.len(),
+            config.cases,
+            cli.config_path.display()
+        );
+    } else {
+        println!(
+            "bench: mode={} seed={} (0x{campaign_seed:x}) cases={} config={}",
+            config.mode.as_str(),
+            campaign_seed,
+            config.cases,
+            cli.config_path.display()
+        );
+    }
     println!("micro: {:?}", micro_config);
     println!("deterministic budgets: {deterministic}");
     if explore > 0.0 {
         println!("explore: epsilon={explore}");
     }
+    if !deterministic {
+        println!(
+            "note: wall-clock Micro budgets are enabled; action sequences are not guaranteed bit-identical across runs"
+        );
+    }
 
     let mut failed = false;
 
-    if config.cases > 0 {
+    if cli.seed_suite {
+        let mut aggregate = Summary {
+            mode: "run",
+            ante_cap: config.ante_cap,
+            ..Summary::default()
+        };
+        for seed in SEED_SUITE {
+            println!("seed suite: seed={seed} (0x{seed:x})");
+            let summary = match run_runs(
+                &config,
+                &micro,
+                seed,
+                explore,
+                cli.log_transitions.as_deref(),
+                FixtureRun::default(),
+            ) {
+                Ok(summary) => summary,
+                Err(error) => main_error(error),
+            };
+            summary.print();
+            aggregate.merge(&summary);
+        }
+        println!("seed suite aggregate ({} seeds):", SEED_SUITE.len());
+        aggregate.print();
+        failed |= aggregate.fail_count() > 0;
+    } else if config.cases > 0 {
         let summary = match config.mode {
             BenchMode::States => run_states(&config, &micro, campaign_seed, deterministic),
             BenchMode::Blind => run_blind(&config, &micro, campaign_seed),
@@ -3743,6 +4026,11 @@ async fn main() {
                 campaign_seed,
                 explore,
                 cli.log_transitions.as_deref(),
+                FixtureRun {
+                    fixture: fixture.as_ref(),
+                    save: cli.save_fixture.as_deref(),
+                    save_ante: cli.save_fixture_ante,
+                },
             ),
         };
         match summary {
@@ -4055,5 +4343,170 @@ mod tests {
         };
         assert_eq!(below.wins_at_ante(8), None);
         assert_eq!(below.reached_at_ante(10), None);
+    }
+
+    #[test]
+    fn depth_metrics_are_real_above_ante_ten() {
+        // A high-cap fixture that wins at the cap reports real depth
+        // probabilities for every cap it reaches and N/A past it.
+        let summary = Summary {
+            ante_cap: 15,
+            run_ends: vec![(15, RunEnd::Win), (12, RunEnd::Lose), (10, RunEnd::Lose)],
+            ..Summary::default()
+        };
+        assert_eq!(summary.reached_at_ante(10), Some(3));
+        assert_eq!(summary.reached_at_ante(15), Some(1));
+        assert_eq!(summary.reached_at_ante(20), None);
+        assert_eq!(summary.wins_at_ante(8), Some(3));
+    }
+
+    #[test]
+    fn summary_merge_accumulates_run_metrics() {
+        let first = Summary {
+            mode: "run",
+            cases: 1,
+            ok: 1,
+            ante_cap: 8,
+            wins: 1,
+            run_antes: vec![8],
+            run_ends: vec![(8, RunEnd::Win)],
+            win_antes: vec![8],
+            macro_counts: MacroCounts {
+                select_blind: 2,
+                ..MacroCounts::default()
+            },
+            ..Summary::default()
+        };
+        let second = Summary {
+            mode: "run",
+            cases: 1,
+            ok: 1,
+            ante_cap: 10,
+            losses: 1,
+            run_antes: vec![4],
+            run_ends: vec![(4, RunEnd::Lose)],
+            macro_counts: MacroCounts {
+                select_blind: 3,
+                ..MacroCounts::default()
+            },
+            ..Summary::default()
+        };
+        let mut merged = Summary::default();
+        merged.merge(&first);
+        merged.merge(&second);
+        assert_eq!(merged.cases, 2);
+        assert_eq!(merged.wins, 1);
+        assert_eq!(merged.losses, 1);
+        assert_eq!(merged.ante_cap, 10);
+        assert_eq!(merged.run_ends, vec![(8, RunEnd::Win), (4, RunEnd::Lose)]);
+        assert_eq!(merged.macro_counts.select_blind, 5);
+        assert_eq!(merged.reached_at_ante(10), Some(0));
+        assert_eq!(merged.reached_at_ante(15), None);
+    }
+
+    fn deterministic_run_config() -> BenchConfig {
+        BenchConfig {
+            mode: BenchMode::Run,
+            cases: 1,
+            ante_cap: 1,
+            micro: MicroConfig {
+                worlds: 1,
+                recursive_depth: 0,
+                search_budget_ms: None,
+                joint_budget_ms: None,
+                order_budget_ms: None,
+                parallel: false,
+                ..MicroConfig::default()
+            },
+            ..BenchConfig::default()
+        }
+    }
+
+    #[test]
+    fn same_seed_replays_the_action_sequence() {
+        let config = deterministic_run_config();
+        // A fresh process starts the card-id allocator at zero, so two
+        // invocations of the same seed build identical ids. Inside one test
+        // process the allocator is monotonic, so clone the same starting
+        // state instead of calling `new_run` twice.
+        let template = new_run(0x5EED, 1);
+        let run = || {
+            let micro = Micro::with_config(config.micro.clone());
+            let mut game = template.clone();
+            let mut sequence = Vec::new();
+            let outcome = play_run(&mut game, &RunConfig::new(1), &Macro::default(), |state| {
+                let plan = micro.decide(state);
+                sequence.push(format!(
+                    "{}|{:?}|{}",
+                    state.ante_current.as_usize(),
+                    state.stage,
+                    plan_signature(&plan)
+                ));
+                let applied =
+                    apply_plan_only(state, &plan).map_err(|error| error.message().to_string())?;
+                *state = applied.after;
+                Ok(())
+            })
+            .expect("run");
+            (outcome, sequence)
+        };
+
+        let (first, first_sequence) = run();
+        let (second, second_sequence) = run();
+        assert_eq!(first.end, second.end);
+        assert_eq!(first.final_ante, second.final_ante);
+        assert_eq!(first.money, second.money);
+        assert_eq!(first.steps, second.steps);
+        assert_eq!(first.macro_counts, second.macro_counts);
+        assert_eq!(first_sequence, second_sequence);
+        assert!(!first_sequence.is_empty());
+    }
+
+    #[test]
+    fn committed_endless_fixture_loads() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/engine/macros/fixtures/ante8_flush_five_endless10.json");
+        let fixture = RunFixture::load(&path).expect("load endless fixture");
+        assert_eq!(fixture.ante, 8);
+        assert_eq!(fixture.cap, 10);
+        assert!(matches!(fixture.game.stage, Stage::Blind(Blind::Boss)));
+    }
+
+    #[test]
+    fn committed_winning_fixtures_win() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let micro = Micro::with_config(MicroConfig {
+            worlds: 1,
+            recursive_depth: 0,
+            search_budget_ms: None,
+            joint_budget_ms: None,
+            order_budget_ms: None,
+            parallel: false,
+            ..MicroConfig::default()
+        });
+        for name in ["ante8_flush_five_win", "ante8_baron_held_kings_win"] {
+            let path = root
+                .join("src/engine/macros/fixtures")
+                .join(format!("{name}.json"));
+            let fixture = RunFixture::load(&path)
+                .unwrap_or_else(|error| panic!("load {}: {error}", path.display()));
+            assert_eq!(fixture.cap, 8, "{name}");
+            let mut game = fixture.game;
+            let outcome = play_run(
+                &mut game,
+                &RunConfig::new(fixture.cap),
+                &Macro::default(),
+                |state| {
+                    let plan = micro.decide(state);
+                    let applied = apply_plan_only(state, &plan)
+                        .map_err(|error| error.message().to_string())?;
+                    *state = applied.after;
+                    Ok(())
+                },
+            )
+            .unwrap_or_else(|error| panic!("run {name}: {error}"));
+            assert_eq!(outcome.end, RunEnd::Win, "{name}");
+            assert_eq!(outcome.final_ante, 8, "{name}");
+        }
     }
 }

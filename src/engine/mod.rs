@@ -20,6 +20,7 @@ use crate::{
     },
 };
 
+pub mod fixture;
 pub mod macros;
 pub mod micro;
 pub mod run;
