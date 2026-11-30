@@ -68,7 +68,7 @@ async fn main() {
                         .get(1)
                         .and_then(|value| value.parse::<usize>().ok())
                         .unwrap_or(1000);
-                    if let Err(error) = engine.run(steps).await {
+                    if let Err(error) = engine.auto(steps).await {
                         warn!("auto run failed: {error}");
                     }
                 }

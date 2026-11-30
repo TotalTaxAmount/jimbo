@@ -6,7 +6,7 @@ use std::time::Duration;
 use balatro_rs::{
     card::{Card, card_display},
     game::Game,
-    stage::{Blind, BlindExt, Stage},
+    stage::Stage,
 };
 use log::{debug, info, warn};
 use tokio::time::sleep;
@@ -20,11 +20,11 @@ use crate::{
     },
 };
 
-pub mod macro_action;
+pub mod macros;
 pub mod micro;
 pub mod run;
 
-pub use macro_action::MacroAction;
+pub use macros::{Macro, MacroAction};
 
 /// Compare a predicted hand score with the score delta the game reported.
 ///
@@ -46,7 +46,8 @@ pub fn score_delta_in_range(before: f64, actual_delta: f64, min: f64, max: f64) 
 }
 
 pub struct Engine {
-    micro: Micro, // Macro later
+    micro: Micro,
+    macros: Macro,
     bot: Arc<BalatroBot>,
 }
 
@@ -58,6 +59,7 @@ impl Engine {
         info!("micro config: {:?}", config.micro);
         Self {
             micro: Micro::with_config(config.micro),
+            macros: Macro::default(),
             bot,
         }
     }
@@ -67,56 +69,33 @@ impl Engine {
         let game = self.bot.get_gamestate().await?;
 
         match game.stage {
-            Stage::PreBlind() => {
-                let blind = game.blind.map(|blind| blind.next()).unwrap_or(Blind::Small);
-                let after = MacroAction::SelectBlind(blind)
-                    .execute_live(self.bot.as_ref(), &game)
-                    .await?;
-                info!(
-                    "selected {:?}: target {} (ante {:?}, round {})",
-                    blind,
-                    after.required_score(),
-                    after.ante_current,
-                    after.round
-                );
-                Ok(())
-            }
             Stage::Blind(_) => self.play_micro(&game).await,
-            Stage::PostBlind() => {
-                let after = MacroAction::CashOut
-                    .execute_live(self.bot.as_ref(), &game)
-                    .await?;
-                info!("cashed out: money {}", after.money);
-                Ok(())
-            }
-            Stage::Shop() => {
-                // Reuse the full-run shop policy. `play` performs one macro
-                // action; repeated `auto` steps buy until the policy stops,
-                // then leave the shop.
-                let action = run::shop_action(&game).unwrap_or(MacroAction::LeaveShop);
-                let after = action.execute_live(self.bot.as_ref(), &game).await?;
-                match &action {
-                    MacroAction::BuyJoker(index) => {
-                        info!("bought joker offer {index}: money {}", after.money)
-                    }
-                    MacroAction::LeaveShop => info!("left shop: money {}", after.money),
-                    other => info!("shop action {other:?}: money {}", after.money),
-                }
-                Ok(())
-            }
-            Stage::PackOpen() => {
-                let after = MacroAction::SkipPack
-                    .execute_live(self.bot.as_ref(), &game)
-                    .await?;
-                info!("skipped pack: stage {:?}", after.stage);
-                Ok(())
-            }
             Stage::End(end) => {
                 info!("run over: {end:?}");
                 Ok(())
             }
-            other => {
-                warn!("no macro step for stage {other:?}");
+            _ => {
+                let Some(action) = self.macros.run_action(&game) else {
+                    warn!("no macro step for stage {:?}", game.stage);
+                    return Ok(());
+                };
+                let after = action.execute_live(self.bot.as_ref(), &game).await?;
+                match &action {
+                    MacroAction::SelectBlind(blind) => info!(
+                        "selected {:?}: target {} (ante {:?}, round {})",
+                        blind,
+                        after.required_score(),
+                        after.ante_current,
+                        after.round
+                    ),
+                    MacroAction::CashOut => info!("cashed out: money {}", after.money),
+                    MacroAction::BuyJoker(index) => {
+                        info!("bought joker offer {index}: money {}", after.money)
+                    }
+                    MacroAction::LeaveShop => info!("left shop: money {}", after.money),
+                    MacroAction::SkipPack => info!("skipped pack: stage {:?}", after.stage),
+                    other => info!("macro action {other:?}: money {}", after.money),
+                }
                 Ok(())
             }
         }
@@ -409,7 +388,7 @@ impl Engine {
     /// Drive the game for up to `max_steps` macro/micro steps. This walks
     /// through the shop and into following blinds; use `run_blind` to stop at
     /// the shop.
-    pub async fn run(&self, max_steps: usize) -> EngineResult {
+    pub async fn auto(&self, max_steps: usize) -> EngineResult {
         for step in 0..max_steps {
             let game = self.bot.get_gamestate().await?;
             if game.is_over() {

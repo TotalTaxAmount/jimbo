@@ -46,6 +46,7 @@ use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT, model::parse_gamestate},
     config::{Config as JimboConfig, MicroConfig},
     engine::{
+        Macro,
         micro::{Action as MicroAction, Micro, Plan},
         run::{MacroCounts, RunConfig, RunEnd, RunError, new_run, play_run},
         score_delta_in_range, score_delta_matches,
@@ -1993,6 +1994,7 @@ fn run_runs(
     };
     let total = config.cases;
     let run_config = RunConfig::new(config.ante_cap);
+    let macros = Macro::default();
 
     for index in 0..total {
         summary.cases += 1;
@@ -2053,7 +2055,7 @@ fn run_runs(
                     }
                 }
             };
-            play_run(&mut game, &run_config, &mut blind_step)
+            play_run(&mut game, &run_config, &macros, &mut blind_step)
         };
 
         match outcome {
@@ -3767,7 +3769,7 @@ mod tests {
 
         let run = |seed: u64| {
             let mut game = new_run(seed, 1);
-            play_run(&mut game, &run_config, |game| {
+            play_run(&mut game, &run_config, &Macro::default(), |game| {
                 let plan = micro.decide(game);
                 let applied =
                     apply_plan_only(game, &plan).map_err(|error| error.message().to_string())?;

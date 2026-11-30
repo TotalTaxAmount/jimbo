@@ -33,7 +33,7 @@ use balatro_rs::{
 };
 use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
-    engine::MacroAction,
+    engine::macros::MacroAction,
 };
 use serde_json::json;
 use tokio::time::sleep;

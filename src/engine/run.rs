@@ -20,16 +20,10 @@ use balatro_rs::{
     config::Config as GameConfig,
     error::GameError,
     game::Game,
-    stage::{Blind, BlindExt, End, Stage},
+    stage::{Blind, End, Stage},
 };
 
-use crate::engine::MacroAction;
-
-/// Money the minimal policy tries to keep in reserve before buying a Joker.
-///
-/// Interest pays one dollar per $5 held, so spending below this boundary
-/// costs long-term income. Free offers are always taken.
-pub const INTEREST_FLOOR: usize = 5;
+use crate::engine::{Macro, MacroAction};
 
 /// Hard limits for one simulated run.
 #[derive(Debug, Clone, Copy)]
@@ -182,43 +176,6 @@ pub fn new_run(seed: u64, ante_cap: usize) -> Game {
     game
 }
 
-/// Choose the next shop action, or `None` when the shop should be left.
-///
-/// Policy:
-/// - Only Jokers are considered; packs, vouchers, consumables, and rerolls
-///   are ignored until a macro policy exists.
-/// - A free slot is required.
-/// - The purchase must leave at least [`INTEREST_FLOOR`] dollars, unless the
-///   Joker is free.
-/// - The cheapest qualifying Joker wins, which preserves money for later
-///   antes and avoids an arbitrary shelf-order bias.
-pub fn shop_action(game: &Game) -> Option<MacroAction> {
-    if !matches!(game.stage, Stage::Shop()) {
-        return None;
-    }
-    if game.jokers.len() >= game.joker_slots() {
-        return None;
-    }
-
-    let discount = game.vouchers.discount_pct();
-    let mut best: Option<(usize, usize)> = None;
-    for (index, offer) in game.shop.jokers.iter().enumerate() {
-        let cost = offer.effective_cost(discount);
-        if cost > game.money {
-            continue;
-        }
-        // A zero-cost Joker never reduces the interest reserve.
-        if cost != 0 && game.money - cost < INTEREST_FLOOR {
-            continue;
-        }
-        match best {
-            Some((best_cost, _)) if cost >= best_cost => {}
-            _ => best = Some((cost, index)),
-        }
-    }
-    best.map(|(_, index)| MacroAction::BuyJoker(index))
-}
-
 /// Play one run from ante 1 until it wins, loses, or hits a cap.
 ///
 /// `apply_blind_step` must play or discard exactly once in the current blind
@@ -227,6 +184,7 @@ pub fn shop_action(game: &Game) -> Option<MacroAction> {
 pub fn play_run(
     game: &mut Game,
     config: &RunConfig,
+    macros: &Macro,
     mut apply_blind_step: impl FnMut(&mut Game) -> Result<(), String>,
 ) -> Result<RunOutcome, RunError> {
     let started = Instant::now();
@@ -253,19 +211,8 @@ pub fn play_run(
         }
 
         match game.stage {
-            Stage::PreBlind() => {
-                // The minimal policy never skips: take the next blind in
-                // Small -> Big -> Boss order.
-                let blind = game.blind.map(|blind| blind.next()).unwrap_or(Blind::Small);
-                perform(game, MacroAction::SelectBlind(blind), &mut macro_counts)?;
-                steps += 1;
-            }
             Stage::Blind(_) => {
                 apply_blind_step(game).map_err(RunError::BlindFailed)?;
-                steps += 1;
-            }
-            Stage::PostBlind() => {
-                perform(game, MacroAction::CashOut, &mut macro_counts)?;
                 steps += 1;
             }
             Stage::Shop() => {
@@ -274,7 +221,7 @@ pub fn play_run(
                     if steps >= config.max_steps {
                         break 'run RunEnd::StepCap;
                     }
-                    match shop_action(game) {
+                    match macros.shop_action(game) {
                         Some(action) => {
                             perform(game, action, &mut macro_counts)?;
                             steps += 1;
@@ -288,13 +235,15 @@ pub fn play_run(
                     }
                 }
             }
-            Stage::PackOpen() => {
-                perform(game, MacroAction::SkipPack, &mut macro_counts)?;
-                steps += 1;
-            }
             Stage::End(End::Win) => break RunEnd::Win,
             Stage::End(End::Lose) => break RunEnd::Lose,
-            other => return Err(RunError::UnsupportedStage(other)),
+            other => {
+                let Some(action) = macros.run_action(game) else {
+                    return Err(RunError::UnsupportedStage(other));
+                };
+                perform(game, action, &mut macro_counts)?;
+                steps += 1;
+            }
         }
 
         if game.ante_current.as_usize() > config.ante_cap {
@@ -355,6 +304,10 @@ mod tests {
 
     fn joker_offer(cost: usize) -> ShopOffer<Jokers> {
         ShopOffer::with_cost(Jokers::TheJoker(TheJoker::default()), cost, false)
+    }
+
+    fn shop_action(game: &Game) -> Option<MacroAction> {
+        Macro::default().shop_action(game)
     }
 
     #[test]

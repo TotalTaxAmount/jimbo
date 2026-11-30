@@ -27,9 +27,8 @@ use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
     config::Config,
     engine::{
-        MacroAction,
+        macros::{MacroAction, shop_action},
         micro::{Action as MicroAction, Micro},
-        run::shop_action,
         score_delta_in_range, score_delta_matches,
     },
 };
