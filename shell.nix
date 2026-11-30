@@ -10,11 +10,17 @@
 
 let
   rustToolchain = pkgs.rust-bin.stable.latest.default;
+  python = pkgs.python3.withPackages (ps: [
+    ps.torch
+    ps.numpy
+    ps.pytest
+  ]);
 in
 pkgs.mkShell {
   buildInputs = [
     rustToolchain
     pkgs.rust-analyzer
+    python
   ];
 
   RUST_LOG = "debug";
