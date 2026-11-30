@@ -7,7 +7,9 @@
 //! Modes:
 //! - `states` (default): one decision per generated state.
 //! - `blind`: play a whole blind from a generated state.
-//! - `run`: play the current blind, cash out, and stop at the first Shop.
+//! - `run`: play full simulated runs from ante 1 through `--ante-cap`,
+//!   with a minimal Joker-buying shop policy, and report wins, final ante,
+//!   money, time, and macro action counts.
 //!
 //! Extras:
 //! - `--replay <file>`: rerun a saved failure.
@@ -34,7 +36,7 @@ use balatro_rs::{
     card::{Card, Edition, Enhancement, Seal, Suit, Value, card_display},
     config::Config as GameConfig,
     deck::Deck,
-    game::{Game, LiveAction, ScoreEvaluation},
+    game::{Game, ScoreEvaluation},
     joker::{JokerEffects, JokerState, Jokers, SelectorValue, Stickers},
     rank::HandRank,
     stage::{Blind, Stage},
@@ -45,6 +47,7 @@ use jimbo::{
     config::{Config as JimboConfig, MicroConfig},
     engine::{
         micro::{Action as MicroAction, Micro, Plan},
+        run::{MacroCounts, RunConfig, RunEnd, RunError, new_run, play_run},
         score_delta_in_range, score_delta_matches,
     },
 };
@@ -108,6 +111,7 @@ struct BenchConfig {
     seed: Option<u64>,
     cases: usize,
     mode: BenchMode,
+    ante_cap: usize,
     ante_min: usize,
     ante_max: usize,
     jokers_min: usize,
@@ -152,6 +156,7 @@ impl Default for BenchConfig {
             seed: None,
             cases: 1000,
             mode: BenchMode::States,
+            ante_cap: 8,
             ante_min: 1,
             ante_max: 12,
             jokers_min: 0,
@@ -191,6 +196,13 @@ impl BenchConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.ante_cap == 0 || self.ante_cap > u32::MAX as usize {
+            return Err(format!(
+                "ante_cap must be within 1..={} (got {})",
+                u32::MAX,
+                self.ante_cap
+            ));
+        }
         if self.ante_min == 0 || self.ante_max > u32::MAX as usize || self.ante_min > self.ante_max
         {
             return Err(format!(
@@ -272,6 +284,7 @@ struct Cli {
     seed: Option<u64>,
     cases: Option<usize>,
     mode: Option<BenchMode>,
+    ante_cap: Option<usize>,
     live: bool,
     quick: bool,
     deep: bool,
@@ -285,7 +298,10 @@ bench [options]
   --config <path>              bench config (default: bench.yaml)
   --seed <n>                   campaign seed (decimal or 0x hex)
   --cases <n>                  number of generated sim cases
-  --mode states|blind|run      sim mode (default: states)
+  --mode states|blind|run      sim mode (default: states); run plays full
+                               runs from ante 1 through --ante-cap
+  --ante-cap <n>               highest ante a full run plays (default: 8);
+                               beating that ante's Boss Blind wins
   --quick                      cap search budgets for a faster campaign
   --deep                       use jimbo.yaml's live micro budgets
   --replay <file>              rerun a saved target/bench_failures case
@@ -341,6 +357,16 @@ fn parse_cli() -> Result<Cli, String> {
                         ));
                     }
                 });
+            }
+            "--ante-cap" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--ante-cap needs a value".to_string())?;
+                cli.ante_cap = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--ante-cap must be a number, got {value}"))?,
+                );
             }
             "--live" => cli.live = true,
             "--quick" => cli.quick = true,
@@ -1596,6 +1622,13 @@ struct Summary {
     money_cases: usize,
     latencies: Vec<Duration>,
     failures: Vec<PathBuf>,
+    // Full-run metrics (`--mode run`).
+    wins: usize,
+    ante_cap: usize,
+    run_antes: Vec<usize>,
+    win_antes: Vec<usize>,
+    macro_counts: MacroCounts,
+    run_time: Duration,
 }
 
 impl Summary {
@@ -1615,18 +1648,22 @@ impl Summary {
             self.panics,
             self.setup_errors
         );
-        if self.clears > 0 || self.losses > 0 || self.reached_shop > 0 {
-            println!(
-                "blind outcomes: {} clears, {} losses, {} reached shop",
-                self.clears, self.losses, self.reached_shop
-            );
-        }
-        if self.money_cases > 0 {
-            println!(
-                "cash-out: {} cases, mean ${:.1} per blind",
-                self.money_cases,
-                self.money_total as f64 / self.money_cases as f64
-            );
+        if self.mode == "run" {
+            self.print_run_metrics();
+        } else {
+            if self.clears > 0 || self.losses > 0 || self.reached_shop > 0 {
+                println!(
+                    "blind outcomes: {} clears, {} losses, {} reached shop",
+                    self.clears, self.losses, self.reached_shop
+                );
+            }
+            if self.money_cases > 0 {
+                println!(
+                    "cash-out: {} cases, mean ${:.1} per blind",
+                    self.money_cases,
+                    self.money_total as f64 / self.money_cases as f64
+                );
+            }
         }
         if !self.latencies.is_empty() {
             println!(
@@ -1643,6 +1680,75 @@ impl Summary {
             );
         }
     }
+
+    fn print_run_metrics(&self) {
+        if self.cases == 0 {
+            return;
+        }
+        println!(
+            "full runs: {} wins, {} losses, {} reached a shop, {} reached ante {}",
+            self.wins,
+            self.losses,
+            self.reached_shop,
+            self.run_antes
+                .iter()
+                .filter(|&&ante| ante >= self.ante_cap)
+                .count(),
+            self.ante_cap
+        );
+        if !self.run_antes.is_empty() {
+            println!(
+                "final ante: mean {:.2} median {} max {} (all runs)",
+                mean_usize(&self.run_antes),
+                median_usize(&self.run_antes),
+                self.run_antes.iter().copied().max().unwrap_or(0)
+            );
+        }
+        if !self.win_antes.is_empty() {
+            println!(
+                "winning ante: mean {:.2} median {} max {} ({} wins)",
+                mean_usize(&self.win_antes),
+                median_usize(&self.win_antes),
+                self.win_antes.iter().copied().max().unwrap_or(0),
+                self.win_antes.len()
+            );
+        }
+        println!(
+            "final money: mean ${:.1} per run",
+            self.money_total as f64 / self.money_cases.max(1) as f64
+        );
+        println!(
+            "run time: total {:.2}s, mean {:.0}ms per run",
+            self.run_time.as_secs_f64(),
+            self.run_time.as_secs_f64() * 1000.0 / self.run_antes.len().max(1) as f64
+        );
+        let counts = self.macro_counts;
+        println!(
+            "macro actions: {} select-blind, {} cash-out, {} buy-joker, {} leave-shop, {} skip-pack ({} total)",
+            counts.select_blind,
+            counts.cash_out,
+            counts.buy_joker,
+            counts.leave_shop,
+            counts.skip_pack,
+            counts.total()
+        );
+    }
+}
+
+fn mean_usize(values: &[usize]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.iter().sum::<usize>() as f64 / values.len() as f64
+}
+
+fn median_usize(values: &[usize]) -> usize {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
 }
 
 fn percentile(latencies: &[Duration], quantile: f64) -> f64 {
@@ -1859,14 +1965,184 @@ fn failed_before_validation(deterministic: bool, config: &BenchConfig, index: us
     deterministic && config.determinism_every > 0 && index.is_multiple_of(config.determinism_every)
 }
 
-fn run_blind_or_run(
+/// Metadata for a full-run failure. Unlike a generated case, a run has no
+/// fixed virtual ante or blind, so report the state it failed in.
+fn run_meta(campaign_seed: u64, index: usize, game: &Game) -> CaseMeta {
+    CaseMeta {
+        index,
+        seed: campaign_seed,
+        case_seed: case_seed(campaign_seed, index),
+        virtual_ante: game.ante_current.as_usize(),
+        blind: game.blind.unwrap_or(Blind::Small),
+        boss: game.current_boss.unwrap_or(BossBlind::Hook),
+        target: game.required_score(),
+        round: game.round,
+    }
+}
+
+/// Run full simulated runs from ante 1 to `config.ante_cap`.
+fn run_runs(
     config: &BenchConfig,
     micro: &Micro,
     campaign_seed: u64,
-    run_mode: bool,
 ) -> Result<Summary, Box<dyn Error + Send + Sync>> {
     let mut summary = Summary {
-        mode: if run_mode { "run" } else { "blind" },
+        mode: "run",
+        ante_cap: config.ante_cap,
+        ..Summary::default()
+    };
+    let total = config.cases;
+    let run_config = RunConfig::new(config.ante_cap);
+
+    for index in 0..total {
+        summary.cases += 1;
+        let mut game = new_run(case_seed(campaign_seed, index), config.ante_cap);
+
+        let outcome = {
+            let mut blind_step = |state: &mut Game| -> Result<(), String> {
+                let start = Instant::now();
+                let decision = catch_unwind(AssertUnwindSafe(|| micro.decide(state)));
+                summary.latencies.push(start.elapsed());
+                let plan = match decision {
+                    Ok(plan) => plan,
+                    Err(payload) => {
+                        let message = format!("decide panicked: {}", panic_message(payload));
+                        record_failure(
+                            &mut summary,
+                            config,
+                            run_meta(campaign_seed, index, state),
+                            state,
+                            None,
+                            "panic",
+                            &message,
+                        );
+                        return Err(message);
+                    }
+                };
+
+                let applied = catch_unwind(AssertUnwindSafe(|| apply_plan_only(state, &plan)));
+                match applied {
+                    Ok(Ok(applied)) => {
+                        *state = applied.after;
+                        Ok(())
+                    }
+                    Ok(Err(error)) => {
+                        record_failure(
+                            &mut summary,
+                            config,
+                            run_meta(campaign_seed, index, state),
+                            state,
+                            Some(&plan),
+                            error.kind(),
+                            error.message(),
+                        );
+                        Err(error.message().to_string())
+                    }
+                    Err(payload) => {
+                        let message = format!("applying plan panicked: {}", panic_message(payload));
+                        record_failure(
+                            &mut summary,
+                            config,
+                            run_meta(campaign_seed, index, state),
+                            state,
+                            Some(&plan),
+                            "panic",
+                            &message,
+                        );
+                        Err(message)
+                    }
+                }
+            };
+            play_run(&mut game, &run_config, &mut blind_step)
+        };
+
+        match outcome {
+            Ok(outcome) => {
+                summary.run_antes.push(outcome.final_ante);
+                summary.run_time += outcome.elapsed;
+                summary.macro_counts.merge(outcome.macro_counts);
+                summary.money_total += outcome.money as u64;
+                summary.money_cases += 1;
+                if outcome.shops > 0 {
+                    summary.reached_shop += 1;
+                }
+                let end = match outcome.end {
+                    RunEnd::Win => {
+                        summary.wins += 1;
+                        summary.win_antes.push(outcome.final_ante);
+                        "win"
+                    }
+                    RunEnd::Lose => {
+                        summary.losses += 1;
+                        "loss"
+                    }
+                    RunEnd::StepCap => {
+                        record_failure(
+                            &mut summary,
+                            config,
+                            run_meta(campaign_seed, index, &game),
+                            &game,
+                            None,
+                            "invalid-plan",
+                            "full run did not terminate within the step cap",
+                        );
+                        "step-cap"
+                    }
+                };
+                println!(
+                    "run {index}: {end}, ante {}, ${}, shops {}, steps {}, {:.2}s, macro [{}]",
+                    outcome.final_ante,
+                    outcome.money,
+                    outcome.shops,
+                    outcome.steps,
+                    outcome.elapsed.as_secs_f64(),
+                    macro_summary(outcome.macro_counts)
+                );
+                if outcome.end != RunEnd::StepCap {
+                    summary.ok += 1;
+                }
+            }
+            Err(RunError::BlindFailed(_)) => {
+                // The blind step already recorded its own failure.
+            }
+            Err(error) => {
+                record_failure(
+                    &mut summary,
+                    config,
+                    run_meta(campaign_seed, index, &game),
+                    &game,
+                    None,
+                    "apply",
+                    &error.to_string(),
+                );
+            }
+        }
+
+        progress(&summary, total);
+    }
+
+    Ok(summary)
+}
+
+fn macro_summary(counts: MacroCounts) -> String {
+    format!(
+        "select={} cash={} buy={} leave={} skip={} total={}",
+        counts.select_blind,
+        counts.cash_out,
+        counts.buy_joker,
+        counts.leave_shop,
+        counts.skip_pack,
+        counts.total()
+    )
+}
+
+fn run_blind(
+    config: &BenchConfig,
+    micro: &Micro,
+    campaign_seed: u64,
+) -> Result<Summary, Box<dyn Error + Send + Sync>> {
+    let mut summary = Summary {
+        mode: "blind",
         ..Summary::default()
     };
     let total = config.cases;
@@ -1982,33 +2258,6 @@ fn run_blind_or_run(
         if !failed {
             if cleared {
                 summary.clears += 1;
-                if run_mode {
-                    match state.apply_live_action(LiveAction::CashOut) {
-                        Ok(()) if matches!(state.stage, Stage::Shop()) => {
-                            summary.reached_shop += 1;
-                            summary.money_total += state.money as u64;
-                            summary.money_cases += 1;
-                        }
-                        Ok(()) => {
-                            eprintln!(
-                                "case {index}: cash out left stage {:?} (expected Shop)",
-                                state.stage
-                            );
-                        }
-                        Err(error) => {
-                            failed = true;
-                            record_failure(
-                                &mut summary,
-                                config,
-                                meta,
-                                &state,
-                                None,
-                                "apply",
-                                &format!("sim cash out failed: {error:?}"),
-                            );
-                        }
-                    }
-                }
             } else if lost {
                 summary.losses += 1;
             }
@@ -3179,6 +3428,9 @@ async fn main() {
     if let Some(mode) = cli.mode {
         config.mode = mode;
     }
+    if let Some(ante_cap) = cli.ante_cap {
+        config.ante_cap = ante_cap;
+    }
     if cli.quick {
         config.quick = true;
     }
@@ -3298,8 +3550,8 @@ async fn main() {
     if config.cases > 0 {
         let summary = match config.mode {
             BenchMode::States => run_states(&config, &micro, campaign_seed, deterministic),
-            BenchMode::Blind => run_blind_or_run(&config, &micro, campaign_seed, false),
-            BenchMode::Run => run_blind_or_run(&config, &micro, campaign_seed, true),
+            BenchMode::Blind => run_blind(&config, &micro, campaign_seed),
+            BenchMode::Run => run_runs(&config, &micro, campaign_seed),
         };
         match summary {
             Ok(summary) => {
@@ -3498,6 +3750,39 @@ mod tests {
         // Ante 39 overflows f64; infinity propagates rather than saturating.
         assert_eq!(ante_base(39), f64::INFINITY);
         assert!(target_for(39, Blind::Big, BossBlind::Wall).is_infinite());
+    }
+
+    #[test]
+    fn full_run_terminates_within_the_step_cap() {
+        let micro = Micro::with_config(MicroConfig {
+            worlds: 1,
+            recursive_depth: 0,
+            search_budget_ms: None,
+            joint_budget_ms: None,
+            order_budget_ms: None,
+            parallel: false,
+            ..MicroConfig::default()
+        });
+        let run_config = RunConfig::new(1);
+
+        let run = |seed: u64| {
+            let mut game = new_run(seed, 1);
+            play_run(&mut game, &run_config, |game| {
+                let plan = micro.decide(game);
+                let applied =
+                    apply_plan_only(game, &plan).map_err(|error| error.message().to_string())?;
+                *game = applied.after;
+                Ok(())
+            })
+            .expect("full run")
+        };
+
+        let first = run(0x5EED_1234);
+        assert!(matches!(first.end, RunEnd::Win | RunEnd::Lose));
+        assert!(first.steps <= run_config.max_steps);
+        assert!(first.steps > 0);
+        assert_eq!(first.final_ante, 1);
+        assert!(first.macro_counts.select_blind >= 1);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 seed: null              # null = random; always printed and stored in failures
 cases: 1000
 mode: states            # states | blind | run
+ante_cap: 8             # --mode run: beat this ante's Boss Blind to win
 # 
 ante_min: 1
 ante_max: 12
