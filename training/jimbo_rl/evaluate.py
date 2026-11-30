@@ -23,6 +23,7 @@ from .train import (
     _loader,
     encode_runs,
     load_checkpoint,
+    load_model_weights,
     resolve_device,
     run_loader,
     set_seed,
@@ -89,7 +90,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"checkpoint input_dim {model_config.input_dim} != FEATURE_DIM {FEATURE_DIM}"
         )
     model = ValueNet(model_config).to(device)
-    model.load_state_dict(checkpoint["model_state"])
+    missing = load_model_weights(model, checkpoint["model_state"])
+    if missing:
+        # Checkpoints written before the pointer-policy head lack only the
+        # action/policy weights. Load the value trunk and leave the policy head
+        # at its random initialization, so value metrics stay meaningful.
+        print(
+            "warning: checkpoint has no policy-head weights; policy metrics are "
+            "random-initialized",
+            file=sys.stderr,
+        )
     model.eval()
 
     train_config = dict(checkpoint.get("train_config", {}))
@@ -144,6 +154,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_exploratory=True,
         include_next_observation=include_next,
         exploratory_weight=float(train_config.get("exploratory_weight", 1.0)),
+        include_policy=True,
+        policy_temperature=float(train_config.get("policy_temperature", 0.7)),
+        policy_win_weight=float(train_config.get("policy_win_weight", 2.0)),
+        policy_min_signal=float(train_config.get("policy_min_signal", 1.0)),
+        policy_min_trials=int(train_config.get("policy_min_trials", 2)),
     )
     if len(data) == 0:
         raise SystemExit("selected split produced no samples")
@@ -166,6 +181,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         device=device,
         pos_weight=pos_weight,
         depth_loss_weight=float(train_config.get("depth_loss_weight", 1.0)),
+        # Old checkpoints have no policy training config and no policy weights.
+        policy_weight=float(train_config.get("policy_weight", 0.0)),
     )
 
     result = {
@@ -203,6 +220,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             depth.get("expected_mae"),
             depth.get("nll"),
             depth.get("accuracy"),
+        )
+    )
+    print("policy:")
+    policy = metrics.get("policy", {})
+    print(
+        "  count={0} top1_search={1} top1_best={2} ndcg@1={3} regret={4}".format(
+            policy.get("count"),
+            policy.get("top1_search"),
+            policy.get("top1_best"),
+            policy.get("ndcg_at_1"),
+            policy.get("mean_regret"),
         )
     )
     per_ante = metrics.get("per_ante", [])

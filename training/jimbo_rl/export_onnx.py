@@ -2,10 +2,13 @@
 
 ONNX is not required to train or evaluate. Install the optional extra
 (``pip install -e ".[onnx]"`` or ``uv sync --extra onnx``) before using this
-script. The graph exposes the shared encoder's two heads:
+script. The graph exposes the shared encoder's two value heads:
 
 * ``win_logit``: ``[batch]``
 * ``depth_logits``: ``[batch, 38]`` over terminal antes 1..38
+
+The pointer policy head is not exported yet: ``action_logits`` depends on a
+variable-length action axis, so this export stays value-only.
 """
 
 from __future__ import annotations
@@ -19,7 +22,8 @@ import torch
 
 from .features import FEATURE_DIM, FEATURE_VERSION
 from .model import ValueNet, ValueNetConfig
-from .train import LABEL_MAPPING, load_checkpoint
+from .policy import ACTION_FEATURE_DIM, ACTION_FEATURE_VERSION
+from .train import LABEL_MAPPING, load_checkpoint, load_model_weights
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -49,7 +53,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"checkpoint input_dim {config.input_dim} != FEATURE_DIM {FEATURE_DIM}"
         )
     model = ValueNet(config).to(device)
-    model.load_state_dict(checkpoint["model_state"])
+    load_model_weights(model, checkpoint["model_state"])
     model.eval()
 
     dummy = torch.zeros((args.batch_size, FEATURE_DIM), dtype=torch.float32, device=device)
@@ -70,6 +74,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     metadata = {
         "feature_version": FEATURE_VERSION,
         "feature_dim": FEATURE_DIM,
+        "action_feature_version": ACTION_FEATURE_VERSION,
+        "action_feature_dim": ACTION_FEATURE_DIM,
+        "exported_heads": ["win_logit", "depth_logits"],
+        "policy_head_exported": False,
         "model_config": config.to_dict(),
         "label_mapping": LABEL_MAPPING,
     }

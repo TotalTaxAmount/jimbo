@@ -1,17 +1,22 @@
-# Supervised value-model pipeline (Batch 3.1)
+# Supervised value/policy pipeline
 
-This directory trains a small, fully supervised value model from macro
-transition logs. It predicts:
+This directory trains a small, fully supervised value and pointer-policy model
+from macro transition logs. It predicts:
 
-- **`V_win`** - one logit for the probability that the run is won.
+- **`V_win`** - one logit for the probability that the run wins the real game.
 - **`V_depth`** - a 38-way distribution over terminal antes **1..38**, plus a
   differentiable expected ante `sum(p(ante) * ante)`.
+- **policy logits** - one score per evaluated legal action at the state,
+  distilled from the soft targets in `search.stats`.
 
-This batch intentionally only scaffolds and validates the pipeline. **No
-training run was executed here.** The repo `shell.nix` now provides a Python
-environment with PyTorch, NumPy, and pytest, so the full test suite (including
-the model shape test) runs without skipping. Training is still a separate,
-explicit step.
+The value heads and the policy scorer share one MLP trunk. The policy branch
+encodes each action (kind, slot, blind, target indices) and scores it
+conditional on the state, so it handles variable legal-action lists and
+targeted packs/Tarots without a fixed action vocabulary.
+
+Training is implemented and smoke-tested. The committed pilot is still a
+smoke-test set, not a large-scale training set; real policy training needs more
+searched runs.
 
 ## Environment
 
@@ -173,6 +178,28 @@ future draw order. `margin` is the planner's pre-action estimate of the score
 above the blind target on a clear, clamped at zero; it is not a post-hoc reveal
 of hidden cards.
 
+### Action features and policy targets
+
+`jimbo_rl/policy.py` turns one legal action into a **39-float** feature vector:
+15 action-kind one-hots, `has_slot`/`slot_norm`, `has_blind` plus four blind
+one-hots, `target_count / 8`, and eight target slots with `present` and
+`index / 8`. Card identities and hidden information are never read.
+
+For records with `search.stats`, the soft policy target is:
+
+```text
+utility_i = mean_final_ante_i + win_weight * game_win_rate_i
+p_i       = softmax(utility_i / temperature)
+```
+
+`game_win_rate` is the real ante-8 win, not the configured cap. Newer search
+summaries carry it directly; older summaries derive it from `final_antes` and
+`ante_cap`, using the cap-relative `wins` at cap 8 so an ante-8 Boss loss is
+not mistaken for a win. Defaults are `temperature=0.7`, `win_weight=2.0`,
+`min_trials=2`, and `min_signal=1.0`; states where the best and median
+utilities differ by less than `min_signal` are skipped as uninformative.
+Records without search stats contribute value loss only.
+
 ### Hidden-information contract
 
 The encoder never reads a card `id` (ids correlate with deck creation order).
@@ -203,9 +230,17 @@ python -m jimbo_rl.train \
   --dropout 0.1 \
   --positive-class-weight 2.0 \
   --exploratory-weight 0.5 \
+  --policy-weight 0.5 \
+  --policy-temperature 0.7 \
+  --policy-win-weight 2.0 \
+  --policy-min-signal 1.0 \
+  --policy-min-trials 2 \
   --device auto \
   --output-dir runs/value_batch31
 ```
+
+Set `--policy-weight 0` for a value-only run. Records without a search summary
+still train the value heads but are masked out of the policy loss.
 
 Outputs in `runs/value_batch31/`:
 
@@ -216,13 +251,18 @@ Outputs in `runs/value_batch31/`:
   `metrics_history.json`.
 
 Metrics include win AUROC, accuracy, Brier, ECE, and mean probability; depth
-expected MAE, NLL, argmax accuracy, and a per-ante table.
+expected MAE, NLL, argmax accuracy, and a per-ante table; and policy top-1
+agreement with the search choice, top-1 best/NDCG@1, mean utility regret, and
+the number of policy-scored states.
 
 Useful flags:
 
 - `--include-step-cap`, `--include-incomplete` - keep masked runs.
 - `--drop-exploratory` - exclude off-policy records instead of weighting.
 - `--include-next-observation` - expand post-action observations.
+- `--policy-weight`, `--policy-temperature`, `--policy-win-weight`,
+  `--policy-min-signal`, `--policy-min-trials` - tune the soft policy target
+  and its loss.
 - `--resume runs/value_batch31/checkpoint.pt` - continue training.
 - `--deterministic` - cuDNN deterministic mode.
 
@@ -238,7 +278,9 @@ python -m jimbo_rl.evaluate \
 
 Evaluation uses the checkpoint's stored run-level split by default, so a run
 cannot move between partitions. `--split train|val|test|all` selects the
-partition; `--json metrics.json` also writes the full report.
+partition; `--json metrics.json` also writes the full report. Policy metrics
+are computed on whichever split contains search-scored records; a split with
+none reports `count=0`.
 
 ## Optional ONNX export
 
@@ -251,6 +293,7 @@ python -m jimbo_rl.export_onnx \
 ```
 
 The graph exposes `win_logit: [batch]` and `depth_logits: [batch, 38]`.
+The pointer policy head is not exported yet.
 
 ## Tests and static checks
 
@@ -265,9 +308,10 @@ pytest -q
 The stdlib tests cover JSONL validation, hidden-leak rejection, run grouping,
 terminal verification, depth clamping, masked step-capped/incomplete runs,
 deterministic run-level splitting, manifest coverage, finite/clamped features,
-dict-order independence, unknown buckets, hidden card/Joker masking, and v2
-Micro-context validation and phase gating. The small `ValueNet` shape test is
-skipped when PyTorch is unavailable.
+dict-order independence, unknown buckets, hidden card/Joker masking, v2
+Micro-context validation and phase gating, action-feature encoding, and soft
+policy-target construction. The PyTorch tests cover the shared-trunk pointer
+scorer, masked policy loss, ranking metrics, and value-only compatibility.
 
 ## Compatibility and limitations
 
@@ -287,14 +331,17 @@ skipped when PyTorch is unavailable.
   per-offer details are not encoded.
 - Win labels are sparse and run-level. Calibration on very small datasets will
   be noisy.
-- No training epoch, checkpoint, ONNX file, or package installation is produced
-  by Batch 3.1.
+- The pilot is a smoke-test set: 23 runs, 2 wins, and 42 valid policy states.
+  Real policy training needs many more searched runs, including wins and
+  ante-8 Boss losses, plus val/test splits that contain search-scored records.
+- Policy target utility uses search rollouts from the baseline policy. It can
+  only distill actions the baseline search actually evaluated.
 
-## Next (Batch 3.2)
+## Next
 
-- Action/policy model and legal-action features (the value model has no action
-  input yet).
+- Generate a larger reproducible dataset with `--micro-fast` and
+  game-relative search stats, with several winning runs.
+- Add hard-decision search pruning/batching so full searched runs are cheaper.
 - Belief encoder for the known hidden-Joker multiset.
-- Better handling of early losses and endless-depth tails.
-- Cross-validation, calibration fitting, and a larger generated dataset.
-- Optional distributional/ensemble value heads and ONNX runtime checks.
+- Calibration fitting, cross-validation, and more policy-ranking metrics.
+- Optional policy ONNX export and distributional/ensemble value heads.

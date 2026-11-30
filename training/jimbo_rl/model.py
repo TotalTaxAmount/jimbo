@@ -1,17 +1,23 @@
-"""Shared-encoder value network with win and terminal-depth heads.
+"""Shared-encoder value network with value heads and a pointer policy scorer.
 
 ``V_win`` is a single logit trained with binary cross-entropy. ``V_depth`` is a
 38-way distribution over terminal antes 1..38 trained with cross-entropy.
 Expected ante is derived differentiably as ``sum(p(ante) * ante)``, so it can be
 reported and used for metrics without a separate regression head.
 
+The pointer policy head scores every evaluated action from the shared trunk
+embedding and that action's feature vector, so scores for different legal
+actions are produced by one conditional scorer instead of a fixed action logit
+table. ``forward`` stays value-only; ``forward_with_policy`` adds the action
+logits.
+
 Importing this module requires PyTorch. The rest of the package (``schema``,
-``dataset``, ``features``) is standard-library only.
+``dataset``, ``features``, ``policy``) is standard-library only.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Mapping
 
 import torch
@@ -19,6 +25,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .features import FEATURE_DIM
+from .policy import ACTION_FEATURE_DIM
 from .schema import (
     DEPTH_BINS,
     DEPTH_INDEX_OFFSET,
@@ -34,6 +41,9 @@ class ValueNetConfig:
     dropout: float = 0.1
     depth_min: int = DEPTH_MIN_ANTE
     depth_max: int = DEPTH_MAX_ANTE
+    action_feature_dim: int = ACTION_FEATURE_DIM
+    action_hidden_sizes: tuple[int, ...] = (64, 64)
+    policy_hidden_sizes: tuple[int, ...] = (128,)
 
     def __post_init__(self) -> None:
         if self.input_dim <= 0:
@@ -49,6 +59,16 @@ class ValueNetConfig:
                 f"depth range must be {DEPTH_MIN_ANTE}..{DEPTH_MAX_ANTE}, "
                 f"got {self.depth_min}..{self.depth_max}"
             )
+        if self.action_feature_dim <= 0:
+            raise ValueError("action_feature_dim must be positive")
+        if not self.action_hidden_sizes or any(
+            size <= 0 for size in self.action_hidden_sizes
+        ):
+            raise ValueError("action_hidden_sizes must contain positive sizes")
+        if not self.policy_hidden_sizes or any(
+            size <= 0 for size in self.policy_hidden_sizes
+        ):
+            raise ValueError("policy_hidden_sizes must contain positive sizes")
 
     @property
     def depth_bins(self) -> int:
@@ -65,18 +85,25 @@ class ValueNetConfig:
             "dropout": self.dropout,
             "depth_min": self.depth_min,
             "depth_max": self.depth_max,
+            "action_feature_dim": self.action_feature_dim,
+            "action_hidden_sizes": list(self.action_hidden_sizes),
+            "policy_hidden_sizes": list(self.policy_hidden_sizes),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ValueNetConfig":
-        values = dict(data)
-        if "hidden_sizes" in values:
-            values["hidden_sizes"] = tuple(int(size) for size in values["hidden_sizes"])
+        known = {field.name for field in fields(cls)}
+        values = {key: value for key, value in data.items() if key in known}
+        for key in ("hidden_sizes", "action_hidden_sizes", "policy_hidden_sizes"):
+            if key in values and values[key] is not None:
+                values[key] = tuple(int(size) for size in values[key])
+        # Missing action/policy fields fall back to the dataclass defaults so
+        # checkpoints written before the policy head still load.
         return cls(**values)
 
 
 class ValueNet(nn.Module):
-    """Shared MLP encoder with a win head and a terminal-depth head."""
+    """Shared MLP trunk with win, depth, and pointer-policy heads."""
 
     def __init__(
         self,
@@ -87,6 +114,9 @@ class ValueNet(nn.Module):
         dropout: float | None = None,
         depth_min: int | None = None,
         depth_max: int | None = None,
+        action_feature_dim: int | None = None,
+        action_hidden_sizes: tuple[int, ...] | None = None,
+        policy_hidden_sizes: tuple[int, ...] | None = None,
     ) -> None:
         super().__init__()
         if config is None:
@@ -101,6 +131,12 @@ class ValueNet(nn.Module):
                 overrides["depth_min"] = depth_min
             if depth_max is not None:
                 overrides["depth_max"] = depth_max
+            if action_feature_dim is not None:
+                overrides["action_feature_dim"] = action_feature_dim
+            if action_hidden_sizes is not None:
+                overrides["action_hidden_sizes"] = tuple(action_hidden_sizes)
+            if policy_hidden_sizes is not None:
+                overrides["policy_hidden_sizes"] = tuple(policy_hidden_sizes)
             config = ValueNetConfig(**overrides)
         self.config = config
 
@@ -119,6 +155,21 @@ class ValueNet(nn.Module):
         self.encoder = nn.Sequential(*layers)
         self.win_head = nn.Linear(previous, 1)
         self.depth_head = nn.Linear(previous, config.depth_bins)
+
+        action_layers: list[nn.Module] = []
+        action_dim = config.action_feature_dim
+        for width in config.action_hidden_sizes:
+            action_layers.extend([nn.Linear(action_dim, width), nn.ReLU()])
+            action_dim = width
+        self.action_encoder = nn.Sequential(*action_layers)
+
+        policy_layers: list[nn.Module] = []
+        policy_dim = previous + action_dim
+        for width in config.policy_hidden_sizes:
+            policy_layers.extend([nn.Linear(policy_dim, width), nn.ReLU()])
+            policy_dim = width
+        policy_layers.append(nn.Linear(policy_dim, 1))
+        self.policy_head = nn.Sequential(*policy_layers)
 
         self.register_buffer(
             "ante_values",
@@ -142,11 +193,66 @@ class ValueNet(nn.Module):
     def depth_bins(self) -> int:
         return self.config.depth_bins
 
-    def forward(self, features: Tensor) -> tuple[Tensor, Tensor]:
-        """Return ``(win_logit, depth_logits)``."""
+    def encode(self, features: Tensor) -> Tensor:
+        """Return the shared observation-trunk embedding."""
 
-        encoded = self.encoder(features)
-        return self.win_head(encoded).squeeze(-1), self.depth_head(encoded)
+        return self.encoder(features)
+
+    def value_heads(self, hidden: Tensor) -> tuple[Tensor, Tensor]:
+        """Return ``(win_logit, depth_logits)`` from a trunk embedding."""
+
+        return self.win_head(hidden).squeeze(-1), self.depth_head(hidden)
+
+    def forward(self, features: Tensor) -> tuple[Tensor, Tensor]:
+        """Return ``(win_logit, depth_logits)``. Value-only, as before."""
+
+        return self.value_heads(self.encode(features))
+
+    def score_actions(
+        self,
+        hidden: Tensor,
+        action_features: Tensor,
+        action_mask: Tensor | None = None,
+    ) -> Tensor:
+        """Score every action in ``[B, A, action_feature_dim]``.
+
+        Returns ``[B, A]``. Masking is left to the caller: padding rows are
+        still scored here, and ``action_mask`` is accepted only so callers can
+        pass it through. An empty action axis (``A == 0``) returns ``[B, 0]``.
+        """
+
+        del action_mask  # Callers mask the returned logits.
+        if action_features.dim() != 3:
+            raise ValueError("action_features must be [batch, actions, features]")
+        if action_features.shape[-1] != self.config.action_feature_dim:
+            raise ValueError(
+                f"action feature dim {action_features.shape[-1]} != "
+                f"{self.config.action_feature_dim}"
+            )
+        batch = action_features.shape[0]
+        if hidden.shape[0] != batch:
+            raise ValueError("hidden and action_features disagree on batch size")
+        action_count = action_features.shape[1]
+        if action_count == 0:
+            return hidden.new_zeros((batch, 0))
+
+        action_embedding = self.action_encoder(action_features)
+        expanded = hidden.unsqueeze(1).expand(-1, action_count, -1)
+        combined = torch.cat([expanded, action_embedding], dim=-1)
+        return self.policy_head(combined).squeeze(-1)
+
+    def forward_with_policy(
+        self,
+        features: Tensor,
+        action_features: Tensor,
+        action_mask: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return ``(win_logit, depth_logits, action_logits)``."""
+
+        hidden = self.encode(features)
+        win_logits, depth_logits = self.value_heads(hidden)
+        action_logits = self.score_actions(hidden, action_features, action_mask)
+        return win_logits, depth_logits, action_logits
 
     def win_probability(self, win_logits: Tensor) -> Tensor:
         return torch.sigmoid(win_logits)
@@ -161,17 +267,35 @@ class ValueNet(nn.Module):
         return (probabilities * self.ante_values.to(probabilities.dtype)).sum(dim=-1)
 
     @torch.no_grad()
-    def predict(self, features: Tensor) -> dict[str, Tensor]:
-        """Convenience inference bundle (still returns tensors)."""
+    def predict(
+        self,
+        features: Tensor,
+        action_features: Tensor | None = None,
+        action_mask: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        """Convenience inference bundle (still returns tensors).
 
-        win_logits, depth_logits = self(features)
-        return {
+        Passing ``action_features`` also adds masked-ready ``action_logits``.
+        The default path is value-only and unchanged.
+        """
+
+        if action_features is None:
+            win_logits, depth_logits = self(features)
+            action_logits = None
+        else:
+            win_logits, depth_logits, action_logits = self.forward_with_policy(
+                features, action_features, action_mask
+            )
+        bundle = {
             "win_logit": win_logits,
             "win_probability": self.win_probability(win_logits),
             "depth_logits": depth_logits,
             "depth_probabilities": self.depth_probabilities(depth_logits),
             "expected_ante": self.expected_ante(depth_logits),
         }
+        if action_logits is not None:
+            bundle["action_logits"] = action_logits
+        return bundle
 
     def config_dict(self) -> dict[str, Any]:
         return self.config.to_dict()

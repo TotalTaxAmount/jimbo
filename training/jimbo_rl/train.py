@@ -42,6 +42,7 @@ from .model import (
     ValueNetConfig,
     ante_to_index,
 )
+from .policy import ACTION_FEATURE_DIM, ACTION_FEATURE_VERSION
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET, DEPTH_MAX_ANTE, DEPTH_MIN_ANTE
 
 LABEL_MAPPING: dict[str, Any] = {
@@ -59,6 +60,14 @@ LABEL_MAPPING: dict[str, Any] = {
     "excluded_by_default": ["step_cap", "incomplete"],
 }
 
+POLICY_ARG_KEYS: tuple[str, ...] = (
+    "policy_weight",
+    "policy_temperature",
+    "policy_win_weight",
+    "policy_min_signal",
+    "policy_min_trials",
+)
+
 
 # --- encoded data -----------------------------------------------------------
 
@@ -72,9 +81,39 @@ class EncodedData:
     depth_mask: Tensor
     weights: Tensor
     samples: tuple[Sample, ...]
+    action_features: Tensor
+    action_mask: Tensor
+    policy_targets: Tensor
+    policy_utilities: Tensor
+    policy_loss_mask: Tensor
+    policy_chosen: Tensor
+    policy_best: Tensor
+
+    @property
+    def action_count(self) -> int:
+        return int(self.action_features.shape[1])
 
     def __len__(self) -> int:
         return int(self.features.shape[0])
+
+
+def _empty_encoded(samples: tuple[Sample, ...] = ()) -> EncodedData:
+    return EncodedData(
+        features=torch.empty((0, FEATURE_DIM), dtype=torch.float32),
+        win_targets=torch.empty((0,), dtype=torch.float32),
+        depth_targets=torch.empty((0,), dtype=torch.long),
+        win_mask=torch.empty((0,), dtype=torch.bool),
+        depth_mask=torch.empty((0,), dtype=torch.bool),
+        weights=torch.empty((0,), dtype=torch.float32),
+        samples=samples,
+        action_features=torch.empty((0, 0, ACTION_FEATURE_DIM), dtype=torch.float32),
+        action_mask=torch.empty((0, 0), dtype=torch.bool),
+        policy_targets=torch.empty((0, 0), dtype=torch.float32),
+        policy_utilities=torch.empty((0, 0), dtype=torch.float32),
+        policy_loss_mask=torch.empty((0,), dtype=torch.bool),
+        policy_chosen=torch.empty((0,), dtype=torch.long),
+        policy_best=torch.empty((0,), dtype=torch.long),
+    )
 
 
 def encode_runs(
@@ -83,26 +122,32 @@ def encode_runs(
     include_exploratory: bool = True,
     include_next_observation: bool = False,
     exploratory_weight: float = 1.0,
+    include_policy: bool = True,
+    policy_temperature: float = 0.7,
+    policy_win_weight: float = 2.0,
+    policy_min_signal: float = 1.0,
+    policy_min_trials: int = 2,
 ) -> EncodedData:
-    """Encode run samples into tensors once, before the training loop."""
+    """Encode run samples into tensors once, before the training loop.
+
+    Policy tensors are padded to the dataset-wide maximum evaluated-action
+    count. Samples without a policy target keep ``policy_loss_mask == False``.
+    """
 
     samples = list(
         iter_samples(
             runs,
             include_exploratory=include_exploratory,
             include_next_observation=include_next_observation,
+            include_policy=include_policy,
+            policy_temperature=policy_temperature,
+            policy_win_weight=policy_win_weight,
+            policy_min_signal=policy_min_signal,
+            policy_min_trials=policy_min_trials,
         )
     )
     if not samples:
-        return EncodedData(
-            features=torch.empty((0, FEATURE_DIM), dtype=torch.float32),
-            win_targets=torch.empty((0,), dtype=torch.float32),
-            depth_targets=torch.empty((0,), dtype=torch.long),
-            win_mask=torch.empty((0,), dtype=torch.bool),
-            depth_mask=torch.empty((0,), dtype=torch.bool),
-            weights=torch.empty((0,), dtype=torch.float32),
-            samples=(),
-        )
+        return _empty_encoded()
 
     features = torch.tensor(
         [encode_observation(sample.observation) for sample in samples],
@@ -132,6 +177,55 @@ def encode_runs(
         ],
         dtype=torch.float32,
     )
+
+    action_count = max(
+        (
+            len(sample.policy.action_features)
+            for sample in samples
+            if sample.policy is not None
+        ),
+        default=0,
+    )
+    action_features = torch.zeros(
+        (len(samples), action_count, ACTION_FEATURE_DIM), dtype=torch.float32
+    )
+    action_mask = torch.zeros((len(samples), action_count), dtype=torch.bool)
+    policy_targets = torch.zeros((len(samples), action_count), dtype=torch.float32)
+    policy_utilities = torch.zeros((len(samples), action_count), dtype=torch.float32)
+    policy_loss_mask = torch.zeros((len(samples),), dtype=torch.bool)
+    policy_chosen = torch.full((len(samples),), -1, dtype=torch.long)
+    policy_best = torch.full((len(samples),), -1, dtype=torch.long)
+
+    for row, sample in enumerate(samples):
+        policy = sample.policy
+        if policy is None:
+            continue
+        policy_loss_mask[row] = True
+        count = min(
+            len(policy.action_features),
+            len(policy.action_mask),
+            len(policy.target_probs),
+            len(policy.utilities),
+        )
+        if count == 0:
+            continue
+        action_features[row, :count] = torch.tensor(
+            policy.action_features[:count], dtype=torch.float32
+        )
+        action_mask[row, :count] = torch.tensor(
+            policy.action_mask[:count], dtype=torch.bool
+        )
+        policy_targets[row, :count] = torch.tensor(
+            policy.target_probs[:count], dtype=torch.float32
+        )
+        policy_utilities[row, :count] = torch.tensor(
+            policy.utilities[:count], dtype=torch.float32
+        )
+        if policy.chosen_index is not None and 0 <= policy.chosen_index < count:
+            policy_chosen[row] = policy.chosen_index
+        if policy.best_index is not None and 0 <= policy.best_index < count:
+            policy_best[row] = policy.best_index
+
     return EncodedData(
         features=features,
         win_targets=win_targets,
@@ -140,6 +234,13 @@ def encode_runs(
         depth_mask=depth_mask,
         weights=weights,
         samples=tuple(samples),
+        action_features=action_features,
+        action_mask=action_mask,
+        policy_targets=policy_targets,
+        policy_utilities=policy_utilities,
+        policy_loss_mask=policy_loss_mask,
+        policy_chosen=policy_chosen,
+        policy_best=policy_best,
     )
 
 
@@ -159,6 +260,13 @@ class TransitionDataset(Dataset):
             data.win_mask[index],
             data.depth_mask[index],
             data.weights[index],
+            data.action_features[index],
+            data.action_mask[index],
+            data.policy_targets[index],
+            data.policy_utilities[index],
+            data.policy_loss_mask[index],
+            data.policy_chosen[index],
+            data.policy_best[index],
         )
 
 
@@ -369,7 +477,89 @@ def metrics_to_float(metrics: Mapping[str, Any]) -> dict[str, float]:
         value = depth.get(key) if isinstance(depth, Mapping) else None
         if isinstance(value, (int, float)) and math.isfinite(float(value)):
             output[f"depth_{key}"] = float(value)
+    policy = metrics.get("policy", {})
+    for key in ("top1_search", "top1_best", "ndcg_at_1", "mean_regret", "count"):
+        value = policy.get(key) if isinstance(policy, Mapping) else None
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            output[f"policy_{key}"] = float(value)
     return output
+
+
+def _rows(value: Tensor | Sequence[Sequence[float]]) -> list[list[float]]:
+    if isinstance(value, Tensor):
+        return [[float(item) for item in row] for row in value.detach().cpu().tolist()]
+    return [[float(item) for item in row] for row in value]
+
+
+def _flags(value: Tensor | Sequence[Sequence[bool]]) -> list[list[bool]]:
+    if isinstance(value, Tensor):
+        return [[bool(item) for item in row] for row in value.detach().cpu().tolist()]
+    return [[bool(item) for item in row] for row in value]
+
+
+def compute_policy_metrics(
+    action_logits: Tensor | Sequence[Sequence[float]],
+    action_mask: Tensor | Sequence[Sequence[bool]],
+    policy_loss_mask: Tensor | Sequence[bool],
+    policy_utilities: Tensor | Sequence[Sequence[float]],
+    policy_chosen: Tensor | Sequence[int],
+    policy_best: Tensor | Sequence[int],
+) -> dict[str, Any]:
+    """Ranking metrics over rows that carry a policy target."""
+
+    logit_rows = _rows(action_logits)
+    mask_rows = _flags(action_mask)
+    utility_rows = _rows(policy_utilities)
+    loss_mask = [bool(value) for value in _as_list(policy_loss_mask)]
+    chosen_values = [int(value) for value in _as_list(policy_chosen)]
+    best_values = [int(value) for value in _as_list(policy_best)]
+
+    count = 0
+    search_hits = 0
+    search_total = 0
+    best_hits = 0
+    best_total = 0
+    regrets: list[float] = []
+
+    for row in range(len(loss_mask)):
+        if not loss_mask[row]:
+            continue
+        logits = logit_rows[row] if row < len(logit_rows) else []
+        mask = mask_rows[row] if row < len(mask_rows) else []
+        utilities = utility_rows[row] if row < len(utility_rows) else []
+        valid = [
+            index
+            for index, is_valid in enumerate(mask)
+            if is_valid and index < len(logits) and index < len(utilities)
+        ]
+        if not valid:
+            continue
+        predicted = max(valid, key=lambda index: logits[index])
+        count += 1
+
+        chosen = chosen_values[row] if row < len(chosen_values) else -1
+        if chosen >= 0:
+            search_total += 1
+            if predicted == chosen:
+                search_hits += 1
+
+        best = best_values[row] if row < len(best_values) else -1
+        if best >= 0:
+            best_total += 1
+            if predicted == best:
+                best_hits += 1
+
+        regrets.append(max(utilities[index] for index in valid) - utilities[predicted])
+
+    top1_best = best_hits / best_total if best_total else None
+    return {
+        "count": count,
+        "top1_search": search_hits / search_total if search_total else None,
+        "top1_best": top1_best,
+        # NDCG@1 with a single relevant action is exactly top-1 accuracy.
+        "ndcg_at_1": top1_best,
+        "mean_regret": sum(regrets) / len(regrets) if regrets else None,
+    }
 
 
 # --- loss / passes ----------------------------------------------------------
@@ -381,8 +571,23 @@ def batch_loss(
     *,
     pos_weight: Tensor,
     depth_loss_weight: float,
+    policy_weight: float = 0.0,
 ) -> tuple[Tensor, dict[str, float]]:
-    features, win_targets, depth_targets, win_mask, depth_mask, _weights = batch
+    (
+        features,
+        win_targets,
+        depth_targets,
+        win_mask,
+        depth_mask,
+        _weights,
+        action_features,
+        action_mask,
+        policy_targets,
+        _policy_utilities,
+        policy_loss_mask,
+        _policy_chosen,
+        _policy_best,
+    ) = batch
     win_logits, depth_logits = model(features)
     bce = F.binary_cross_entropy_with_logits(
         win_logits,
@@ -396,7 +601,30 @@ def batch_loss(
     depth_denominator = depth_mask.sum().clamp(min=1)
     depth_loss = (ce * depth_mask.to(ce.dtype)).sum() / depth_denominator
     loss = win_loss + depth_loss_weight * depth_loss
-    return loss, {"loss": float(loss.detach()), "win_loss": float(win_loss.detach()), "depth_loss": float(depth_loss.detach())}
+
+    policy_loss = features.new_zeros(())
+    policy_count = int(policy_loss_mask.sum()) if policy_loss_mask.numel() else 0
+    if policy_weight > 0.0 and policy_count > 0:
+        hidden = model.encode(features)
+        action_logits = model.score_actions(hidden, action_features, action_mask)
+        valid_logits = action_logits[policy_loss_mask]
+        valid_mask = action_mask[policy_loss_mask]
+        valid_targets = policy_targets[policy_loss_mask]
+        if valid_logits.numel() > 0:
+            masked_logits = valid_logits.masked_fill(
+                ~valid_mask, torch.finfo(valid_logits.dtype).min
+            )
+            log_probs = F.log_softmax(masked_logits, dim=1)
+            policy_loss = -(valid_targets * log_probs).sum(dim=1).mean()
+            loss = loss + policy_weight * policy_loss
+
+    return loss, {
+        "loss": float(loss.detach()),
+        "win_loss": float(win_loss.detach()),
+        "depth_loss": float(depth_loss.detach()),
+        "policy_loss": float(policy_loss.detach()),
+        "policy_count": float(policy_count),
+    }
 
 
 def run_loader(
@@ -406,6 +634,7 @@ def run_loader(
     device: torch.device,
     pos_weight: Tensor,
     depth_loss_weight: float,
+    policy_weight: float = 0.0,
     optimizer: torch.optim.Optimizer | None = None,
     gradient_clip: float | None = None,
 ) -> tuple[dict[str, Any], dict[str, float]]:
@@ -418,20 +647,40 @@ def run_loader(
     depth_logits_all: list[Tensor] = []
     depth_targets_all: list[Tensor] = []
     depth_mask_all: list[Tensor] = []
+    action_logits_all: list[Tensor] = []
+    action_mask_all: list[Tensor] = []
+    policy_utilities_all: list[Tensor] = []
+    policy_loss_mask_all: list[Tensor] = []
+    policy_chosen_all: list[Tensor] = []
+    policy_best_all: list[Tensor] = []
 
     context = torch.enable_grad() if training else torch.no_grad()
     with context:
         for batch in loader:
-            features, win_targets, depth_targets, win_mask, depth_mask, _weights = [
-                tensor.to(device, non_blocking=True) for tensor in batch
-            ]
+            tensors = [tensor.to(device, non_blocking=True) for tensor in batch]
+            (
+                features,
+                win_targets,
+                depth_targets,
+                win_mask,
+                depth_mask,
+                _weights,
+                action_features,
+                action_mask,
+                policy_targets,
+                policy_utilities,
+                policy_loss_mask,
+                policy_chosen,
+                policy_best,
+            ) = tensors
             if training:
                 optimizer.zero_grad(set_to_none=True)
             loss, components = batch_loss(
                 model,
-                (features, win_targets, depth_targets, win_mask, depth_mask, _weights),
+                tensors,
                 pos_weight=pos_weight,
                 depth_loss_weight=depth_loss_weight,
+                policy_weight=policy_weight,
             )
             if training:
                 loss.backward()
@@ -440,20 +689,40 @@ def run_loader(
                 optimizer.step()
             losses.append(components["loss"])
             with torch.no_grad():
-                win_logits, depth_logits = model(features)
+                hidden = model.encode(features)
+                win_logits, depth_logits = model.value_heads(hidden)
+                action_logits = model.score_actions(hidden, action_features, action_mask)
             win_logits_all.append(win_logits.detach().cpu())
             win_targets_all.append(win_targets.detach().cpu())
             win_mask_all.append(win_mask.detach().cpu())
             depth_logits_all.append(depth_logits.detach().cpu())
             depth_targets_all.append(depth_targets.detach().cpu())
             depth_mask_all.append(depth_mask.detach().cpu())
+            action_logits_all.append(action_logits.detach().cpu())
+            action_mask_all.append(action_mask.detach().cpu())
+            policy_utilities_all.append(policy_utilities.detach().cpu())
+            policy_loss_mask_all.append(policy_loss_mask.detach().cpu())
+            policy_chosen_all.append(policy_chosen.detach().cpu())
+            policy_best_all.append(policy_best.detach().cpu())
 
     if win_logits_all:
         win_logits_tensor = torch.cat(win_logits_all)
         depth_logits_tensor = torch.cat(depth_logits_all)
+        action_logits_tensor = torch.cat(action_logits_all)
+        action_mask_tensor = torch.cat(action_mask_all)
+        policy_utilities_tensor = torch.cat(policy_utilities_all)
+        policy_loss_mask_tensor = torch.cat(policy_loss_mask_all)
+        policy_chosen_tensor = torch.cat(policy_chosen_all)
+        policy_best_tensor = torch.cat(policy_best_all)
     else:
         win_logits_tensor = torch.empty((0,))
         depth_logits_tensor = torch.empty((0, DEPTH_BINS))
+        action_logits_tensor = torch.empty((0, 0))
+        action_mask_tensor = torch.empty((0, 0), dtype=torch.bool)
+        policy_utilities_tensor = torch.empty((0, 0))
+        policy_loss_mask_tensor = torch.empty((0,), dtype=torch.bool)
+        policy_chosen_tensor = torch.empty((0,), dtype=torch.long)
+        policy_best_tensor = torch.empty((0,), dtype=torch.long)
     metrics = compute_metrics(
         win_logits_tensor,
         torch.cat(win_targets_all) if win_targets_all else torch.empty((0,)),
@@ -462,6 +731,14 @@ def run_loader(
         torch.cat(depth_targets_all) if depth_targets_all else torch.empty((0,), dtype=torch.long),
         torch.cat(depth_mask_all) if depth_mask_all else torch.empty((0,), dtype=torch.bool),
         depth_min=model.depth_min,
+    )
+    metrics["policy"] = compute_policy_metrics(
+        action_logits_tensor,
+        action_mask_tensor,
+        policy_loss_mask_tensor,
+        policy_utilities_tensor,
+        policy_chosen_tensor,
+        policy_best_tensor,
     )
     components = {"loss": sum(losses) / len(losses)} if losses else {"loss": 0.0}
     return metrics, components
@@ -497,6 +774,11 @@ def save_checkpoint(
             "feature_version": FEATURE_VERSION,
             "feature_dim": FEATURE_DIM,
             "feature_manifest": FEATURE_MANIFEST,
+            "action_feature_version": ACTION_FEATURE_VERSION,
+            "action_feature_dim": ACTION_FEATURE_DIM,
+            "policy_args": {
+                key: train_config.get(key) for key in POLICY_ARG_KEYS
+            },
             "label_mapping": LABEL_MAPPING,
             "split": {
                 "train": [run.run_id for run in split.train],
@@ -521,6 +803,36 @@ def load_checkpoint(path: str | Path, *, device: torch.device | str = "cpu") -> 
     if int(checkpoint.get("feature_dim", -1)) != FEATURE_DIM:
         raise ValueError("checkpoint feature dimension does not match the encoder")
     return dict(checkpoint)
+
+
+POLICY_STATE_PREFIXES: tuple[str, ...] = ("action_encoder.", "policy_head.")
+
+
+def load_model_weights(
+    model: ValueNet, state: Mapping[str, Tensor]
+) -> tuple[str, ...]:
+    """Load a checkpoint state, tolerating only missing policy weights.
+
+    Returns the names of missing policy-head tensors (empty for a full match).
+    Checkpoints written before the pointer head lack only the action/policy
+    weights; anything else mismatched is an error.
+    """
+
+    expected = set(model.state_dict())
+    actual = set(state)
+    missing = expected - actual
+    unexpected = actual - expected
+    non_policy_missing = [
+        key for key in missing if not key.startswith(POLICY_STATE_PREFIXES)
+    ]
+    if unexpected or non_policy_missing:
+        raise ValueError(
+            "checkpoint state does not match the model "
+            f"(unexpected: {sorted(unexpected)[:5]}, "
+            f"missing: {sorted(non_policy_missing)[:5]})"
+        )
+    model.load_state_dict(state, strict=not missing)
+    return tuple(sorted(missing))
 
 
 def _jsonable(value: Any) -> Any:
@@ -567,6 +879,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="sampling weight for exploratory records (1.0 disables weighted sampling)",
+    )
+    parser.add_argument(
+        "--policy-weight",
+        type=float,
+        default=0.5,
+        help="weight on the pointer-policy cross-entropy (0 disables the head)",
+    )
+    parser.add_argument(
+        "--policy-temperature",
+        type=float,
+        default=0.7,
+        help="softmax temperature for search-derived policy targets",
+    )
+    parser.add_argument(
+        "--policy-win-weight",
+        type=float,
+        default=2.0,
+        help="game-win weight in the action utility mean_final_ante + w * win_rate",
+    )
+    parser.add_argument(
+        "--policy-min-signal",
+        type=float,
+        default=1.0,
+        help="minimum utility spread required to keep a policy target",
+    )
+    parser.add_argument(
+        "--policy-min-trials",
+        type=int,
+        default=2,
+        help="minimum search trials per action required for a policy target",
     )
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--output-dir", type=Path, default=Path("training/runs/value_batch31"))
@@ -685,23 +1027,33 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "test": dataset_summary(split.test),
     }}, indent=2, sort_keys=True))
 
+    policy_kwargs: dict[str, Any] = {
+        "include_policy": True,
+        "policy_temperature": args.policy_temperature,
+        "policy_win_weight": args.policy_win_weight,
+        "policy_min_signal": args.policy_min_signal,
+        "policy_min_trials": args.policy_min_trials,
+    }
     train_data = encode_runs(
         split.train,
         include_exploratory=not args.drop_exploratory,
         include_next_observation=args.include_next_observation,
         exploratory_weight=args.exploratory_weight,
+        **policy_kwargs,
     )
     val_data = encode_runs(
         val_runs,
         include_exploratory=not args.drop_exploratory,
         include_next_observation=args.include_next_observation,
         exploratory_weight=args.exploratory_weight,
+        **policy_kwargs,
     )
     test_data = encode_runs(
         split.test,
         include_exploratory=not args.drop_exploratory,
         include_next_observation=args.include_next_observation,
         exploratory_weight=args.exploratory_weight,
+        **policy_kwargs,
     )
     if len(train_data) == 0:
         raise SystemExit("train split produced no samples")
@@ -712,6 +1064,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         dropout=args.dropout,
         depth_min=DEPTH_MIN_ANTE,
         depth_max=DEPTH_MAX_ANTE,
+        action_feature_dim=ACTION_FEATURE_DIM,
     )
     model = ValueNet(config).to(device)
     optimizer = torch.optim.AdamW(
@@ -721,8 +1074,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     start_epoch = 0
     if args.resume is not None:
         checkpoint = load_checkpoint(args.resume, device=device)
-        model.load_state_dict(checkpoint["model_state"])
-        if "optimizer_state" in checkpoint:
+        missing = load_model_weights(model, checkpoint["model_state"])
+        if missing:
+            print(
+                "warning: resumed checkpoint has no policy-head weights; the "
+                "policy head starts from random initialization",
+                file=sys.stderr,
+            )
+        elif "optimizer_state" in checkpoint:
             optimizer.load_state_dict(checkpoint["optimizer_state"])
         start_epoch = int(checkpoint.get("epoch", 0)) + 1
         print(f"resumed from {args.resume} at epoch {start_epoch}")
@@ -735,6 +1094,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "args": vars(args),
                     "feature_version": FEATURE_VERSION,
                     "feature_dim": FEATURE_DIM,
+                    "action_feature_version": ACTION_FEATURE_VERSION,
+                    "action_feature_dim": ACTION_FEATURE_DIM,
+                    "model_config": config.to_dict(),
+                    "policy_args": {
+                        key: getattr(args, key) for key in POLICY_ARG_KEYS
+                    },
                 }
             ),
             indent=2,
@@ -778,6 +1143,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             device=device,
             pos_weight=pos_weight,
             depth_loss_weight=args.depth_loss_weight,
+            policy_weight=args.policy_weight,
             optimizer=optimizer,
             gradient_clip=args.gradient_clip,
         )
@@ -787,6 +1153,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             device=device,
             pos_weight=pos_weight,
             depth_loss_weight=args.depth_loss_weight,
+            policy_weight=args.policy_weight,
         )
         entry = {
             "epoch": epoch,
@@ -797,13 +1164,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         }
         history.append(entry)
         if epoch % max(1, args.log_every) == 0:
+            policy_metrics = val_metrics.get("policy", {})
             print(
                 f"epoch {epoch:3d} train_loss={train_loss['loss']:.4f} "
                 f"val_loss={val_loss['loss']:.4f} "
                 f"win_auroc={val_metrics['win'].get('auroc')} "
                 f"win_acc={val_metrics['win'].get('accuracy')} "
                 f"depth_mae={val_metrics['depth'].get('expected_mae')} "
-                f"depth_nll={val_metrics['depth'].get('nll')}",
+                f"depth_nll={val_metrics['depth'].get('nll')} "
+                f"policy_count={policy_metrics.get('count')} "
+                f"policy_top1_best={policy_metrics.get('top1_best')} "
+                f"policy_regret={policy_metrics.get('mean_regret')}",
                 flush=True,
             )
         if epoch % max(1, args.log_every) == 0 or epoch == args.epochs - 1:
@@ -829,6 +1200,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         device=device,
         pos_weight=pos_weight,
         depth_loss_weight=args.depth_loss_weight,
+        policy_weight=args.policy_weight,
     )
     save_checkpoint(
         args.output_dir / "checkpoint.pt",
@@ -860,6 +1232,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             device=device,
             pos_weight=pos_weight,
             depth_loss_weight=args.depth_loss_weight,
+            policy_weight=args.policy_weight,
         )
         test_result = {"loss": test_loss, "metrics": test_metrics}
         print(json.dumps(_jsonable(test_result), indent=2, sort_keys=True))
@@ -882,6 +1255,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--epochs must be positive")
     if args.batch_size <= 0:
         raise SystemExit("--batch-size must be positive")
+    if args.policy_weight < 0.0:
+        raise SystemExit("--policy-weight must be >= 0")
+    if args.policy_temperature <= 0.0:
+        raise SystemExit("--policy-temperature must be positive")
+    if args.policy_min_trials < 1:
+        raise SystemExit("--policy-min-trials must be >= 1")
     result = train(args)
     print(json.dumps(_jsonable({"done": True, **result}), indent=2, sort_keys=True))
     return 0
