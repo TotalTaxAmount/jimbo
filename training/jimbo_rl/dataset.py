@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
+from .policy import PolicyTarget, build_policy_target
 from .schema import (
     DEPTH_MAX_ANTE,
     DEPTH_MIN_ANTE,
@@ -120,6 +121,7 @@ class Sample:
     depth_label_exact: bool
     end_reason: str | None
     is_next_observation: bool = False
+    policy: PolicyTarget | None = None
 
     @property
     def win_mask(self) -> bool:
@@ -354,18 +356,36 @@ def iter_samples(
     *,
     include_exploratory: bool = True,
     include_next_observation: bool = False,
+    include_policy: bool = True,
+    policy_temperature: float = 0.7,
+    policy_win_weight: float = 2.0,
+    policy_min_signal: float = 1.0,
+    policy_min_trials: int = 2,
 ) -> Iterator[Sample]:
     """Yield training samples with run-level labels.
 
     ``next_observation`` is only expanded into a second sample when the caller
     explicitly asks for it. The default is one sample per transition, using the
     pre-action observation the chosen action was conditioned on.
+
+    ``policy`` is attached to the pre-action sample when the record carries
+    evaluated search stats. The post-action ``next_observation`` sample is a
+    different state and never inherits the pre-action record's policy target.
     """
 
     for run in runs:
         for record in run.records:
             if record.exploratory and not include_exploratory:
                 continue
+            policy = None
+            if include_policy:
+                policy = build_policy_target(
+                    record,
+                    temperature=policy_temperature,
+                    win_weight=policy_win_weight,
+                    min_signal=policy_min_signal,
+                    min_trials=policy_min_trials,
+                )
             yield Sample(
                 run_id=run.run_id,
                 seed=run.seed,
@@ -379,6 +399,7 @@ def iter_samples(
                 depth_label_exact=run.depth_label_exact,
                 end_reason=run.end_reason,
                 is_next_observation=False,
+                policy=policy,
             )
             if include_next_observation and record.next_observation is not None:
                 yield Sample(
@@ -394,6 +415,7 @@ def iter_samples(
                     depth_label_exact=run.depth_label_exact,
                     end_reason=run.end_reason,
                     is_next_observation=True,
+                    policy=None,
                 )
 
 
@@ -437,6 +459,7 @@ def dataset_summary(runs: Sequence[RunGroup]) -> dict[str, object]:
 __all__ = [
     "DatasetBuild",
     "DatasetSplit",
+    "PolicyTarget",
     "RunGroup",
     "Sample",
     "SkippedRun",

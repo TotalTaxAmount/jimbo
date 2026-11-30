@@ -1,0 +1,495 @@
+"""Standard-library tests for action features and soft policy targets."""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from jimbo_rl.dataset import build_runs, iter_samples  # noqa: E402
+from jimbo_rl.policy import (  # noqa: E402
+    ACTION_FEATURE_DIM,
+    ACTION_FEATURE_NAMES,
+    ACTION_FEATURE_VERSION,
+    ACTION_KINDS,
+    MAX_ACTION_TARGETS,
+    _game_win_rate,
+    build_policy_target,
+    encode_action,
+)
+from jimbo_rl.schema import load_jsonl  # noqa: E402
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = (
+    REPOSITORY_ROOT / "src" / "engine" / "macros" / "fixtures" / "transitions_v3_sample.jsonl"
+)
+
+
+def _at(features: tuple[float, ...], name: str) -> float:
+    return features[ACTION_FEATURE_NAMES.index(name)]
+
+
+def _action(index: int, key: str, action: object) -> dict[str, object]:
+    return {"index": index, "key": key, "action": action}
+
+
+def _stat(
+    key: str,
+    legal_index: int,
+    *,
+    trials: int = 2,
+    mean_final_ante: float = 1.0,
+    final_antes: tuple[int, ...] = (1,),
+    game_win_rate: float | None = None,
+) -> dict[str, object]:
+    stat: dict[str, object] = {
+        "key": key,
+        "legal_index": legal_index,
+        "trials": trials,
+        "mean_final_ante": mean_final_ante,
+        "final_antes": list(final_antes),
+    }
+    if game_win_rate is not None:
+        stat["game_win_rate"] = game_win_rate
+    return stat
+
+
+def _record(
+    actions: list[dict[str, object]],
+    stats: list[dict[str, object]],
+    *,
+    chosen_key: str | None = None,
+    ante_cap: int | None = None,
+    ante_end: int = 8,
+    stage: str = "shop",
+) -> dict[str, object]:
+    search: dict[str, object] = {
+        "stats": stats,
+        "chosen_key": chosen_key,
+    }
+    if ante_cap is not None:
+        search["ante_cap"] = ante_cap
+    return {
+        "stage": stage,
+        "observation": {"stage": stage, "ante_end": ante_end},
+        "legal_actions": actions,
+        "search": search,
+    }
+
+
+class ActionFeatureTestCase(unittest.TestCase):
+    def test_feature_manifest_is_consistent(self) -> None:
+        self.assertEqual(ACTION_FEATURE_VERSION, 1)
+        self.assertEqual(ACTION_FEATURE_DIM, len(ACTION_FEATURE_NAMES))
+        self.assertEqual(ACTION_FEATURE_DIM, 39)
+        self.assertEqual(len(set(ACTION_FEATURE_NAMES)), ACTION_FEATURE_DIM)
+        self.assertEqual(len(ACTION_KINDS), 15)
+        self.assertEqual(MAX_ACTION_TARGETS, 8)
+
+        features = encode_action({"action": "CashOut"})
+        self.assertEqual(len(features), ACTION_FEATURE_DIM)
+        self.assertEqual(len(ACTION_FEATURE_NAMES), len(features))
+
+    def test_unit_variant_encodes_only_the_kind(self) -> None:
+        for kind in ("CashOut", "Reroll", "LeaveShop", "SkipPack"):
+            with self.subTest(kind=kind):
+                features = encode_action({"action": kind})
+                self.assertEqual(features[ACTION_KINDS.index(kind)], 1.0)
+                self.assertEqual(sum(features[: len(ACTION_KINDS)]), 1.0)
+                self.assertEqual(_at(features, "slot/has_slot"), 0.0)
+                self.assertEqual(_at(features, "blind/has_blind"), 0.0)
+                self.assertEqual(_at(features, "targets/target_count"), 0.0)
+                self.assertEqual(sum(features[len(ACTION_KINDS) :]), 0.0)
+
+    def test_tuple_variant_encodes_slot(self) -> None:
+        features = encode_action({"action": {"BuyJoker": 3}})
+        self.assertEqual(features[ACTION_KINDS.index("BuyJoker")], 1.0)
+        self.assertEqual(_at(features, "slot/has_slot"), 1.0)
+        self.assertEqual(_at(features, "slot/slot_norm"), 3.0 / 8.0)
+        self.assertEqual(_at(features, "blind/has_blind"), 0.0)
+        self.assertEqual(_at(features, "targets/target_count"), 0.0)
+
+    def test_select_blind_encodes_blind(self) -> None:
+        features = encode_action({"action": {"SelectBlind": "Small"}})
+        self.assertEqual(features[ACTION_KINDS.index("SelectBlind")], 1.0)
+        self.assertEqual(_at(features, "blind/has_blind"), 1.0)
+        self.assertEqual(_at(features, "blind/small"), 1.0)
+        self.assertEqual(_at(features, "blind/big"), 0.0)
+        self.assertEqual(_at(features, "blind/boss"), 0.0)
+        self.assertEqual(_at(features, "blind/none"), 0.0)
+        self.assertEqual(_at(features, "slot/has_slot"), 0.0)
+        self.assertEqual(_at(features, "targets/target_count"), 0.0)
+
+    def test_use_consumable_encodes_slot_and_sorted_targets(self) -> None:
+        features = encode_action(
+            {"action": {"UseConsumable": {"index": 1, "targets": [2, 0]}}}
+        )
+        self.assertEqual(features[ACTION_KINDS.index("UseConsumable")], 1.0)
+        self.assertEqual(_at(features, "slot/has_slot"), 1.0)
+        self.assertEqual(_at(features, "slot/slot_norm"), 1.0 / 8.0)
+        self.assertEqual(_at(features, "targets/target_count"), 2.0 / 8.0)
+        self.assertEqual(_at(features, "target_0/present"), 1.0)
+        self.assertEqual(_at(features, "target_0/index"), 0.0)
+        self.assertEqual(_at(features, "target_1/present"), 1.0)
+        self.assertEqual(_at(features, "target_1/index"), 2.0 / 8.0)
+        self.assertEqual(_at(features, "target_2/present"), 0.0)
+
+    def test_pick_pack_card_encodes_slot_and_targets(self) -> None:
+        features = encode_action(
+            {"action": {"PickPackCard": {"index": 2, "targets": [3]}}}
+        )
+        self.assertEqual(features[ACTION_KINDS.index("PickPackCard")], 1.0)
+        self.assertEqual(_at(features, "slot/has_slot"), 1.0)
+        self.assertEqual(_at(features, "slot/slot_norm"), 2.0 / 8.0)
+        self.assertEqual(_at(features, "targets/target_count"), 1.0 / 8.0)
+        self.assertEqual(_at(features, "target_0/present"), 1.0)
+        self.assertEqual(_at(features, "target_0/index"), 3.0 / 8.0)
+
+    def test_malformed_actions_are_finite_and_do_not_crash(self) -> None:
+        malformed = (
+            None,
+            42,
+            [1, 2],
+            {"Bogus": 0},
+            {"UseConsumable": "bad"},
+            {"PickPackCard": {"index": "x", "targets": "bad"}},
+            {"BuyJoker": "x"},
+            {"SelectBlind": 3},
+            {"CashOut": {"unexpected": True}},
+            {},
+        )
+        for action in malformed:
+            with self.subTest(action=action):
+                features = encode_action({"action": action})
+                self.assertEqual(len(features), ACTION_FEATURE_DIM)
+                self.assertTrue(all(math.isfinite(value) for value in features))
+                self.assertTrue(all(-10.0 <= value <= 10.0 for value in features))
+                self.assertLessEqual(sum(features[: len(ACTION_KINDS)]), 1.0)
+
+    def test_bare_serialized_action_is_accepted(self) -> None:
+        self.assertEqual(
+            encode_action({"BuyJoker": 1}),
+            encode_action({"action": {"BuyJoker": 1}}),
+        )
+
+
+class PolicyTargetTestCase(unittest.TestCase):
+    def test_soft_target_probabilities_and_utility_formula(self) -> None:
+        actions = [_action(0, "reroll", "Reroll"), _action(1, "leave_shop", "LeaveShop")]
+        stats = [
+            _stat(
+                "reroll",
+                0,
+                trials=3,
+                mean_final_ante=4.0,
+                final_antes=(4,),
+                game_win_rate=0.5,
+            ),
+            _stat(
+                "leave_shop",
+                1,
+                trials=3,
+                mean_final_ante=6.0,
+                final_antes=(6,),
+                game_win_rate=0.0,
+            ),
+        ]
+        target = build_policy_target(
+            _record(actions, stats), temperature=0.7, win_weight=2.0, min_signal=0.1
+        )
+        self.assertIsNotNone(target)
+        assert target is not None
+
+        self.assertEqual(target.stage, "shop")
+        self.assertEqual(target.keys, ("reroll", "leave_shop"))
+        self.assertEqual(target.legal_indices, (0, 1))
+        self.assertEqual(target.action_mask, (True, True))
+        self.assertEqual(target.utilities, (5.0, 6.0))
+        self.assertAlmostEqual(sum(target.target_probs), 1.0)
+        self.assertEqual(len(target.action_features), 2)
+        self.assertTrue(all(len(f) == ACTION_FEATURE_DIM for f in target.action_features))
+        self.assertEqual(
+            target.action_features[0][ACTION_KINDS.index("Reroll")], 1.0
+        )
+
+        exponent_first = math.exp(5.0 / 0.7)
+        exponent_second = math.exp(6.0 / 0.7)
+        total = exponent_first + exponent_second
+        self.assertAlmostEqual(target.target_probs[0], exponent_first / total)
+        self.assertAlmostEqual(target.target_probs[1], exponent_second / total)
+
+    def test_new_game_win_rate_is_used_when_present(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        stats = [
+            # final_antes imply 0 game wins, but the explicit rate must win.
+            _stat("a", 0, mean_final_ante=1.0, final_antes=(1,), game_win_rate=0.75),
+            _stat("b", 1, mean_final_ante=0.0, final_antes=(0,), game_win_rate=0.0),
+        ]
+        target = build_policy_target(
+            _record(actions, stats, ante_cap=8),
+            win_weight=2.0,
+            min_signal=0.1,
+        )
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.utilities[0], 1.0 + 2.0 * 0.75)
+
+    def test_game_win_fallback_derivation(self) -> None:
+        cases = (
+            (8, 8, 10.0),
+            (10, 8, 8.0),
+            (10, 9, 11.0),
+        )
+        for cap, final_ante, expected_utility in cases:
+            with self.subTest(cap=cap, final_ante=final_ante):
+                actions = [
+                    _action(0, "a", "Reroll"),
+                    _action(1, "b", "LeaveShop"),
+                ]
+                stats = [
+                    _stat(
+                        "a",
+                        0,
+                        mean_final_ante=float(final_ante),
+                        final_antes=(final_ante,),
+                    ),
+                    _stat("b", 1, mean_final_ante=1.0, final_antes=(1,)),
+                ]
+                target = build_policy_target(
+                    _record(actions, stats, ante_cap=cap),
+                    win_weight=2.0,
+                    min_signal=0.1,
+                )
+                self.assertIsNotNone(target)
+                assert target is not None
+                self.assertEqual(target.utilities[0], expected_utility)
+
+    def test_game_win_fallback_uses_observation_ante_end(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        stats = [
+            _stat("a", 0, mean_final_ante=8.0, final_antes=(8,)),
+            _stat("b", 1, mean_final_ante=1.0, final_antes=(1,)),
+        ]
+        target = build_policy_target(
+            _record(actions, stats, ante_end=8, ante_cap=None),
+            win_weight=2.0,
+            min_signal=0.1,
+        )
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.utilities[0], 10.0)
+
+    def test_low_signal_state_returns_none(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        equal_stats = [
+            _stat("a", 0, mean_final_ante=5.0, final_antes=(5,)),
+            _stat("b", 1, mean_final_ante=5.0, final_antes=(5,)),
+        ]
+        self.assertIsNone(build_policy_target(_record(actions, equal_stats), min_signal=1.0))
+
+        close_stats = [
+            _stat("a", 0, mean_final_ante=5.4, final_antes=(5,)),
+            _stat("b", 1, mean_final_ante=5.0, final_antes=(5,)),
+        ]
+        self.assertIsNone(build_policy_target(_record(actions, close_stats), min_signal=1.0))
+
+    def test_min_trials_filters_actions(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        stats = [
+            _stat("a", 0, trials=1, mean_final_ante=10.0, final_antes=(10,)),
+            _stat("b", 1, trials=2, mean_final_ante=1.0, final_antes=(1,)),
+        ]
+        self.assertIsNone(
+            build_policy_target(_record(actions, stats), min_trials=2)
+        )
+        target = build_policy_target(
+            _record(actions, stats), min_trials=1, min_signal=1.0
+        )
+        self.assertIsNotNone(target)
+
+    def test_fewer_than_two_usable_actions_returns_none(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        self.assertIsNone(build_policy_target(_record(actions, [])))
+        self.assertIsNone(
+            build_policy_target(
+                _record(
+                    actions,
+                    [_stat("a", 0, mean_final_ante=5.0, final_antes=(5,))],
+                )
+            )
+        )
+        self.assertIsNone(
+            build_policy_target(
+                {"stage": "shop", "legal_actions": actions, "search": {}}
+            )
+        )
+        self.assertIsNone(
+            build_policy_target({"stage": "shop", "legal_actions": actions})
+        )
+
+    def test_chosen_key_and_best_index(self) -> None:
+        actions = [
+            _action(0, "a", "Reroll"),
+            _action(1, "b", "LeaveShop"),
+            _action(2, "c", "CashOut"),
+        ]
+        stats = [
+            _stat("a", 0, mean_final_ante=1.0, final_antes=(1,)),
+            _stat("b", 1, mean_final_ante=5.0, final_antes=(5,)),
+            _stat("c", 2, mean_final_ante=3.0, final_antes=(3,)),
+        ]
+        target = build_policy_target(
+            _record(actions, stats, chosen_key="c"), min_signal=1.0
+        )
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.chosen_index, 2)
+        self.assertEqual(target.best_index, 1)
+        self.assertEqual(target.utilities[target.best_index], 5.0)
+
+        missing = build_policy_target(
+            _record(actions, stats, chosen_key="ghost"), min_signal=1.0
+        )
+        assert missing is not None
+        self.assertIsNone(missing.chosen_index)
+
+    def test_stale_indices_are_recovered_or_skipped(self) -> None:
+        actions = [
+            _action(0, "a", "Reroll"),
+            _action(1, "b", "LeaveShop"),
+            _action(2, "c", "CashOut"),
+        ]
+        stats = [
+            # Stale index: the key lives at 1, not 0.
+            _stat("b", 0, mean_final_ante=5.0, final_antes=(5,)),
+            # Unknown key: skipped entirely.
+            _stat("ghost", 2, mean_final_ante=9.0, final_antes=(9,)),
+            _stat("a", 0, mean_final_ante=1.0, final_antes=(1,)),
+        ]
+        target = build_policy_target(_record(actions, stats), min_signal=1.0)
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.keys, ("b", "a"))
+        self.assertEqual(target.legal_indices, (1, 0))
+
+
+class GameWinRateFallbackTestCase(unittest.TestCase):
+    def _rate(
+        self,
+        *,
+        cap: int | None,
+        final_antes: tuple[int, ...],
+        ante_end: int = 8,
+        wins: int | None = None,
+        win_rate: float | None = None,
+        game_win_rate: float | None = None,
+    ) -> float:
+        stat: dict[str, object] = {"final_antes": list(final_antes)}
+        if wins is not None:
+            stat["wins"] = wins
+        if win_rate is not None:
+            stat["win_rate"] = win_rate
+        if game_win_rate is not None:
+            stat["game_win_rate"] = game_win_rate
+        search: dict[str, object] = {}
+        if cap is not None:
+            search["ante_cap"] = cap
+        return _game_win_rate(stat, search, {"ante_end": ante_end})
+
+    def test_cap_eight_boss_loss_is_not_a_game_win(self) -> None:
+        self.assertEqual(
+            self._rate(cap=8, final_antes=(8,), wins=0, win_rate=0.0), 0.0
+        )
+
+    def test_cap_eight_boss_win_is_a_game_win(self) -> None:
+        self.assertEqual(
+            self._rate(cap=8, final_antes=(8,), wins=1, win_rate=1.0), 1.0
+        )
+
+    def test_cap_eight_mixed_wins_use_the_cap_relative_count(self) -> None:
+        self.assertAlmostEqual(self._rate(cap=8, final_antes=(8, 8), wins=1), 0.5)
+
+    def test_cap_above_eight_only_deeper_antes_are_game_wins(self) -> None:
+        self.assertAlmostEqual(self._rate(cap=10, final_antes=(8, 9)), 0.5)
+
+    def test_explicit_game_win_rate_wins_over_the_fallback(self) -> None:
+        self.assertAlmostEqual(
+            self._rate(
+                cap=10,
+                final_antes=(8, 9),
+                wins=0,
+                win_rate=0.0,
+                game_win_rate=0.25,
+            ),
+            0.25,
+        )
+
+
+class DatasetPolicyIntegrationTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.records = load_jsonl(FIXTURE)
+
+    def _run_with_search(self, search):
+        record = dataclasses.replace(self.records[0], search=search)
+        build = build_runs([record], include_incomplete=True)
+        return build.runs[0]
+
+    def test_policy_is_attached_only_to_records_with_stats(self) -> None:
+        stats = [
+            _stat(
+                "buy_joker:0",
+                0,
+                mean_final_ante=3.0,
+                final_antes=(3,),
+            ),
+            _stat(
+                "buy_consumable:0",
+                1,
+                mean_final_ante=7.0,
+                final_antes=(7,),
+            ),
+        ]
+        with_search = self._run_with_search(
+            {"chosen_key": "buy_joker:0", "stats": stats}
+        )
+        samples = list(iter_samples([with_search]))
+        self.assertEqual(len(samples), 1)
+        self.assertIsNotNone(samples[0].policy)
+        assert samples[0].policy is not None
+        self.assertEqual(
+            samples[0].policy.keys, ("buy_joker:0", "buy_consumable:0")
+        )
+        self.assertEqual(samples[0].policy.chosen_index, 0)
+
+        without_search = self._run_with_search(None)
+        self.assertIsNone(list(iter_samples([without_search]))[0].policy)
+
+        empty_stats = self._run_with_search({"chosen_key": None, "stats": []})
+        self.assertIsNone(list(iter_samples([empty_stats]))[0].policy)
+
+        disabled = list(iter_samples([with_search], include_policy=False))
+        self.assertIsNone(disabled[0].policy)
+
+    def test_next_observation_does_not_inherit_policy(self) -> None:
+        stats = [
+            _stat("buy_joker:0", 0, mean_final_ante=3.0, final_antes=(3,)),
+            _stat("buy_consumable:0", 1, mean_final_ante=7.0, final_antes=(7,)),
+        ]
+        run = self._run_with_search(
+            {"chosen_key": "buy_joker:0", "stats": stats}
+        )
+        samples = list(iter_samples([run], include_next_observation=True))
+        self.assertEqual(len(samples), 2)
+        self.assertFalse(samples[0].is_next_observation)
+        self.assertIsNotNone(samples[0].policy)
+        self.assertTrue(samples[1].is_next_observation)
+        self.assertIsNone(samples[1].policy)
+
+
+if __name__ == "__main__":
+    unittest.main()
