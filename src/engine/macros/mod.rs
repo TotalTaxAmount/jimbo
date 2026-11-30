@@ -48,7 +48,9 @@ impl Macro {
             Stage::PreBlind() => Some(MacroAction::SelectBlind(game.next_blind())),
             Stage::PostBlind() => Some(MacroAction::CashOut),
             Stage::Shop() => Some(self.shop_action(game).unwrap_or(MacroAction::LeaveShop)),
-            Stage::PackOpen() => Some(MacroAction::SkipPack),
+            Stage::PackOpen() => Some(
+                policy::pack_action(game).unwrap_or(MacroAction::SkipPack),
+            ),
             Stage::Blind(_) | Stage::TarotHand(_) | Stage::SpectralHand(_) | Stage::End(_) => None,
         }
     }

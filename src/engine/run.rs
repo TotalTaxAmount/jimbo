@@ -225,6 +225,12 @@ pub fn play_run(
                         Some(action) => {
                             perform(game, action, &mut macro_counts)?;
                             steps += 1;
+                            // Buying a pack moves to PackOpen; let the outer
+                            // loop resolve it instead of leaving the shop from
+                            // the wrong stage.
+                            if !matches!(game.stage, Stage::Shop()) {
+                                break;
+                            }
                         }
                         None => {
                             // Always leave, even if nothing was affordable.
@@ -364,11 +370,13 @@ mod tests {
     }
 
     #[test]
-    fn picks_the_cheapest_qualifying_joker() {
+    fn picks_a_qualifying_joker() {
         let mut game = shop_game(20);
         game.shop.jokers.push(joker_offer(8));
         game.shop.jokers.push(joker_offer(3));
         game.shop.jokers.push(joker_offer(5));
-        assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(1)));
+        // The policy scores the Joker, not the listed price; equal Jokers tie
+        // on the last shelf slot.
+        assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(2)));
     }
 }
