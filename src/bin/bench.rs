@@ -50,7 +50,7 @@ use jimbo::{
         fixture::RunFixture,
         macros::{
             Exploration, MacroSearch, MicroConfigSummary, MicroOutcome, MicroSummary, SearchConfig,
-            TransitionLogger,
+            SearchDecision, TransitionLogger, fast_micro_config, legal_macro_actions,
         },
         micro::{Action as MicroAction, Micro, Plan},
         run::{
@@ -317,6 +317,10 @@ struct Cli {
     log_transitions: Option<PathBuf>,
     explore: Option<f64>,
     search_rollouts: Option<usize>,
+    search_fixture: Option<PathBuf>,
+    search_fast: bool,
+    search_serial: bool,
+    search_max_actions: Option<usize>,
     fixture: Option<PathBuf>,
     save_fixture: Option<PathBuf>,
     save_fixture_ante: Option<usize>,
@@ -342,9 +346,19 @@ bench [options]
   --explore <epsilon>          with --mode run: sample a uniformly random
                                legal macro action with this probability
                                (default: 0.0, policy only)
-  --search-rollouts <n>        with --mode run: evaluate each legal macro
-                               action with n Monte Carlo rollouts instead of
-                               the baseline heuristic (default: off)
+  --search-rollouts <n>        with --mode run or --search-fixture: evaluate
+                               each legal macro action with n Monte Carlo
+                               rollouts instead of the baseline heuristic
+                               (default: off for runs, 8 for fixtures)
+  --search-fixture <path>      evaluate one fixture state with macro search and
+                               print the chosen action plus per-action stats;
+                               no full run is played
+  --search-fast                use the cheap search-only Micro profile for
+                               rollouts (one world, no lookahead)
+  --search-serial              evaluate search trials sequentially instead of
+                               with Rayon (useful for timing comparisons)
+  --search-actions <n>         maximum macro actions evaluated per search state
+                               (default: 8)
   --fixture <path>             with --mode run: start from a saved-run JSON
                                fixture instead of ante 1 (runs once)
   --save-fixture <path>        with --mode run: write a playable blind state as
@@ -445,6 +459,26 @@ fn parse_cli() -> Result<Cli, String> {
                     return Err("--search-rollouts must be at least 1".to_string());
                 }
                 cli.search_rollouts = Some(rollouts);
+            }
+            "--search-fixture" => {
+                cli.search_fixture =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        "--search-fixture needs a file".to_string()
+                    })?));
+            }
+            "--search-fast" => cli.search_fast = true,
+            "--search-serial" => cli.search_serial = true,
+            "--search-actions" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--search-actions needs a value".to_string())?;
+                let actions: usize = value
+                    .parse()
+                    .map_err(|_| format!("--search-actions must be a number, got {value}"))?;
+                if actions == 0 {
+                    return Err("--search-actions must be at least 1".to_string());
+                }
+                cli.search_max_actions = Some(actions);
             }
             "--live" => cli.live = true,
             "--quick" => cli.quick = true,
@@ -2200,6 +2234,134 @@ struct FixtureRun<'a> {
     save_ante: Option<usize>,
 }
 
+fn build_search_config(cli: &Cli, rollouts: usize) -> SearchConfig {
+    SearchConfig {
+        rollouts_per_action: rollouts.max(1),
+        max_actions: cli
+            .search_max_actions
+            .unwrap_or(SearchConfig::default().max_actions),
+        parallel: !cli.search_serial,
+        fast_micro: cli.search_fast.then(fast_micro_config),
+        ..SearchConfig::default()
+    }
+}
+
+/// Outcome of one `--search-fixture` evaluation.
+#[derive(Debug)]
+enum SearchFixtureResult {
+    Searched(SearchDecision),
+    /// The fixture stage has no macro actions (Blind, TarotHand, SpectralHand,
+    /// End). `blind` distinguishes the expected Blind case from an error.
+    NoMacroActions {
+        blind: bool,
+    },
+}
+
+/// Evaluate one fixture state with macro search and print the target.
+fn run_search_fixture(
+    fixture: &RunFixture,
+    micro: &Micro,
+    config: SearchConfig,
+) -> Result<SearchFixtureResult, String> {
+    let game = &fixture.game;
+    println!(
+        "search-fixture: {} (seed {}, ante {}, cap {}, {})",
+        fixture.name,
+        fixture.seed,
+        fixture.ante,
+        fixture.cap,
+        if fixture.notes.trim().is_empty() {
+            "no notes"
+        } else {
+            fixture.notes.trim()
+        }
+    );
+    println!("stage: {:?}", game.stage);
+    println!(
+        "search config: rollouts_per_action={} max_actions={} parallel={} crn={} fast_micro={}",
+        config.rollouts_per_action,
+        config.max_actions,
+        config.parallel,
+        config.common_random_numbers,
+        config.fast_micro.is_some()
+    );
+
+    if matches!(game.stage, Stage::Blind(_)) {
+        println!(
+            "search-fixture: fixture starts in Blind; macro search has no non-blind action at this stage (Micro owns blind decisions)"
+        );
+        return Ok(SearchFixtureResult::NoMacroActions { blind: true });
+    }
+    if legal_macro_actions(game).is_empty() {
+        println!(
+            "search-fixture: no legal macro actions at stage {:?}",
+            game.stage
+        );
+        return Ok(SearchFixtureResult::NoMacroActions { blind: false });
+    }
+
+    let macros = Macro::default();
+    let search = MacroSearch::new(micro, &macros, config);
+    let started = Instant::now();
+    let decision = search.choose(game).ok_or_else(|| {
+        format!(
+            "search returned no decision at stage {:?} despite legal macro actions",
+            game.stage
+        )
+    })?;
+    let elapsed = started.elapsed();
+    let completed = decision
+        .stats
+        .iter()
+        .map(|stats| stats.trials)
+        .sum::<usize>();
+    let rate = if elapsed.as_secs_f64() > 0.0 {
+        completed as f64 / elapsed.as_secs_f64()
+    } else {
+        f64::INFINITY
+    };
+
+    println!(
+        "chosen: {:?} [{}] (legal index {})",
+        decision.chosen,
+        decision.chosen.key(),
+        decision
+            .stats
+            .iter()
+            .find(|stats| stats.action == decision.chosen)
+            .map(|stats| stats.legal_index)
+            .unwrap_or(0)
+    );
+    println!(
+        "search: {} legal action(s), {} evaluated, {} completed trials in {:.3}s ({:.2} rollouts/s)",
+        decision.legal_action_count,
+        decision.stats.len(),
+        completed,
+        elapsed.as_secs_f64(),
+        rate
+    );
+    println!(
+        "  {:<5} {:<28} {:>6} {:>5} {:>8} {:>8} {:>9} {:>9} antes",
+        "index", "action", "trials", "wins", "win_rate", "lower", "mean_ante", "mean_win"
+    );
+    for stats in &decision.stats {
+        println!(
+            "  {:<5} {:<28} {:>6} {:>5} {:>8.3} {:>8.3} {:>9.2} {:>9.2} {:?}",
+            stats.legal_index,
+            stats.key,
+            stats.trials,
+            stats.wins,
+            stats.win_rate,
+            stats.win_lower_bound,
+            stats.mean_final_ante,
+            stats.mean_final_ante_on_win,
+            stats.final_antes
+        );
+    }
+
+    Ok(SearchFixtureResult::Searched(decision))
+}
+
 /// Run full simulated runs from ante 1 (or a saved fixture) to
 /// `config.ante_cap`.
 fn run_runs(
@@ -2207,7 +2369,7 @@ fn run_runs(
     micro: &Micro,
     campaign_seed: u64,
     explore: f64,
-    search_rollouts: Option<usize>,
+    search_config: Option<SearchConfig>,
     transition_path: Option<&Path>,
     fixture_run: FixtureRun<'_>,
 ) -> Result<Summary, Box<dyn Error + Send + Sync>> {
@@ -2224,16 +2386,7 @@ fn run_runs(
     let total = if fixture.is_some() { 1 } else { config.cases };
     let run_config = RunConfig::new(config.ante_cap);
     let macros = Macro::default();
-    let search = search_rollouts.map(|rollouts| {
-        MacroSearch::new(
-            micro,
-            &macros,
-            SearchConfig {
-                rollouts_per_action: rollouts,
-                ..SearchConfig::default()
-            },
-        )
-    });
+    let search = search_config.map(|config| MacroSearch::new(micro, &macros, config));
     let save_ante = save_fixture_ante.unwrap_or(config.ante_cap);
     let micro_config = MicroConfigSummary {
         worlds: micro.log_worlds(),
@@ -3825,6 +3978,33 @@ async fn main() {
     let deterministic = budgets_unlimited(&micro_config);
     let micro = Micro::with_config(micro_config.clone());
 
+    if let Some(path) = &cli.search_fixture {
+        let fixture = match RunFixture::load(path) {
+            Ok(fixture) => fixture,
+            Err(error) => main_error(error),
+        };
+        let rollouts = cli
+            .search_rollouts
+            .unwrap_or(SearchConfig::default().rollouts_per_action);
+        let search_config = build_search_config(&cli, rollouts);
+        match run_search_fixture(&fixture, &micro, search_config) {
+            Ok(SearchFixtureResult::Searched(decision)) => {
+                println!(
+                    "search-fixture: chosen {:?} after evaluating {} action(s)",
+                    decision.chosen,
+                    decision.stats.len()
+                );
+            }
+            Ok(SearchFixtureResult::NoMacroActions { blind }) => {
+                if blind {
+                    println!("search-fixture: no search performed at a Blind start");
+                }
+            }
+            Err(error) => main_error(error),
+        }
+        return;
+    }
+
     let fixture = cli
         .fixture
         .as_ref()
@@ -3878,8 +4058,31 @@ async fn main() {
     if cli.save_fixture.is_some() && cli.seed_suite {
         main_error("--save-fixture cannot be combined with --seed-suite");
     }
-    if cli.search_rollouts.is_some() && config.mode != BenchMode::Run {
-        main_error("--search-rollouts requires --mode run");
+    if cli.search_rollouts.is_some()
+        && config.mode != BenchMode::Run
+        && cli.search_fixture.is_none()
+    {
+        main_error("--search-rollouts requires --mode run or --search-fixture");
+    }
+    if cli.search_fixture.is_some() {
+        if cli.fixture.is_some() {
+            main_error("--search-fixture cannot be combined with --fixture");
+        }
+        if cli.replay.is_some() || cli.replay_mismatch.is_some() {
+            main_error("--search-fixture cannot be combined with --replay or --replay-mismatch");
+        }
+        if cli.live {
+            main_error("--search-fixture does not use the live client");
+        }
+        if cli.seed_suite {
+            main_error("--search-fixture cannot be combined with --seed-suite");
+        }
+        if cli.log_transitions.is_some() {
+            main_error("--search-fixture does not write transition records; use --mode run");
+        }
+        if cli.save_fixture.is_some() || cli.save_fixture_ante.is_some() {
+            main_error("--search-fixture cannot be combined with --save-fixture");
+        }
     }
 
     if let Some(path) = &cli.replay {
@@ -3963,6 +4166,9 @@ async fn main() {
         .or(config.seed)
         .unwrap_or_else(|| rand::rng().random::<u64>());
     let explore = cli.explore.unwrap_or(0.0);
+    let search_config = cli
+        .search_rollouts
+        .map(|rollouts| build_search_config(&cli, rollouts));
     if cli.seed_suite {
         println!(
             "bench: mode={} seed-suite ({} seeds) cases={} config={}",
@@ -3985,8 +4191,15 @@ async fn main() {
     if explore > 0.0 {
         println!("explore: epsilon={explore}");
     }
-    if let Some(rollouts) = cli.search_rollouts {
-        println!("search: rollouts_per_action={rollouts}");
+    if let Some(search) = &search_config {
+        println!(
+            "search: rollouts_per_action={} max_actions={} parallel={} crn={} fast_micro={}",
+            search.rollouts_per_action,
+            search.max_actions,
+            search.parallel,
+            search.common_random_numbers,
+            search.fast_micro.is_some()
+        );
     }
     if !deterministic {
         println!(
@@ -4009,7 +4222,7 @@ async fn main() {
                 &micro,
                 seed,
                 explore,
-                cli.search_rollouts,
+                search_config.clone(),
                 cli.log_transitions.as_deref(),
                 FixtureRun::default(),
             ) {
@@ -4031,7 +4244,7 @@ async fn main() {
                 &micro,
                 campaign_seed,
                 explore,
-                cli.search_rollouts,
+                search_config,
                 cli.log_transitions.as_deref(),
                 FixtureRun {
                     fixture: fixture.as_ref(),
@@ -4477,6 +4690,72 @@ mod tests {
         assert_eq!(fixture.ante, 8);
         assert_eq!(fixture.cap, 10);
         assert!(matches!(fixture.game.stage, Stage::Blind(Blind::Boss)));
+    }
+
+    fn fixture_search_micro() -> Micro {
+        Micro::with_config(MicroConfig {
+            worlds: 1,
+            recursive_depth: 0,
+            search_budget_ms: None,
+            joint_budget_ms: None,
+            order_budget_ms: None,
+            top_plays: 1,
+            joint_candidates: 0,
+            rank_candidates: 0,
+            root_candidates: 1,
+            next_rank_actions: 0,
+            parallel: false,
+            ..MicroConfig::default()
+        })
+    }
+
+    fn fixture_search_config(rollouts: usize) -> SearchConfig {
+        SearchConfig {
+            rollouts_per_action: rollouts,
+            max_actions: 8,
+            max_steps: 2,
+            parallel: false,
+            fast_micro: Some(fast_micro_config()),
+            ..SearchConfig::default()
+        }
+    }
+
+    #[test]
+    fn search_fixture_evaluates_a_shop_state() {
+        let mut game = new_run(0x5EED, 1);
+        game.stage = Stage::Shop();
+        game.money = 20;
+        game.reroll_cost = 3;
+        let fixture = RunFixture::from_game("shop-eval", 0x5EED, 1, game, "unit test");
+        let result =
+            run_search_fixture(&fixture, &fixture_search_micro(), fixture_search_config(1))
+                .expect("search fixture");
+        match result {
+            SearchFixtureResult::Searched(decision) => {
+                let legal = legal_macro_actions(&fixture.game);
+                assert!(legal.contains(&decision.chosen));
+                assert!(!decision.stats.is_empty());
+                assert_eq!(decision.legal_action_count, legal.len());
+            }
+            SearchFixtureResult::NoMacroActions { blind } => {
+                panic!("expected a search decision, got no actions (blind={blind})")
+            }
+        }
+    }
+
+    #[test]
+    fn search_fixture_reports_a_blind_start_without_searching() {
+        let mut game = new_run(0xCAFE, 1);
+        game.stage = Stage::Blind(Blind::Small);
+        game.blind = Some(Blind::Small);
+        let fixture = RunFixture::from_game("blind-eval", 0xCAFE, 1, game, "unit test");
+        let result =
+            run_search_fixture(&fixture, &fixture_search_micro(), fixture_search_config(1))
+                .expect("blind fixture");
+        assert!(matches!(
+            result,
+            SearchFixtureResult::NoMacroActions { blind: true }
+        ));
     }
 
     #[test]

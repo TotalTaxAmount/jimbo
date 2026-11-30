@@ -12,6 +12,19 @@
 //! 3. If two depths are within `depth_tie_epsilon`, fall back to the higher
 //!    lower bound, then to enumeration order.
 //!
+//! Actions are deduplicated by their stable key, capped at `max_actions`, and
+//! probed once on a clone so an action the simulator rejects never spends
+//! trials. Independent `(action, trial)` jobs run in parallel with Rayon; the
+//! result vector is collected in trial order, so the decision does not depend
+//! on thread scheduling.
+//!
+//! With common random numbers (the default) every action sees the same draw
+//! seed and Micro world seed for trial `n`. That pairs comparisons and also
+//! keeps parallel rollouts reproducible even though the simulator mints
+//! card/Joker ids from process-global counters. [`SearchConfig::fast_micro`]
+//! can swap in a cheap rollout-only [`MicroConfig`], leaving the live planner
+//! unchanged.
+//!
 //! Rollouts are seeded deterministically from the game's seed and the action
 //! key, so the same state and configuration choose the same action. A Micro
 //! configuration with wall-clock budgets (`--quick`) is only approximately
@@ -21,20 +34,24 @@
 use std::collections::HashSet;
 
 use balatro_rs::game::Game;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{
-    Macro, MacroAction,
-    macros::actions::{legal_action_index, legal_macro_actions},
-    micro::Micro,
-    run::{RunConfig, RunEnd, rollout},
+use crate::{
+    config::MicroConfig,
+    engine::{
+        Macro, MacroAction,
+        macros::actions::{legal_action_index, legal_macro_actions},
+        micro::Micro,
+        run::{RunConfig, RunEnd, rollout},
+    },
 };
 
 /// Number of standard deviations used by [`wilson_lower_bound`] (95%).
 const WILSON_Z: f64 = 1.96;
 
 /// Tunables for one macro search decision.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchConfig {
     /// Rollouts per candidate action. At least one trial is always attempted.
     pub rollouts_per_action: usize,
@@ -48,6 +65,16 @@ pub struct SearchConfig {
     pub risk_epsilon: f64,
     /// Final-ante difference treated as a tie when comparing depth.
     pub depth_tie_epsilon: f64,
+    /// Pair every action on the same trial seed and Micro world seed, so
+    /// differences come from the action rather than rollout luck.
+    pub common_random_numbers: bool,
+    /// Evaluate independent `(action, trial)` jobs with Rayon. Result order is
+    /// still deterministic; trials are collected in trial order.
+    pub parallel: bool,
+    /// Cheaper Micro profile for rollouts. `None` reuses the planner's own
+    /// configuration. A search-only profile keeps live decision quality
+    /// unchanged while making data-generation rollouts much faster.
+    pub fast_micro: Option<MicroConfig>,
 }
 
 impl Default for SearchConfig {
@@ -58,7 +85,33 @@ impl Default for SearchConfig {
             max_steps: 500,
             risk_epsilon: 0.05,
             depth_tie_epsilon: 0.5,
+            common_random_numbers: true,
+            parallel: true,
+            fast_micro: None,
         }
+    }
+}
+
+/// A deliberately small Micro profile for search rollouts.
+///
+/// It keeps a single hidden-hand world, no recursive lookahead, and no
+/// wall-clock budgets. Search quality improves with more rollouts and a richer
+/// Micro profile, but this profile is roughly the cheapest configuration that
+/// still uses legal, belief-aware Micro decisions.
+pub fn fast_micro_config() -> MicroConfig {
+    MicroConfig {
+        worlds: 1,
+        recursive_depth: 0,
+        search_budget_ms: None,
+        joint_budget_ms: None,
+        order_budget_ms: None,
+        top_plays: 1,
+        joint_candidates: 0,
+        rank_candidates: 0,
+        root_candidates: 1,
+        next_rank_actions: 0,
+        parallel: false,
+        ..MicroConfig::default()
     }
 }
 
@@ -66,6 +119,10 @@ impl Default for SearchConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionSearchStats {
     pub action: MacroAction,
+    /// Stable [`MacroAction::key`] for the action.
+    pub key: String,
+    /// Index in the full legal-action list for the state.
+    pub legal_index: usize,
     /// Rollouts that executed the action and finished (terminal or step cap).
     /// Action execution errors are skipped, so this can be below the requested
     /// trial count.
@@ -89,21 +146,126 @@ pub struct SearchDecision {
     /// Stats in evaluation order: the policy action first, then legal-list
     /// order, truncated to `max_actions`.
     pub stats: Vec<ActionSearchStats>,
+    /// Number of legal macro actions at the decision state before capping.
+    pub legal_action_count: usize,
+}
+
+/// Config provenance stored on every search-labelled transition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchConfigSummary {
+    pub rollouts_per_action: usize,
+    pub max_actions: usize,
+    pub max_steps: usize,
+    pub risk_epsilon: f64,
+    pub depth_tie_epsilon: f64,
+    pub common_random_numbers: bool,
+    pub parallel: bool,
+    pub fast_micro: Option<SearchMicroSummary>,
+}
+
+impl From<&SearchConfig> for SearchConfigSummary {
+    fn from(config: &SearchConfig) -> Self {
+        Self {
+            rollouts_per_action: config.rollouts_per_action,
+            max_actions: config.max_actions,
+            max_steps: config.max_steps,
+            risk_epsilon: config.risk_epsilon,
+            depth_tie_epsilon: config.depth_tie_epsilon,
+            common_random_numbers: config.common_random_numbers,
+            parallel: config.parallel,
+            fast_micro: config.fast_micro.as_ref().map(SearchMicroSummary::from),
+        }
+    }
+}
+
+/// The parts of a rollout Micro profile that explain search cost/quality.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchMicroSummary {
+    pub worlds: usize,
+    pub recursive_depth: usize,
+    pub search_budget_ms: Option<u64>,
+    pub fast_scoring: bool,
+}
+
+impl From<&MicroConfig> for SearchMicroSummary {
+    fn from(config: &MicroConfig) -> Self {
+        Self {
+            worlds: config.worlds,
+            recursive_depth: config.recursive_depth,
+            search_budget_ms: config
+                .search_budget()
+                .map(|budget| budget.as_millis().min(u64::MAX as u128) as u64),
+            fast_scoring: config.fast_scoring,
+        }
+    }
+}
+
+/// Search targets attached to a logged macro transition.
+///
+/// `chosen` is the action search recommended. `chosen_by_search` is `false`
+/// when exploration overrode that recommendation; the executed action and its
+/// provenance remain in the parent [`TransitionRecord`](super::data::TransitionRecord).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchSummary {
+    pub chosen: MacroAction,
+    pub chosen_key: String,
+    pub chosen_index: usize,
+    pub chosen_by_search: bool,
+    pub legal_action_count: usize,
+    pub evaluated_action_count: usize,
+    pub config: SearchConfigSummary,
+    pub stats: Vec<ActionSearchStats>,
+}
+
+impl SearchSummary {
+    pub fn from_decision(
+        decision: &SearchDecision,
+        chosen_by_search: bool,
+        config: &SearchConfig,
+    ) -> Self {
+        let chosen_index = decision
+            .stats
+            .iter()
+            .find(|stats| stats.action == decision.chosen)
+            .map(|stats| stats.legal_index)
+            .unwrap_or(0);
+        Self {
+            chosen: decision.chosen.clone(),
+            chosen_key: decision.chosen.key(),
+            chosen_index,
+            chosen_by_search,
+            legal_action_count: decision.legal_action_count,
+            evaluated_action_count: decision.stats.len(),
+            config: SearchConfigSummary::from(config),
+            stats: decision.stats.clone(),
+        }
+    }
+
+    /// Total completed trials across every evaluated action.
+    pub fn completed_trials(&self) -> usize {
+        self.stats.iter().map(|stats| stats.trials).sum()
+    }
 }
 
 /// One-step macro search evaluator.
 pub struct MacroSearch<'a> {
-    micro: &'a Micro,
     policy: &'a Macro,
     config: SearchConfig,
+    /// Profile used for rollouts. Either `fast_micro` or the planner's config,
+    /// cloned once so per-trial world-seed overrides are cheap.
+    rollout_micro: MicroConfig,
 }
 
 impl<'a> MacroSearch<'a> {
-    pub fn new(micro: &'a Micro, policy: &'a Macro, config: SearchConfig) -> Self {
+    pub fn new(micro: &Micro, policy: &'a Macro, config: SearchConfig) -> Self {
+        let rollout_micro = config
+            .fast_micro
+            .clone()
+            .unwrap_or_else(|| micro.config().clone());
         Self {
-            micro,
             policy,
             config,
+            rollout_micro,
         }
     }
 
@@ -120,43 +282,105 @@ impl<'a> MacroSearch<'a> {
         }
 
         let policy_action = self.policy.run_action(game);
-        let actions = capped_actions(&legal, policy_action.as_ref(), self.config.max_actions);
+        let capped = capped_action_indices(&legal, policy_action.as_ref(), self.config.max_actions);
+        // Prune actions the simulator rejects on a fresh clone. They can never
+        // produce a completed trial, so probing once is cheaper than cloning
+        // and attempting every trial.
+        let actions: Vec<(usize, MacroAction)> = capped
+            .into_iter()
+            .filter(|(_, action)| can_execute(game, action))
+            .collect();
         if actions.is_empty() {
             return None;
         }
 
         let rollouts = self.config.rollouts_per_action.max(1);
         let run_config = self.rollout_config(game);
-        let mut stats = Vec::with_capacity(actions.len());
+        let jobs: Vec<SearchJob<'_>> = actions
+            .iter()
+            .enumerate()
+            .flat_map(|(action_index, (legal_index, action))| {
+                (0..rollouts).map(move |trial| SearchJob {
+                    action_index,
+                    legal_index: *legal_index,
+                    action,
+                    trial,
+                })
+            })
+            .collect();
 
-        for (action_index, action) in actions.iter().enumerate() {
-            let mut outcomes = Vec::with_capacity(rollouts);
-            for trial in 0..rollouts {
-                let mut sim = game.clone();
-                sim.reseed(trial_seed(game.seed, action, action_index, trial));
-                if action.execute_sim(&mut sim).is_err() {
-                    // A listed action can still be rejected by the simulator
-                    // (for example after a state import); skip that trial
-                    // instead of aborting the decision.
-                    continue;
-                }
-                let Ok(outcome) = rollout(&sim, &run_config, self.micro, self.policy) else {
-                    continue;
-                };
-                outcomes.push((outcome.final_ante, outcome.end == RunEnd::Win));
-            }
+        let outcomes: Vec<Option<(usize, bool)>> = if self.config.parallel && jobs.len() > 1 {
+            jobs.par_iter()
+                .map(|job| self.run_trial(game, &run_config, job))
+                .collect()
+        } else {
+            jobs.iter()
+                .map(|job| self.run_trial(game, &run_config, job))
+                .collect()
+        };
 
-            if let Some(action_stats) = ActionSearchStats::from_rollouts(action.clone(), &outcomes)
-            {
-                stats.push(action_stats);
+        let mut per_action: Vec<Vec<(usize, bool)>> = vec![Vec::new(); actions.len()];
+        for (job, outcome) in jobs.iter().zip(outcomes) {
+            if let Some(outcome) = outcome {
+                per_action[job.action_index].push(outcome);
             }
         }
+
+        let stats: Vec<ActionSearchStats> = per_action
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, outcomes)| {
+                let (legal_index, action) = &actions[index];
+                ActionSearchStats::from_rollouts(action.clone(), *legal_index, &outcomes)
+            })
+            .collect();
 
         let chosen_index = select_best_index(&stats, &self.config)?;
         Some(SearchDecision {
             chosen: stats[chosen_index].action.clone(),
             stats,
+            legal_action_count: legal.len(),
         })
+    }
+
+    fn run_trial(
+        &self,
+        game: &Game,
+        run_config: &RunConfig,
+        job: &SearchJob<'_>,
+    ) -> Option<(usize, bool)> {
+        let seed = trial_seed(
+            game.seed,
+            job.action,
+            job.legal_index,
+            job.trial,
+            self.config.common_random_numbers,
+        );
+        let mut sim = game.clone();
+        sim.reseed(seed);
+        if job.action.execute_sim(&mut sim).is_err() {
+            // A listed action can still be rejected by the simulator
+            // (for example after a state import); skip that trial instead of
+            // aborting the decision.
+            return None;
+        }
+        let micro = self.micro_for_trial(seed);
+        let outcome = rollout(&sim, run_config, &micro, self.policy).ok()?;
+        Some((outcome.final_ante, outcome.end == RunEnd::Win))
+    }
+
+    /// Micro profile for one trial.
+    ///
+    /// Common random numbers pair not only the game draw seed but also the
+    /// hidden-hand world seed. Pinning that seed also makes parallel rollouts
+    /// reproducible: the fork mints card/Joker ids from process-global
+    /// counters, so a rollout must not derive its Micro shuffle from those ids.
+    fn micro_for_trial(&self, seed: u64) -> Micro {
+        let mut config = self.rollout_micro.clone();
+        if self.config.common_random_numbers || self.config.parallel {
+            config.world_seed = Some(seed);
+        }
+        Micro::with_config(config)
     }
 
     fn rollout_config(&self, game: &Game) -> RunConfig {
@@ -169,8 +393,26 @@ impl<'a> MacroSearch<'a> {
     }
 }
 
+/// One `(action, trial)` unit of work. `action` borrows the action list so the
+/// job table stays cheap to build and share across Rayon workers.
+struct SearchJob<'a> {
+    action_index: usize,
+    legal_index: usize,
+    action: &'a MacroAction,
+    trial: usize,
+}
+
+fn can_execute(game: &Game, action: &MacroAction) -> bool {
+    let mut probe = game.clone();
+    action.execute_sim(&mut probe).is_ok()
+}
+
 impl ActionSearchStats {
-    fn from_rollouts(action: MacroAction, outcomes: &[(usize, bool)]) -> Option<Self> {
+    fn from_rollouts(
+        action: MacroAction,
+        legal_index: usize,
+        outcomes: &[(usize, bool)],
+    ) -> Option<Self> {
         if outcomes.is_empty() {
             return None;
         }
@@ -184,7 +426,9 @@ impl ActionSearchStats {
             .collect();
         let final_antes: Vec<usize> = outcomes.iter().map(|(ante, _)| *ante).collect();
         Some(Self {
+            key: action.key(),
             action,
+            legal_index,
             trials,
             wins,
             win_rate,
@@ -229,24 +473,41 @@ pub fn capped_actions(
     policy_action: Option<&MacroAction>,
     max_actions: usize,
 ) -> Vec<MacroAction> {
-    let mut actions = Vec::with_capacity(legal.len().min(max_actions.max(1)));
+    capped_action_indices(legal, policy_action, max_actions)
+        .into_iter()
+        .map(|(_, action)| action)
+        .collect()
+}
+
+/// [`capped_actions`] with each action's index in the original legal list.
+///
+/// The policy action keeps its original legal index even when it moves to the
+/// front of the evaluation order.
+pub fn capped_action_indices(
+    legal: &[MacroAction],
+    policy_action: Option<&MacroAction>,
+    max_actions: usize,
+) -> Vec<(usize, MacroAction)> {
+    let limit = max_actions.max(1);
+    let mut actions = Vec::with_capacity(legal.len().min(limit));
     let mut seen = HashSet::new();
 
-    if let Some(policy_action) = policy_action
-        && legal_action_index(legal, policy_action).is_some()
-    {
-        actions.push(policy_action.clone());
-        seen.insert(policy_action.key());
+    if let Some(policy_action) = policy_action {
+        if let Some(index) = legal_action_index(legal, policy_action)
+            && seen.insert(policy_action.key())
+        {
+            actions.push((index, policy_action.clone()));
+        }
     }
-    for action in legal {
-        if actions.len() >= max_actions.max(1) {
+    for (index, action) in legal.iter().enumerate() {
+        if actions.len() >= limit {
             break;
         }
         if seen.insert(action.key()) {
-            actions.push(action.clone());
+            actions.push((index, action.clone()));
         }
     }
-    actions.truncate(max_actions.max(1));
+    actions.truncate(limit);
     actions
 }
 
@@ -302,20 +563,29 @@ fn select_best_index(stats: &[ActionSearchStats], config: &SearchConfig) -> Opti
     best.or(Some(0))
 }
 
-/// Mix a base seed with a candidate action and trial index. The action key is
-/// hashed with FNV-1a so the trial stream does not depend on Rust's hasher
-/// randomisation.
-fn trial_seed(base: u64, action: &MacroAction, action_index: usize, trial: usize) -> u64 {
+/// Mix a base seed with a candidate action and trial index.
+///
+/// With common random numbers the seed depends only on the trial, so every
+/// action sees the same draw order for trial `n`. Without CRN the action key
+/// and legal index separate the streams. The action key is hashed with FNV-1a
+/// so the trial stream does not depend on Rust's hasher randomisation.
+fn trial_seed(
+    base: u64,
+    action: &MacroAction,
+    action_index: usize,
+    trial: usize,
+    common_random_numbers: bool,
+) -> u64 {
+    let trial_mix = (trial as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    if common_random_numbers {
+        return splitmix64(base ^ trial_mix);
+    }
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in action.key().as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    splitmix64(
-        base ^ hash
-            ^ (action_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (trial as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
-    )
+    splitmix64(base ^ hash ^ (action_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ trial_mix)
 }
 
 fn splitmix64(mut value: u64) -> u64 {
@@ -379,7 +649,9 @@ mod tests {
 
     fn stats(action: MacroAction, lower: f64, mean_win: f64, mean_all: f64) -> ActionSearchStats {
         ActionSearchStats {
+            key: action.key(),
             action,
+            legal_index: 0,
             trials: 8,
             wins: (lower * 8.0).round() as usize,
             win_rate: lower,
@@ -401,11 +673,11 @@ mod tests {
     #[test]
     fn failed_trials_are_skipped_and_do_not_emit_stats() {
         assert!(
-            ActionSearchStats::from_rollouts(MacroAction::LeaveShop, &[]).is_none(),
+            ActionSearchStats::from_rollouts(MacroAction::LeaveShop, 0, &[]).is_none(),
             "an action whose every trial failed must not produce a zero-trial stat"
         );
         let stats =
-            ActionSearchStats::from_rollouts(MacroAction::LeaveShop, &[(1, false), (1, true)])
+            ActionSearchStats::from_rollouts(MacroAction::LeaveShop, 0, &[(1, false), (1, true)])
                 .expect("one completed trial");
         assert_eq!(stats.trials, 2);
         assert_eq!(stats.wins, 1);
@@ -426,6 +698,11 @@ mod tests {
             vec![MacroAction::LeaveShop, MacroAction::BuyJoker(0)]
         );
         assert_eq!(capped_actions(&legal, None, 10), legal);
+        assert_eq!(
+            capped_action_indices(&legal, Some(&MacroAction::LeaveShop), 2),
+            vec![(1, MacroAction::LeaveShop), (0, MacroAction::BuyJoker(0))],
+            "the policy action keeps its legal index when moved first"
+        );
     }
 
     #[test]
@@ -472,8 +749,11 @@ mod tests {
         let legal = legal_macro_actions(&game);
         assert!(legal.contains(&decision.chosen));
         assert!(!decision.stats.is_empty());
+        assert_eq!(decision.legal_action_count, legal.len());
         for stats in &decision.stats {
             assert!(legal.contains(&stats.action));
+            assert_eq!(stats.key, stats.action.key());
+            assert_eq!(legal[stats.legal_index], stats.action);
             assert!(stats.trials > 0);
             assert_eq!(stats.final_antes.len(), stats.trials);
             assert!(stats.win_lower_bound >= 0.0 && stats.win_lower_bound <= 1.0);
@@ -484,6 +764,48 @@ mod tests {
                 .iter()
                 .any(|stats| stats.action == decision.chosen)
         );
+    }
+
+    #[test]
+    fn common_random_numbers_pair_trials_across_actions() {
+        let base = 0xC0FFEE;
+        let buy = MacroAction::BuyJoker(0);
+        let leave = MacroAction::LeaveShop;
+        for trial in 0..8 {
+            assert_eq!(
+                trial_seed(base, &buy, 0, trial, true),
+                trial_seed(base, &leave, 4, trial, true),
+                "CRN must pair the same trial across actions"
+            );
+            assert_ne!(
+                trial_seed(base, &buy, 0, trial, false),
+                trial_seed(base, &leave, 4, trial, false),
+                "without CRN each action gets its own stream"
+            );
+        }
+        assert_ne!(
+            trial_seed(base, &buy, 0, 0, true),
+            trial_seed(base, &buy, 0, 1, true),
+            "CRN trials must still differ from each other"
+        );
+    }
+
+    #[test]
+    fn dead_actions_are_pruned_before_rollouts() {
+        let game = shop_game(0x5EED);
+        assert!(!can_execute(&game, &MacroAction::BuyJoker(9)));
+        assert!(can_execute(&game, &MacroAction::LeaveShop));
+    }
+
+    #[test]
+    fn fast_micro_profile_is_cheaper_than_the_default() {
+        let fast = fast_micro_config();
+        let default = MicroConfig::default();
+        assert_eq!(fast.worlds, 1);
+        assert_eq!(fast.recursive_depth, 0);
+        assert_eq!(fast.search_budget_ms, None);
+        assert!(fast.worlds < default.worlds);
+        assert!(!fast.parallel);
     }
 
     #[test]
@@ -498,10 +820,53 @@ mod tests {
         assert_eq!(first.stats.len(), second.stats.len());
         for (left, right) in first.stats.iter().zip(&second.stats) {
             assert_eq!(left.action, right.action);
+            assert_eq!(left.key, right.key);
+            assert_eq!(left.legal_index, right.legal_index);
             assert_eq!(left.trials, right.trials);
             assert_eq!(left.wins, right.wins);
             assert_eq!(left.final_antes, right.final_antes);
             assert!((left.win_lower_bound - right.win_lower_bound).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn parallel_and_serial_search_agree_on_deep_rollouts() {
+        // Long enough to reach at least one later shop and exercise the
+        // fork's global card/Joker id minting.
+        let game = shop_game(0x5EED);
+        let micro = micro();
+        let macros = Macro::default();
+        let base = SearchConfig {
+            rollouts_per_action: 2,
+            max_actions: 4,
+            max_steps: 60,
+            common_random_numbers: true,
+            parallel: true,
+            fast_micro: Some(fast_micro_config()),
+            ..SearchConfig::default()
+        };
+        let parallel = MacroSearch::new(&micro, &macros, base.clone())
+            .choose(&game)
+            .expect("parallel decision");
+        let serial = MacroSearch::new(
+            &micro,
+            &macros,
+            SearchConfig {
+                parallel: false,
+                ..base
+            },
+        )
+        .choose(&game)
+        .expect("serial decision");
+
+        assert_eq!(parallel.chosen, serial.chosen);
+        assert_eq!(parallel.stats.len(), serial.stats.len());
+        assert_eq!(parallel.legal_action_count, serial.legal_action_count);
+        for (left, right) in parallel.stats.iter().zip(&serial.stats) {
+            assert_eq!(left.action, right.action);
+            assert_eq!(left.trials, right.trials);
+            assert_eq!(left.wins, right.wins);
+            assert_eq!(left.final_antes, right.final_antes);
         }
     }
 

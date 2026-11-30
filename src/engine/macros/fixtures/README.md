@@ -61,7 +61,17 @@ cargo run --release --bin bench -- \
 cargo run --release --bin bench -- \
   --mode run --cases 1 --seed 0x5EED --quick \
   --save-fixture target/run_ante3.json --save-fixture-ante 3
+
+# Evaluate one state with macro search. No full run is played.
+cargo run --release --bin bench -- \
+  --search-fixture path/to/shop_or_blind_select.json \
+  --search-rollouts 4 --search-fast
 ```
+
+`--search-fixture` accepts a `Shop`, `PreBlind` (blind select), `PostBlind`, or
+`PackOpen` fixture. A `Blind` fixture reports that macro search has no non-blind
+action and exits. `--search-fast` uses one Micro world with no recursive
+lookahead; `--search-serial` disables Rayon for timing comparisons.
 
 ## Determinism
 

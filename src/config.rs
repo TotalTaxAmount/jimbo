@@ -5,7 +5,7 @@
 
 use std::{env, fmt, fs, io, path::PathBuf, str::FromStr, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const CONFIG_PATH_ENV: &str = "JIMBO_CONFIG";
 pub const DEFAULT_CONFIG_PATH: &str = "jimbo.yaml";
@@ -16,7 +16,7 @@ pub struct Config {
     pub micro: MicroConfig,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct MicroConfig {
     /// Sampled draw-pile worlds per decision. A ceiling: the budget can stop

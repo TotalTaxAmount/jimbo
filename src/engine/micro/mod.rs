@@ -1882,6 +1882,7 @@ fn econ_discard_candidates(
 /// orders, then prefer survival with a small risk tolerance and cash-out money
 /// as the tie-breaker.
 pub struct Micro {
+    config: MicroConfig,
     inner: CandidateGenerator,
     worlds: usize,
     risk_epsilon: f64,
@@ -1918,6 +1919,15 @@ impl Micro {
         self.worlds
     }
 
+    /// The configuration this planner was built from.
+    ///
+    /// Callers use this to derive a roll-specific profile without re-parsing
+    /// `jimbo.yaml` (for example, macro search rollouts with a pinned world
+    /// seed).
+    pub fn config(&self) -> &MicroConfig {
+        &self.config
+    }
+
     /// Risk tolerance used to break score ties (for transition logging).
     pub fn log_risk_epsilon(&self) -> f64 {
         self.risk_epsilon
@@ -1942,6 +1952,7 @@ impl Micro {
 
     pub fn with_config(config: MicroConfig) -> Self {
         Self {
+            config: config.clone(),
             inner: CandidateGenerator::from_config(&config),
             worlds: config.worlds,
             risk_epsilon: config.risk_epsilon,
@@ -3099,32 +3110,36 @@ impl Micro {
 
         // Discards preserve the hand (and therefore the unused-hand bonus), so
         // give the larger kicker discards real root slots when the current
-        // hand cannot clear.
-        for (index, indices) in discard_candidates(hand, &base.indices)
-            .into_iter()
-            .take(discard_slots)
-            .enumerate()
-        {
-            let mut key: Vec<usize> = indices.clone();
-            key.sort_unstable();
-            if !seen.insert((1, key)) {
-                continue;
+        // hand cannot clear. Never offer a discard root with no discards left:
+        // the simulator rejects the action, which would otherwise turn a
+        // rollout into a blind-step failure.
+        if game.discards_remaining > 0 {
+            for (index, indices) in discard_candidates(hand, &base.indices)
+                .into_iter()
+                .take(discard_slots)
+                .enumerate()
+            {
+                let mut key: Vec<usize> = indices.clone();
+                key.sort_unstable();
+                if !seen.insert((1, key)) {
+                    continue;
+                }
+                let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+                roots.push(RootCandidate {
+                    label: format!("discard:{}", index + 1),
+                    kind: RootKind::Discard {
+                        indices: indices.clone(),
+                    },
+                    action: RootAction {
+                        play: None,
+                        discard: Some(cards),
+                        play_indices: None,
+                        discard_indices: Some(indices.clone()),
+                        joker_order: None,
+                    },
+                    joint: None,
+                });
             }
-            let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
-            roots.push(RootCandidate {
-                label: format!("discard:{}", index + 1),
-                kind: RootKind::Discard {
-                    indices: indices.clone(),
-                },
-                action: RootAction {
-                    play: None,
-                    discard: Some(cards),
-                    play_indices: None,
-                    discard_indices: Some(indices.clone()),
-                    joker_order: None,
-                },
-                joint: None,
-            });
         }
 
         let score_slots = if to_clear { 4 } else { 3 };
@@ -5333,6 +5348,25 @@ mod tests {
             (Action::Discard(left), Action::Discard(right)) => assert_eq!(left, right),
             _ => panic!("action kind changed between runs"),
         }
+    }
+
+    #[test]
+    fn exhausted_discards_never_choose_a_discard() {
+        let hand = vec![
+            Card::new(Value::Two, Suit::Heart),
+            Card::new(Value::Five, Suit::Club),
+            Card::new(Value::Nine, Suit::Spade),
+            Card::new(Value::Jack, Suit::Diamond),
+            Card::new(Value::King, Suit::Heart),
+        ];
+        let mut game = game_with(hand, Vec::new());
+        game.discards_remaining = 0;
+
+        let plan = economy_micro().decide(&game);
+        assert!(
+            matches!(plan.action, Action::Play),
+            "a zero-discard state must produce a play plan, never an illegal discard"
+        );
     }
 
     fn plan_signature(plan: &Plan) -> (String, Vec<usize>, usize, Option<u64>, Option<u64>) {

@@ -32,7 +32,8 @@ pub use exploration::{Choice, Exploration};
 pub use observation::{MacroObservation, observation_schema_name, observation_schema_version};
 pub use policy::shop_action;
 pub use search::{
-    ActionSearchStats, MacroSearch, SearchConfig, SearchDecision, capped_actions,
+    ActionSearchStats, MacroSearch, SearchConfig, SearchConfigSummary, SearchDecision,
+    SearchMicroSummary, SearchSummary, capped_action_indices, capped_actions, fast_micro_config,
     wilson_lower_bound,
 };
 

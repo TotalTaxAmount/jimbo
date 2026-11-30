@@ -37,7 +37,7 @@ use crate::engine::{
         actions::{legal_action_index, legal_macro_actions},
         data::{MicroSummary, TransitionLogger, TransitionRecord},
         observation::MacroObservation,
-        search::MacroSearch,
+        search::{MacroSearch, SearchSummary},
     },
     micro::{Action as MicroAction, Micro, Plan},
 };
@@ -265,6 +265,14 @@ struct PendingTransition {
     chosen_index: Option<usize>,
 }
 
+/// A macro action choice plus the search target that produced (or lost to
+/// exploration) it.
+struct MacroChoice {
+    action: Option<MacroAction>,
+    exploratory: bool,
+    search: Option<SearchSummary>,
+}
+
 impl PendingTransition {
     fn capture(game: &Game, chosen: Option<&MacroAction>) -> Self {
         let observation = MacroObservation::from_game(game);
@@ -304,6 +312,7 @@ fn log_transition(
     exploratory: bool,
     next_observation: Option<MacroObservation>,
     micro: Option<MicroSummary>,
+    search: Option<SearchSummary>,
     end: Option<RunEnd>,
     final_ante: usize,
 ) -> Result<(), RunError> {
@@ -322,6 +331,7 @@ fn log_transition(
     record.exploratory = exploratory;
     record.next_observation = next_observation;
     record.micro = micro;
+    record.search = search;
     if let Some(end) = end {
         record.done = true;
         record.final_ante = Some(final_ante);
@@ -650,17 +660,49 @@ fn play_run_inner(
     mut apply_blind_step: impl FnMut(&mut Game) -> Result<Option<MicroSummary>, String>,
 ) -> Result<RunOutcome, RunError> {
     let started = Instant::now();
-    let choose_macro = |game: &Game, step: usize| {
+    let log_search = logging.is_some();
+    let choose_macro = |game: &Game, step: usize| -> MacroChoice {
         let choice = exploration.choose_labeled(game, macros.run_action(game), step);
         if choice.exploratory {
-            return choice;
+            // Data generation wants a search target even when exploration
+            // overrode the recommendation. Skip the extra search when nothing
+            // will be logged.
+            let search_summary = if log_search {
+                search.and_then(|search| {
+                    search.choose(game).map(|decision| {
+                        SearchSummary::from_decision(&decision, false, search.config())
+                    })
+                })
+            } else {
+                None
+            };
+            return MacroChoice {
+                action: choice.action,
+                exploratory: true,
+                search: search_summary,
+            };
         }
-        match search.and_then(|search| search.choose(game)) {
-            Some(decision) => crate::engine::macros::Choice {
-                action: Some(decision.chosen),
-                exploratory: false,
+        match search {
+            Some(search) => match search.choose(game) {
+                Some(decision) => {
+                    let summary = SearchSummary::from_decision(&decision, true, search.config());
+                    MacroChoice {
+                        action: Some(decision.chosen),
+                        exploratory: false,
+                        search: Some(summary),
+                    }
+                }
+                None => MacroChoice {
+                    action: choice.action,
+                    exploratory: false,
+                    search: None,
+                },
             },
-            None => choice,
+            None => MacroChoice {
+                action: choice.action,
+                exploratory: false,
+                search: None,
+            },
         }
     };
     let mut macro_counts = MacroCounts::default();
@@ -678,6 +720,7 @@ fn play_run_inner(
                     Some(pending),
                     None,
                     false,
+                    None,
                     None,
                     None,
                     Some(RunEnd::StepCap),
@@ -716,6 +759,7 @@ fn play_run_inner(
                     false,
                     next,
                     micro,
+                    None,
                     end,
                     game.ante_current.as_usize(),
                 )?;
@@ -735,6 +779,7 @@ fn play_run_inner(
                                 Some(pending),
                                 None,
                                 false,
+                                None,
                                 None,
                                 None,
                                 Some(RunEnd::StepCap),
@@ -760,6 +805,7 @@ fn play_run_inner(
                         choice.exploratory,
                         next,
                         None,
+                        choice.search,
                         end,
                         game.ante_current.as_usize(),
                     )?;
@@ -796,6 +842,7 @@ fn play_run_inner(
                     choice.exploratory,
                     next,
                     None,
+                    choice.search,
                     end,
                     game.ante_current.as_usize(),
                 )?;
@@ -822,6 +869,7 @@ fn play_run_inner(
                     Some(pending),
                     None,
                     false,
+                    None,
                     None,
                     None,
                     Some(end),
@@ -882,7 +930,41 @@ mod tests {
     };
 
     use super::*;
-    use crate::engine::macros::data::{MicroConfigSummary, MicroOutcome, MicroSummary};
+    use crate::{
+        config::MicroConfig,
+        engine::macros::{
+            SearchConfig,
+            data::{MicroConfigSummary, MicroOutcome, MicroSummary},
+        },
+    };
+
+    fn tiny_micro() -> Micro {
+        Micro::with_config(MicroConfig {
+            worlds: 1,
+            recursive_depth: 0,
+            search_budget_ms: None,
+            joint_budget_ms: None,
+            order_budget_ms: None,
+            top_plays: 1,
+            joint_candidates: 0,
+            rank_candidates: 0,
+            root_candidates: 1,
+            next_rank_actions: 0,
+            parallel: false,
+            ..MicroConfig::default()
+        })
+    }
+
+    fn tiny_search(rollouts: usize) -> SearchConfig {
+        SearchConfig {
+            rollouts_per_action: rollouts,
+            max_actions: 64,
+            max_steps: 2,
+            common_random_numbers: true,
+            parallel: false,
+            ..SearchConfig::default()
+        }
+    }
 
     static NEXT_LOG: AtomicUsize = AtomicUsize::new(0);
 
@@ -1055,6 +1137,10 @@ mod tests {
             records.iter().all(|record| record["exploratory"] == false),
             "policy and Micro records must not be labeled exploratory"
         );
+        assert!(
+            records.iter().all(|record| record.get("search").is_none()),
+            "plain heuristic runs must not carry search targets"
+        );
 
         let shop = records
             .iter()
@@ -1078,6 +1164,143 @@ mod tests {
         assert_eq!(terminal["reward"], -1.0);
         assert_eq!(terminal["final_ante"], 1);
         assert_eq!(terminal["end_reason"], "lose");
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn searched_run_logs_v4_search_targets_for_every_legal_action() {
+        use std::collections::HashSet;
+
+        let path = temp_log_path();
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        let mut game = exploration_shop_game(0x5EED);
+        let micro = tiny_micro();
+        let macros = Macro::default();
+        let search = MacroSearch::new(&micro, &macros, tiny_search(1));
+
+        let outcome = play_run_searched(
+            &mut game,
+            &RunConfig::new(1),
+            &macros,
+            Exploration::disabled(),
+            Some(RunLogging {
+                logger: &mut logger,
+                run_id: "search-run".to_string(),
+                seed: 0x5EED,
+            }),
+            &search,
+            |game| {
+                game.stage = Stage::End(End::Lose);
+                Ok(None)
+            },
+        )
+        .expect("searched run");
+        assert_eq!(outcome.end, RunEnd::Lose);
+
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let records = logged_records(&path);
+        assert!(
+            records.iter().all(|record| record["schema_version"] == 4),
+            "searched records are v4"
+        );
+        let shop = records
+            .iter()
+            .find(|record| record["stage"] == "shop" && !record["chosen_action"].is_null())
+            .expect("search-owned shop record");
+        assert_eq!(shop["search"]["chosen_by_search"], true);
+        assert_eq!(shop["exploratory"], false);
+        assert_eq!(
+            shop["search"]["chosen"], shop["chosen_action"],
+            "search's recommendation is the executed policy action"
+        );
+
+        let legal = shop["legal_actions"]
+            .as_array()
+            .expect("legal actions")
+            .iter()
+            .map(|action| action["key"].as_str().expect("key").to_string())
+            .collect::<HashSet<_>>();
+        let stats = shop["search"]["stats"].as_array().expect("search stats");
+        let stat_keys = stats
+            .iter()
+            .map(|stat| stat["key"].as_str().expect("stat key").to_string())
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            stat_keys, legal,
+            "max_actions covers every legal shop action at this state"
+        );
+        assert_eq!(shop["search"]["legal_action_count"], legal.len());
+        assert_eq!(shop["search"]["evaluated_action_count"], stats.len());
+        for stat in stats {
+            assert!(stat["trials"].as_u64().is_some());
+            assert!(stat["wins"].as_u64().is_some());
+            assert!(stat["win_rate"].as_f64().is_some());
+            assert!(stat["win_lower_bound"].as_f64().is_some());
+            assert!(stat["mean_final_ante"].as_f64().is_some());
+            assert!(stat["mean_final_ante_on_win"].as_f64().is_some());
+            assert!(stat["final_antes"].is_array());
+            assert!(stat["legal_index"].as_u64().is_some());
+        }
+        let blind = records
+            .iter()
+            .find(|record| record["stage"] == "blind")
+            .expect("blind record");
+        assert!(
+            blind.get("search").is_none(),
+            "Micro blind steps never carry a macro search target"
+        );
+
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn exploration_override_keeps_search_stats_but_flags_them_as_not_chosen() {
+        let path = temp_log_path();
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        let mut game = exploration_shop_game(0x5EED);
+        let micro = tiny_micro();
+        let macros = Macro::default();
+        let search = MacroSearch::new(&micro, &macros, tiny_search(1));
+
+        play_run_searched(
+            &mut game,
+            &RunConfig::new(1),
+            &macros,
+            Exploration::new(1.0, 0x5EED, "override-run"),
+            Some(RunLogging {
+                logger: &mut logger,
+                run_id: "override-run".to_string(),
+                seed: 0x5EED,
+            }),
+            &search,
+            |game| {
+                game.stage = Stage::End(End::Lose);
+                Ok(None)
+            },
+        )
+        .expect("exploratory searched run");
+
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let records = logged_records(&path);
+        let macro_record = records
+            .iter()
+            .find(|record| record["exploratory"] == true && !record["chosen_action"].is_null())
+            .expect("exploratory macro record");
+        let search = macro_record
+            .get("search")
+            .expect("exploration still logs a search target when logging");
+        assert_eq!(search["chosen_by_search"], false);
+        assert!(
+            search["stats"]
+                .as_array()
+                .is_some_and(|stats| !stats.is_empty())
+        );
+        assert_eq!(search["config"]["rollouts_per_action"], 1);
 
         fs::remove_file(path).ok();
     }
