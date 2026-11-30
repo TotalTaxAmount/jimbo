@@ -1,7 +1,8 @@
 """Transition/observation schema constants and JSONL validation.
 
 The Rust encoder emits one compact JSON object per line with
-``schema_name == "jimbo.macro.transition"`` and ``schema_version == 3``. Each
+``schema_name == "jimbo.macro.transition"`` and ``schema_version`` is 3 or 4.
+Version 4 adds optional search-target metadata; version 3 remains readable. Each
 record embeds a ``jimbo.macro.observation`` v1 object before the action and,
 for real steps, another one after it.
 
@@ -29,7 +30,8 @@ from typing import Any, Iterator, Mapping, Sequence
 # --- versions ---------------------------------------------------------------
 
 TRANSITION_SCHEMA_NAME = "jimbo.macro.transition"
-TRANSITION_SCHEMA_VERSION = 3
+TRANSITION_SCHEMA_VERSION = 4
+SUPPORTED_TRANSITION_SCHEMA_VERSIONS = (3, 4)
 
 OBSERVATION_SCHEMA_NAME = "jimbo.macro.observation"
 OBSERVATION_SCHEMA_VERSION = 1
@@ -122,7 +124,7 @@ class Observation:
 
 @dataclass(frozen=True)
 class TransitionRecord:
-    """Validated ``jimbo.macro.transition`` v3 record."""
+    """Validated ``jimbo.macro.transition`` v3/v4 record."""
 
     schema_version: int
     schema_name: str
@@ -145,6 +147,7 @@ class TransitionRecord:
     final_ante: int | None
     end_reason: str | None
     micro: Mapping[str, Any] | None
+    search: Mapping[str, Any] | None
     raw: Mapping[str, Any]
 
 
@@ -649,10 +652,10 @@ def validate_transition(data: Any, *, path: str = "record") -> TransitionRecord:
     _check_finite_tree(obj, path)
 
     version = _require_int(_require(obj, "schema_version", path), f"{path}.schema_version")
-    if version != TRANSITION_SCHEMA_VERSION:
+    if version not in SUPPORTED_TRANSITION_SCHEMA_VERSIONS:
         _fail(
             f"{path}.schema_version",
-            f"expected {TRANSITION_SCHEMA_VERSION}, got {version}",
+            f"expected one of {SUPPORTED_TRANSITION_SCHEMA_VERSIONS}, got {version}",
         )
     name = _require_str(_require(obj, "schema_name", path), f"{path}.schema_name")
     if name != TRANSITION_SCHEMA_NAME:
@@ -738,6 +741,10 @@ def validate_transition(data: Any, *, path: str = "record") -> TransitionRecord:
     if micro is not None:
         _require_mapping(micro, f"{path}.micro")
 
+    search = obj.get("search")
+    if search is not None:
+        _require_mapping(search, f"{path}.search")
+
     return TransitionRecord(
         schema_version=version,
         schema_name=name,
@@ -760,6 +767,7 @@ def validate_transition(data: Any, *, path: str = "record") -> TransitionRecord:
         final_ante=final_ante,
         end_reason=end_reason,
         micro=micro,
+        search=search,
         raw=obj,
     )
 
@@ -810,6 +818,7 @@ __all__ = [
     "SchemaError",
     "TRANSITION_SCHEMA_NAME",
     "TRANSITION_SCHEMA_VERSION",
+    "SUPPORTED_TRANSITION_SCHEMA_VERSIONS",
     "TransitionRecord",
     "iter_jsonl",
     "load_jsonl",

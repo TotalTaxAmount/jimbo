@@ -50,8 +50,8 @@ optional extra.
 ## Data generation
 
 Transitions are JSONL from `bench --mode run --log-transitions`, schema
-`jimbo.macro.transition` **v3**, embedding observation schema
-`jimbo.macro.observation` **v1**.
+`jimbo.macro.transition` **v3/v4** (v4 adds optional search-target metadata),
+embedding observation schema `jimbo.macro.observation` **v1**.
 
 ```sh
 # From the repository root. One normal run.

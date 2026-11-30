@@ -196,6 +196,18 @@ class FixtureTestCase(unittest.TestCase):
             self.assertEqual(len(paths), 2)
             self.assertEqual({path.name for path in paths}, {"a.jsonl", "b.jsonl"})
 
+    def test_v4_search_metadata_is_accepted(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw)
+        raw["schema_version"] = 4
+        raw["search"] = {
+            "chosen_by_search": True,
+            "chosen_key": "leave_shop",
+            "stats": [],
+        }
+        record = validate_transition(raw)
+        self.assertEqual(record.schema_version, 4)
+        self.assertEqual(record.search["chosen_key"], "leave_shop")
+
     def test_unknown_top_level_version_is_rejected(self) -> None:
         raw = copy.deepcopy(self.records[0].raw)
         raw["schema_version"] = 2
