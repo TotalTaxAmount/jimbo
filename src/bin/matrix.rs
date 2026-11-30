@@ -18,6 +18,7 @@ use balatro_rs::{
     game::{Game, LiveAction, ScoreEvaluation},
     hand::SelectHand,
     joker::{JokerEffects, Jokers, SelectorValue},
+    pack::PackContent,
     rank::HandRank,
     stage::{Blind, Stage},
 };
@@ -26,7 +27,9 @@ use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
     config::Config,
     engine::{
+        MacroAction,
         micro::{Action as MicroAction, Micro},
+        run::shop_action,
         score_delta_in_range, score_delta_matches,
     },
 };
@@ -103,6 +106,7 @@ enum Suite {
     Exotic,
     Planner,
     Boss,
+    Macro,
 }
 
 /// Boss rows normally force one blind. The Pillar ante-walk is the exception:
@@ -141,6 +145,10 @@ enum DiffPolicy {
     /// Like `Boss`, but after a live action. The client gamestate does not
     /// expose `boss_triggered_this_hand`, so that field is skipped.
     BossAction,
+    /// Run-level (macro) state: stage, economy, blind progression, banked and
+    /// pending tags, reroll price, and inventory/shelf counts. Shop identities
+    /// are RNG-dependent and handled separately by `run_macro`.
+    Macro,
 }
 
 /// A live action in a multi-step scenario.
@@ -187,6 +195,20 @@ enum Step {
     SelectBlind,
     /// Run the live micro planner, apply its plan, and validate the prediction.
     Micro,
+    /// Apply the same run-level action to both sides.
+    Macro(MacroAction),
+    /// Run the minimal shop policy on each side until it returns `None`, then
+    /// leave the shop. Shelves are RNG-dependent, so each side chooses from
+    /// its own shelf; the economy state after the purchases is distributional.
+    ShopPolicy,
+    /// Buy the first pack each side can afford. Both sides must have an
+    /// affordable pack, otherwise the scenario reports `SKIP`.
+    BuyFirstAffordablePack,
+    /// Pick the first pack card that needs no targets on each side (or skip
+    /// when no such card exists), then leave the pack if a Mega pick remains.
+    PickFirstPack,
+    /// Skip the open pack on both sides.
+    SkipPack,
     Wait(u64),
     Refresh,
 }
@@ -207,6 +229,8 @@ struct Scenario {
     boss: Option<BossBlind>,
     /// Which boss runner executes this row.
     runner: ScenarioRunner,
+    /// Save the macro runner loads before the scenario starts.
+    base_save: &'static str,
 }
 
 impl Scenario {
@@ -231,6 +255,7 @@ impl Scenario {
             diff: DiffPolicy::Exact,
             boss: None,
             runner: ScenarioRunner::Boss,
+            base_save: BASE_SAVE,
         }
     }
 
@@ -254,6 +279,7 @@ impl Scenario {
             diff: DiffPolicy::Exact,
             boss: None,
             runner: ScenarioRunner::Boss,
+            base_save: BASE_SAVE,
         }
     }
 
@@ -272,6 +298,7 @@ impl Scenario {
             diff: DiffPolicy::Exact,
             boss: None,
             runner: ScenarioRunner::Boss,
+            base_save: BASE_SAVE,
         }
     }
 
@@ -295,6 +322,7 @@ impl Scenario {
             diff: DiffPolicy::Boss,
             boss: Some(boss),
             runner: ScenarioRunner::Boss,
+            base_save: BASE_SAVE,
         }
     }
 
@@ -324,7 +352,35 @@ impl Scenario {
             diff: DiffPolicy::Exact,
             boss: Some(BossBlind::Pillar),
             runner: ScenarioRunner::PillarAnte,
+            base_save: BASE_SAVE,
         }
+    }
+
+    /// A run-level differential scenario. The default base is the
+    /// SELECTING_HAND save; blind-select rows override it with
+    /// [`BASE_SELECT_SAVE`].
+    fn macro_suite(name: impl Into<String>, steps: Vec<Step>) -> Self {
+        Self {
+            name: name.into(),
+            jokers: Vec::new(),
+            cards: Vec::new(),
+            play: Vec::new(),
+            hands: 4,
+            suite: Suite::Macro,
+            steps,
+            initial_money: None,
+            initial_discards: None,
+            initial_chips: None,
+            diff: DiffPolicy::Macro,
+            boss: None,
+            runner: ScenarioRunner::Boss,
+            base_save: BASE_SAVE,
+        }
+    }
+
+    fn with_base(mut self, save: &'static str) -> Self {
+        self.base_save = save;
+        self
     }
 
     fn with_initial(mut self, money: Option<i64>, discards: Option<usize>) -> Self {
@@ -570,6 +626,55 @@ fn planner_scenarios() -> Vec<Scenario> {
         )
         .with_chips(49_990.0)
         .with_diff(DiffPolicy::Economy),
+    ]
+}
+
+fn macro_scenarios() -> Vec<Scenario> {
+    vec![
+        // Blind-select rows start from the BLIND_SELECT base; the rest clear
+        // the base small blind and then exercise one run-level subsystem.
+        Scenario::macro_suite(
+            "macro:skip_small",
+            vec![Step::Macro(MacroAction::SkipBlind(Blind::Small))],
+        )
+        .with_base(BASE_SELECT_SAVE),
+        Scenario::macro_suite(
+            "macro:cashout",
+            vec![Step::ClearBlind, Step::Macro(MacroAction::CashOut)],
+        ),
+        Scenario::macro_suite(
+            "macro:shop",
+            vec![
+                Step::ClearBlind,
+                Step::Macro(MacroAction::CashOut),
+                // The blind reward alone is below the reroll price and below
+                // the policy's interest floor; seed both sides with the same
+                // spendable money so reroll/buy are actually exercised.
+                Step::SetMoney(20),
+                Step::Macro(MacroAction::Reroll),
+                Step::ShopPolicy,
+            ],
+        ),
+        Scenario::macro_suite(
+            "macro:pack",
+            vec![
+                Step::ClearBlind,
+                Step::Macro(MacroAction::CashOut),
+                Step::SetMoney(12),
+                Step::BuyFirstAffordablePack,
+                Step::SkipPack,
+            ],
+        ),
+        Scenario::macro_suite(
+            "macro:pack_pick",
+            vec![
+                Step::ClearBlind,
+                Step::Macro(MacroAction::CashOut),
+                Step::SetMoney(12),
+                Step::BuyFirstAffordablePack,
+                Step::PickFirstPack,
+            ],
+        ),
     ]
 }
 
@@ -1534,6 +1639,7 @@ fn scenarios() -> (Vec<Scenario>, Vec<String>) {
     out.extend(exotic_scenarios());
     out.extend(planner_scenarios());
     out.extend(boss_scenarios());
+    out.extend(macro_scenarios());
 
     (out, skipped)
 }
@@ -2388,6 +2494,9 @@ async fn run_scenario(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row
             ScenarioRunner::PillarAnte => run_pillar(bot, scenario).await,
         };
     }
+    if scenario.suite == Suite::Macro {
+        return run_macro(bot, scenario).await;
+    }
     for joker in &scenario.jokers {
         match Jokers::from_id(joker.key) {
             Some(parsed) if parsed.is_implemented() => {}
@@ -2692,6 +2801,38 @@ fn first_face_index(game: &Game) -> Option<usize> {
 
 fn first_hidden_index(game: &Game) -> Option<usize> {
     first_matching_index(game, |card| game.is_card_hidden(card.id))
+}
+
+/// First pack on a shop shelf that the current money can buy, using the same
+/// discount the client applies. `None` outside a shop or when nothing is
+/// affordable.
+fn first_affordable_pack(game: &Game) -> Option<usize> {
+    if !matches!(game.stage, Stage::Shop()) {
+        return None;
+    }
+    let discount = game.vouchers.discount_pct();
+    game.shop
+        .packs
+        .iter()
+        .position(|offer| offer.effective_cost(discount) <= game.money)
+}
+
+/// Target range of an open pack's content, mirroring `MacroAction`'s rules.
+fn pack_content_targets(content: &PackContent) -> (usize, usize) {
+    match content {
+        PackContent::Tarot(tarot) => (tarot.min_targets(), tarot.max_targets()),
+        PackContent::Spectral(spectral) => (spectral.min_targets(), spectral.max_targets()),
+        _ => (0, 0),
+    }
+}
+
+/// First open-pack card that needs no targets.
+fn first_pickable_pack_content(game: &Game) -> Option<usize> {
+    game.open_pack
+        .as_ref()?
+        .contents
+        .iter()
+        .position(|content| pack_content_targets(content) == (0, 0))
 }
 
 /// Cards a play-like step will play, for pre-step score prediction.
@@ -3122,6 +3263,92 @@ async fn execute_step(
                 }
             }
         }
+        Step::Macro(action) => {
+            // Validate against the simulator first so a bad plan cannot
+            // partially mutate the live client.
+            action.execute_sim(sim)?;
+            let after = action.execute_live(bot, live).await?;
+            *live = after;
+        }
+        Step::ShopPolicy => {
+            // Each side shops its own shelf: the RNG is not seed-identical, so
+            // matching indices would buy different items. The policy itself is
+            // the same, and the post-shop economy is compared as a
+            // distributional field by `run_macro`.
+            for _ in 0..64 {
+                let sim_next = shop_action(sim);
+                let live_next = shop_action(live);
+                if sim_next.is_none() && live_next.is_none() {
+                    break;
+                }
+                if let Some(action) = sim_next {
+                    action.execute_sim(sim)?;
+                }
+                if let Some(action) = live_next {
+                    let after = action.execute_live(bot, live).await?;
+                    *live = after;
+                }
+            }
+            if matches!(sim.stage, Stage::Shop()) {
+                MacroAction::LeaveShop.execute_sim(sim)?;
+            }
+            if matches!(live.stage, Stage::Shop()) {
+                let after = MacroAction::LeaveShop.execute_live(bot, live).await?;
+                *live = after;
+            }
+        }
+        Step::BuyFirstAffordablePack => {
+            let sim_index =
+                first_affordable_pack(sim).ok_or("no affordable pack on the sim shelf")?;
+            let live_index =
+                first_affordable_pack(live).ok_or("no affordable pack on the live shelf")?;
+            MacroAction::BuyPack(sim_index).execute_sim(sim)?;
+            let after = MacroAction::BuyPack(live_index)
+                .execute_live(bot, live)
+                .await?;
+            *live = after;
+        }
+        Step::PickFirstPack => {
+            // Prefer a card that needs no targets so the pick has a
+            // deterministic effect. Fall back to skipping the pack, and skip
+            // any remaining pick on a Mega pack so both sides return to Shop.
+            match first_pickable_pack_content(sim) {
+                Some(index) => MacroAction::PickPackCard {
+                    index,
+                    targets: Vec::new(),
+                }
+                .execute_sim(sim)?,
+                None => MacroAction::SkipPack.execute_sim(sim)?,
+            }
+            if matches!(sim.stage, Stage::PackOpen()) {
+                MacroAction::SkipPack.execute_sim(sim)?;
+            }
+
+            match first_pickable_pack_content(live) {
+                Some(index) => {
+                    let after = MacroAction::PickPackCard {
+                        index,
+                        targets: Vec::new(),
+                    }
+                    .execute_live(bot, live)
+                    .await?;
+                    *live = after;
+                }
+                None => {
+                    let after = MacroAction::SkipPack.execute_live(bot, live).await?;
+                    *live = after;
+                }
+            }
+            if matches!(live.stage, Stage::PackOpen()) {
+                let after = MacroAction::SkipPack.execute_live(bot, live).await?;
+                *live = after;
+            }
+        }
+        Step::SkipPack => {
+            MacroAction::SkipPack.execute_sim(sim)?;
+            let after = MacroAction::SkipPack.execute_live(bot, live).await?;
+            *live = after;
+        }
         Step::Wait(ms) => {
             sleep(Duration::from_millis(*ms)).await;
         }
@@ -3205,7 +3432,376 @@ fn hidden_hand_ids(game: &Game) -> Vec<usize> {
     ids
 }
 
+/// Which macro fields may diverge after a step because the live client and
+/// the simulator draw from different shop/pack RNG streams.
+#[derive(Clone, Copy)]
+struct MacroFlags {
+    money: bool,
+    inventory: bool,
+    shop: bool,
+    open_pack: bool,
+}
+
+impl MacroFlags {
+    const ALL: Self = Self {
+        money: true,
+        inventory: true,
+        shop: true,
+        open_pack: true,
+    };
+
+    fn for_step(step: &Step) -> Self {
+        let mut flags = Self::ALL;
+        match step {
+            Step::ShopPolicy => {
+                flags.money = false;
+                flags.inventory = false;
+                flags.shop = false;
+                flags.open_pack = false;
+            }
+            Step::BuyFirstAffordablePack => {
+                flags.money = false;
+                flags.shop = false;
+            }
+            Step::PickFirstPack | Step::SkipPack => {
+                flags.money = false;
+                flags.inventory = false;
+                flags.shop = false;
+                flags.open_pack = false;
+            }
+            Step::Macro(action) => match action {
+                MacroAction::BuyJoker(_)
+                | MacroAction::BuyConsumable(_)
+                | MacroAction::BuyVoucher(_)
+                | MacroAction::BuyPlayingCard(_)
+                | MacroAction::BuyPack(_) => {
+                    flags.money = false;
+                    flags.inventory = false;
+                    flags.shop = false;
+                }
+                MacroAction::Reroll | MacroAction::LeaveShop => {
+                    // The price and the money spent are deterministic; the
+                    // shelf contents are re-rolled.
+                    flags.shop = false;
+                }
+                MacroAction::CashOut => {
+                    // Cashing out generates the shop.
+                    flags.shop = false;
+                }
+                MacroAction::PickPackCard { .. } => {
+                    flags.money = false;
+                    flags.inventory = false;
+                    flags.shop = false;
+                    flags.open_pack = false;
+                }
+                MacroAction::SkipPack => {
+                    flags.shop = false;
+                    flags.open_pack = false;
+                }
+                MacroAction::SelectBlind(_)
+                | MacroAction::SkipBlind(_)
+                | MacroAction::SellJoker(_)
+                | MacroAction::SellConsumable(_)
+                | MacroAction::UseConsumable { .. } => {}
+            },
+            Step::CashOut => flags.shop = false,
+            _ => {}
+        }
+        flags
+    }
+}
+
+/// Compare run-level state, splitting deterministic fields from fields that
+/// depend on the live/sim shop or pack RNG streams.
+///
+/// Returns `(deterministic, distributional)`. A deterministic divergence is a
+/// hard failure; a distributional one is reported but does not fail the row.
+fn macro_diff(live: &Game, sim: &Game, flags: MacroFlags) -> (Vec<String>, Vec<String>) {
+    let mut det = Vec::new();
+    let mut dist = Vec::new();
+    macro_rules! det_cmp {
+        ($label:expr, $live:expr, $sim:expr) => {
+            if $live != $sim {
+                det.push(format!("{}: live {:?}, sim {:?}", $label, $live, $sim));
+            }
+        };
+    }
+    macro_rules! gated_cmp {
+        ($flag:expr, $label:expr, $live:expr, $sim:expr) => {
+            if $live != $sim {
+                let message = format!("{}: live {:?}, sim {:?}", $label, $live, $sim);
+                if $flag {
+                    det.push(message);
+                } else {
+                    dist.push(message);
+                }
+            }
+        };
+    }
+
+    // Blind progression and run counters.
+    det_cmp!(
+        "stage",
+        format!("{:?}", live.stage),
+        format!("{:?}", sim.stage)
+    );
+    det_cmp!(
+        "ante",
+        format!("{:?}", live.ante_current),
+        format!("{:?}", sim.ante_current)
+    );
+    // `MacroAction::LeaveShop` runs the simulator's `next_round`, which bumps
+    // `round` immediately. The client only bumps `G.GAME.round` when the next
+    // blind is selected, so the two disagree by one while both sit at
+    // BLIND_SELECT. Round is still checked in the shop/post-blind stages.
+    let both_pre_blind =
+        matches!(live.stage, Stage::PreBlind()) && matches!(sim.stage, Stage::PreBlind());
+    if !both_pre_blind {
+        det_cmp!("round", live.round, sim.round);
+    }
+    // At BLIND_SELECT the client exposes no CURRENT blind, so the imported
+    // model is `None` while the simulator keeps the blind it just skipped.
+    // The same happens in the shop and pack stages (the client has already
+    // moved on). `stage`, `skips`, and the banked tag fields below carry the
+    // select-state evidence instead.
+    let blind_observable = matches!(live.stage, Stage::Blind(_) | Stage::PostBlind())
+        && matches!(sim.stage, Stage::Blind(_) | Stage::PostBlind());
+    if blind_observable {
+        det_cmp!(
+            "blind",
+            format!("{:?}", live.blind),
+            format!("{:?}", sim.blind)
+        );
+    }
+    det_cmp!(
+        "boss",
+        format!("{:?}", live.current_boss),
+        format!("{:?}", sim.current_boss)
+    );
+    det_cmp!("skips", live.skips, sim.skips);
+    // `packs_skipped`, `rerolls_this_shop`, and `unused_discards` are
+    // simulator-side counters the client gamestate does not expose. They are
+    // deliberately not compared: the derived money effects (Garbage/D6) are
+    // still checked through `money`/`reroll_cost`.
+    det_cmp!("reroll_cost", live.reroll_cost, sim.reroll_cost);
+    det_cmp!("free_rerolls", live.free_rerolls, sim.free_rerolls);
+
+    // Banked tags and the queued one-shot effects they produce.
+    det_cmp!("tags", live.tags, sim.tags);
+    det_cmp!("small_blind_tag", live.small_blind_tag, sim.small_blind_tag);
+    det_cmp!("big_blind_tag", live.big_blind_tag, sim.big_blind_tag);
+    det_cmp!(
+        "next_shop_forced_rarities",
+        live.next_shop_forced_rarities,
+        sim.next_shop_forced_rarities
+    );
+    det_cmp!(
+        "next_shop_free_initial",
+        live.next_shop_free_initial,
+        sim.next_shop_free_initial
+    );
+    det_cmp!(
+        "next_shop_free_joker_editions",
+        live.next_shop_free_joker_editions,
+        sim.next_shop_free_joker_editions
+    );
+    det_cmp!(
+        "next_shop_extra_vouchers",
+        live.next_shop_extra_vouchers,
+        sim.next_shop_extra_vouchers
+    );
+    det_cmp!(
+        "next_shop_free_packs",
+        live.next_shop_free_packs,
+        sim.next_shop_free_packs
+    );
+    det_cmp!(
+        "next_shop_free_rerolls",
+        live.next_shop_free_rerolls,
+        sim.next_shop_free_rerolls
+    );
+    det_cmp!(
+        "next_shop_coupon",
+        live.next_shop_coupon,
+        sim.next_shop_coupon
+    );
+    det_cmp!(
+        "next_round_hand_size_bonus",
+        live.next_round_hand_size_bonus,
+        sim.next_round_hand_size_bonus
+    );
+
+    // Economy and inventory counts. Purchases move these into the
+    // distributional bucket because the shelves differ.
+    gated_cmp!(flags.money, "money", live.money, sim.money);
+    gated_cmp!(flags.money, "debt", live.debt, sim.debt);
+    gated_cmp!(
+        flags.inventory,
+        "joker_count",
+        live.jokers.len(),
+        sim.jokers.len()
+    );
+    gated_cmp!(
+        flags.inventory,
+        "consumable_count",
+        live.consumables.len() + live.negative_consumables.len(),
+        sim.consumables.len() + sim.negative_consumables.len()
+    );
+    gated_cmp!(
+        flags.shop,
+        "shop_joker_count",
+        live.shop.jokers.len(),
+        sim.shop.jokers.len()
+    );
+    gated_cmp!(
+        flags.shop,
+        "shop_consumable_count",
+        live.shop.consumables.len(),
+        sim.shop.consumables.len()
+    );
+    gated_cmp!(
+        flags.shop,
+        "shop_voucher_count",
+        live.shop.vouchers.len(),
+        sim.shop.vouchers.len()
+    );
+    gated_cmp!(
+        flags.shop,
+        "shop_card_count",
+        live.shop.cards.len(),
+        sim.shop.cards.len()
+    );
+    gated_cmp!(
+        flags.shop,
+        "shop_pack_count",
+        live.shop.packs.len(),
+        sim.shop.packs.len()
+    );
+    gated_cmp!(
+        flags.open_pack,
+        "open_pack",
+        live.open_pack.is_some(),
+        sim.open_pack.is_some()
+    );
+
+    // Identities are always distributional: even a healthy run can roll
+    // different Jokers/consumables/packs from the same seed position.
+    let live_joker_ids: Vec<String> = live
+        .jokers
+        .iter()
+        .map(|joker| joker.id().to_string())
+        .collect();
+    let sim_joker_ids: Vec<String> = sim
+        .jokers
+        .iter()
+        .map(|joker| joker.id().to_string())
+        .collect();
+    if live_joker_ids != sim_joker_ids {
+        dist.push(format!(
+            "joker_ids: live {:?}, sim {:?}",
+            live_joker_ids, sim_joker_ids
+        ));
+    }
+    let live_consumable_ids: Vec<String> = live
+        .consumables
+        .iter()
+        .chain(live.negative_consumables.iter())
+        .map(|consumable| consumable.id().to_string())
+        .collect();
+    let sim_consumable_ids: Vec<String> = sim
+        .consumables
+        .iter()
+        .chain(sim.negative_consumables.iter())
+        .map(|consumable| consumable.id().to_string())
+        .collect();
+    if live_consumable_ids != sim_consumable_ids {
+        dist.push(format!(
+            "consumable_ids: live {:?}, sim {:?}",
+            live_consumable_ids, sim_consumable_ids
+        ));
+    }
+
+    let live_shop = shop_identity(live);
+    let sim_shop = shop_identity(sim);
+    if live_shop != sim_shop {
+        dist.push(format!(
+            "shop_identity: live {:?}, sim {:?}",
+            live_shop, sim_shop
+        ));
+    }
+
+    if let (Some(live_pack), Some(sim_pack)) = (&live.open_pack, &sim.open_pack) {
+        let live_pack_id = format!(
+            "{}|{}|{}",
+            live_pack.description,
+            live_pack.picks_remaining,
+            live_pack.contents.len()
+        );
+        let sim_pack_id = format!(
+            "{}|{}|{}",
+            sim_pack.description,
+            sim_pack.picks_remaining,
+            sim_pack.contents.len()
+        );
+        if live_pack_id != sim_pack_id {
+            dist.push(format!(
+                "open_pack_identity: live {live_pack_id}, sim {sim_pack_id}"
+            ));
+        }
+    }
+
+    (det, dist)
+}
+
+/// Identity of every shop shelf, used only for the distributional report.
+/// Costs are omitted: they are already part of the deterministic money check
+/// when a purchase happens.
+fn shop_identity(
+    game: &Game,
+) -> (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let jokers = game
+        .shop
+        .jokers
+        .iter()
+        .map(|offer| offer.item.id().to_string())
+        .collect();
+    let consumables = game
+        .shop
+        .consumables
+        .iter()
+        .map(|offer| offer.item.id().to_string())
+        .collect();
+    let vouchers = game
+        .shop
+        .vouchers
+        .iter()
+        .map(|offer| format!("{:?}", offer.item))
+        .collect();
+    let cards = game
+        .shop
+        .cards
+        .iter()
+        .map(|offer| offer.item.id.to_string())
+        .collect();
+    let packs = game
+        .shop
+        .packs
+        .iter()
+        .map(|offer| format!("{:?}/{:?}", offer.item.category, offer.item.size))
+        .collect();
+    (jokers, consumables, vouchers, cards, packs)
+}
+
 fn diff_state(live: &Game, sim: &Game, policy: DiffPolicy) -> Vec<String> {
+    if policy == DiffPolicy::Macro {
+        return macro_diff(live, sim, MacroFlags::ALL).0;
+    }
     let mut out = Vec::new();
     macro_rules! cmp {
         ($label:expr, $live:expr, $sim:expr) => {
@@ -3473,6 +4069,128 @@ async fn run_exotic(
     })
 }
 
+/// Differential run-level (macro) execution.
+///
+/// Both sides start from the same imported state, then every step is applied
+/// through the same `MacroAction` (or the same minimal policy). Live and sim
+/// shops are not seed-identical, so shelves are compared as distributional
+/// data; blind progression, economy, and tag state must still match exactly
+/// at each step boundary.
+async fn run_macro(bot: &BalatroBot, scenario: &Scenario) -> MatrixResult<Row> {
+    bot.load(scenario.base_save).await?;
+    let mut live = bot.get_gamestate().await?;
+    let mut sim = live.clone();
+    let before_money = live.available_money();
+
+    let mut first_det: Option<(usize, String, Vec<String>)> = None;
+    let mut first_dist: Option<(usize, String, Vec<String>)> = None;
+    // Fields stay deterministic until a step touches shop/pack RNG. Once a
+    // field has diverged distributionally, later step deltas on that field are
+    // no longer comparable, so the mask is cumulative.
+    let mut checked = MacroFlags::ALL;
+
+    for (index, step) in scenario.steps.iter().enumerate() {
+        // A pack row needs an affordable pack on both sides. If either shelf
+        // has none, there is nothing to compare and the row is an explicit
+        // SKIP rather than a fake parity claim.
+        if matches!(step, Step::BuyFirstAffordablePack)
+            && (first_affordable_pack(&live).is_none() || first_affordable_pack(&sim).is_none())
+        {
+            return Ok(Row {
+                name: scenario.name.clone(),
+                status: "SKIP: no affordable pack".to_string(),
+                prediction: None,
+                actual_score: 0.0,
+                actual_money: live.available_money() - before_money,
+                detail: format!("step {}: no affordable pack on both shelves", index + 1),
+                ..Row::default()
+            });
+        }
+
+        let flags = MacroFlags::for_step(step);
+        checked.money &= flags.money;
+        checked.inventory &= flags.inventory;
+        checked.shop &= flags.shop;
+        checked.open_pack &= flags.open_pack;
+        if let Err(error) = execute_step(bot, step, &mut live, &mut sim, &[]).await {
+            return Ok(Row {
+                name: scenario.name.clone(),
+                status: format!("ERROR: step {}: {error}", index + 1),
+                prediction: None,
+                actual_score: 0.0,
+                actual_money: live.available_money() - before_money,
+                detail: String::new(),
+                ..Row::default()
+            });
+        }
+
+        let (det, dist) = macro_diff(&live, &sim, checked);
+        if first_det.is_none() && !det.is_empty() {
+            first_det = Some((index + 1, first_field(&det[0]).to_string(), det.clone()));
+        }
+        if first_dist.is_none() && !dist.is_empty() {
+            first_dist = Some((index + 1, first_field(&dist[0]).to_string(), dist.clone()));
+        }
+        if first_det.is_some() {
+            // Later steps would address a state the two sides no longer share.
+            break;
+        }
+    }
+
+    let (status, detail) = if let Some((index, field, messages)) = &first_det {
+        (
+            "FAIL".to_string(),
+            format!(
+                "step {index}: first divergence: {field}; {}",
+                summarize_messages(messages)
+            ),
+        )
+    } else if let Some((index, field, messages)) = &first_dist {
+        (
+            "OK(range)".to_string(),
+            format!(
+                "deterministic fields match; step {index}: first divergence: {field} (distributional); {}",
+                summarize_messages(messages)
+            ),
+        )
+    } else {
+        (
+            "OK".to_string(),
+            format!("state matches ({:?})", scenario.diff),
+        )
+    };
+
+    Ok(Row {
+        name: scenario.name.clone(),
+        status,
+        prediction: None,
+        actual_score: 0.0,
+        actual_money: live.available_money() - before_money,
+        detail,
+        ..Row::default()
+    })
+}
+
+/// Field name of a `diff` message (`"money: live 5, sim 10"` -> `"money"`).
+fn first_field(message: &str) -> &str {
+    message.split(':').next().unwrap_or("unknown")
+}
+
+/// Join diff messages, keeping the report row readable when a rerolled shop
+/// produces several distributional differences at once.
+fn summarize_messages(messages: &[String]) -> String {
+    const LIMIT: usize = 4;
+    if messages.len() <= LIMIT {
+        messages.join("; ")
+    } else {
+        format!(
+            "{}; … {} more",
+            messages[..LIMIT].join("; "),
+            messages.len() - LIMIT
+        )
+    }
+}
+
 /// Compact score text that stays readable in endless mode.
 fn score_text(score: f64) -> String {
     if score == 0.0 {
@@ -3670,10 +4388,11 @@ async fn main() -> MatrixResult<()> {
                     "exotic" => Some(Suite::Exotic),
                     "planner" => Some(Suite::Planner),
                     "boss" => Some(Suite::Boss),
+                    "macro" => Some(Suite::Macro),
                     "all" => None,
                     other => {
                         return Err(format!(
-                            "unknown suite {other}; expected score, exotic, planner, boss, or all"
+                            "unknown suite {other}; expected score, exotic, planner, boss, macro, or all"
                         )
                         .into());
                     }
@@ -3681,7 +4400,7 @@ async fn main() -> MatrixResult<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "matrix [--suite score|exotic|planner|boss|all] [--boss bl_id|short_name] [--filter substring] [--limit N]"
+                    "matrix [--suite score|exotic|planner|boss|macro|all] [--boss bl_id|short_name] [--filter substring] [--limit N]"
                 );
                 return Ok(());
             }
@@ -3709,7 +4428,9 @@ async fn main() -> MatrixResult<()> {
         .iter()
         .filter(|scenario| {
             suite.is_none_or(|suite| scenario.suite == suite)
-                && boss_filter.is_none_or(|boss| scenario.boss == Some(boss))
+                && boss_filter.is_none_or(|boss| {
+                    scenario.suite == Suite::Macro || scenario.boss == Some(boss)
+                })
                 && filter
                     .as_ref()
                     .is_none_or(|needle| scenario.name.contains(needle.as_str()))
@@ -3754,8 +4475,9 @@ async fn main() -> MatrixResult<()> {
         }
     }
 
-    if suite == Some(Suite::Boss) || boss_filter.is_some() {
-        // Leave the client in a usable blind-select state after boss forcing.
+    if suite == Some(Suite::Boss) || suite == Some(Suite::Macro) || boss_filter.is_some() {
+        // Leave the client in a usable blind-select state after forcing or
+        // after macro rows that end in a shop/pack stage.
         if let Err(error) = bot.load(BASE_SELECT_SAVE).await {
             eprintln!("cleanup: could not restore the blind-select base: {error}");
         }
@@ -3801,5 +4523,51 @@ mod tests {
         assert_eq!(format_score(&range), "1.000e17..2.000e17");
 
         assert_eq!(format_score(&Row::default()), "-");
+    }
+
+    #[test]
+    fn macro_diff_classifies_purchase_money_as_distributional() {
+        let seed = jimbo::engine::run::new_run(7, 1);
+        let mut live = seed.clone();
+        let mut sim = seed.clone();
+        live.money = 10;
+        sim.money = 7;
+
+        let (det, dist) = macro_diff(&live, &sim, MacroFlags::ALL);
+        assert!(
+            det.iter().any(|message| message.starts_with("money:")),
+            "money must be a hard divergence when checked: {det:?}"
+        );
+        assert!(dist.is_empty());
+
+        let flags = MacroFlags {
+            money: false,
+            ..MacroFlags::ALL
+        };
+        let (det, dist) = macro_diff(&live, &sim, flags);
+        assert!(
+            !det.iter().any(|message| message.starts_with("money:")),
+            "distributional money must not hard-fail: {det:?}"
+        );
+        assert!(
+            dist.iter().any(|message| message.starts_with("money:")),
+            "distributional money must still be reported: {dist:?}"
+        );
+    }
+
+    #[test]
+    fn macro_flags_mark_pack_and_shop_steps_as_distributional() {
+        let buy = MacroFlags::for_step(&Step::BuyFirstAffordablePack);
+        assert!(!buy.money && !buy.shop && buy.inventory);
+
+        let policy = MacroFlags::for_step(&Step::ShopPolicy);
+        assert!(!policy.money && !policy.inventory && !policy.shop && !policy.open_pack);
+
+        let reroll = MacroFlags::for_step(&Step::Macro(MacroAction::Reroll));
+        assert!(reroll.money, "reroll price and spend stay deterministic");
+        assert!(!reroll.shop, "rerolled shelf contents are distributional");
+
+        let skip = MacroFlags::for_step(&Step::Macro(MacroAction::SkipBlind(Blind::Small)));
+        assert!(skip.money && skip.inventory && skip.shop && skip.open_pack);
     }
 }
