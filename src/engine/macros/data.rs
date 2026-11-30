@@ -28,6 +28,14 @@
 //! folded into the scalar reward. `end_reason` distinguishes a real game
 //! outcome from a harness cap.
 //!
+//! ## Off-policy labeling
+//!
+//! `exploratory` is `true` only when `chosen_action` came from the epsilon-
+//! greedy exploration sampler. A policy action is `false` even when the
+//! sampler was active but lost its coin flip, and a Micro blind step is always
+//! `false` because no macro action was chosen. Version-2 records lack the
+//! field and deserialize as `false`.
+//!
 //! ## File format
 //!
 //! One compact JSON object per line, UTF-8, no ordering guarantees across
@@ -49,8 +57,10 @@ use super::{
 
 /// Version of the transition JSONL schema.
 ///
-/// Version 2 adds `next_observation`. The observation schema is unchanged.
-pub const SCHEMA_VERSION: u32 = 2;
+/// Version 2 added `next_observation`. Version 3 adds `exploratory`, which is
+/// defaulted to `false` so version-1 and version-2 records still deserialize.
+/// The observation schema is unchanged.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Stable schema identifier for dataset manifests.
 pub const SCHEMA_NAME: &str = "jimbo.macro.transition";
@@ -80,6 +90,11 @@ pub struct TransitionRecord {
     pub legal_mask: Vec<u8>,
     pub chosen_action_index: Option<usize>,
     pub chosen_action: Option<MacroAction>,
+    /// True only when `chosen_action` came from the epsilon-greedy exploration
+    /// sampler. Policy actions and Micro blind steps are `false`. Defaulted so
+    /// version-2 records still deserialize.
+    #[serde(default)]
+    pub exploratory: bool,
     pub reward: f64,
     pub done: bool,
     pub win: Option<bool>,
@@ -118,6 +133,7 @@ impl TransitionRecord {
             legal_mask,
             chosen_action_index,
             chosen_action: None,
+            exploratory: false,
             reward: 0.0,
             done: false,
             win: None,
@@ -367,6 +383,79 @@ mod tests {
                 .map(|observation| observation.stage.as_str()),
             Some("blind")
         );
+    }
+
+    #[test]
+    fn exploratory_round_trips_and_legacy_records_default_false() {
+        let game = shop_game();
+        let mut record = TransitionRecord::new(
+            "run-exploratory",
+            11,
+            4,
+            MacroObservation::from_game(&game),
+            legal_macro_actions(&game),
+        );
+        record.chosen_action = Some(MacroAction::LeaveShop);
+        record.exploratory = true;
+
+        let line = record.to_json_line().expect("serialize");
+        assert!(line.contains("\"exploratory\":true"));
+        let decoded: TransitionRecord = serde_json::from_str(&line).expect("deserialize");
+        assert!(decoded.exploratory);
+        assert_eq!(decoded.schema_version, SCHEMA_VERSION);
+
+        // Version-2 records had no `exploratory` field.
+        let mut legacy: serde_json::Value = serde_json::from_str(&line).expect("json value");
+        legacy["schema_version"] = serde_json::json!(2);
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("exploratory");
+        let legacy: TransitionRecord = serde_json::from_value(legacy).expect("legacy record");
+        assert_eq!(legacy.schema_version, 2);
+        assert!(!legacy.exploratory);
+    }
+
+    #[test]
+    fn sample_jsonl_deserializes_with_provenance() {
+        let sample = include_str!("fixtures/transitions_v3_sample.jsonl");
+        let records: Vec<TransitionRecord> = sample
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid sample record"))
+            .collect();
+        assert_eq!(records.len(), 4);
+        assert!(
+            records
+                .iter()
+                .all(|record| record.schema_version == SCHEMA_VERSION)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.exploratory && record.chosen_action.is_some()),
+            "sample must contain an exploratory macro action"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.stage == "blind" && !record.exploratory),
+            "blind Micro steps are never exploratory"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.done && record.end_reason.as_deref() == Some("lose")),
+            "sample must contain a terminal record"
+        );
+        for record in records {
+            if let Some(index) = record.chosen_action_index {
+                assert!(
+                    index < record.legal_actions.len(),
+                    "chosen index outside the legal set"
+                );
+                assert_eq!(record.legal_actions[index].index, index);
+            }
+        }
     }
 
     #[test]

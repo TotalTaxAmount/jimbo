@@ -76,41 +76,94 @@ pub enum RunEnd {
     StepCap,
 }
 
-/// Counts of the macro actions the minimal policy can emit.
+/// Counts of every executed macro action, including exploration-only kinds.
+///
+/// The minimal policy only emits select/cash-out/buy-joker/leave/skip, but an
+/// exploratory run can execute any [`MacroAction`]. Counting every variant
+/// keeps the summary honest about what the data actually contains.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MacroCounts {
     pub select_blind: usize,
-    pub cash_out: usize,
+    pub skip_blind: usize,
     pub buy_joker: usize,
+    pub buy_consumable: usize,
+    pub buy_voucher: usize,
+    pub buy_playing_card: usize,
+    pub buy_pack: usize,
+    pub sell_joker: usize,
+    pub sell_consumable: usize,
+    pub use_consumable: usize,
+    pub reroll: usize,
     pub leave_shop: usize,
+    pub pick_pack: usize,
     pub skip_pack: usize,
+    pub cash_out: usize,
 }
 
 impl MacroCounts {
-    /// Record one executed action. Actions outside the minimal policy are
-    /// ignored; the loop does not emit them.
+    /// Record one executed action.
     pub fn record(&mut self, action: &MacroAction) {
         match action {
             MacroAction::SelectBlind(_) => self.select_blind += 1,
-            MacroAction::CashOut => self.cash_out += 1,
+            MacroAction::SkipBlind(_) => self.skip_blind += 1,
             MacroAction::BuyJoker(_) => self.buy_joker += 1,
+            MacroAction::BuyConsumable(_) => self.buy_consumable += 1,
+            MacroAction::BuyVoucher(_) => self.buy_voucher += 1,
+            MacroAction::BuyPlayingCard(_) => self.buy_playing_card += 1,
+            MacroAction::BuyPack(_) => self.buy_pack += 1,
+            MacroAction::SellJoker(_) => self.sell_joker += 1,
+            MacroAction::SellConsumable(_) => self.sell_consumable += 1,
+            MacroAction::UseConsumable { .. } => self.use_consumable += 1,
+            MacroAction::Reroll => self.reroll += 1,
             MacroAction::LeaveShop => self.leave_shop += 1,
+            MacroAction::PickPackCard { .. } => self.pick_pack += 1,
             MacroAction::SkipPack => self.skip_pack += 1,
-            _ => {}
+            MacroAction::CashOut => self.cash_out += 1,
         }
     }
 
+    /// Every counter in a stable order, for summaries and merge tests.
+    pub fn entries(&self) -> [(&'static str, usize); 15] {
+        [
+            ("select_blind", self.select_blind),
+            ("skip_blind", self.skip_blind),
+            ("buy_joker", self.buy_joker),
+            ("buy_consumable", self.buy_consumable),
+            ("buy_voucher", self.buy_voucher),
+            ("buy_playing_card", self.buy_playing_card),
+            ("buy_pack", self.buy_pack),
+            ("sell_joker", self.sell_joker),
+            ("sell_consumable", self.sell_consumable),
+            ("use_consumable", self.use_consumable),
+            ("reroll", self.reroll),
+            ("leave_shop", self.leave_shop),
+            ("pick_pack", self.pick_pack),
+            ("skip_pack", self.skip_pack),
+            ("cash_out", self.cash_out),
+        ]
+    }
+
     pub fn total(&self) -> usize {
-        self.select_blind + self.cash_out + self.buy_joker + self.leave_shop + self.skip_pack
+        self.entries().iter().map(|(_, count)| count).sum()
     }
 
     /// Accumulate another run's counts.
     pub fn merge(&mut self, other: Self) {
         self.select_blind += other.select_blind;
-        self.cash_out += other.cash_out;
+        self.skip_blind += other.skip_blind;
         self.buy_joker += other.buy_joker;
+        self.buy_consumable += other.buy_consumable;
+        self.buy_voucher += other.buy_voucher;
+        self.buy_playing_card += other.buy_playing_card;
+        self.buy_pack += other.buy_pack;
+        self.sell_joker += other.sell_joker;
+        self.sell_consumable += other.sell_consumable;
+        self.use_consumable += other.use_consumable;
+        self.reroll += other.reroll;
         self.leave_shop += other.leave_shop;
+        self.pick_pack += other.pick_pack;
         self.skip_pack += other.skip_pack;
+        self.cash_out += other.cash_out;
     }
 }
 
@@ -243,6 +296,7 @@ fn log_transition(
     step: usize,
     pending: Option<PendingTransition>,
     chosen: Option<&MacroAction>,
+    exploratory: bool,
     next_observation: Option<MacroObservation>,
     micro: Option<MicroSummary>,
     end: Option<RunEnd>,
@@ -260,6 +314,7 @@ fn log_transition(
     );
     record.chosen_action_index = pending.chosen_index;
     record.chosen_action = chosen.cloned();
+    record.exploratory = exploratory;
     record.next_observation = next_observation;
     record.micro = micro;
     if let Some(end) = end {
@@ -328,6 +383,8 @@ pub fn play_run(
 /// only set on the terminal record. Every executed step records the
 /// post-action observation in `next_observation`, including one that ends the
 /// run; synthetic harness terminations that execute no action leave it `None`.
+/// `exploratory` is set only on actions the sampler produced; policy macro
+/// actions and every Micro blind step are `false`.
 pub fn play_run_logged(
     game: &mut Game,
     config: &RunConfig,
@@ -351,6 +408,7 @@ pub fn play_run_logged(
                     steps,
                     Some(pending),
                     None,
+                    false,
                     None,
                     None,
                     Some(RunEnd::StepCap),
@@ -386,6 +444,7 @@ pub fn play_run_logged(
                     steps,
                     pending,
                     None,
+                    false,
                     next,
                     micro,
                     end,
@@ -406,6 +465,7 @@ pub fn play_run_logged(
                                 steps,
                                 Some(pending),
                                 None,
+                                false,
                                 None,
                                 None,
                                 Some(RunEnd::StepCap),
@@ -414,9 +474,8 @@ pub fn play_run_logged(
                         }
                         break 'run RunEnd::StepCap;
                     }
-                    let action = exploration
-                        .choose(game, macros.run_action(game), steps)
-                        .unwrap_or(MacroAction::LeaveShop);
+                    let choice = exploration.choose_labeled(game, macros.run_action(game), steps);
+                    let action = choice.action.unwrap_or(MacroAction::LeaveShop);
                     let pending = logging
                         .is_some()
                         .then(|| PendingTransition::capture(game, Some(&action)));
@@ -429,6 +488,7 @@ pub fn play_run_logged(
                         steps,
                         pending,
                         Some(&action),
+                        choice.exploratory,
                         next,
                         None,
                         end,
@@ -448,7 +508,8 @@ pub fn play_run_logged(
             Stage::End(End::Win) => break RunEnd::Win,
             Stage::End(End::Lose) => break RunEnd::Lose,
             other => {
-                let Some(action) = exploration.choose(game, macros.run_action(game), steps) else {
+                let choice = exploration.choose_labeled(game, macros.run_action(game), steps);
+                let Some(action) = choice.action else {
                     return Err(RunError::UnsupportedStage(other));
                 };
                 let pending = logging
@@ -463,6 +524,7 @@ pub fn play_run_logged(
                     steps,
                     pending,
                     Some(&action),
+                    choice.exploratory,
                     next,
                     None,
                     end,
@@ -490,6 +552,7 @@ pub fn play_run_logged(
                     steps,
                     Some(pending),
                     None,
+                    false,
                     None,
                     None,
                     Some(end),
@@ -601,6 +664,44 @@ mod tests {
     }
 
     #[test]
+    fn macro_counts_cover_every_action_kind() {
+        let actions = [
+            MacroAction::SelectBlind(Blind::Small),
+            MacroAction::SkipBlind(Blind::Small),
+            MacroAction::BuyJoker(0),
+            MacroAction::BuyConsumable(0),
+            MacroAction::BuyVoucher(0),
+            MacroAction::BuyPlayingCard(0),
+            MacroAction::BuyPack(0),
+            MacroAction::SellJoker(0),
+            MacroAction::SellConsumable(0),
+            MacroAction::UseConsumable {
+                index: 0,
+                targets: Vec::new(),
+            },
+            MacroAction::Reroll,
+            MacroAction::LeaveShop,
+            MacroAction::PickPackCard {
+                index: 0,
+                targets: Vec::new(),
+            },
+            MacroAction::SkipPack,
+            MacroAction::CashOut,
+        ];
+        let mut counts = MacroCounts::default();
+        for action in &actions {
+            counts.record(action);
+        }
+        assert_eq!(counts.total(), actions.len());
+        assert_eq!(counts.entries().len(), actions.len());
+        assert!(counts.entries().iter().all(|(_, count)| *count == 1));
+
+        let mut merged = MacroCounts::default();
+        merged.merge(counts);
+        assert_eq!(merged, counts);
+    }
+
+    #[test]
     fn starts_a_run_at_ante_one_with_starting_money() {
         let game = new_run(0x1234, 8);
         assert_eq!(game.ante_current.as_usize(), 1);
@@ -668,12 +769,22 @@ mod tests {
             .iter()
             .map(|line| serde_json::from_str(line).expect("valid JSONL"))
             .collect();
-        assert!(records.iter().all(|record| record["schema_version"] == 2));
+        assert!(
+            records
+                .iter()
+                .all(|record| record["schema_version"]
+                    == crate::engine::macros::data::SCHEMA_VERSION)
+        );
         assert!(
             records
                 .iter()
                 .all(|record| record["next_observation"].is_object()),
             "every executed step must carry a next observation"
+        );
+
+        assert!(
+            records.iter().all(|record| record["exploratory"] == false),
+            "policy and Micro records must not be labeled exploratory"
         );
 
         let shop = records
@@ -761,6 +872,52 @@ mod tests {
             "expected exploration to reach a shop action, got {:?}",
             sequences[0]
         );
+    }
+
+    #[test]
+    fn sampled_macro_actions_are_labeled_exploratory() {
+        let path = temp_log_path();
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        let mut game = exploration_shop_game(0x5EED);
+        play_run_logged(
+            &mut game,
+            &RunConfig::new(1),
+            &Macro::default(),
+            Exploration::new(1.0, 0x5EED, "explore-run"),
+            Some(RunLogging {
+                logger: &mut logger,
+                run_id: "explore-run".to_string(),
+                seed: 0x5EED,
+            }),
+            |game| {
+                game.stage = Stage::End(End::Lose);
+                Ok(None)
+            },
+        )
+        .expect("logged run");
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let records = logged_records(&path);
+        let blind = records
+            .iter()
+            .find(|record| record["stage"] == "blind")
+            .expect("blind record");
+        assert_eq!(blind["exploratory"], false);
+
+        let macro_records: Vec<_> = records
+            .iter()
+            .filter(|record| record["stage"] != "blind" && !record["chosen_action"].is_null())
+            .collect();
+        assert!(!macro_records.is_empty(), "expected sampled macro steps");
+        assert!(
+            macro_records
+                .iter()
+                .all(|record| record["exploratory"] == true),
+            "every epsilon=1.0 macro action came from the sampler"
+        );
+
+        fs::remove_file(path).ok();
     }
 
     #[test]

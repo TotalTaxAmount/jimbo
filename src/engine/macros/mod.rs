@@ -26,7 +26,7 @@ pub use data::{
     MicroConfigSummary, MicroOutcome, MicroSummary, SCHEMA_NAME, SCHEMA_VERSION, TransitionLogger,
     TransitionRecord,
 };
-pub use exploration::Exploration;
+pub use exploration::{Choice, Exploration};
 pub use observation::{MacroObservation, observation_schema_name, observation_schema_version};
 pub use policy::shop_action;
 

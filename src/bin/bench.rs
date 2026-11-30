@@ -1653,7 +1653,13 @@ struct Summary {
     wins: usize,
     ante_cap: usize,
     run_antes: Vec<usize>,
+    /// `(final_ante, end)` for every completed run, including non-wins.
+    run_ends: Vec<(usize, RunEnd)>,
     win_antes: Vec<usize>,
+    /// Total decisions across completed runs (macro + Micro).
+    run_decisions: usize,
+    /// Total shop visits across completed runs.
+    run_shops: usize,
     macro_counts: MacroCounts,
     run_time: Duration,
 }
@@ -1712,54 +1718,143 @@ impl Summary {
         if self.cases == 0 {
             return;
         }
+        let runs = self.run_antes.len();
         println!(
-            "full runs: {} wins, {} losses, {} reached a shop, {} reached ante {}",
-            self.wins,
-            self.losses,
-            self.reached_shop,
-            self.run_antes
-                .iter()
-                .filter(|&&ante| ante >= self.ante_cap)
-                .count(),
-            self.ante_cap
+            "full runs: {} wins, {} losses, {} reached a shop, {} completed, ante cap {}",
+            self.wins, self.losses, self.reached_shop, runs, self.ante_cap
         );
+
+        // Ante-8 win rate. An external cap may differ from 8; never imply a
+        // win at a depth the campaign did not play.
+        match self.wins_at_ante(8) {
+            Some(wins) => println!(
+                "ante-8 win rate: {:.1}% ({}/{} runs, cap {})",
+                percent(wins, runs),
+                wins,
+                runs,
+                self.ante_cap
+            ),
+            None => println!(
+                "ante-8 win rate: N/A (ante cap {} is below 8)",
+                self.ante_cap
+            ),
+        }
+
         if !self.run_antes.is_empty() {
             println!(
-                "final ante: mean {:.2} median {} max {} (all runs)",
+                "final ante (all {} runs): mean {:.2} median {} p90 {} max {}",
+                runs,
                 mean_usize(&self.run_antes),
                 median_usize(&self.run_antes),
+                percentile_usize(&self.run_antes, 0.90),
                 self.run_antes.iter().copied().max().unwrap_or(0)
             );
         }
         if !self.win_antes.is_empty() {
             println!(
-                "winning ante: mean {:.2} median {} max {} ({} wins)",
+                "final ante ({} wins): mean {:.2} median {} p90 {} max {}",
+                self.win_antes.len(),
                 mean_usize(&self.win_antes),
                 median_usize(&self.win_antes),
-                self.win_antes.iter().copied().max().unwrap_or(0),
-                self.win_antes.len()
+                percentile_usize(&self.win_antes, 0.90),
+                self.win_antes.iter().copied().max().unwrap_or(0)
             );
         }
+
+        for ante in [10usize, 15, 20, 30, 38] {
+            match self.reached_at_ante(ante) {
+                Some(reached) => println!(
+                    "depth: P(reach ante {ante}) = {:.2}% ({}/{runs})",
+                    percent(reached, runs),
+                    reached
+                ),
+                None => println!(
+                    "depth: P(reach ante {ante}) = N/A (ante cap {})",
+                    self.ante_cap
+                ),
+            }
+        }
+
         println!(
             "final money: mean ${:.1} per run",
             self.money_total as f64 / self.money_cases.max(1) as f64
         );
+        let mean_run_ms = self.run_time.as_secs_f64() * 1000.0 / runs.max(1) as f64;
+        let mean_decision_ms =
+            self.run_time.as_secs_f64() * 1000.0 / self.run_decisions.max(1) as f64;
         println!(
-            "run time: total {:.2}s, mean {:.0}ms per run",
+            "run time: total {:.2}s, mean {:.1}ms/run, {:.2}ms/decision ({} decisions)",
             self.run_time.as_secs_f64(),
-            self.run_time.as_secs_f64() * 1000.0 / self.run_antes.len().max(1) as f64
+            mean_run_ms,
+            mean_decision_ms,
+            self.run_decisions
         );
+
+        let rate = |count: usize| count as f64 / runs.max(1) as f64;
         let counts = self.macro_counts;
         println!(
-            "macro actions: {} select-blind, {} cash-out, {} buy-joker, {} leave-shop, {} skip-pack ({} total)",
-            counts.select_blind,
-            counts.cash_out,
-            counts.buy_joker,
-            counts.leave_shop,
-            counts.skip_pack,
-            counts.total()
+            "shop rates: {:.2} shops/run, {:.2} rerolls/run, {:.2} packs bought/run, {:.2} pack picks/run, {:.2} pack skips/run",
+            rate(self.run_shops),
+            rate(counts.reroll),
+            rate(counts.buy_pack),
+            rate(counts.pick_pack),
+            rate(counts.skip_pack)
         );
+
+        let entries = counts.entries();
+        let body = entries
+            .iter()
+            .map(|(name, count)| format!("{name} {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("macro actions: {body} ({} total)", counts.total());
     }
+
+    /// Runs that beat `ante`'s Boss Blind.
+    fn wins_at_ante(&self, ante: usize) -> Option<usize> {
+        if self.ante_cap < ante {
+            return None;
+        }
+        if self.ante_cap == ante {
+            // A win at the cap is the only way to beat it.
+            Some(
+                self.run_ends
+                    .iter()
+                    .filter(|(final_ante, end)| *final_ante >= ante && *end == RunEnd::Win)
+                    .count(),
+            )
+        } else {
+            // With a higher cap, reaching a later ante means this one's Boss
+            // was beaten. Ending on `ante` itself means it was not.
+            Some(
+                self.run_ends
+                    .iter()
+                    .filter(|(final_ante, _)| *final_ante > ante)
+                    .count(),
+            )
+        }
+    }
+
+    /// Runs whose final ante is at least `ante`. `None` when the campaign's
+    /// cap never allowed that depth.
+    fn reached_at_ante(&self, ante: usize) -> Option<usize> {
+        if self.ante_cap < ante || self.run_ends.is_empty() {
+            return None;
+        }
+        Some(
+            self.run_ends
+                .iter()
+                .filter(|(final_ante, _)| *final_ante >= ante)
+                .count(),
+        )
+    }
+}
+
+fn percent(part: usize, whole: usize) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    part as f64 / whole as f64 * 100.0
 }
 
 fn mean_usize(values: &[usize]) -> f64 {
@@ -1776,6 +1871,16 @@ fn median_usize(values: &[usize]) -> usize {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     sorted[sorted.len() / 2]
+}
+
+fn percentile_usize(values: &[usize], quantile: f64) -> usize {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let index = ((sorted.len() - 1) as f64 * quantile).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
 }
 
 fn percentile(latencies: &[Duration], quantile: f64) -> f64 {
@@ -2135,7 +2240,10 @@ fn run_runs(
         match outcome {
             Ok(outcome) => {
                 summary.run_antes.push(outcome.final_ante);
+                summary.run_ends.push((outcome.final_ante, outcome.end));
                 summary.run_time += outcome.elapsed;
+                summary.run_decisions += outcome.steps;
+                summary.run_shops += outcome.shops;
                 summary.macro_counts.merge(outcome.macro_counts);
                 summary.money_total += outcome.money as u64;
                 summary.money_cases += 1;
@@ -2201,15 +2309,13 @@ fn run_runs(
 }
 
 fn macro_summary(counts: MacroCounts) -> String {
-    format!(
-        "select={} cash={} buy={} leave={} skip={} total={}",
-        counts.select_blind,
-        counts.cash_out,
-        counts.buy_joker,
-        counts.leave_shop,
-        counts.skip_pack,
-        counts.total()
-    )
+    counts
+        .entries()
+        .iter()
+        .map(|(name, count)| format!("{name}={count}"))
+        .chain(std::iter::once(format!("total={}", counts.total())))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn run_blind(
@@ -3915,5 +4021,39 @@ mod tests {
         let json = plan_json(&plan);
         let parsed = plan_from_json(&json).expect("parse");
         assert_eq!(plan_signature(&plan), plan_signature(&parsed));
+    }
+
+    #[test]
+    fn depth_metrics_respect_the_ante_cap() {
+        let summary = Summary {
+            ante_cap: 8,
+            run_ends: vec![(8, RunEnd::Win), (8, RunEnd::Lose), (5, RunEnd::Lose)],
+            ..Summary::default()
+        };
+        assert_eq!(summary.wins_at_ante(8), Some(1));
+        assert_eq!(summary.reached_at_ante(8), Some(2));
+        assert_eq!(summary.reached_at_ante(10), None);
+
+        let above = Summary {
+            ante_cap: 10,
+            run_ends: vec![
+                (10, RunEnd::Win),
+                (9, RunEnd::Lose),
+                (8, RunEnd::Lose),
+                (7, RunEnd::Lose),
+            ],
+            ..Summary::default()
+        };
+        // Final ante above 8 means the ante-8 Boss was beaten.
+        assert_eq!(above.wins_at_ante(8), Some(2));
+        assert_eq!(above.reached_at_ante(10), Some(1));
+        assert_eq!(above.reached_at_ante(15), None);
+
+        let below = Summary {
+            ante_cap: 5,
+            ..Summary::default()
+        };
+        assert_eq!(below.wins_at_ante(8), None);
+        assert_eq!(below.reached_at_ante(10), None);
     }
 }

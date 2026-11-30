@@ -31,6 +31,25 @@ pub struct Exploration {
     pub run_id: String,
 }
 
+/// One exploration decision: the selected action and whether the sampler
+/// produced it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub action: Option<MacroAction>,
+    /// True only when the action came from the uniform sampler. A sampled
+    /// action that happens to equal the policy's action is still exploratory.
+    pub exploratory: bool,
+}
+
+impl Choice {
+    fn policy(action: Option<MacroAction>) -> Self {
+        Self {
+            action,
+            exploratory: false,
+        }
+    }
+}
+
 impl Exploration {
     /// Build exploration settings. `epsilon` is clamped to `[0, 1]` when used.
     pub fn new(epsilon: f64, seed: u64, run_id: impl Into<String>) -> Self {
@@ -68,11 +87,21 @@ impl Exploration {
         policy_action: Option<MacroAction>,
         step: usize,
     ) -> Option<MacroAction> {
+        self.choose_labeled(game, policy_action, step).action
+    }
+
+    /// [`Self::choose`] plus the provenance of the returned action.
+    pub fn choose_labeled(
+        &self,
+        game: &Game,
+        policy_action: Option<MacroAction>,
+        step: usize,
+    ) -> Choice {
         if !self.is_active() || matches!(game.stage, Stage::Blind(_)) {
-            return policy_action;
+            return Choice::policy(policy_action);
         }
         let mut rng = self.rng_for_step(step);
-        choose_action(game, policy_action, self.epsilon, &mut rng)
+        choose_action_labeled(game, policy_action, self.epsilon, &mut rng)
     }
 }
 
@@ -87,15 +116,31 @@ pub fn choose_action(
     epsilon: f64,
     rng: &mut StdRng,
 ) -> Option<MacroAction> {
+    choose_action_labeled(game, policy_action, epsilon, rng).action
+}
+
+/// [`choose_action`] plus whether the action came from the sampler.
+pub fn choose_action_labeled(
+    game: &Game,
+    policy_action: Option<MacroAction>,
+    epsilon: f64,
+    rng: &mut StdRng,
+) -> Choice {
     let epsilon = epsilon.clamp(0.0, 1.0);
     if epsilon <= 0.0 {
-        return policy_action;
+        return Choice::policy(policy_action);
     }
     let legal = legal_macro_actions(game);
     if legal.is_empty() || !rng.random_bool(epsilon) {
-        return policy_action;
+        return Choice::policy(policy_action);
     }
-    legal.choose(rng).cloned()
+    match legal.choose(rng).cloned() {
+        Some(action) => Choice {
+            action: Some(action),
+            exploratory: true,
+        },
+        None => Choice::policy(policy_action),
+    }
 }
 
 /// Seed for one decision, derived from the run seed, run id, and step.
@@ -268,6 +313,31 @@ mod tests {
 
         assert_eq!(sequence("campaign-0"), sequence("campaign-0"));
         assert_ne!(sequence("campaign-0"), sequence("campaign-1"));
+    }
+
+    #[test]
+    fn labeled_choice_reports_sampler_provenance() {
+        let game = shop_game();
+        let policy = Some(MacroAction::LeaveShop);
+
+        let mut rng = exploration_rng(0xABBA, "labeled-run", 0);
+        let sampled = choose_action_labeled(&game, policy.clone(), 1.0, &mut rng);
+        assert!(sampled.action.is_some());
+        assert!(sampled.exploratory);
+
+        let mut rng = exploration_rng(0xABBA, "labeled-run", 0);
+        let policy_choice = choose_action_labeled(&game, policy.clone(), 0.0, &mut rng);
+        assert_eq!(policy_choice.action, policy);
+        assert!(!policy_choice.exploratory);
+
+        let blind = blind_game();
+        let choice = Exploration::new(1.0, 7, "blind-run").choose_labeled(
+            &blind,
+            Some(MacroAction::SelectBlind(Blind::Small)),
+            0,
+        );
+        assert_eq!(choice.action, Some(MacroAction::SelectBlind(Blind::Small)));
+        assert!(!choice.exploratory);
     }
 
     #[test]
