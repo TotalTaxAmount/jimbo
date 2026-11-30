@@ -2622,6 +2622,57 @@ mod tests {
     }
 
     #[test]
+    fn live_import_does_not_apply_or_consume_pending_shop_tags() {
+        let mut state = sample_state();
+        state["state"] = json!("SHOP");
+        state["tags"] = json!([
+            { "name": "Coupon Tag" },
+            { "name": "Standard Tag" },
+            { "name": "D6 Tag" }
+        ]);
+        state["round"]["reroll_cost"] = json!(5);
+        state["shop"]["cards"] = json!([
+            shop_card(90, "j_joker", "JOKER", "Joker", 5),
+            shop_card(91, "c_fool", "TAROT", "The Fool", 5),
+        ]);
+        state["packs"]["cards"] = json!([shop_card(
+            92,
+            "p_standard_mega_1",
+            "BOOSTER",
+            "Mega Standard Pack",
+            8
+        )]);
+
+        let game = parse_gamestate(state).expect("tagged shop state should parse");
+
+        // Banked tags are imported for the next cash-out, but the client
+        // already applied them: live import must keep its offers exactly as
+        // reported and leave every pending field untouched.
+        assert_eq!(
+            game.tags,
+            vec![
+                TagInstance::new(Tag::Coupon),
+                TagInstance::new(Tag::Standard),
+                TagInstance::new(Tag::D6),
+            ]
+        );
+        assert!(!game.next_shop_coupon);
+        assert!(game.next_shop_free_packs.is_empty());
+        assert!(!game.next_shop_free_rerolls);
+        assert_eq!(game.reroll_cost, 5);
+
+        assert_eq!(game.shop.jokers.len(), 1);
+        assert_eq!(game.shop.jokers[0].cost, 5);
+        assert!(!game.shop.jokers[0].free);
+        assert_eq!(game.shop.consumables.len(), 1);
+        assert_eq!(game.shop.consumables[0].cost, 5);
+        assert!(!game.shop.consumables[0].free);
+        assert_eq!(game.shop.packs.len(), 1);
+        assert_eq!(game.shop.packs[0].cost, 8);
+        assert!(!game.shop.packs[0].free);
+    }
+
+    #[test]
     fn imports_multiple_voucher_offers_with_owned_state() {
         let mut state = sample_state();
         state["state"] = json!("SHOP");
