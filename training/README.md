@@ -1,0 +1,246 @@
+# Supervised value-model pipeline (Batch 3.1)
+
+This directory trains a small, fully supervised value model from macro
+transition logs. It predicts:
+
+- **`V_win`** - one logit for the probability that the run is won.
+- **`V_depth`** - a 32-way distribution over terminal antes **7..38**, plus a
+  differentiable expected ante `sum(p(ante) * ante)`.
+
+This batch intentionally only scaffolds and validates the pipeline. **No
+training run was executed here.** The repo `shell.nix` now provides a Python
+environment with PyTorch, NumPy, and pytest, so the full test suite (including
+the model shape test) runs without skipping. Training is still a separate,
+explicit step.
+
+## Environment
+
+Use the repo Nix shell for a CPU-capable PyTorch environment:
+
+```sh
+cd /path/to/jimbo
+nix-shell --run 'cd training && python3 -m unittest discover -s tests -v'
+```
+
+For a CUDA build or a pinned Python version, use `uv`/venv (3.10+; 3.11
+recommended) and install the package there. Do not install into the host 3.14
+interpreter.
+
+```sh
+cd training
+
+# uv
+uv venv --python 3.11
+. .venv/bin/activate
+uv pip install -e ".[dev]"
+
+# optional ONNX export support
+uv pip install -e ".[dev,onnx]"
+```
+
+Nix users can get a shell with Python and uv, then run the same commands:
+
+```sh
+nix shell nixpkgs#python311 nixpkgs#uv
+```
+
+`torch`, `numpy`, and `pytest` are declared in `pyproject.toml`; `onnx` is an
+optional extra.
+
+## Data generation
+
+Transitions are JSONL from `bench --mode run --log-transitions`, schema
+`jimbo.macro.transition` **v3**, embedding observation schema
+`jimbo.macro.observation` **v1**.
+
+```sh
+# From the repository root. One normal run.
+cargo run --release --bin bench -- \
+  --mode run --cases 1 --seed 0x5EED --quick \
+  --log-transitions /tmp/opencode/jimbo_transitions.jsonl
+
+# A deterministic fixture run that starts at ante 8.
+cargo run --release --bin bench -- \
+  --mode run --fixture src/engine/macros/fixtures/ante8_flush_five_win.json \
+  --quick --log-transitions /tmp/opencode/jimbo_fixture_win.jsonl
+
+# A batch of runs; pass the same glob to the trainer.
+mkdir -p /tmp/opencode/jimbo_dataset
+for seed in 1 2 3 4 5; do
+  cargo run --release --bin bench -- \
+    --mode run --cases 10 --seed "$seed" --quick \
+    --log-transitions "/tmp/opencode/jimbo_dataset/seed_${seed}.jsonl"
+done
+```
+
+`--quick` uses wall-clock search budgets. It is fine for dataset collection,
+but not bit-reproducible across processes. The committed sample at
+`src/engine/macros/fixtures/transitions_v3_sample.jsonl` is small (4 records,
+one run) and is used by the stdlib tests.
+
+## Labeling rules
+
+Each run is one `run_id`. Labels are attached at the run level; every record in
+a run gets the same terminal labels.
+
+| Terminal `end_reason` | `win` | `depth` | Default |
+|---|---|---|---|
+| `win` | 1 | `final_ante` clamped to 7..38 | included |
+| `lose` | 0 | `final_ante` clamped to 7..38 | included |
+| `step_cap` | masked | masked | excluded |
+| no terminal record | masked | masked | excluded |
+
+- `depth_label_raw` keeps the unclamped `final_ante`; `depth_label_exact` is
+  `true` iff it was already in 7..38. The committed sample loses at ante 5, so
+  its depth label is 7 with `depth_label_exact == false`.
+- `--include-step-cap` and `--include-incomplete` keep those runs with masked
+  win/depth targets. Masked samples contribute to neither loss.
+- Splits are by `run_id`, never by record, so a run cannot leak across
+  train/val/test.
+- `exploratory` is preserved on every sample. Off-policy weighting is applied
+  only through the sampler; positive-class weighting is the BCE `pos_weight`.
+- `next_observation` is not a separate sample unless
+  `--include-next-observation` is passed.
+
+## Feature schema (`FEATURE_VERSION = 1`)
+
+`jimbo_rl/features.py` emits **`FEATURE_DIM = 2523`** finite floats clamped to
+`[-10, 10]`. The layout is data independent and built from stable vocabularies;
+unknown categorical values use an explicit `unknown` bucket. `FEATURE_NAMES`
+contains one name per dimension and `FEATURE_SLICES` maps each top-level block
+to its `slice`.
+
+| Block | Dim | Contents |
+|---|---:|---|
+| `global` | 90 | stage/blind/next/blind boss one-hots; ante/round; log10 target/score/ratio; hands/discards; money/debt/interest/reroll; deck/hand/slot sizes; run stats and skips |
+| `hand_levels` | 48 | 12 scoring ranks × level, log chips, log mult, plays |
+| `vouchers` | 33 | 32 base-game voucher ids + unknown multi-hot |
+| `tags` | 25 | 24 base-game tag ids + unknown multi-hot (owned/banked plus ante tags) |
+| `jokers` | 538 | 8 fixed slots; present/hidden, 32-bucket identity hash, edition, stickers, rarity, state counter/aux/selector hash, sell/cost |
+| `consumables` | 199 | 6 fixed slots; present/negative, 24-bucket identity hash, kind, targets, sell value |
+| `shop` | 803 | per-catalog fixed shelf slots (4 Jokers, 4 consumables, 2 vouchers, 4 cards, 4 packs): cost, free/affordable, identity hash, type-specific fields |
+| `open_pack` | 354 | picks, aggregate kind counts, 5 fixed content slots with kind/identity/card identity |
+| `deck` | 61 | known/unknown counts and rank, suit, enhancement, edition, seal distributions |
+| `hand` | 372 | 8 fixed card slots with presence/hidden/known, rank/suit/enhancement/edition/seal, debuff, bonus chips |
+
+The manifest is exported through `FEATURE_MANIFEST` and written to
+`feature_manifest.json` in the output directory.
+
+### Hidden-information contract
+
+The encoder never reads a card `id` (ids correlate with deck creation order).
+For a hand card with `hidden: true`, only `present`, `hidden`, and
+`identity_known=0` are set; every identity dimension is zero. A hidden Joker
+only sets `present` and `hidden`; its identity hash, edition, rarity, state,
+and costs are zero. `schema.py` also rejects incoming JSON where a hidden hand
+card carries an id/rank/suit/enhancement/edition/seal, or where a hidden Joker
+carries a key/name/edition/state/cost/rarity. Deck composition is already
+computed by the Rust encoder over visible cards only.
+
+## Training
+
+```sh
+cd training
+python -m jimbo_rl.train \
+  --data '/tmp/opencode/jimbo_dataset/*.jsonl' \
+  --val-fraction 0.1 \
+  --test-fraction 0.1 \
+  --seed 0 \
+  --epochs 30 \
+  --batch-size 256 \
+  --lr 1e-3 \
+  --hidden-sizes 256 256 \
+  --dropout 0.1 \
+  --positive-class-weight 2.0 \
+  --exploratory-weight 0.5 \
+  --device auto \
+  --output-dir runs/value_batch31
+```
+
+Outputs in `runs/value_batch31/`:
+
+- `checkpoint.pt` - final model, optimizer, config, feature version, label
+  mapping, split, metrics.
+- `best.pt` - best validation loss.
+- `config.json`, `label_mapping.json`, `feature_manifest.json`,
+  `metrics_history.json`.
+
+Metrics include win AUROC, accuracy, Brier, ECE, and mean probability; depth
+expected MAE, NLL, argmax accuracy, and a per-ante table.
+
+Useful flags:
+
+- `--include-step-cap`, `--include-incomplete` - keep masked runs.
+- `--drop-exploratory` - exclude off-policy records instead of weighting.
+- `--include-next-observation` - expand post-action observations.
+- `--resume runs/value_batch31/checkpoint.pt` - continue training.
+- `--deterministic` - cuDNN deterministic mode.
+
+## Evaluation
+
+```sh
+cd training
+python -m jimbo_rl.evaluate \
+  --checkpoint runs/value_batch31/best.pt \
+  --data '/tmp/opencode/jimbo_dataset/*.jsonl' \
+  --split test
+```
+
+Evaluation uses the checkpoint's stored run-level split by default, so a run
+cannot move between partitions. `--split train|val|test|all` selects the
+partition; `--json metrics.json` also writes the full report.
+
+## Optional ONNX export
+
+```sh
+cd training
+uv pip install -e ".[onnx]"
+python -m jimbo_rl.export_onnx \
+  --checkpoint runs/value_batch31/best.pt \
+  --out runs/value_batch31/value_net.onnx
+```
+
+The graph exposes `win_logit: [batch]` and `depth_logits: [batch, 32]`.
+
+## Tests and static checks
+
+```sh
+cd training
+python3 -m py_compile jimbo_rl/*.py tests/*.py
+python3 -m unittest discover -s tests -v
+# or, in a dev environment:
+pytest -q
+```
+
+The stdlib tests cover JSONL validation, hidden-leak rejection, run grouping,
+terminal verification, depth clamping, masked step-capped/incomplete runs,
+deterministic run-level splitting, manifest coverage, finite/clamped features,
+dict-order independence, unknown buckets, and hidden card/Joker masking. The
+small `ValueNet` shape test is skipped when PyTorch is unavailable.
+
+## Compatibility and limitations
+
+- Transition schema v3 and observation schema v1 are required; other versions
+  are rejected with a line-numbered error.
+- Depth targets are clamped to 7..38 as specified. Early losses therefore
+  collapse to ante 7; `depth_label_exact` records which labels were clamped.
+  A future batch may add a separate "lost before 7" outcome or a survival
+  head.
+- Joker/consumable identity is a bounded hash bucket, not a full one-hot over
+  every modded Joker. Slot overflow is summarized by counts, not individual
+  entities.
+- `shop` and `open_pack` use fixed slot budgets; overflow is counted but its
+  per-offer details are not encoded.
+- Win labels are sparse and run-level. Calibration on very small datasets will
+  be noisy.
+- No training epoch, checkpoint, ONNX file, or package installation is produced
+  by Batch 3.1.
+
+## Next (Batch 3.2)
+
+- Action/policy model and legal-action features (the value model has no action
+  input yet).
+- Belief encoder for the known hidden-Joker multiset.
+- Better handling of early losses and endless-depth tails.
+- Cross-validation, calibration fitting, and a larger generated dataset.
+- Optional distributional/ensemble value heads and ONNX runtime checks.
