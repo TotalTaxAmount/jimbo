@@ -47,7 +47,7 @@ use jimbo::{
     config::{Config as JimboConfig, MicroConfig},
     engine::{
         Macro,
-        macros::{MicroConfigSummary, MicroOutcome, MicroSummary, TransitionLogger},
+        macros::{Exploration, MicroConfigSummary, MicroOutcome, MicroSummary, TransitionLogger},
         micro::{Action as MicroAction, Micro, Plan},
         run::{MacroCounts, RunConfig, RunEnd, RunError, RunLogging, new_run, play_run_logged},
         score_delta_in_range, score_delta_matches,
@@ -293,6 +293,7 @@ struct Cli {
     replay: Option<PathBuf>,
     replay_mismatch: Option<Option<PathBuf>>,
     log_transitions: Option<PathBuf>,
+    explore: Option<f64>,
 }
 
 const USAGE: &str = "\
@@ -311,6 +312,9 @@ bench [options]
   --replay-mismatch [file]     replay a live shadow mismatch capture
   --log-transitions <path>     with --mode run: append macro/observation/
                                legal-action transition records as JSONL
+  --explore <epsilon>          with --mode run: sample a uniformly random
+                               legal macro action with this probability
+                               (default: 0.0, policy only)
   --live                       with --replay/--replay-mismatch: restore the
                                decision in the live game and play it back
   --help                       show this help
@@ -378,6 +382,18 @@ fn parse_cli() -> Result<Cli, String> {
                     Some(PathBuf::from(args.next().ok_or_else(|| {
                         "--log-transitions needs a file".to_string()
                     })?));
+            }
+            "--explore" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--explore needs a value".to_string())?;
+                let epsilon: f64 = value
+                    .parse()
+                    .map_err(|_| format!("--explore must be a number, got {value}"))?;
+                if !epsilon.is_finite() || !(0.0..=1.0).contains(&epsilon) {
+                    return Err(format!("--explore must be within 0.0..=1.0, got {epsilon}"));
+                }
+                cli.explore = Some(epsilon);
             }
             "--live" => cli.live = true,
             "--quick" => cli.quick = true,
@@ -1996,6 +2012,7 @@ fn run_runs(
     config: &BenchConfig,
     micro: &Micro,
     campaign_seed: u64,
+    explore: f64,
     transition_path: Option<&Path>,
 ) -> Result<Summary, Box<dyn Error + Send + Sync>> {
     let mut summary = Summary {
@@ -2024,6 +2041,8 @@ fn run_runs(
     for index in 0..total {
         summary.cases += 1;
         let seed = case_seed(campaign_seed, index);
+        let run_id = format!("{campaign_seed}-{index}");
+        let exploration = Exploration::new(explore, seed, run_id.clone());
         let mut game = new_run(seed, config.ante_cap);
 
         let outcome = {
@@ -2100,10 +2119,17 @@ fn run_runs(
             };
             let logging = transition_logger.as_mut().map(|logger| RunLogging {
                 logger,
-                run_id: format!("{campaign_seed}-{index}"),
+                run_id,
                 seed,
             });
-            play_run_logged(&mut game, &run_config, &macros, logging, &mut blind_step)
+            play_run_logged(
+                &mut game,
+                &run_config,
+                &macros,
+                exploration,
+                logging,
+                &mut blind_step,
+            )
         };
 
         match outcome {
@@ -3585,6 +3611,7 @@ async fn main() {
     }
 
     let campaign_seed = config.seed.unwrap_or_else(|| rand::rng().random::<u64>());
+    let explore = cli.explore.unwrap_or(0.0);
     println!(
         "bench: mode={} seed={} (0x{campaign_seed:x}) cases={} config={}",
         config.mode.as_str(),
@@ -3594,6 +3621,9 @@ async fn main() {
     );
     println!("micro: {:?}", micro_config);
     println!("deterministic budgets: {deterministic}");
+    if explore > 0.0 {
+        println!("explore: epsilon={explore}");
+    }
 
     let mut failed = false;
 
@@ -3605,6 +3635,7 @@ async fn main() {
                 &config,
                 &micro,
                 campaign_seed,
+                explore,
                 cli.log_transitions.as_deref(),
             ),
         };

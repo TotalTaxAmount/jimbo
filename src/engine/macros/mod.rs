@@ -8,11 +8,13 @@
 //!
 //! - `observation` encodes a versioned, hidden-safe macro observation,
 //! - `actions` enumerates legal macro actions with stable indices,
+//! - `exploration` adds deterministic epsilon-greedy sampling for RL data,
 //! - `data` defines the versioned JSONL transition record and logger.
 
 mod action;
 pub mod actions;
 pub mod data;
+pub mod exploration;
 pub mod observation;
 pub mod policy;
 
@@ -24,6 +26,7 @@ pub use data::{
     MicroConfigSummary, MicroOutcome, MicroSummary, SCHEMA_NAME, SCHEMA_VERSION, TransitionLogger,
     TransitionRecord,
 };
+pub use exploration::Exploration;
 pub use observation::{MacroObservation, observation_schema_name, observation_schema_version};
 pub use policy::shop_action;
 

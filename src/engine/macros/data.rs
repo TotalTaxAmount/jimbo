@@ -1,9 +1,17 @@
 //! Versioned transition records and the JSONL logger.
 //!
 //! A [`TransitionRecord`] captures one macro step: the observation *before*
-//! the action, the legal action list and mask, the chosen action, and the
-//! reward/terminal metadata *after* it. Micro blind steps are recorded too,
-//! with no macro action and a [`MicroSummary`] instead.
+//! the action, the legal action list and mask, the chosen action, the
+//! observation *after* the step, and the reward/terminal metadata. Micro blind
+//! steps are recorded too, with no macro action and a [`MicroSummary`] instead.
+//!
+//! `next_observation` is the post-action state for every executed step,
+//! including one that ends the run (`next_observation.stage == "end"`). The
+//! only records without a successor are the synthetic harness terminations
+//! (`end_reason == "step_cap"` and the defensive ante-cap record): no action
+//! ran, so there is no transition to encode and `next_observation` stays
+//! `null`. Both observations come from the same masked encoder, so hidden hand
+//! and Joker identities never appear in either.
 //!
 //! ## Reward convention
 //!
@@ -40,7 +48,9 @@ use super::{
 };
 
 /// Version of the transition JSONL schema.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 adds `next_observation`. The observation schema is unchanged.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Stable schema identifier for dataset manifests.
 pub const SCHEMA_NAME: &str = "jimbo.macro.transition";
@@ -60,6 +70,11 @@ pub struct TransitionRecord {
     pub ante: usize,
     pub blind: Option<String>,
     pub observation: MacroObservation,
+    /// Observation after the executed macro or Micro step. `None` only for a
+    /// synthetic harness termination that executed no action. Defaulted so
+    /// version-1 records still deserialize.
+    #[serde(default)]
+    pub next_observation: Option<MacroObservation>,
     pub legal_actions: Vec<LegalActionRecord>,
     /// All-ones mask over `legal_actions`; length is the action-space size.
     pub legal_mask: Vec<u8>,
@@ -98,6 +113,7 @@ impl TransitionRecord {
             ante: observation.ante,
             blind: observation.blind.clone(),
             observation,
+            next_observation: None,
             legal_actions,
             legal_mask,
             chosen_action_index,
@@ -328,16 +344,43 @@ mod tests {
     }
 
     #[test]
-    fn hidden_hand_identity_is_absent_from_the_log() {
+    fn transition_round_trips_with_next_observation() {
+        let before = shop_game();
+        let after = hidden_hand_game();
+        let mut record = TransitionRecord::new(
+            "run-round-trip",
+            11,
+            4,
+            MacroObservation::from_game(&before),
+            legal_macro_actions(&before),
+        );
+        record.next_observation = Some(MacroObservation::from_game(&after));
+
+        let line = record.to_json_line().expect("serialize");
+        let decoded: TransitionRecord = serde_json::from_str(&line).expect("deserialize");
+        assert_eq!(decoded, record);
+        assert_eq!(decoded.schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            decoded
+                .next_observation
+                .as_ref()
+                .map(|observation| observation.stage.as_str()),
+            Some("blind")
+        );
+    }
+
+    #[test]
+    fn hidden_hand_identity_is_absent_from_both_observations() {
         let path = temp_path("hidden");
         let game = hidden_hand_game();
-        let record = TransitionRecord::new(
+        let mut record = TransitionRecord::new(
             "run-hidden",
             7,
             1,
             MacroObservation::from_game(&game),
             legal_macro_actions(&game),
         );
+        record.next_observation = Some(MacroObservation::from_game(&game));
 
         let mut logger = TransitionLogger::create(&path).expect("create log");
         logger.append(&record).expect("append");
@@ -350,6 +393,9 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(text.trim()).expect("valid JSON");
         assert_eq!(value["stage"], "blind");
         assert_eq!(value["observation"]["hidden_hand_count"], 1);
+        assert_eq!(value["next_observation"]["hidden_hand_count"], 1);
+        assert!(value["next_observation"]["hand"][0]["hidden"].as_bool() == Some(true));
+        assert!(value["next_observation"]["hand"][0]["rank"].is_null());
 
         fs::remove_file(path).ok();
     }
