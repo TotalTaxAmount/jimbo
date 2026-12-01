@@ -53,7 +53,7 @@ use jimbo::{
             SearchDecision, SuccessiveHalvingConfig, TransitionLogger, fast_micro_config,
             legal_macro_actions,
         },
-        micro::{Action as MicroAction, Micro, Plan},
+        micro::{Action as MicroAction, BlindIntent, Micro, Plan},
         run::{
             MacroCounts, RunConfig, RunEnd, RunError, RunLogging, apply_micro_plan, new_run,
             play_run_logged, play_run_searched,
@@ -2574,7 +2574,9 @@ fn run_runs(
         let mut save_snapshot: Option<Game> = None;
 
         let outcome = {
-            let mut blind_step = |state: &mut Game| -> Result<Option<MicroSummary>, String> {
+            let mut blind_step = |state: &mut Game,
+                                  intent: Option<BlindIntent>|
+             -> Result<Option<MicroSummary>, String> {
                 if save_fixture.is_some() && state.ante_current.as_usize() >= save_ante {
                     if save_fixture_ante.is_some() {
                         // An explicit ante pins the first state reached there;
@@ -2589,7 +2591,10 @@ fn run_runs(
                     }
                 }
                 let start = Instant::now();
-                let decision = catch_unwind(AssertUnwindSafe(|| micro.decide(state)));
+                let decision = catch_unwind(AssertUnwindSafe(|| match intent {
+                    Some(intent) => micro.decide_with_intent(state, intent),
+                    None => micro.decide(state),
+                }));
                 summary.latencies.push(start.elapsed());
                 let plan = match decision {
                     Ok(plan) => plan,
@@ -2627,6 +2632,7 @@ fn run_runs(
                                 MicroAction::Play => "play".to_string(),
                                 MicroAction::Discard(_) => "discard".to_string(),
                             },
+                            intent,
                             predicted: plan.predicted.as_ref().map(|prediction| prediction.score),
                             p_clear: plan.p_clear,
                             expected_cash: plan.expected_cash,
@@ -4616,13 +4622,18 @@ mod tests {
 
         let run = |seed: u64| {
             let mut game = new_run(seed, 1);
-            play_run(&mut game, &run_config, &Macro::default(), |game| {
-                let plan = micro.decide(game);
-                let applied =
-                    apply_plan_only(game, &plan).map_err(|error| error.message().to_string())?;
-                *game = applied.after;
-                Ok(())
-            })
+            play_run(
+                &mut game,
+                &run_config,
+                &Macro::default(),
+                |game, _intent| {
+                    let plan = micro.decide(game);
+                    let applied = apply_plan_only(game, &plan)
+                        .map_err(|error| error.message().to_string())?;
+                    *game = applied.after;
+                    Ok(())
+                },
+            )
             .expect("full run")
         };
 
@@ -4801,19 +4812,24 @@ mod tests {
             let micro = Micro::with_config(config.micro.clone());
             let mut game = template.clone();
             let mut sequence = Vec::new();
-            let outcome = play_run(&mut game, &RunConfig::new(1), &Macro::default(), |state| {
-                let plan = micro.decide(state);
-                sequence.push(format!(
-                    "{}|{:?}|{}",
-                    state.ante_current.as_usize(),
-                    state.stage,
-                    plan_signature(&plan)
-                ));
-                let applied =
-                    apply_plan_only(state, &plan).map_err(|error| error.message().to_string())?;
-                *state = applied.after;
-                Ok(())
-            })
+            let outcome = play_run(
+                &mut game,
+                &RunConfig::new(1),
+                &Macro::default(),
+                |state, _intent| {
+                    let plan = micro.decide(state);
+                    sequence.push(format!(
+                        "{}|{:?}|{}",
+                        state.ante_current.as_usize(),
+                        state.stage,
+                        plan_signature(&plan)
+                    ));
+                    let applied = apply_plan_only(state, &plan)
+                        .map_err(|error| error.message().to_string())?;
+                    *state = applied.after;
+                    Ok(())
+                },
+            )
             .expect("run");
             (outcome, sequence)
         };
@@ -5042,7 +5058,7 @@ mod tests {
                 &mut game,
                 &RunConfig::new(fixture.cap),
                 &Macro::default(),
-                |state| {
+                |state, _intent| {
                     let plan = micro.decide(state);
                     let applied = apply_plan_only(state, &plan)
                         .map_err(|error| error.message().to_string())?;

@@ -15,7 +15,7 @@ use crate::{
     balatrobot::BalatroBot,
     config::Config,
     engine::micro::{
-        Action, Micro, Plan,
+        Action, BlindIntent, Micro, Plan,
         belief::{self, BeliefHand},
     },
 };
@@ -70,7 +70,10 @@ impl Engine {
         let game = self.bot.get_gamestate().await?;
 
         match game.stage {
-            Stage::Blind(_) => self.play_micro(&game).await,
+            Stage::Blind(_) => {
+                let intent = self.macros.blind_intent(&game);
+                self.play_micro(&game, intent).await
+            }
             Stage::End(end) => {
                 info!("run over: {end:?}");
                 Ok(())
@@ -102,7 +105,10 @@ impl Engine {
         }
     }
 
-    async fn play_micro(&self, game: &Game) -> EngineResult {
+    async fn play_micro(&self, game: &Game, intent: Option<BlindIntent>) -> EngineResult {
+        if intent.is_some() {
+            info!("macro blind intent: {intent:?}");
+        }
         // Hidden-hand planning must not peek at the true hidden identities.
         // Observe the client's rank/suit sort patterns, restore the hand, and
         // plan over belief worlds. A failed observation falls back to the
@@ -149,14 +155,30 @@ impl Engine {
                     Some(observation.rank.clone()),
                     Some(observation.suit.clone()),
                 );
-                self.micro
-                    .decide_with_belief(&observation.restored, Some(belief))
+                match intent {
+                    Some(intent) => self.micro.decide_with_intent_and_belief(
+                        &observation.restored,
+                        Some(belief),
+                        intent,
+                    ),
+                    None => self
+                        .micro
+                        .decide_with_belief(&observation.restored, Some(belief)),
+                }
             }
             None if hand_hidden => {
                 let current = fallback_game.as_ref().unwrap_or(game);
-                self.micro.decide_with_belief(current, None)
+                match intent {
+                    Some(intent) => self
+                        .micro
+                        .decide_with_intent_and_belief(current, None, intent),
+                    None => self.micro.decide_with_belief(current, None),
+                }
             }
-            None => self.micro.decide(game),
+            None => match intent {
+                Some(intent) => self.micro.decide_with_intent_and_belief(game, None, intent),
+                None => self.micro.decide(game),
+            },
         };
         // Sort observation rearranges the hand and restores it. Use the
         // restored (or re-read) state for validation, raw capture, and the

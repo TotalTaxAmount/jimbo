@@ -41,7 +41,7 @@ use crate::engine::{
         },
         search::{MacroSearch, SearchSummary},
     },
-    micro::{Action as MicroAction, Micro, Plan},
+    micro::{Action as MicroAction, BlindIntent, Micro, Plan},
 };
 
 /// Hard limits for one simulated run.
@@ -567,9 +567,10 @@ pub fn apply_micro_plan(game: &Game, plan: &Plan) -> Result<AppliedMicroPlan, Mi
 /// Roll a run out from `game` under the baseline macro policy and Micro.
 ///
 /// The input is cloned, so the caller's state is untouched. Blind decisions
-/// use [`Micro::decide`] and [`apply_micro_plan`], while every non-blind
-/// decision uses `macros.run_action`. The rollout stops at `End`, `ante_cap`,
-/// or the step caps in `config`.
+/// use [`Macro::blind_intent`] to pick [`Micro::decide_with_intent`] when an
+/// intent is present and [`Micro::decide`] otherwise, then [`apply_micro_plan`].
+/// Every non-blind decision uses `macros.run_action`. The rollout stops at
+/// `End`, `ante_cap`, or the step caps in `config`.
 pub fn rollout(
     game: &Game,
     config: &RunConfig,
@@ -583,8 +584,11 @@ pub fn rollout(
         macros,
         Exploration::disabled(),
         None,
-        |state| {
-            let plan = micro.decide(state);
+        |state, intent| {
+            let plan = match intent {
+                Some(intent) => micro.decide_with_intent(state, intent),
+                None => micro.decide(state),
+            };
             let applied =
                 apply_micro_plan(state, &plan).map_err(|error| error.message().to_string())?;
             *state = applied.game;
@@ -596,13 +600,15 @@ pub fn rollout(
 /// Play one run from ante 1 until it wins, loses, or hits a cap.
 ///
 /// `apply_blind_step` must play or discard exactly once in the current blind
-/// and update `game` to the resulting state. It may return an error after
+/// and update `game` to the resulting state. It receives Macro's optional
+/// [`BlindIntent`]: `Some` asks for [`Micro::decide_with_intent`], while `None`
+/// keeps the existing [`Micro::decide`] path. It may return an error after
 /// recording its own diagnostics; the loop then stops.
 pub fn play_run(
     game: &mut Game,
     config: &RunConfig,
     macros: &Macro,
-    mut apply_blind_step: impl FnMut(&mut Game) -> Result<(), String>,
+    mut apply_blind_step: impl FnMut(&mut Game, Option<BlindIntent>) -> Result<(), String>,
 ) -> Result<RunOutcome, RunError> {
     play_run_logged(
         game,
@@ -610,7 +616,7 @@ pub fn play_run(
         macros,
         Exploration::disabled(),
         None,
-        move |game| apply_blind_step(game).map(|()| None),
+        move |game, intent| apply_blind_step(game, intent).map(|()| None),
     )
 }
 
@@ -623,8 +629,9 @@ pub fn play_run(
 /// and step, so the same inputs reproduce the same action sequence. Blind
 /// stages are always left to `apply_blind_step` (Micro).
 ///
-/// The blind callback may return a [`MicroSummary`] for the blind-step record;
-/// return `None` when logging is disabled or no summary is available.
+/// The blind callback receives Macro's optional [`BlindIntent`] for the step
+/// and may return a [`MicroSummary`] for the blind-step record; return `None`
+/// when logging is disabled or no summary is available.
 ///
 /// Reward convention: intermediate steps are `0.0`; a win is `+1.0`, a loss is
 /// `-1.0`, and a harness step cap is `0.0` with `win = null`. `final_ante` is
@@ -640,7 +647,7 @@ pub fn play_run_logged(
     macros: &Macro,
     exploration: Exploration,
     logging: Option<RunLogging<'_>>,
-    apply_blind_step: impl FnMut(&mut Game) -> Result<Option<MicroSummary>, String>,
+    apply_blind_step: impl FnMut(&mut Game, Option<BlindIntent>) -> Result<Option<MicroSummary>, String>,
 ) -> Result<RunOutcome, RunError> {
     play_run_inner(
         game,
@@ -665,7 +672,7 @@ pub fn play_run_searched(
     exploration: Exploration,
     logging: Option<RunLogging<'_>>,
     search: &MacroSearch<'_>,
-    apply_blind_step: impl FnMut(&mut Game) -> Result<Option<MicroSummary>, String>,
+    apply_blind_step: impl FnMut(&mut Game, Option<BlindIntent>) -> Result<Option<MicroSummary>, String>,
 ) -> Result<RunOutcome, RunError> {
     play_run_inner(
         game,
@@ -685,7 +692,10 @@ fn play_run_inner(
     exploration: Exploration,
     mut logging: Option<RunLogging<'_>>,
     search: Option<&MacroSearch<'_>>,
-    mut apply_blind_step: impl FnMut(&mut Game) -> Result<Option<MicroSummary>, String>,
+    mut apply_blind_step: impl FnMut(
+        &mut Game,
+        Option<BlindIntent>,
+    ) -> Result<Option<MicroSummary>, String>,
 ) -> Result<RunOutcome, RunError> {
     let started = Instant::now();
     let log_search = logging.is_some();
@@ -785,7 +795,8 @@ fn play_run_inner(
                     .then(|| PendingTransition::capture(game, None, Some(&micro_context)));
                 let blind_ante = game.ante_current.as_usize();
                 let blind_name = game.blind.map(|blind| blind_key(blind).to_string());
-                let micro = apply_blind_step(game).map_err(RunError::BlindFailed)?;
+                let intent = macros.blind_intent(game);
+                let micro = apply_blind_step(game, intent).map_err(RunError::BlindFailed)?;
                 if let Some(summary) = micro.as_ref() {
                     if summary.outcome.cleared_blind || summary.outcome.lost_run {
                         micro_context.last_blind = Some(LastBlindFeedback {
@@ -987,7 +998,10 @@ mod tests {
     };
 
     use balatro_rs::{
-        joker::{Jokers, TheJoker},
+        available::Available,
+        card::{Card, Suit, Value},
+        deck::Deck,
+        joker::{Dna, Jokers, TheJoker, TradingCard},
         shop::ShopOffer,
     };
 
@@ -1158,10 +1172,11 @@ mod tests {
                 run_id: "test-run".to_string(),
                 seed: 0x5EED,
             }),
-            |game| {
+            |game, _intent| {
                 game.stage = Stage::End(End::Lose);
                 Ok(Some(MicroSummary {
                     action: "play".to_string(),
+                    intent: None,
                     predicted: Some(120.0),
                     p_clear: Some(0.5),
                     expected_cash: Some(3.0),
@@ -1271,7 +1286,7 @@ mod tests {
                 run_id: "micro-context".to_string(),
                 seed: 0x5EED,
             }),
-            |game| {
+            |game, _intent| {
                 blind_count += 1;
                 let config = MicroConfigSummary {
                     worlds: 1,
@@ -1284,6 +1299,7 @@ mod tests {
                     game.stage = Stage::PostBlind();
                     Ok(Some(MicroSummary {
                         action: "play".to_string(),
+                        intent: None,
                         predicted: Some(50.0),
                         p_clear: Some(1.0),
                         expected_cash: Some(3.0),
@@ -1300,6 +1316,7 @@ mod tests {
                     game.stage = Stage::End(End::Lose);
                     Ok(Some(MicroSummary {
                         action: "play".to_string(),
+                        intent: None,
                         predicted: None,
                         p_clear: Some(0.0),
                         expected_cash: Some(0.0),
@@ -1383,7 +1400,7 @@ mod tests {
                 seed: 0x5EED,
             }),
             &search,
-            |game| {
+            |game, _intent| {
                 game.stage = Stage::End(End::Lose);
                 Ok(None)
             },
@@ -1478,7 +1495,7 @@ mod tests {
                 seed: 0x5EED,
             }),
             &search,
-            |game| {
+            |game, _intent| {
                 game.stage = Stage::End(End::Lose);
                 Ok(None)
             },
@@ -1524,7 +1541,7 @@ mod tests {
                     run_id: "explore-run".to_string(),
                     seed: 0x5EED,
                 }),
-                |game| {
+                |game, _intent| {
                     game.stage = Stage::End(End::Lose);
                     Ok(None)
                 },
@@ -1583,7 +1600,7 @@ mod tests {
                 run_id: "explore-run".to_string(),
                 seed: 0x5EED,
             }),
-            |game| {
+            |game, _intent| {
                 game.stage = Stage::End(End::Lose);
                 Ok(None)
             },
@@ -1622,7 +1639,7 @@ mod tests {
             &mut plain_game,
             &RunConfig::new(1),
             &Macro::default(),
-            |game| {
+            |game, _intent| {
                 game.stage = Stage::End(End::Lose);
                 Ok(())
             },
@@ -1634,7 +1651,7 @@ mod tests {
             &Macro::default(),
             Exploration::disabled(),
             None,
-            |game| {
+            |game, _intent| {
                 game.stage = Stage::End(End::Lose);
                 Ok(None)
             },
@@ -1648,6 +1665,136 @@ mod tests {
         assert_eq!(plain.steps, logged.steps);
         assert_eq!(plain.macro_counts, logged.macro_counts);
         assert_eq!(plain_game.stage, logged_game.stage);
+    }
+
+    fn blind_setup_game(joker: Jokers) -> Game {
+        let mut game = Game::new(GameConfig::new());
+        game.stage = Stage::Blind(Blind::Small);
+        game.blind = Some(Blind::Small);
+        game.available = Available::from_cards(vec![
+            (Card::new(Value::Two, Suit::Club), false),
+            (Card::new(Value::King, Suit::Heart), false),
+        ]);
+        game.deck = Deck::new();
+        game.jokers = vec![joker];
+        game.effect_registry
+            .register_jokers(game.jokers.clone(), &game.clone());
+        game.plays = 4;
+        game.discards_remaining = game.discards_per_round();
+        game
+    }
+
+    #[test]
+    fn macro_intent_reaches_the_run_loop_and_round_trips() {
+        let micro = tiny_micro();
+        for (joker, expected_intent, expected_action, expected_plan) in [
+            (
+                Jokers::Dna(Dna::default()),
+                BlindIntent::Setup {
+                    play_count: 1,
+                    discard_count: 0,
+                },
+                "play",
+                "play:1",
+            ),
+            (
+                Jokers::TradingCard(TradingCard::default()),
+                BlindIntent::Setup {
+                    play_count: 0,
+                    discard_count: 1,
+                },
+                "discard",
+                "discard:1",
+            ),
+        ] {
+            let path = temp_log_path();
+            let mut logger = TransitionLogger::create(&path).expect("create log");
+            let mut game = blind_setup_game(joker);
+            let mut seen_intents = Vec::new();
+            let mut seen_plans = Vec::new();
+
+            play_run_logged(
+                &mut game,
+                &RunConfig::new(1),
+                &Macro::default(),
+                Exploration::disabled(),
+                Some(RunLogging {
+                    logger: &mut logger,
+                    run_id: "intent-run".to_string(),
+                    seed: 1,
+                }),
+                |state, intent| {
+                    seen_intents.push(intent);
+                    let plan = match intent {
+                        Some(intent) => micro.decide_with_intent(state, intent),
+                        None => micro.decide(state),
+                    };
+                    seen_plans.push(match &plan.action {
+                        MicroAction::Play => format!("play:{}", plan.play_count),
+                        MicroAction::Discard(indices) => format!("discard:{}", indices.len()),
+                    });
+                    let action = match &plan.action {
+                        MicroAction::Play => "play",
+                        MicroAction::Discard(_) => "discard",
+                    }
+                    .to_string();
+
+                    let applied = apply_micro_plan(state, &plan)
+                        .map_err(|error| error.message().to_string())?;
+                    *state = applied.game;
+                    state.stage = Stage::End(End::Lose);
+                    Ok(Some(MicroSummary {
+                        action,
+                        intent,
+                        predicted: None,
+                        p_clear: Some(1.0),
+                        expected_cash: Some(0.0),
+                        config: MicroConfigSummary {
+                            worlds: 1,
+                            risk_epsilon: 0.0,
+                            recursive_depth: 0,
+                            search_budget_ms: None,
+                            fast_scoring: true,
+                        },
+                        outcome: MicroOutcome {
+                            cleared_blind: false,
+                            lost_run: true,
+                            score_delta: None,
+                            money_delta: 0,
+                            margin: None,
+                        },
+                    }))
+                },
+            )
+            .expect("logged run");
+
+            logger.flush().expect("flush");
+            drop(logger);
+
+            assert_eq!(
+                seen_intents[0],
+                Some(expected_intent),
+                "the run loop must pass Macro's intent before the blind step"
+            );
+            assert_eq!(
+                seen_plans[0], expected_plan,
+                "Micro must apply the Setup shape the intent requests"
+            );
+
+            let records = logged_records(&path);
+            let blind = records
+                .iter()
+                .find(|record| record["stage"] == "blind")
+                .expect("blind record");
+            assert_eq!(blind["micro"]["action"], expected_action);
+            assert_eq!(
+                blind["micro"]["intent"],
+                serde_json::to_value(expected_intent).expect("intent JSON"),
+                "the optional intent must round-trip inside the micro mapping"
+            );
+
+            fs::remove_file(path).ok();
+        }
     }
 
     #[test]

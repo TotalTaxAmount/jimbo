@@ -43,6 +43,8 @@ pub use search::{
 
 use balatro_rs::{game::Game, stage::Stage};
 
+use crate::engine::micro::BlindIntent;
+
 /// Tunables for the run-level policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacroConfig {
@@ -87,5 +89,147 @@ impl Macro {
     /// One shop purchase decision, or `None` to leave the shop.
     pub fn shop_action(&self, game: &Game) -> Option<MacroAction> {
         policy::shop_action_with_floor(game, self.config.interest_floor)
+    }
+
+    /// The blind intent Macro wants Micro to plan for, if any.
+    ///
+    /// `None` means "use the existing Micro planner unchanged". Only the
+    /// first-hand DNA and first-discard Trading Card setup rules are wired so
+    /// far; clear/farm/dig selection is deliberately left to future work.
+    pub fn blind_intent(&self, game: &Game) -> Option<BlindIntent> {
+        if !matches!(game.stage, Stage::Blind(_)) {
+            return None;
+        }
+        let has_joker = |id: &str| game.jokers.iter().any(|joker| joker.id() == id);
+        let hand_non_empty = !game.available.cards().is_empty();
+
+        // DNA only pays on the first hand, and it must be a play.
+        if has_joker("j_dna")
+            && game.hands_played_this_round == 0
+            && game.plays > 0
+            && hand_non_empty
+        {
+            return Some(BlindIntent::Setup {
+                play_count: 1,
+                discard_count: 0,
+            });
+        }
+
+        // Trading Card only pays on the first discard. After the first hand
+        // has been consumed the DNA branch no longer applies, so the opening
+        // discard can still use this setup.
+        if has_joker("j_trading")
+            && game.discards_remaining == game.discards_per_round()
+            && game.discards_remaining > 0
+            && hand_non_empty
+        {
+            return Some(BlindIntent::Setup {
+                play_count: 0,
+                discard_count: 1,
+            });
+        }
+
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use balatro_rs::{
+        available::Available,
+        card::{Card, Suit, Value},
+        config::Config as GameConfig,
+        deck::Deck,
+        joker::{Dna, Jokers, TradingCard},
+        stage::Blind,
+    };
+
+    use super::*;
+
+    fn blind_game(jokers: Vec<Jokers>, stage: Stage) -> Game {
+        let mut game = Game::new(GameConfig::new());
+        game.stage = stage;
+        game.blind = Some(Blind::Small);
+        game.available = Available::from_cards(vec![
+            (Card::new(Value::Ace, Suit::Heart), false),
+            (Card::new(Value::King, Suit::Club), false),
+        ]);
+        game.deck = Deck::new();
+        game.jokers = jokers;
+        game
+    }
+
+    fn dna() -> Jokers {
+        Jokers::Dna(Dna::default())
+    }
+
+    fn trading_card() -> Jokers {
+        Jokers::TradingCard(TradingCard::default())
+    }
+
+    #[test]
+    fn dna_on_the_first_hand_requests_a_one_card_play() {
+        let game = blind_game(vec![dna()], Stage::Blind(Blind::Small));
+        assert_eq!(game.hands_played_this_round, 0);
+        assert_eq!(
+            Macro::default().blind_intent(&game),
+            Some(BlindIntent::Setup {
+                play_count: 1,
+                discard_count: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn dna_after_the_first_hand_requests_no_intent() {
+        let mut game = blind_game(vec![dna()], Stage::Blind(Blind::Small));
+        game.hands_played_this_round = 1;
+        assert_eq!(Macro::default().blind_intent(&game), None);
+    }
+
+    #[test]
+    fn trading_card_on_the_first_discard_requests_a_one_card_discard() {
+        let game = blind_game(vec![trading_card()], Stage::Blind(Blind::Small));
+        assert_eq!(
+            game.discards_remaining,
+            game.discards_per_round(),
+            "a fresh blind starts with its full discard allowance"
+        );
+        assert_eq!(
+            Macro::default().blind_intent(&game),
+            Some(BlindIntent::Setup {
+                play_count: 0,
+                discard_count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn trading_card_after_the_first_discard_requests_no_intent() {
+        let mut game = blind_game(vec![trading_card()], Stage::Blind(Blind::Small));
+        game.discards_remaining -= 1;
+        assert_eq!(Macro::default().blind_intent(&game), None);
+    }
+
+    #[test]
+    fn dna_wins_over_trading_card_on_the_first_hand() {
+        let game = blind_game(vec![dna(), trading_card()], Stage::Blind(Blind::Small));
+        assert_eq!(
+            Macro::default().blind_intent(&game),
+            Some(BlindIntent::Setup {
+                play_count: 1,
+                discard_count: 0,
+            }),
+            "the first hand is DNA's window; Trading Card can act on the first discard after it"
+        );
+    }
+
+    #[test]
+    fn non_blind_stages_and_unrelated_jokers_request_no_intent() {
+        let shop = blind_game(vec![dna(), trading_card()], Stage::Shop());
+        assert_eq!(Macro::default().blind_intent(&shop), None);
+
+        let unrelated = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+        assert_eq!(Macro::default().blind_intent(&unrelated), None);
     }
 }

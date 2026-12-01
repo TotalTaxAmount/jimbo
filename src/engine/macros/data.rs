@@ -101,6 +101,7 @@ use super::{
     observation::MacroObservation,
     search::SearchSummary,
 };
+use crate::engine::micro::BlindIntent;
 
 /// Version of the transition JSONL schema.
 ///
@@ -229,6 +230,10 @@ impl TransitionRecord {
 pub struct MicroSummary {
     /// `"play"` or `"discard"`.
     pub action: String,
+    /// Macro-selected blind intent that shaped this plan. Absent when Macro
+    /// used the existing Micro planner unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<BlindIntent>,
     pub predicted: Option<f64>,
     pub p_clear: Option<f64>,
     pub expected_cash: Option<f64>,
