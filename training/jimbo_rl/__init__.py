@@ -2,7 +2,8 @@
 
 This package is intentionally import-safe without PyTorch or NumPy installed:
 ``schema``, ``dataset``, and ``features`` use only the standard library.
-``model``, ``train``, ``evaluate``, and ``export_onnx`` require PyTorch.
+``model``, ``train``, ``evaluate``, ``closed_loop``, and ``export_onnx`` require
+PyTorch.
 """
 
 from __future__ import annotations

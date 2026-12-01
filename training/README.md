@@ -318,6 +318,74 @@ are computed on whichever split contains search-scored records; a split with
 none reports `count=0`. Pass `--checkpoint runs/value_batch31/best_policy.pt`
 to evaluate the policy-selected epoch instead of the value-selected `best.pt`.
 
+## Closed-loop evaluation
+
+`jimbo-env` owns a full run, including every blind stage, and prints one
+compact JSON object per line. The Python evaluator only chooses non-blind macro
+actions; no blind actions are sent by Python. Build the binary once from the
+repository root:
+
+```sh
+cargo build --release --bin jimbo-env
+```
+
+Then run the heuristic baseline and the trained pointer policy from
+`training/`:
+
+```sh
+cd training
+
+# Heuristic Macro/Micro baseline; no checkpoint is loaded.
+python -m jimbo_rl.closed_loop \
+  --policy heuristic \
+  --seeds 1 2 3 4 5 \
+  --ante-cap 8 \
+  --config datasets/stage3/bench.yaml \
+  --env-bin target/release/jimbo-env \
+  --output runs/closed_loop_heuristic.json
+
+# Trained policy; greedy action choice.
+python -m jimbo_rl.closed_loop \
+  --policy model \
+  --checkpoint datasets/runs/stage3_best_policy.pt \
+  --seeds 1 2 3 4 5 \
+  --ante-cap 8 \
+  --config datasets/stage3/bench.yaml \
+  --env-bin target/release/jimbo-env \
+  --device cpu \
+  --temperature 0.0 \
+  --output runs/closed_loop_model.json
+```
+
+Relative input paths are resolved against the current directory first and the
+repository root second, so the commands above work from either `training/` or
+the repository root. `--output` stays relative to the current directory.
+
+The model is loaded once (model config and weights from the checkpoint), kept
+in eval mode, and scores the env's legal macro actions with the pointer policy
+head. `--temperature 0.0` is greedy argmax; a positive value samples
+`softmax(logits / temperature)`. The checkpoint must contain policy-head
+weights; checkpoints without them are rejected instead of running a randomly
+initialized policy.
+
+Each episode reports `seed`, `win`, `final_ante`, `end_reason`, and `steps`.
+The JSON summary aggregates successful episodes:
+
+- `win_rate` and `wins`/`episodes`;
+- mean, median, p90, and max final ante;
+- `P(ante >= 8)`, and the same for 10, 15, 20, 30, and 38;
+- mean steps and end-reason counts.
+
+Failures are listed separately with their seed, error, and a stderr tail, and
+are excluded from the metrics. The command continues with the remaining seeds
+unless `--fail-fast` is passed. `--seeds` also accepts comma lists
+(`--seeds 1,2,3`), or use `--seed-start`/`--seed-count`.
+
+For a single saved state, `--fixture PATH` runs one episode and ignores seeds;
+the fixture's cap and seed win. Other useful flags are `--max-steps` and
+`--torch-threads`. Run heuristic and model as separate invocations and compare
+their JSON reports.
+
 ## Optional ONNX export
 
 ```sh
@@ -348,6 +416,8 @@ dict-order independence, unknown buckets, hidden card/Joker masking, v2
 Micro-context validation and phase gating, action-feature encoding, and soft
 policy-target construction. The PyTorch tests cover the shared-trunk pointer
 scorer, masked policy loss, ranking metrics, and value-only compatibility.
+`test_closed_loop.py` covers greedy and temperature action selection, aggregate
+metrics, and the `jimbo-env` line protocol with a fake process.
 
 ## Compatibility and limitations
 
