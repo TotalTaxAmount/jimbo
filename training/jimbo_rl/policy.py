@@ -2,7 +2,7 @@
 
 This module is intentionally standard-library only. It turns one legal macro
 action (or one blind intent pseudo-action) into a stable, finite feature vector
-and turns either a search summary or a logged blind decision into a target
+and turns either a search summary or a logged decision into a target
 distribution.
 
 Action features contain only action structure: the action kind, a small slot
@@ -22,8 +22,13 @@ ante cap, with the cap taken from ``search.ante_cap`` or the observation's
 
 Blind records without search stats use behavior-cloning targets instead: a
 one-hot over a fixed candidate intent set when ``micro.intent`` is logged, or a
-one-hot over the logged legal :class:`UseConsumable` actions. Value-only
-records keep their existing labels and simply have no policy target.
+one-hot over the logged legal :class:`UseConsumable` actions. Other macro
+records without search stats and with a valid ``chosen_action_index`` use a
+one-hot over their logged legal actions, so heuristic and non-exploratory
+exploration decisions act as a bootstrap prior. Exploratory records never get
+a behavior target because their actions are random; search targets still apply
+to them because search stats are counterfactual. Value-only records keep their
+existing labels and simply have no policy target.
 """
 
 from __future__ import annotations
@@ -408,7 +413,7 @@ def encode_action(
 
 @dataclass(frozen=True)
 class PolicyTarget:
-    """Soft action target for one state with evaluated search actions."""
+    """Action target for one state with logged legal actions."""
 
     action_features: tuple[tuple[float, ...], ...]
     action_mask: tuple[bool, ...]
@@ -704,7 +709,7 @@ def _build_legal_action_target(
     stage: str,
     observation: Any,
 ) -> PolicyTarget:
-    """One-hot behavior target over the logged legal blind actions."""
+    """One-hot behavior target over the logged legal actions."""
 
     action_features = tuple(
         encode_action(action, stage=stage, observation=observation)
@@ -732,12 +737,15 @@ def _build_legal_action_target(
 
 
 def build_behavior_target(record: Mapping[str, Any]) -> PolicyTarget | None:
-    """Build a one-hot behavior-cloning target for a blind record.
+    """Build a one-hot behavior-cloning target for a logged decision.
 
     Search records are handled by :func:`build_policy_target`; this helper
-    returns ``None`` when ``record.search.stats`` exists. Blind Micro steps with
-    ``micro.intent`` use the fixed intent candidate set. Blind macro consumable
-    steps use their logged legal actions. Other records return ``None``.
+    returns ``None`` when ``record.search.stats`` exists. Exploratory records
+    return ``None`` too, because their actions are random and should not be
+    cloned. Blind Micro steps with ``micro.intent`` use the fixed intent
+    candidate set. Any other record with a valid ``chosen_action_index`` and
+    non-empty ``legal_actions`` uses a one-hot over those actions. Other
+    records return ``None``.
     """
 
     search = _record_get(record, "search")
@@ -745,14 +753,16 @@ def build_behavior_target(record: Mapping[str, Any]) -> PolicyTarget | None:
     if isinstance(stats, Sequence) and not isinstance(stats, (str, bytes, bytearray)):
         return None
 
-    stage, observation = _resolve_stage(record)
-    if stage != "blind":
+    if _record_get(record, "exploratory", False):
         return None
 
-    micro = _record_get(record, "micro")
-    intent = micro.get("intent") if isinstance(micro, Mapping) else None
-    if intent is not None:
-        return _build_intent_target(intent, stage=stage, observation=observation)
+    stage, observation = _resolve_stage(record)
+
+    if stage == "blind":
+        micro = _record_get(record, "micro")
+        intent = micro.get("intent") if isinstance(micro, Mapping) else None
+        if intent is not None:
+            return _build_intent_target(intent, stage=stage, observation=observation)
 
     chosen_index = _as_int(_record_get(record, "chosen_action_index"))
     legal_actions = _record_get(record, "legal_actions")
@@ -781,12 +791,16 @@ def build_policy_target(
     min_signal: float = 1.0,
     min_trials: int = 2,
 ) -> PolicyTarget | None:
-    """Build a policy target for search or blind behavior-cloning records.
+    """Build a policy target for search or behavior-cloning records.
 
     When ``record.search.stats`` exists, this is the existing soft search
-    target and ``min_signal``/``min_trials`` apply. Otherwise blind records use
-    a one-hot behavior target; those thresholds are not applied to behavior
-    targets.
+    target and ``min_signal``/``min_trials`` apply; search takes precedence
+    over behavior cloning and remains available on exploratory records because
+    search stats are counterfactual. Otherwise non-exploratory records with a
+    logged ``chosen_action_index`` use a one-hot behavior target, including
+    ordinary macro stages and blind consumable decisions. Blind records may
+    instead use a fixed intent candidate set when ``micro.intent`` is logged;
+    behavior thresholds do not apply to any behavior target.
     """
 
     if not math.isfinite(temperature) or temperature <= 0.0:

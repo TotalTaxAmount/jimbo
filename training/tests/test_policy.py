@@ -285,6 +285,27 @@ class BehaviorTargetTestCase(unittest.TestCase):
             "search": None,
         }
 
+    def _macro_record(
+        self,
+        stage: str,
+        *,
+        chosen_index: int | None = 1,
+        exploratory: bool = False,
+        search=None,
+    ):
+        actions = [
+            _action(0, f"{stage}:reroll", "Reroll"),
+            _action(1, f"{stage}:leave", "LeaveShop"),
+        ]
+        return {
+            "stage": stage,
+            "observation": {"stage": stage},
+            "legal_actions": actions,
+            "chosen_action_index": chosen_index,
+            "exploratory": exploratory,
+            "search": search,
+        }
+
     def test_intent_target_uses_fixed_candidates_and_one_hot(self) -> None:
         intent = {"Dig": {"risk_floor": 0.8, "max_discards": 2, "max_hands": 2}}
         target = build_behavior_target(self._blind_record(micro={"intent": intent}))
@@ -391,6 +412,102 @@ class BehaviorTargetTestCase(unittest.TestCase):
                 self._blind_record(micro={"action": "play", "intent": None})
             )
         )
+
+    def test_non_blind_shop_record_gets_one_hot_behavior_target(self) -> None:
+        record = self._macro_record("shop", chosen_index=1)
+
+        target = build_policy_target(record)
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.stage, "shop")
+        self.assertEqual(target.keys, ("shop:reroll", "shop:leave"))
+        self.assertEqual(target.legal_indices, (0, 1))
+        self.assertEqual(target.action_mask, (True, True))
+        self.assertEqual(target.target_probs, (0.0, 1.0))
+        self.assertEqual(target.utilities, target.target_probs)
+        self.assertEqual(target.chosen_index, 1)
+        self.assertEqual(target.best_index, 1)
+        self.assertEqual(len(target.action_features), 2)
+        self.assertEqual(
+            target.action_features[0][ACTION_KINDS.index("Reroll")], 1.0
+        )
+        self.assertEqual(
+            target.action_features[1][ACTION_KINDS.index("LeaveShop")], 1.0
+        )
+
+        self.assertEqual(build_behavior_target(record), target)
+
+    def test_pack_open_and_blind_wrapper_stages_get_behavior_targets(self) -> None:
+        for stage in ("pack_open", "pre_blind", "post_blind"):
+            with self.subTest(stage=stage):
+                record = self._macro_record(stage, chosen_index=0)
+                target = build_behavior_target(record)
+                self.assertIsNotNone(target)
+                assert target is not None
+                self.assertEqual(target.stage, stage)
+                self.assertEqual(target.chosen_index, 0)
+                self.assertEqual(target.best_index, 0)
+                self.assertEqual(target.target_probs, (1.0, 0.0))
+                self.assertEqual(target.utilities, target.target_probs)
+                self.assertEqual(target.action_mask, (True, True))
+
+    def test_exploratory_record_without_search_has_no_behavior_target(self) -> None:
+        record = self._macro_record("shop", exploratory=True)
+        self.assertIsNone(build_behavior_target(record))
+        self.assertIsNone(build_policy_target(record))
+
+        blind_actions = [
+            _action(
+                0,
+                "use_consumable:0:[0]",
+                {"UseConsumable": {"index": 0, "targets": [0]}},
+            )
+        ]
+        blind = self._blind_record(legal_actions=blind_actions, chosen_index=0)
+        blind["exploratory"] = True
+        self.assertIsNone(build_policy_target(blind))
+
+        intent = self._blind_record(micro={"intent": "Clear"})
+        intent["exploratory"] = True
+        self.assertIsNone(build_policy_target(intent))
+
+    def test_exploratory_record_with_search_keeps_soft_search_target(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        stats = [
+            _stat("a", 0, mean_final_ante=1.0, final_antes=(1,)),
+            _stat("b", 1, mean_final_ante=5.0, final_antes=(5,)),
+        ]
+        record = _record(actions, stats, chosen_key="b")
+        record["exploratory"] = True
+
+        target = build_policy_target(record, min_signal=0.1)
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.keys, ("a", "b"))
+        self.assertEqual(target.chosen_index, 1)
+        self.assertAlmostEqual(sum(target.target_probs), 1.0)
+        self.assertGreater(target.target_probs[1], target.target_probs[0])
+
+    def test_search_target_takes_precedence_over_macro_behavior(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        stats = [
+            _stat("a", 0, mean_final_ante=1.0, final_antes=(1,)),
+            _stat("b", 1, mean_final_ante=5.0, final_antes=(5,)),
+        ]
+        record = _record(actions, stats, chosen_key="a")
+        record["chosen_action_index"] = 1
+        record["exploratory"] = False
+
+        target = build_policy_target(record, min_signal=0.1)
+        self.assertIsNotNone(target)
+        assert target is not None
+        # The soft search target wins: chosen_key selects the logged action and
+        # the search best index is independent of chosen_action_index.
+        self.assertEqual(target.chosen_index, 0)
+        self.assertEqual(target.best_index, 1)
+        self.assertAlmostEqual(sum(target.target_probs), 1.0)
+        self.assertLess(target.target_probs[0], 1.0)
+        self.assertGreater(target.target_probs[1], target.target_probs[0])
 
     def test_search_stats_take_priority_over_behavior(self) -> None:
         actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
@@ -669,7 +786,7 @@ class DatasetPolicyIntegrationTestCase(unittest.TestCase):
         build = build_runs([record], include_incomplete=True)
         return build.runs[0]
 
-    def test_policy_is_attached_only_to_records_with_stats(self) -> None:
+    def test_search_policy_attachment_and_disabling(self) -> None:
         stats = [
             _stat(
                 "buy_joker:0",
@@ -696,6 +813,7 @@ class DatasetPolicyIntegrationTestCase(unittest.TestCase):
         )
         self.assertEqual(samples[0].policy.chosen_index, 0)
 
+        # The fixture record is exploratory, so behavior cloning is skipped.
         without_search = self._run_with_search(None)
         self.assertIsNone(list(iter_samples([without_search]))[0].policy)
 
@@ -719,6 +837,67 @@ class DatasetPolicyIntegrationTestCase(unittest.TestCase):
         self.assertIsNotNone(samples[0].policy)
         self.assertTrue(samples[1].is_next_observation)
         self.assertIsNone(samples[1].policy)
+
+    def test_policy_is_attached_to_heuristic_macro_records(self) -> None:
+        record = dataclasses.replace(
+            self.records[0], search=None, exploratory=False
+        )
+        run = build_runs([record], include_incomplete=True).runs[0]
+
+        sample = list(iter_samples([run]))[0]
+        self.assertFalse(sample.exploratory)
+        self.assertIsNotNone(sample.policy)
+        assert sample.policy is not None
+        self.assertEqual(
+            sample.policy.keys,
+            tuple(action["key"] for action in record.legal_actions),
+        )
+        self.assertEqual(
+            sample.policy.legal_indices,
+            tuple(range(len(record.legal_actions))),
+        )
+        self.assertEqual(sample.policy.chosen_index, record.chosen_action_index)
+        self.assertEqual(sample.policy.best_index, record.chosen_action_index)
+        self.assertEqual(sample.policy.target_probs[0], 1.0)
+        self.assertEqual(sum(sample.policy.target_probs), 1.0)
+        self.assertEqual(
+            sample.policy.action_mask,
+            tuple(True for _ in record.legal_actions),
+        )
+
+    def test_exploratory_macro_record_without_search_has_no_policy(self) -> None:
+        record = dataclasses.replace(
+            self.records[0], search=None, exploratory=True
+        )
+        run = build_runs([record], include_incomplete=True).runs[0]
+
+        sample = list(iter_samples([run]))[0]
+        self.assertTrue(sample.exploratory)
+        self.assertIsNone(sample.policy)
+
+    def test_exploratory_macro_record_with_search_keeps_search_policy(self) -> None:
+        stats = [
+            _stat("buy_joker:0", 0, mean_final_ante=1.0, final_antes=(1,)),
+            _stat("leave_shop", 8, mean_final_ante=6.0, final_antes=(6,)),
+        ]
+        record = dataclasses.replace(
+            self.records[0],
+            search={"chosen_key": "leave_shop", "stats": stats},
+            exploratory=True,
+        )
+        run = build_runs([record], include_incomplete=True).runs[0]
+
+        sample = list(iter_samples([run]))[0]
+        self.assertTrue(sample.exploratory)
+        self.assertIsNotNone(sample.policy)
+        assert sample.policy is not None
+        self.assertEqual(sample.policy.keys, ("buy_joker:0", "leave_shop"))
+        self.assertEqual(sample.policy.chosen_index, 1)
+        self.assertEqual(sample.policy.best_index, 1)
+        self.assertAlmostEqual(sum(sample.policy.target_probs), 1.0)
+        self.assertGreater(
+            sample.policy.target_probs[1], sample.policy.target_probs[0]
+        )
 
     def _blind_run(self, **changes):
         base = dataclasses.replace(

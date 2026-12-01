@@ -313,6 +313,23 @@ class EncodeRunsTestCase(unittest.TestCase):
         self.assertEqual(tuple(data.action_features.shape), (1, 5, ACTION_FEATURE_DIM))
         self.assertEqual(data.action_mask.sum(dim=1).tolist(), [5])
 
+    def test_macro_behavior_target_sets_policy_loss_mask(self) -> None:
+        actions = [
+            _action(0, "cash_out", "CashOut"),
+            _action(1, "buy_joker:0", {"BuyJoker": 0}),
+        ]
+        record = _record(actions, None)
+        record.chosen_action_index = 1
+        data = encode_runs([_run([record])])
+
+        self.assertEqual(data.action_count, 2)
+        self.assertEqual(data.policy_loss_mask.tolist(), [True])
+        self.assertEqual(data.policy_chosen.tolist(), [1])
+        self.assertEqual(data.policy_best.tolist(), [1])
+        self.assertEqual(data.policy_targets[0].tolist(), [0.0, 1.0])
+        self.assertEqual(data.policy_utilities[0].tolist(), [0.0, 1.0])
+        self.assertEqual(data.action_mask.sum(dim=1).tolist(), [2])
+
     def test_empty_dataset_and_disabled_policy(self) -> None:
         empty = encode_runs([])
         self.assertEqual(len(empty), 0)

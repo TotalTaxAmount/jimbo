@@ -368,9 +368,10 @@ def iter_samples(
     explicitly asks for it. The default is one sample per transition, using the
     pre-action observation the chosen action was conditioned on.
 
-    ``policy`` is attached to the pre-action sample when the record carries
-    evaluated search stats. Blind records without search stats fall back to a
-    behavior-cloning target: a logged Micro intent or a chosen blind
+    ``policy`` is attached to the pre-action sample from evaluated search
+    stats, or from a one-hot behavior-cloning target when the sample is not
+    exploratory and the record logged a chosen action. Blind records without
+    search stats prefer a logged Micro intent, then a chosen blind
     ``UseConsumable`` action. The post-action ``next_observation`` sample is a
     different state and never inherits the pre-action record's policy target.
     """
