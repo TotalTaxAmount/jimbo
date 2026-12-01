@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 
+use balatro_types::Ante;
 use log::{debug, info};
 
 use balatro_rs::{
@@ -41,6 +42,22 @@ const STRONG_JOKER_SCORE: i32 = 200;
 /// policy spends an action (and possibly an inventory slot) on it.
 const DIRECT_CONSUMABLE_MIN: i32 = 300;
 
+/// Fortune Teller gains Mult from *any* Tarot, so a target-bearing Tarot is
+/// worth buying at a lower score than the usual direct-consumable threshold.
+const FORTUNE_TELLER_TAROT_MIN: i32 = 150;
+
+/// Extra direct-consumable value for a Planet that feeds Constellation, even
+/// when the run has not played that hand yet.
+const CONSTELLATION_PLANET_BONUS: i32 = 60;
+
+/// Boosts that make a scaling Joker's favourite pack worth opening.
+const HOLOGRAM_STANDARD_PACK_BONUS: i32 = 50;
+const FORTUNE_TELLER_ARCANA_PACK_BONUS: i32 = 25;
+const CONSTELLATION_CELESTIAL_PACK_BONUS: i32 = 25;
+
+/// A Standard pack's playing card is worth much more when it feeds Hologram.
+const HOLOGRAM_PLAYING_CARD_SCORE: i32 = 750;
+
 /// Consumables at or below this keep-value are disposable when the inventory
 /// is full and a better shop/pack option needs room. Played/levelled Planets
 /// score far above it, so they are protected.
@@ -54,9 +71,25 @@ const GOOD_PACK_SCORE: i32 = 95;
 /// down to the floor itself burns next-shop buying power for a weak shelf.
 const REROLL_SURPLUS: usize = 5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JokerRole {
+    Copy,
+    XMult,
+    ScalingMult,
+    FlatMult,
+    Chips,
+    Econ,
+    Utility,
+    Unusable,
+}
+
 /// Buy the best available upgrade while preserving the interest floor.
 pub fn shop_action(game: &Game) -> Option<MacroAction> {
-    shop_action_with_floor(game, INTEREST_FLOOR)
+    if game.ante_current < Ante::Two {
+        shop_action_with_floor(game, INTEREST_FLOOR)
+    } else {
+        shop_action_with_floor(game, INTEREST_FLOOR * 2)
+    }
 }
 
 /// Shop policy. Decision order:
@@ -65,11 +98,16 @@ pub fn shop_action(game: &Game) -> Option<MacroAction> {
 ///    Tarot/Spectral).
 /// 2. Sell an unusable Joker, or the worst Joker when a full lineup has a
 ///    clearly better shop replacement.
-/// 3. Buy a Joker, voucher, or booster pack.
-/// 4. Buy a direct Planet (played hands only) or valuable targetless
-///    Tarot/Spectral, selling junk consumables first when the inventory is
-///    full.
-/// 5. Reroll a weak shop while free rerolls or surplus cash above the reserve
+/// 3. Buy a Joker, voucher, or booster pack. Packs that feed an owned scaling
+///    Joker (Standard/Hologram, Arcana/Fortune Teller, Celestial/Constellation)
+///    get a category boost.
+/// 4. Buy an affordable shop playing card when Hologram is owned; every added
+///    card permanently scales it.
+/// 5. Buy a direct Planet (played hands only, or any Planet when it feeds
+///    Constellation) or valuable Tarot/Spectral (targetless, or target-bearing
+///    when it feeds Fortune Teller), selling junk consumables first when the
+///    inventory is full.
+/// 6. Reroll a weak shop while free rerolls or surplus cash above the reserve
 ///    last. There is deliberately no per-shop reroll cap.
 ///
 /// Returning `None` means "leave the shop". The caller maps that to
@@ -122,7 +160,7 @@ pub(super) fn shop_action_with_floor(game: &Game, interest_floor: usize) -> Opti
             "shop: sell unusable joker #{} {} (score {}); money {}",
             index,
             joker.name(),
-            joker_score(joker),
+            joker_score(&game, joker),
             game.money
         );
         return Some(MacroAction::SellJoker(index));
@@ -131,7 +169,7 @@ pub(super) fn shop_action_with_floor(game: &Game, interest_floor: usize) -> Opti
     // 2b. With a full lineup, sell the worst Joker first when the shop has a
     //     clearly better one. The next shop step buys the replacement.
     if let Some(index) = joker_upgrade_sell(game, interest_floor) {
-        let sold = joker_score(&game.jokers[index]);
+        let sold = joker_score(&game, &game.jokers[index]);
         let best = best_shop_joker_score(game, interest_floor)
             .map(|(score, _)| score)
             .unwrap_or_default();
@@ -150,7 +188,7 @@ pub(super) fn shop_action_with_floor(game: &Game, interest_floor: usize) -> Opti
             "shop: buy joker #{} {} (score {}); money {}",
             index,
             joker.name(),
-            joker_score(joker),
+            joker_score(&game, joker),
             game.money
         );
         return Some(MacroAction::BuyJoker(index));
@@ -168,13 +206,13 @@ pub(super) fn shop_action_with_floor(game: &Game, interest_floor: usize) -> Opti
         return Some(MacroAction::BuyVoucher(index));
     }
 
-    // 4. Booster packs. Opening a pack needs no inventory slot, so Celestial/
+    // 3. Booster packs. Opening a pack needs no inventory slot, so Celestial/
     //    Standard/Arcana/Spectral packs are never slot-gated. A Buffoon pack
     //    with a full Joker lineup is only bought when a current Joker can be
     //    sold for a clearly better pack Joker first.
     if let Some(candidate) = best_pack_candidate(game, interest_floor) {
         if let Some(index) = candidate.replace_joker {
-            let sold = joker_score(&game.jokers[index]);
+            let sold = joker_score(&game, &game.jokers[index]);
             info!(
                 "shop: sell joker #{} (score {sold}) for Buffoon pack #{} (score {}); money {}",
                 index, candidate.index, candidate.score, game.money
@@ -204,6 +242,17 @@ pub(super) fn shop_action_with_floor(game: &Game, interest_floor: usize) -> Opti
             game.money
         );
         return Some(MacroAction::BuyPack(candidate.index));
+    }
+
+    // 4. Feed Hologram by buying playing cards. Magic Trick shops put cards on
+    //    the shelf; every card added to the deck permanently raises Hologram's
+    //    xMult. Standard packs above are better value when both are available.
+    if let Some(index) = hologram_playing_card(game, interest_floor) {
+        info!(
+            "shop: buy playing card #{} {:?} of {:?} (Hologram); money {}",
+            index, game.shop.cards[index].item.value, game.shop.cards[index].item.suit, game.money
+        );
+        return Some(MacroAction::BuyPlayingCard(index));
     }
 
     // 5. Direct consumables. An active Planet or a valuable targetless
@@ -421,7 +470,7 @@ fn best_pack_candidate(game: &Game, floor: usize) -> Option<PackCandidate> {
                 .filter_map(|content| match content {
                     PackContent::Joker(joker) if jokers_full && !joker_fits(game, joker) => {
                         let (worst_index, worst_score) = worst_joker?;
-                        let score = joker_score(joker);
+                        let score = joker_score(&game, joker);
                         if score < MIN_JOKER_SCORE
                             || score < worst_score + upgrade_margin(worst_score)
                         {
@@ -436,7 +485,7 @@ fn best_pack_candidate(game: &Game, floor: usize) -> Option<PackCandidate> {
             let contents = contents?;
             let bonus = (contents / 50).clamp(0, 20);
             Some(PackCandidate {
-                score: pack_score(offer.item.category, offer.item.size) + bonus,
+                score: pack_score(game, offer.item.category, offer.item.size) + bonus,
                 index,
                 replace_joker,
             })
@@ -449,8 +498,11 @@ fn best_pack(game: &Game, floor: usize) -> Option<usize> {
     best_pack_candidate(game, floor).map(|candidate| candidate.index)
 }
 
-fn pack_score(category: PackCategory, size: PackSize) -> i32 {
-    let category = match category {
+/// Category prior for a booster pack, boosted when the pack feeds an owned
+/// scaling Joker: Standard into Hologram, Arcana into Fortune Teller, and
+/// Celestial into Constellation.
+fn pack_score(game: &Game, category: PackCategory, size: PackSize) -> i32 {
+    let base = match category {
         PackCategory::Buffoon => 100,
         // Spectral cards are run-defining; keep them at least on par with
         // Arcana instead of the old worst-category score.
@@ -461,7 +513,17 @@ fn pack_score(category: PackCategory, size: PackSize) -> i32 {
         PackCategory::Arcana => 80,
         PackCategory::Standard => 55,
     };
-    category
+    let feed = match category {
+        PackCategory::Standard if has_joker(game, "j_hologram") => HOLOGRAM_STANDARD_PACK_BONUS,
+        PackCategory::Arcana if has_joker(game, "j_fortune_teller") => {
+            FORTUNE_TELLER_ARCANA_PACK_BONUS
+        }
+        PackCategory::Celestial if has_joker(game, "j_constellation") => {
+            CONSTELLATION_CELESTIAL_PACK_BONUS
+        }
+        _ => 0,
+    };
+    base + feed
         + match size {
             PackSize::Mega => 3,
             PackSize::Jumbo => 2,
@@ -471,10 +533,14 @@ fn pack_score(category: PackCategory, size: PackSize) -> i32 {
 
 /// Best affordable direct consumable as `(shop index, value)`.
 ///
-/// Planets are only considered for hands the run actually plays/levels.
-/// Targetless Tarots/Spectrals are considered for immediate use from hand.
+/// Planets are only considered for hands the run actually plays/levels, unless
+/// the run owns Constellation (any Planet feeds it). Targetless Tarots are
+/// considered for immediate use from hand; owning Fortune Teller also makes
+/// target-bearing Tarots worth buying because the blind step will use them.
 fn best_direct_consumable(game: &Game, floor: usize) -> Option<(usize, i32)> {
     let discount = game.vouchers.discount_pct();
+    let feed_constellation = has_joker(game, "j_constellation");
+    let feed_fortune_teller = has_joker(game, "j_fortune_teller");
     game.shop
         .consumables
         .iter()
@@ -486,17 +552,27 @@ fn best_direct_consumable(game: &Game, floor: usize) -> Option<(usize, i32)> {
             }
             let value = match offer.item {
                 Consumable::Planet(planet) => {
-                    if !planet_is_active(game, planet) {
+                    if !feed_constellation && !planet_is_active(game, planet) {
                         return None;
                     }
-                    planet_score(game, planet)
+                    let score = planet_score(game, planet);
+                    if feed_constellation {
+                        score + CONSTELLATION_PLANET_BONUS
+                    } else {
+                        score
+                    }
                 }
                 Consumable::Tarot(tarot) => {
-                    if tarot.requires_hand() {
+                    if tarot.requires_hand() && !feed_fortune_teller {
                         return None;
                     }
                     let score = tarot_score(game, tarot);
-                    if score < DIRECT_CONSUMABLE_MIN {
+                    let min = if feed_fortune_teller {
+                        FORTUNE_TELLER_TAROT_MIN
+                    } else {
+                        DIRECT_CONSUMABLE_MIN
+                    };
+                    if score < min {
                         return None;
                     }
                     score
@@ -534,7 +610,7 @@ fn best_shop_joker_score(game: &Game, floor: usize) -> Option<(i32, usize)> {
         .enumerate()
         .filter_map(|(index, offer)| {
             let cost = offer.effective_cost(discount);
-            let score = joker_score(&offer.item);
+            let score = joker_score(&game, &offer.item);
             (score >= MIN_JOKER_SCORE && affordable(cost, game.money, floor))
                 .then_some((score, index))
         })
@@ -549,7 +625,7 @@ fn best_joker(game: &Game, floor: usize) -> Option<usize> {
         .enumerate()
         .filter_map(|(index, offer)| {
             let cost = offer.effective_cost(discount);
-            let score = joker_score(&offer.item);
+            let score = joker_score(&game, &offer.item);
             (score >= MIN_JOKER_SCORE
                 && affordable(cost, game.money, floor)
                 && joker_fits(game, &offer.item))
@@ -575,7 +651,7 @@ fn worst_non_negative_joker(game: &Game) -> Option<(usize, i32)> {
         .iter()
         .enumerate()
         .filter(|(_, joker)| joker.edition() != Edition::Negative)
-        .map(|(index, joker)| (index, joker_score(joker)))
+        .map(|(index, joker)| (index, joker_score(&game, joker)))
         .min_by_key(|(index, score)| (*score, *index))
 }
 
@@ -587,9 +663,9 @@ fn unusable_joker_index(game: &Game) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, joker)| {
-            joker.edition() != Edition::Negative && joker_score(joker) < MIN_JOKER_SCORE
+            joker.edition() != Edition::Negative && joker_score(&game, joker) < MIN_JOKER_SCORE
         })
-        .min_by_key(|(index, joker)| (joker_score(joker), *index))
+        .min_by_key(|(index, joker)| (joker_score(&game, joker), *index))
         .map(|(index, _)| index)
 }
 
@@ -695,7 +771,7 @@ fn shop_is_weak(game: &Game, floor: usize) -> bool {
         Some((shop_score, _)) => game
             .jokers
             .iter()
-            .map(joker_score)
+            .map(|j| joker_score(game, j))
             .min()
             .is_some_and(|worst| shop_score < worst),
         None => true,
@@ -711,32 +787,363 @@ fn can_reroll(game: &Game, floor: usize) -> bool {
             && game.money - game.reroll_cost >= floor.saturating_add(REROLL_SURPLUS))
 }
 
-fn joker_score(joker: &Jokers) -> i32 {
-    let key = match joker.id() {
-        "j_blueprint" | "j_brainstorm" | "j_baron" | "j_mime" | "j_hologram" | "j_campfire"
-        | "j_obelisk" | "j_constellation" | "j_flash" | "j_supernova" | "j_hit_the_road"
-        | "j_loyalty_card" | "j_lucky_cat" | "j_glass" | "j_steel_joker" | "j_ancient"
-        | "j_idol" | "j_triboulet" | "j_yorick" | "j_stencil" => 200,
-        "j_egg" | "j_rocket" | "j_to_the_moon" | "j_golden" | "j_business" | "j_bull"
-        | "j_bootstraps" | "j_ceremonial" | "j_green_joker" | "j_ride_the_bus"
-        | "j_spare_trousers" | "j_fortune_teller" | "j_midas_mask" => 160,
-        "j_stuntman" | "j_abstract" | "j_scary_face" | "j_gros_michel" | "j_odd_todd"
-        | "j_even_steven" | "j_scholar" | "j_half" | "j_banner" | "j_mystic_summit"
-        | "j_fibonacci" => 120,
-        // DNA and Trading Card are only good when the Micro planner can force
-        // a single-card play/discard. It cannot do that yet, so they are a
-        // wasted Joker slot. The Macro `Setup` intent batch will re-enable
-        // them once single-card setup exists.
-        "j_dna" | "j_trading" => -120,
-        _ => 60,
+fn has_joker(game: &Game, id: &str) -> bool {
+    game.jokers.iter().any(|joker| joker.id() == id)
+}
+
+fn suit_index(suit: Suit) -> usize {
+    match suit {
+        Suit::Spade => 0,
+        Suit::Heart => 1,
+        Suit::Club => 2,
+        Suit::Diamond => 3,
+    }
+}
+
+/// The suit the run is actually building toward.
+///
+/// Counts every card the run owns (draw pile, current hand, discard pile) and
+/// adds a weight for suit-synergy Jokers. A dedicated suit Joker beats an even
+/// deck, but a deck already strongly skewed toward another suit still wins
+/// over a single Joker. Ties prefer Spades, then Hearts, Clubs, Diamonds.
+fn primary_suit(game: &Game) -> Suit {
+    let mut weights = [0_i32; 4];
+    let mut add = |suit: Suit, weight: i32| weights[suit_index(suit)] += weight;
+
+    for card in game.deck.cards() {
+        add(card.suit, 1);
+    }
+    for card in game.available.cards() {
+        add(card.suit, 1);
+    }
+    for card in &game.discarded {
+        add(card.suit, 1);
+    }
+
+    for joker in &game.jokers {
+        match joker.id() {
+            "j_arrowhead" => add(Suit::Spade, 12),
+            "j_bloodstone" => add(Suit::Heart, 12),
+            "j_onyx_agate" => add(Suit::Club, 12),
+            "j_rough_gem" => add(Suit::Diamond, 12),
+            "j_blackboard" => {
+                add(Suit::Spade, 8);
+                add(Suit::Club, 8);
+            }
+            _ => {}
+        }
+    }
+
+    let mut best = Suit::Spade;
+    let mut best_weight = weights[suit_index(best)];
+    for suit in [Suit::Heart, Suit::Club, Suit::Diamond] {
+        let weight = weights[suit_index(suit)];
+        if weight > best_weight {
+            best = suit;
+            best_weight = weight;
+        }
+    }
+    best
+}
+
+/// Whether `Game::buy_playing_card` can add another card without rejecting the
+/// purchase for `NoAvailableSlot`.
+fn deck_has_room(game: &Game) -> bool {
+    game.deck.cards().len() + game.available.cards().len() + game.discarded.len()
+        < game.config.deck_max
+}
+
+/// Best affordable shop playing card to feed Hologram, if any.
+///
+/// Prefer a card in the primary suit so the purchase also improves the deck
+/// the run is already fixing; otherwise prefer the card most worth keeping.
+fn hologram_playing_card(game: &Game, floor: usize) -> Option<usize> {
+    if !has_joker(game, "j_hologram") || !deck_has_room(game) {
+        return None;
+    }
+    let discount = game.vouchers.discount_pct();
+    let primary = primary_suit(game);
+    game.shop
+        .cards
+        .iter()
+        .enumerate()
+        .filter_map(|(index, offer)| {
+            let cost = offer.effective_cost(discount);
+            if !affordable(cost, game.money, floor) {
+                return None;
+            }
+            let suit_bonus = if offer.item.suit == primary { 20 } else { 0 };
+            Some((index, card_keep_value(&offer.item) + suit_bonus))
+        })
+        .max_by_key(|(index, value)| (*value, *index))
+        .map(|(index, _)| index)
+}
+
+fn joker_role(id: &str) -> JokerRole {
+    match id {
+        "j_blueprint" | "j_brainstorm" => JokerRole::Copy,
+
+        // Reliable xMult & scaling xMult
+        "j_cavendish" | "j_card_sharp" | "j_blackboard" | "j_hologram" | "j_constellation"
+        | "j_triboulet" | "j_yorick" | "j_photograph" | "j_ramen" | "j_acrobat"
+        | "j_drivers_license" | "j_duo" | "j_trio" | "j_family" | "j_order" | "j_tribe"
+        | "j_throwback" | "j_baseball" | "j_stencil" | "j_campfire" | "j_lucky_cat"
+        | "j_steel_joker" | "j_glass" | "j_ancient" | "j_hit_the_road" | "j_loyalty_card" => {
+            JokerRole::XMult
+        }
+
+        // Scaling +Mult
+        "j_green_joker" | "j_spare_trousers" | "j_ride_the_bus" | "j_red_card" | "j_supernova"
+        | "j_flash" | "j_fortune_teller" | "j_bootstraps" | "j_swashbuckler" => {
+            JokerRole::ScalingMult
+        }
+
+        // Flat +Mult
+        "j_gros_michel" | "j_abstract" | "j_half" | "j_mystic_summit" | "j_fibonacci"
+        | "j_even_steven" | "j_scholar" | "j_popcorn" | "j_smiley" | "j_misprint"
+        | "j_raised_fist" | "j_onyx_agate" | "j_bloodstone" | "j_shoot_the_moon" => {
+            JokerRole::FlatMult
+        }
+
+        // +Chips
+        "j_stuntman" | "j_bull" | "j_wee" | "j_runner" | "j_square" | "j_castle"
+        | "j_blue_joker" | "j_banner" | "j_scary_face" | "j_odd_todd" | "j_ice_cream"
+        | "j_arrowhead" => JokerRole::Chips,
+
+        // Economy
+        "j_rocket" | "j_golden" | "j_to_the_moon" | "j_cloud_9" | "j_mail" | "j_business"
+        | "j_egg" | "j_midas_mask" | "j_reserved_parking" | "j_delayed_grat" | "j_rough_gem" => {
+            JokerRole::Econ
+        }
+
+        // Traps / unsupported by current micro planner
+        "j_dna" | "j_trading" | "j_ceremonial" | "j_madness" | "j_obelisk" => JokerRole::Unusable,
+
+        _ => JokerRole::Utility,
+    }
+}
+
+fn joker_base_score(id: &str) -> i32 {
+    match id {
+        // S-tier: run-winning engines and unconditional xMult
+        "j_blueprint" | "j_brainstorm" | "j_cavendish" | "j_triboulet" | "j_yorick"
+        | "j_hologram" | "j_constellation" => 220,
+
+        // A-tier: strong xMult, top scaling, and elite retriggers
+        "j_card_sharp" | "j_blackboard" | "j_photograph" | "j_hanging_chad" | "j_duo"
+        | "j_trio" | "j_family" | "j_drivers_license" | "j_green_joker" | "j_spare_trousers"
+        | "j_ride_the_bus" | "j_supernova" | "j_bull" | "j_stuntman" => 175,
+
+        // B-tier: solid scaling, reliable econ, and strong early carries
+        "j_ramen" | "j_acrobat" | "j_order" | "j_tribe" | "j_throwback" | "j_baseball"
+        | "j_flash" | "j_fortune_teller" | "j_bootstraps" | "j_red_card" | "j_rocket"
+        | "j_golden" | "j_to_the_moon" | "j_mail" | "j_cloud_9" | "j_gros_michel"
+        | "j_abstract" | "j_fibonacci" | "j_half" | "j_wee" | "j_runner" | "j_riff_raff" => 140,
+
+        // C-tier: decent early/mid-game or conditional/deck-dependent xMult
+        "j_business" | "j_egg" | "j_midas_mask" | "j_scary_face" | "j_odd_todd"
+        | "j_even_steven" | "j_scholar" | "j_banner" | "j_mystic_summit" | "j_blue_joker"
+        | "j_square" | "j_popcorn" | "j_ice_cream" | "j_swashbuckler" | "j_campfire"
+        | "j_ancient" | "j_steel_joker" | "j_lucky_cat" | "j_glass" | "j_loyalty_card"
+        | "j_hit_the_road" | "j_stencil" => 105,
+
+        // not harmful but not that useful
+        "j_credit_card" => 0,
+
+        // Unusable / actively harmful without dedicated micro support
+        "j_dna" | "j_trading" | "j_ceremonial" | "j_madness" | "j_obelisk" => -125,
+
+        _ => 65,
+    }
+}
+
+/// Adjustment for a Joker's per-instance runtime state.
+///
+/// Shop offers are not initialized until purchase (`counter == 0`), so a zero
+/// counter means "fresh offer" and must not be read as a spent decaying Joker.
+/// Owned decaying Jokers drop sharply as they run out; scaling Jokers gain
+/// value as they accumulate.
+fn joker_state_adj(joker: &Jokers) -> i32 {
+    match joker {
+        // Decaying Jokers: tank their score once they are mostly spent.
+        Jokers::IceCream(ice_cream) => match ice_cream.state.counter {
+            chips if chips <= 0.0 => 0, // fresh shop offer
+            chips if chips <= 35.0 => -90,
+            chips if chips <= 60.0 => -40,
+            _ => 0,
+        },
+        Jokers::Popcorn(popcorn) => match popcorn.state.counter {
+            mult if mult <= 0.0 => 0,
+            mult if mult <= 8.0 => -85,
+            mult if mult <= 12.0 => -35,
+            _ => 0,
+        },
+        Jokers::Ramen(ramen) => match ramen.state.counter {
+            x_mult if x_mult <= 0.0 => 0,
+            x_mult if x_mult <= 1.10 => -85,
+            x_mult if x_mult <= 1.30 => -35,
+            _ => 0,
+        },
+        Jokers::Seltzer(seltzer) => match seltzer.state.counter {
+            hands if hands <= 0.0 => 0,
+            hands if hands <= 1.0 => -70,
+            hands if hands <= 3.0 => -30,
+            _ => 0,
+        },
+        Jokers::TurtleBean(bean) => match bean.state.counter {
+            hands if hands <= 0.0 => 0,
+            hands if hands <= 1.0 => -30,
+            hands if hands <= 2.0 => -15,
+            _ => 0,
+        },
+        // Scaling Jokers: protect accumulated value from a fresh replacement.
+        Jokers::Hologram(hologram) => ((hologram.state.counter - 1.0).max(0.0) * 80.0) as i32,
+        Jokers::Constellation(constellation) => {
+            ((constellation.state.counter - 1.0).max(0.0) * 100.0) as i32
+        }
+        Jokers::FortuneTeller(fortune) => (fortune.state.counter.clamp(0.0, 40.0) * 3.0) as i32,
+        Jokers::GreenJoker(green) => (green.state.counter.clamp(0.0, 40.0) * 3.0) as i32,
+        Jokers::SpareTrousers(trousers) => (trousers.state.counter.clamp(0.0, 40.0) * 3.0) as i32,
+        Jokers::FlashCard(flash) => (flash.state.counter.clamp(0.0, 20.0) * 4.0) as i32,
+        Jokers::RedCard(red) => (red.state.counter.clamp(0.0, 20.0) * 3.0) as i32,
+        Jokers::LuckyCat(cat) => ((cat.state.counter - 1.0).max(0.0) * 100.0) as i32,
+        Jokers::Campfire(campfire) => ((campfire.state.counter - 1.0).max(0.0) * 100.0) as i32,
+        Jokers::GlassJoker(glass) => ((glass.state.counter - 1.0).max(0.0) * 60.0) as i32,
+        Jokers::Vampire(vampire) => ((vampire.state.counter - 1.0).max(0.0) * 100.0) as i32,
+        Jokers::Madness(madness) => ((madness.state.counter - 1.0).max(0.0) * 80.0) as i32,
+        _ => 0,
+    }
+}
+
+fn edition_bonus(edition: Edition) -> i32 {
+    match edition {
+        Edition::Negative => 120,   // Free slot: almost always worth taking
+        Edition::Polychrome => 85,  // Unconditional x1.5 Mult
+        Edition::Holographic => 45, // +10 Mult
+        Edition::Foil => 25,        // +50 Chips
+        _ => 0,
+    }
+}
+
+#[rustfmt::skip]
+fn joker_score(game: &Game, joker: &Jokers) -> i32 {
+    let id = joker.id();
+    let base = joker_base_score(id);
+    if base < MIN_JOKER_SCORE {
+        return base;
+    }
+
+    let role = joker_role(id);
+
+    // Count roles among *other* owned Jokers (pointer check avoids double-counting
+    // when scoring a Joker that is already in `game.jokers`).
+    let mut flat_mults = 0;
+    let mut scaling_mults = 0;
+    let mut chips = 0;
+    let mut x_mults = 0;
+    let mut econs = 0;
+    let mut has_photo = false;
+    let mut has_chad = false;
+
+    for owned in &game.jokers {
+        if std::ptr::eq(owned, joker) {
+            continue;
+        }
+        match joker_role(owned.id()) {
+            JokerRole::FlatMult => flat_mults += 1,
+            JokerRole::ScalingMult => scaling_mults += 1,
+            JokerRole::Chips => chips += 1,
+            JokerRole::XMult => x_mults += 1,
+            JokerRole::Econ => econs += 1,
+            _ => {}
+        }
+        if owned.id() == "j_photograph" {
+            has_photo = true;
+        }
+        if owned.id() == "j_hanging_chad" {
+            has_chad = true;
+        }
+    }
+
+    let total_mult_sources = flat_mults + scaling_mults;
+
+    // Balance the lineup: reward missing core roles, penalize stacking redundant ones.
+    let role_adj = match role {
+        JokerRole::FlatMult => match total_mult_sources {
+            0 => 45,
+            1 => 10,
+            _ => -35,
+        },
+        JokerRole::ScalingMult => match total_mult_sources {
+            0 => 50,
+            1 => 20,
+            _ => -15,
+        },
+        JokerRole::Chips => match chips {
+            0 => 35,
+            1 => 0,
+            _ => -30,
+        },
+        JokerRole::XMult => {
+            if total_mult_sources > 0 {
+                35 // xMult shines once you have +Mult to multiply
+            } else {
+                -15 // Don't starve early blinds of base +Mult
+            }
+        }
+        JokerRole::Econ => match econs {
+            0 => 35,
+            1 => -10,
+            _ => -45,
+        },
+        JokerRole::Copy => {
+            // Blueprint/Brainstorm are best when there's already a strong target.
+            if x_mults > 0 || total_mult_sources > 0 {
+                40
+            } else {
+                0
+            }
+        }
+        JokerRole::Utility | JokerRole::Unusable => 0,
     };
+
+    // Specific synergies and anti-synergies.
+    let mut synergy_adj = 0;
+    if (id == "j_photograph" && has_chad) || (id == "j_hanging_chad" && has_photo) {
+        synergy_adj += 80; // Photochad is an instant run-winner
+    }
+    if id == "j_stencil" {
+        let other_slots_used = game
+            .jokers
+            .iter()
+            .filter(|o| !std::ptr::eq(*o, joker) && o.edition() != Edition::Negative)
+            .count() as i32;
+        let empty = (game.joker_slots() as i32 - other_slots_used - 1).max(0);
+        synergy_adj += empty * 35 - other_slots_used * 25;
+    }
+
+    if id == "j_credit_card" {
+      let money = game.money as f32;
+      synergy_adj -= (-6.25 * money + 50.0) as i32;
+    }
+
+    // Ride the Bus keeps its streak in game-level state rather than JokerState.
+    if id == "j_ride_the_bus" {
+        synergy_adj += (game.consecutive_hands_without_face_card().min(40) as i32) * 3;
+    }
+
     let rarity = match joker.rarity() {
-        Rarity::Legendary => 4,
-        Rarity::Rare => 3,
-        Rarity::Uncommon => 2,
-        Rarity::Common => 1,
+        Rarity::Legendary => 25,
+        Rarity::Rare => 15,
+        Rarity::Uncommon => 8,
+        Rarity::Common => 0,
     };
-    key + rarity * 20 + joker.cost() as i32
+
+    base + role_adj
+        + synergy_adj
+        + edition_bonus(joker.edition())
+        + rarity
+        + joker_state_adj(joker)
 }
 
 /// Score a Planet for the current run.
@@ -790,9 +1197,9 @@ fn joker_fits(game: &Game, joker: &Jokers) -> bool {
 /// only exist once the pack is open (Arcana/Spectral packs draw a hand).
 fn pack_content_base(game: &Game, content: &PackContent) -> Option<i32> {
     match content {
-        PackContent::Joker(joker) => (joker_score(joker) >= MIN_JOKER_SCORE
+        PackContent::Joker(joker) => (joker_score(game, joker) >= MIN_JOKER_SCORE
             && joker_fits(game, joker))
-        .then_some(1000 + joker_score(joker)),
+        .then_some(1000 + joker_score(game, joker)),
         PackContent::Planet(planet) => Some(650 + planet_score(game, *planet)),
         PackContent::Tarot(tarot) => {
             let score = tarot_score(game, *tarot);
@@ -802,7 +1209,11 @@ fn pack_content_base(game: &Game, content: &PackContent) -> Option<i32> {
             let score = spectral_score(game, *spectral);
             (score > 0).then_some(700 + score)
         }
-        PackContent::PlayingCard(_) => Some(300),
+        PackContent::PlayingCard(_) => Some(if has_joker(game, "j_hologram") {
+            HOLOGRAM_PLAYING_CARD_SCORE
+        } else {
+            300
+        }),
     }
 }
 
@@ -892,10 +1303,38 @@ fn tarot_score(game: &Game, tarot: Tarot) -> i32 {
         }
         Tarot::Death => 470,
         Tarot::HangedMan => 420,
-        Tarot::Star | Tarot::Moon | Tarot::Sun | Tarot::World => 430,
+        Tarot::Star => suit_tarot_score(game, Suit::Diamond),
+        Tarot::Moon => suit_tarot_score(game, Suit::Club),
+        Tarot::Sun => suit_tarot_score(game, Suit::Heart),
+        Tarot::World => suit_tarot_score(game, Suit::Spade),
         Tarot::Strength => 390,
         Tarot::Chariot | Tarot::Justice | Tarot::Devil => 410,
         Tarot::Magician | Tarot::Empress | Tarot::Hierophant | Tarot::Lovers | Tarot::Tower => 380,
+    }
+}
+
+/// Score a suit-conversion Tarot (Star/Moon/Sun/World).
+///
+/// The policy commits to one primary suit so repeated conversions reinforce a
+/// flush instead of undoing previous deck fixing. The only off-suit exception
+/// is a blind where up to three conversions would complete five cards of that
+/// suit, which is worth a lot when the current hand cannot clear the blind.
+fn suit_tarot_score(game: &Game, suit: Suit) -> i32 {
+    if suit == primary_suit(game) {
+        return 460;
+    }
+    if matches!(game.stage, Stage::Blind(_)) {
+        let cards = game.available.cards();
+        let suited = cards.iter().filter(|card| card.suit == suit).count();
+        let off_suit = cards.len() - suited;
+        if suited + off_suit.min(3) >= 5 {
+            return 320;
+        }
+    }
+    if has_joker(game, "j_fortune_teller") {
+        80
+    } else {
+        0
     }
 }
 
@@ -1114,9 +1553,14 @@ mod tests {
         available::Available,
         card::{Seal, Suit, Value},
         config::Config,
-        joker::{Baron, Blueprint, Dna, Jokers, TheJoker, TradingCard},
+        deck::Deck,
+        joker::{
+            AbstractJoker, Baron, Blueprint, Constellation, Dna, FortuneTeller, GreenJoker,
+            HalfJoker, Hologram, IceCream, Jokers, Popcorn, SpareTrousers, TheJoker, TradingCard,
+        },
         pack::{OpenPackState, Pack},
         shop::ShopOffer,
+        stage::Blind,
         voucher::Vouchers,
     };
 
@@ -1124,6 +1568,29 @@ mod tests {
 
     fn test_game() -> Game {
         Game::new(Config::new())
+    }
+
+    fn joker_with_state(joker: Jokers, counter: f32, aux: f32) -> Jokers {
+        let mut joker = joker;
+        let mut state = joker.state();
+        state.counter = counter;
+        state.aux = aux;
+        joker.set_state(state);
+        joker
+    }
+
+    fn ice_cream(chips: f32) -> Jokers {
+        joker_with_state(Jokers::IceCream(IceCream::default()), chips, 5.0)
+    }
+
+    fn deck_with_counts(counts: &[(Suit, usize)]) -> Deck {
+        let mut cards = Vec::new();
+        for &(suit, count) in counts {
+            for _ in 0..count {
+                cards.push(Card::new(Value::Two, suit));
+            }
+        }
+        Deck::from_cards(cards)
     }
 
     fn game_with_hand(cards: Vec<(Value, Suit)>) -> Game {
@@ -1205,17 +1672,18 @@ mod tests {
 
     #[test]
     fn spectral_packs_are_not_the_worst_category() {
+        let game = test_game();
         assert!(
-            pack_score(PackCategory::Spectral, PackSize::Normal)
-                > pack_score(PackCategory::Standard, PackSize::Normal)
+            pack_score(&game, PackCategory::Spectral, PackSize::Normal)
+                > pack_score(&game, PackCategory::Standard, PackSize::Normal)
         );
         assert!(
-            pack_score(PackCategory::Spectral, PackSize::Normal)
-                >= pack_score(PackCategory::Arcana, PackSize::Normal)
+            pack_score(&game, PackCategory::Spectral, PackSize::Normal)
+                >= pack_score(&game, PackCategory::Arcana, PackSize::Normal)
         );
         assert!(
-            pack_score(PackCategory::Buffoon, PackSize::Normal)
-                > pack_score(PackCategory::Spectral, PackSize::Normal)
+            pack_score(&game, PackCategory::Buffoon, PackSize::Normal)
+                > pack_score(&game, PackCategory::Spectral, PackSize::Normal)
         );
 
         // The shop compares contents too, but a Spectral pack should still beat
@@ -1242,9 +1710,11 @@ mod tests {
 
     #[test]
     fn pack_action_picks_star_with_legal_targets() {
+        // Two extra Diamonds make Diamond the primary suit, so The Star is
+        // worth converting toward instead of undoing the deck's suit.
         let mut game = game_with_hand(vec![
-            (Value::Two, Suit::Spade),
-            (Value::King, Suit::Heart),
+            (Value::Two, Suit::Diamond),
+            (Value::King, Suit::Diamond),
             (Value::Three, Suit::Club),
         ]);
         open_pack(&mut game, vec![PackContent::Tarot(Tarot::Star)], 1);
@@ -1368,11 +1838,12 @@ mod tests {
         let dna = Jokers::Dna(Dna::default());
         let trading = Jokers::TradingCard(TradingCard::default());
         let baseline = Jokers::TheJoker(TheJoker::default());
+        let game = Game::default();
 
-        assert!(joker_score(&dna) < joker_score(&baseline));
-        assert!(joker_score(&trading) < joker_score(&baseline));
-        assert!(joker_score(&dna) < MIN_JOKER_SCORE);
-        assert!(joker_score(&trading) < MIN_JOKER_SCORE);
+        assert!(joker_score(&game, &dna) < joker_score(&game, &baseline));
+        assert!(joker_score(&game, &trading) < joker_score(&game, &baseline));
+        assert!(joker_score(&game, &dna) < MIN_JOKER_SCORE);
+        assert!(joker_score(&game, &trading) < MIN_JOKER_SCORE);
 
         let mut game = shop_game(20);
         game.shop.jokers.push(ShopOffer::with_cost(dna, 8, false));
@@ -1461,7 +1932,7 @@ mod tests {
     fn sells_an_unusable_joker_to_free_a_slot() {
         let mut game = shop_game(10);
         game.jokers = vec![Jokers::Dna(Dna::default())];
-        assert!(joker_score(&game.jokers[0]) < MIN_JOKER_SCORE);
+        assert!(joker_score(&game, &game.jokers[0]) < MIN_JOKER_SCORE);
 
         assert_eq!(shop_action(&game), Some(MacroAction::SellJoker(0)));
         MacroAction::SellJoker(0)
@@ -1726,5 +2197,404 @@ mod tests {
             .execute_sim(&mut game)
             .expect("sell for Buffoon pack");
         assert_eq!(shop_action(&game), Some(MacroAction::BuyPack(0)));
+    }
+
+    #[test]
+    fn spent_ice_cream_is_sold_before_a_healthy_mult_joker() {
+        let mut game = shop_game(40);
+        game.jokers = vec![
+            ice_cream(30.0),
+            Jokers::HalfJoker(HalfJoker::default()),
+            Jokers::AbstractJoker(AbstractJoker::default()),
+            Jokers::TheJoker(TheJoker::default()),
+            Jokers::TheJoker(TheJoker::default()),
+        ];
+
+        // The nearly dead Ice Cream is the worst Joker, below every healthy
+        // +Mult source, so an upgrade must sell it rather than a real Joker.
+        assert!(joker_score(&game, &game.jokers[0]) < 60);
+        assert!(joker_score(&game, &game.jokers[0]) < joker_score(&game, &game.jokers[1]));
+
+        game.shop.jokers.push(ShopOffer::with_cost(
+            Jokers::Blueprint(Blueprint::default()),
+            10,
+            false,
+        ));
+        assert_eq!(shop_action(&game), Some(MacroAction::SellJoker(0)));
+
+        MacroAction::SellJoker(0)
+            .execute_sim(&mut game)
+            .expect("sell the spent Ice Cream");
+        assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(0)));
+        assert!(matches!(game.jokers[0], Jokers::HalfJoker(_)));
+    }
+
+    #[test]
+    fn uninitialized_shop_decayers_are_not_penalized() {
+        // Shop offers have counter == 0 until purchase; they must look fresh,
+        // not like a spent decaying Joker.
+        assert_eq!(joker_state_adj(&ice_cream(0.0)), 0);
+        assert_eq!(joker_state_adj(&ice_cream(100.0)), 0);
+        assert_eq!(joker_state_adj(&ice_cream(80.0)), 0);
+        assert!(joker_state_adj(&ice_cream(50.0)) < 0);
+        assert!(joker_state_adj(&ice_cream(30.0)) <= -80);
+
+        let fresh_popcorn = Jokers::Popcorn(Popcorn::default());
+        assert_eq!(joker_state_adj(&fresh_popcorn), 0);
+        let spent_popcorn = joker_with_state(Jokers::Popcorn(Popcorn::default()), 4.0, 4.0);
+        assert!(joker_state_adj(&spent_popcorn) <= -80);
+
+        // A valid fresh Ice Cream must still be buyable.
+        let mut game = shop_game(20);
+        game.shop.jokers.push(ShopOffer::with_cost(
+            Jokers::IceCream(IceCream::default()),
+            5,
+            false,
+        ));
+        assert_eq!(best_joker(&game, INTEREST_FLOOR), Some(0));
+    }
+
+    #[test]
+    fn scaling_joker_state_is_rewarded() {
+        let green = joker_with_state(Jokers::GreenJoker(GreenJoker::default()), 10.0, 1.0);
+        let trousers = joker_with_state(Jokers::SpareTrousers(SpareTrousers::default()), 12.0, 2.0);
+        // Green Joker's Mult is in `counter`; the old stub read `aux` (1.0).
+        assert_eq!(joker_state_adj(&green), 30);
+        assert_eq!(joker_state_adj(&trousers), 36);
+
+        let game = test_game();
+        let scaled = joker_with_state(Jokers::Hologram(Hologram::default()), 5.0, 0.25);
+        let fresh = Jokers::Hologram(Hologram::default());
+        assert!(joker_score(&game, &scaled) > joker_score(&game, &fresh) + 250);
+
+        // Ride the Bus keeps its streak outside JokerState; the game-level
+        // getter feeds the same protection.
+        let mut bus_game = test_game();
+        let bus = Jokers::RideTheBus(balatro_rs::joker::RideTheBus::default());
+        let base = joker_score(&bus_game, &bus);
+        bus_game.set_consecutive_hands_without_face_card(10);
+        assert_eq!(joker_score(&bus_game, &bus), base + 30);
+
+        // A full lineup must not sell the scaled Hologram for a fresh one.
+        let mut lineup = shop_game(40);
+        full_jokers(&mut lineup, Jokers::TheJoker(TheJoker::default()));
+        lineup.jokers[0] = scaled;
+        lineup.shop.jokers.push(ShopOffer::with_cost(
+            Jokers::Hologram(Hologram::default()),
+            8,
+            false,
+        ));
+        assert_ne!(shop_action(&lineup), Some(MacroAction::SellJoker(0)));
+    }
+
+    #[test]
+    fn hologram_prioritizes_standard_packs_and_playing_cards() {
+        let mut game = shop_game(30);
+        game.jokers.push(Jokers::Hologram(Hologram::default()));
+        let vanilla = test_game();
+
+        assert!(
+            pack_score(&game, PackCategory::Standard, PackSize::Normal)
+                > pack_score(&vanilla, PackCategory::Standard, PackSize::Normal)
+        );
+        assert_eq!(
+            pack_content_base(
+                &game,
+                &PackContent::PlayingCard(Card::new(Value::Two, Suit::Spade))
+            ),
+            Some(HOLOGRAM_PLAYING_CARD_SCORE)
+        );
+        assert_eq!(
+            pack_content_base(
+                &vanilla,
+                &PackContent::PlayingCard(Card::new(Value::Two, Suit::Spade))
+            ),
+            Some(300)
+        );
+
+        game.shop.packs.push(ShopOffer::with_cost(
+            pack(
+                PackCategory::Standard,
+                vec![PackContent::PlayingCard(Card::new(Value::Two, Suit::Spade))],
+            ),
+            4,
+            false,
+        ));
+        game.shop.packs.push(ShopOffer::with_cost(
+            pack(
+                PackCategory::Arcana,
+                vec![PackContent::Tarot(Tarot::Hermit)],
+            ),
+            4,
+            false,
+        ));
+        assert_eq!(best_pack(&game, INTEREST_FLOOR), Some(0));
+
+        // Without Hologram the same Standard pack is the weaker option.
+        let mut without = shop_game(30);
+        without.shop.packs = game.shop.packs.clone();
+        assert_eq!(best_pack(&without, INTEREST_FLOOR), Some(1));
+    }
+
+    #[test]
+    fn hologram_buys_shop_playing_cards() {
+        let mut game = shop_game(20);
+        game.jokers.push(joker_with_state(
+            Jokers::Hologram(Hologram::default()),
+            1.0,
+            0.25,
+        ));
+        game.register_jokers();
+        game.shop.cards.push(ShopOffer::with_cost(
+            Card::new(Value::Ace, Suit::Spade),
+            4,
+            false,
+        ));
+        let deck_before = game.deck.cards().len();
+
+        assert_eq!(shop_action(&game), Some(MacroAction::BuyPlayingCard(0)));
+        MacroAction::BuyPlayingCard(0)
+            .execute_sim(&mut game)
+            .expect("buy a playing card for Hologram");
+        assert_eq!(game.deck.cards().len(), deck_before + 1);
+        assert!(game.jokers[0].state().counter > 1.0);
+
+        // Without Hologram the card is not a policy purchase.
+        let mut without = shop_game(20);
+        without.shop.cards.push(ShopOffer::with_cost(
+            Card::new(Value::Ace, Suit::Spade),
+            4,
+            false,
+        ));
+        assert!(!matches!(
+            shop_action(&without),
+            Some(MacroAction::BuyPlayingCard(_))
+        ));
+    }
+
+    #[test]
+    fn fortune_teller_prioritizes_arcana_and_target_tarots() {
+        let mut game = shop_game(30);
+        game.jokers
+            .push(Jokers::FortuneTeller(FortuneTeller::default()));
+        let vanilla = test_game();
+
+        assert!(
+            pack_score(&game, PackCategory::Arcana, PackSize::Normal)
+                > pack_score(&vanilla, PackCategory::Arcana, PackSize::Normal)
+        );
+
+        // Death needs targets, so it is invisible to the default direct-buy
+        // path. Fortune Teller gains Mult from any Tarot, so it is worth it.
+        game.shop.consumables.push(ShopOffer::with_cost(
+            Consumable::Tarot(Tarot::Death),
+            3,
+            false,
+        ));
+        assert!(best_direct_consumable(&game, INTEREST_FLOOR).is_some());
+        assert_eq!(shop_action(&game), Some(MacroAction::BuyConsumable(0)));
+
+        let mut without = shop_game(30);
+        without.shop.consumables.push(ShopOffer::with_cost(
+            Consumable::Tarot(Tarot::Death),
+            3,
+            false,
+        ));
+        assert_eq!(best_direct_consumable(&without, INTEREST_FLOOR), None);
+
+        // An off-suit suit Tarot only scores 80 with Fortune Teller, below the
+        // lowered 150 threshold, so the policy still refuses to undo its deck.
+        let mut low = shop_game(30);
+        low.jokers
+            .push(Jokers::FortuneTeller(FortuneTeller::default()));
+        low.shop.consumables.push(ShopOffer::with_cost(
+            Consumable::Tarot(Tarot::Star),
+            3,
+            false,
+        ));
+        assert_eq!(best_direct_consumable(&low, INTEREST_FLOOR), None);
+    }
+
+    #[test]
+    fn constellation_prioritizes_celestial_and_unplayed_planets() {
+        let mut game = shop_game(10);
+        game.jokers
+            .push(Jokers::Constellation(Constellation::default()));
+        let vanilla = test_game();
+
+        assert!(
+            pack_score(&game, PackCategory::Celestial, PackSize::Normal)
+                > pack_score(&vanilla, PackCategory::Celestial, PackSize::Normal)
+        );
+
+        // An unplayed Planet normally stays on the shelf; Constellation makes
+        // any Planet worth buying for its accumulated xMult.
+        game.shop.consumables.push(ShopOffer::with_cost(
+            Consumable::Planet(Planets::Neptune),
+            3,
+            false,
+        ));
+        let (index, value) =
+            best_direct_consumable(&game, INTEREST_FLOOR).expect("Constellation feeds on Planets");
+        assert_eq!(index, 0);
+        assert_eq!(
+            value,
+            planet_score(&game, Planets::Neptune) + CONSTELLATION_PLANET_BONUS
+        );
+        assert_eq!(shop_action(&game), Some(MacroAction::BuyConsumable(0)));
+
+        // A Celestial pack also beats a strong Arcana pack with Constellation.
+        let mut packs = shop_game(30);
+        packs
+            .jokers
+            .push(Jokers::Constellation(Constellation::default()));
+        packs.shop.packs.push(ShopOffer::with_cost(
+            pack(
+                PackCategory::Celestial,
+                vec![PackContent::Planet(Planets::Jupiter)],
+            ),
+            4,
+            false,
+        ));
+        packs.shop.packs.push(ShopOffer::with_cost(
+            pack(
+                PackCategory::Arcana,
+                vec![PackContent::Tarot(Tarot::Hermit)],
+            ),
+            4,
+            false,
+        ));
+        assert_eq!(best_pack(&packs, INTEREST_FLOOR), Some(0));
+    }
+
+    #[test]
+    fn primary_suit_counts_deck_and_joker_synergy() {
+        let mut game = test_game();
+        game.deck = deck_with_counts(&[
+            (Suit::Spade, 8),
+            (Suit::Heart, 4),
+            (Suit::Club, 4),
+            (Suit::Diamond, 4),
+        ]);
+        assert_eq!(primary_suit(&game), Suit::Spade);
+
+        game.jokers
+            .push(Jokers::Bloodstone(balatro_rs::joker::Bloodstone::default()));
+        assert_eq!(primary_suit(&game), Suit::Heart);
+
+        let mut blackboard = test_game();
+        blackboard.deck = deck_with_counts(&[
+            (Suit::Spade, 8),
+            (Suit::Club, 7),
+            (Suit::Heart, 4),
+            (Suit::Diamond, 4),
+        ]);
+        blackboard
+            .jokers
+            .push(Jokers::Blackboard(balatro_rs::joker::Blackboard::default()));
+        assert_eq!(primary_suit(&blackboard), Suit::Spade);
+    }
+
+    #[test]
+    fn suit_tarots_commit_to_primary_suit() {
+        let mut game = test_game();
+        game.deck = deck_with_counts(&[
+            (Suit::Spade, 8),
+            (Suit::Heart, 4),
+            (Suit::Club, 4),
+            (Suit::Diamond, 4),
+        ]);
+
+        assert_eq!(tarot_score(&game, Tarot::World), 460);
+        assert_eq!(tarot_score(&game, Tarot::Star), 0);
+
+        game.jokers
+            .push(Jokers::FortuneTeller(FortuneTeller::default()));
+        assert_eq!(tarot_score(&game, Tarot::Star), 80);
+    }
+
+    #[test]
+    fn suit_tarot_emergency_flush_in_blind() {
+        let mut game = test_game();
+        game.deck = deck_with_counts(&[
+            (Suit::Spade, 8),
+            (Suit::Heart, 4),
+            (Suit::Club, 4),
+            (Suit::Diamond, 4),
+        ]);
+        game.stage = Stage::Blind(Blind::Small);
+        game.blind = Some(Blind::Small);
+        game.available = Available::from_cards(
+            [
+                Card::new(Value::Two, Suit::Heart),
+                Card::new(Value::Three, Suit::Heart),
+                Card::new(Value::Four, Suit::Heart),
+                Card::new(Value::Five, Suit::Diamond),
+                Card::new(Value::Six, Suit::Diamond),
+            ]
+            .into_iter()
+            .map(|card| (card, false))
+            .collect(),
+        );
+
+        // Three Hearts plus two converted off-suit cards complete a Flush.
+        assert_eq!(tarot_score(&game, Tarot::Sun), 320);
+        // Only three Clubs are reachable, so The Moon is still a dead off-suit.
+        assert_eq!(tarot_score(&game, Tarot::Moon), 0);
+    }
+
+    #[test]
+    fn pack_action_skips_off_suit_tarots() {
+        let mut game = test_game();
+        game.deck = deck_with_counts(&[
+            (Suit::Spade, 8),
+            (Suit::Heart, 4),
+            (Suit::Club, 4),
+            (Suit::Diamond, 4),
+        ]);
+        game.stage = Stage::PackOpen();
+        game.available = Available::from_cards(
+            [
+                Card::new(Value::Two, Suit::Diamond),
+                Card::new(Value::Three, Suit::Diamond),
+                Card::new(Value::Four, Suit::Heart),
+            ]
+            .into_iter()
+            .map(|card| (card, false))
+            .collect(),
+        );
+        open_pack(
+            &mut game,
+            vec![
+                PackContent::Tarot(Tarot::Star),
+                PackContent::Tarot(Tarot::World),
+            ],
+            1,
+        );
+
+        // Star is off-suit, World is the primary suit: pick World.
+        let action = pack_action(&game).expect("primary suit tarot is useful");
+        let MacroAction::PickPackCard { index, .. } = action else {
+            panic!("expected a pack pick, got {action:?}");
+        };
+        assert_eq!(index, 1);
+
+        // With only the off-suit Star the pack is skipped instead of undoing
+        // the deck's suit.
+        let mut off_suit = test_game();
+        off_suit.deck = game.deck.clone();
+        off_suit.stage = Stage::PackOpen();
+        off_suit.available = game.available.clone();
+        open_pack(&mut off_suit, vec![PackContent::Tarot(Tarot::Star)], 1);
+        assert_eq!(pack_action(&off_suit), Some(MacroAction::SkipPack));
+
+        // Fortune Teller makes the same card a cheap Mult feed.
+        off_suit
+            .jokers
+            .push(Jokers::FortuneTeller(FortuneTeller::default()));
+        assert!(matches!(
+            pack_action(&off_suit),
+            Some(MacroAction::PickPackCard { index: 0, .. })
+        ));
     }
 }
