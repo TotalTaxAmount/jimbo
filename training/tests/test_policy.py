@@ -16,8 +16,11 @@ from jimbo_rl.policy import (  # noqa: E402
     ACTION_FEATURE_NAMES,
     ACTION_FEATURE_VERSION,
     ACTION_KINDS,
+    INTENT_FEATURE_NAMES,
+    INTENT_KINDS,
     MAX_ACTION_TARGETS,
     _game_win_rate,
+    build_behavior_target,
     build_policy_target,
     encode_action,
 )
@@ -83,11 +86,13 @@ def _record(
 
 class ActionFeatureTestCase(unittest.TestCase):
     def test_feature_manifest_is_consistent(self) -> None:
-        self.assertEqual(ACTION_FEATURE_VERSION, 1)
+        self.assertEqual(ACTION_FEATURE_VERSION, 2)
         self.assertEqual(ACTION_FEATURE_DIM, len(ACTION_FEATURE_NAMES))
-        self.assertEqual(ACTION_FEATURE_DIM, 39)
+        self.assertEqual(ACTION_FEATURE_DIM, 50)
         self.assertEqual(len(set(ACTION_FEATURE_NAMES)), ACTION_FEATURE_DIM)
-        self.assertEqual(len(ACTION_KINDS), 15)
+        self.assertEqual(len(ACTION_KINDS), 16)
+        self.assertEqual(len(INTENT_FEATURE_NAMES), 10)
+        self.assertEqual(INTENT_KINDS, ("Clear", "Farm", "Dig", "Setup"))
         self.assertEqual(MAX_ACTION_TARGETS, 8)
 
         features = encode_action({"action": "CashOut"})
@@ -175,6 +180,231 @@ class ActionFeatureTestCase(unittest.TestCase):
             encode_action({"BuyJoker": 1}),
             encode_action({"action": {"BuyJoker": 1}}),
         )
+
+    def test_use_consumable_has_no_intent_block(self) -> None:
+        features = encode_action(
+            {"action": {"UseConsumable": {"index": 0, "targets": [1]}}}
+        )
+        self.assertEqual(features[ACTION_KINDS.index("BlindIntent")], 0.0)
+        self.assertEqual(_at(features, "intent/has_intent"), 0.0)
+        self.assertEqual(sum(_at(features, name) for name in INTENT_FEATURE_NAMES), 0.0)
+
+    def _assert_intent_block(
+        self,
+        intent: object,
+        kind: str,
+        *,
+        play_count: int = 0,
+        discard_count: int = 0,
+        risk_floor: float = 0.0,
+        max_discards: int = 0,
+        max_hands: int = 0,
+    ) -> None:
+        features = encode_action(intent)
+        self.assertEqual(len(features), ACTION_FEATURE_DIM)
+        self.assertTrue(all(math.isfinite(value) for value in features))
+        self.assertEqual(features[ACTION_KINDS.index("BlindIntent")], 1.0)
+        self.assertEqual(_at(features, "intent/has_intent"), 1.0)
+        for candidate in INTENT_KINDS:
+            self.assertEqual(
+                _at(features, f"intent/kind/{candidate}"),
+                1.0 if candidate == kind else 0.0,
+            )
+        self.assertAlmostEqual(
+            _at(features, "intent/play_count_norm"), play_count / 8.0
+        )
+        self.assertAlmostEqual(
+            _at(features, "intent/discard_count_norm"), discard_count / 8.0
+        )
+        self.assertAlmostEqual(_at(features, "intent/risk_floor"), risk_floor)
+        self.assertAlmostEqual(
+            _at(features, "intent/max_discards_norm"), max_discards / 8.0
+        )
+        self.assertAlmostEqual(
+            _at(features, "intent/max_hands_norm"), max_hands / 8.0
+        )
+
+    def test_blind_intent_variants_encode_the_fixed_block(self) -> None:
+        self._assert_intent_block("Clear", "Clear")
+        self._assert_intent_block(
+            {"Farm": {"risk_floor": 0.8}}, "Farm", risk_floor=0.8
+        )
+        self._assert_intent_block(
+            {"Dig": {"risk_floor": 0.8, "max_discards": 2, "max_hands": 3}},
+            "Dig",
+            risk_floor=0.8,
+            max_discards=2,
+            max_hands=3,
+        )
+        self._assert_intent_block(
+            {"Setup": {"play_count": 1, "discard_count": 0}},
+            "Setup",
+            play_count=1,
+        )
+        self._assert_intent_block(
+            {"Setup": {"play_count": 0, "discard_count": 1}},
+            "Setup",
+            discard_count=1,
+        )
+
+    def test_bare_and_wrapped_intents_are_equivalent(self) -> None:
+        farm = {"Farm": {"risk_floor": 0.8}}
+        self.assertEqual(encode_action(farm), encode_action({"action": farm}))
+        self.assertEqual(encode_action("Clear"), encode_action({"action": "Clear"}))
+
+    def test_malformed_intents_keep_blind_intent_kind_and_zero_block(self) -> None:
+        malformed = (
+            "Farm",
+            {"Farm": {"risk_floor": "high"}},
+            {"Dig": {"risk_floor": 0.8, "max_discards": 2}},
+            {"Setup": {"play_count": 1}},
+            {"Clear": {"unexpected": True}},
+        )
+        for intent in malformed:
+            with self.subTest(intent=intent):
+                features = encode_action(intent)
+                self.assertEqual(features[ACTION_KINDS.index("BlindIntent")], 1.0)
+                self.assertEqual(
+                    sum(_at(features, name) for name in INTENT_FEATURE_NAMES), 0.0
+                )
+                self.assertTrue(all(math.isfinite(value) for value in features))
+
+
+class BehaviorTargetTestCase(unittest.TestCase):
+    def _blind_record(self, *, micro=None, legal_actions=(), chosen_index=None):
+        return {
+            "stage": "blind",
+            "observation": {
+                "stage": "blind",
+                "discards_left": 3,
+                "hands_left": 2,
+            },
+            "micro": micro,
+            "legal_actions": list(legal_actions),
+            "chosen_action_index": chosen_index,
+            "search": None,
+        }
+
+    def test_intent_target_uses_fixed_candidates_and_one_hot(self) -> None:
+        intent = {"Dig": {"risk_floor": 0.8, "max_discards": 2, "max_hands": 2}}
+        target = build_behavior_target(self._blind_record(micro={"intent": intent}))
+        self.assertIsNotNone(target)
+        assert target is not None
+
+        self.assertEqual(target.stage, "blind")
+        self.assertEqual(len(target.action_features), 5)
+        self.assertEqual(
+            target.keys,
+            (
+                "Clear",
+                "Farm(0.8)",
+                "Dig(0.8,2,2)",
+                "Setup(1,0)",
+                "Setup(0,1)",
+            ),
+        )
+        self.assertEqual(target.chosen_index, 2)
+        self.assertEqual(target.best_index, 2)
+        self.assertEqual(target.target_probs, (0.0, 0.0, 1.0, 0.0, 0.0))
+        self.assertEqual(target.utilities, target.target_probs)
+        self.assertEqual(target.legal_indices, (0, 1, 2, 3, 4))
+        self.assertEqual(target.action_mask, (True, True, True, True, True))
+        self.assertTrue(
+            all(len(features) == ACTION_FEATURE_DIM for features in target.action_features)
+        )
+        chosen = target.action_features[2]
+        self.assertEqual(chosen[ACTION_KINDS.index("BlindIntent")], 1.0)
+        self.assertEqual(_at(chosen, "intent/kind/Dig"), 1.0)
+        self.assertAlmostEqual(_at(chosen, "intent/max_hands_norm"), 2.0 / 8.0)
+
+    def test_logged_intent_is_appended_when_not_in_the_fixed_set(self) -> None:
+        intent = {"Setup": {"play_count": 3, "discard_count": 0}}
+        target = build_behavior_target(self._blind_record(micro={"intent": intent}))
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(len(target.action_features), 6)
+        self.assertEqual(target.chosen_index, 5)
+        self.assertEqual(target.best_index, 5)
+        self.assertEqual(target.target_probs[-1], 1.0)
+        self.assertEqual(sum(target.target_probs), 1.0)
+        self.assertEqual(_at(target.action_features[5], "intent/play_count_norm"), 3 / 8)
+
+    def test_infeasible_intent_candidates_are_omitted(self) -> None:
+        record = self._blind_record(micro={"intent": "Clear"})
+        record["observation"]["discards_left"] = 0
+        record["observation"]["hands_left"] = 0
+        target = build_behavior_target(record)
+        self.assertIsNotNone(target)
+        assert target is not None
+        # Only Clear and Farm remain: both Setup shapes and Dig are infeasible.
+        self.assertEqual(target.keys, ("Clear", "Farm(0.8)"))
+        self.assertEqual(target.chosen_index, 0)
+
+    def test_blind_consumable_target_uses_logged_legal_actions(self) -> None:
+        actions = [
+            _action(
+                0,
+                "use_consumable:0:[0]",
+                {"UseConsumable": {"index": 0, "targets": [0]}},
+            ),
+            _action(
+                1,
+                "use_consumable:1:[1,2]",
+                {"UseConsumable": {"index": 1, "targets": [1, 2]}},
+            ),
+        ]
+        record = self._blind_record(legal_actions=actions, chosen_index=1)
+        record["chosen_action"] = actions[1]["action"]
+
+        target = build_policy_target(record)
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.stage, "blind")
+        self.assertEqual(len(target.action_features), 2)
+        self.assertEqual(
+            target.keys,
+            ("use_consumable:0:[0]", "use_consumable:1:[1,2]"),
+        )
+        self.assertEqual(target.legal_indices, (0, 1))
+        self.assertEqual(target.target_probs, (0.0, 1.0))
+        self.assertEqual(target.utilities, (0.0, 1.0))
+        self.assertEqual(target.chosen_index, 1)
+        self.assertEqual(target.best_index, 1)
+        self.assertEqual(target.action_mask, (True, True))
+        for features in target.action_features:
+            self.assertEqual(len(features), ACTION_FEATURE_DIM)
+            self.assertEqual(features[ACTION_KINDS.index("UseConsumable")], 1.0)
+
+    def test_non_blind_and_plain_blind_records_have_no_behavior_target(self) -> None:
+        self.assertIsNone(
+            build_behavior_target(
+                {
+                    "stage": "shop",
+                    "observation": {"stage": "shop"},
+                    "legal_actions": [],
+                    "search": None,
+                }
+            )
+        )
+        self.assertIsNone(
+            build_behavior_target(
+                self._blind_record(micro={"action": "play", "intent": None})
+            )
+        )
+
+    def test_search_stats_take_priority_over_behavior(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        stats = [
+            _stat("a", 0, mean_final_ante=1.0, final_antes=(1,)),
+            _stat("b", 1, mean_final_ante=5.0, final_antes=(5,)),
+        ]
+        record = _record(actions, stats, chosen_key="b", stage="blind")
+        record["micro"] = {"intent": "Clear"}
+        target = build_policy_target(record, min_signal=0.1)
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.keys, ("a", "b"))
+        self.assertEqual(target.chosen_index, 1)
 
 
 class PolicyTargetTestCase(unittest.TestCase):
@@ -489,6 +719,59 @@ class DatasetPolicyIntegrationTestCase(unittest.TestCase):
         self.assertIsNotNone(samples[0].policy)
         self.assertTrue(samples[1].is_next_observation)
         self.assertIsNone(samples[1].policy)
+
+    def _blind_run(self, **changes):
+        base = dataclasses.replace(
+            self.records[2],
+            search=None,
+            micro=None,
+            legal_actions=(),
+            legal_mask=(),
+            chosen_action_index=None,
+            chosen_action=None,
+        )
+        record = dataclasses.replace(base, **changes)
+        return build_runs([record], include_incomplete=True).runs[0]
+
+    def test_policy_is_attached_to_blind_intents_and_consumables(self) -> None:
+        intent_run = self._blind_run(micro={"intent": "Clear"})
+        intent_sample = list(iter_samples([intent_run]))[0]
+        self.assertIsNotNone(intent_sample.policy)
+        assert intent_sample.policy is not None
+        self.assertEqual(intent_sample.policy.keys[0], "Clear")
+        self.assertEqual(intent_sample.policy.chosen_index, 0)
+        self.assertEqual(intent_sample.policy.target_probs[0], 1.0)
+
+        actions = (
+            _action(
+                0,
+                "use_consumable:0:[0]",
+                {"UseConsumable": {"index": 0, "targets": [0]}},
+            ),
+            _action(
+                1,
+                "use_consumable:1:[1,2]",
+                {"UseConsumable": {"index": 1, "targets": [1, 2]}},
+            ),
+        )
+        consumable_run = self._blind_run(
+            legal_actions=actions,
+            legal_mask=(1, 1),
+            chosen_action_index=1,
+            chosen_action=actions[1]["action"],
+        )
+        consumable_sample = list(iter_samples([consumable_run]))[0]
+        self.assertIsNotNone(consumable_sample.policy)
+        assert consumable_sample.policy is not None
+        self.assertEqual(consumable_sample.policy.chosen_index, 1)
+        self.assertEqual(consumable_sample.policy.target_probs, (0.0, 1.0))
+        self.assertEqual(
+            consumable_sample.policy.keys,
+            ("use_consumable:0:[0]", "use_consumable:1:[1,2]"),
+        )
+
+        plain_run = self._blind_run(micro={"action": "play"})
+        self.assertIsNone(list(iter_samples([plain_run]))[0].policy)
 
 
 if __name__ == "__main__":

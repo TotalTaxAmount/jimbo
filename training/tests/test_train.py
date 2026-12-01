@@ -282,6 +282,36 @@ class EncodeRunsTestCase(unittest.TestCase):
         self.assertTrue(bool(data.win_mask.all()))
         self.assertTrue(bool(data.depth_mask.all()))
 
+    def test_blind_intent_behavior_target_sets_policy_loss_mask(self) -> None:
+        record = SimpleNamespace(
+            run_id="run-1",
+            seed=1,
+            step=0,
+            stage="blind",
+            observation=_Obs(
+                stage="blind",
+                ante_end=8,
+                discards_left=3,
+                hands_left=2,
+            ),
+            next_observation=None,
+            legal_actions=(),
+            search=None,
+            micro={"intent": {"Farm": {"risk_floor": 0.8}}},
+            chosen_action_index=None,
+            chosen_action=None,
+            exploratory=False,
+        )
+        data = encode_runs([_run([record])])
+        self.assertEqual(data.action_count, 5)
+        self.assertEqual(data.policy_loss_mask.tolist(), [True])
+        self.assertEqual(data.policy_chosen.tolist(), [1])
+        self.assertEqual(data.policy_best.tolist(), [1])
+        self.assertAlmostEqual(float(data.policy_targets[0].sum()), 1.0)
+        self.assertAlmostEqual(float(data.policy_utilities[0].sum()), 1.0)
+        self.assertEqual(tuple(data.action_features.shape), (1, 5, ACTION_FEATURE_DIM))
+        self.assertEqual(data.action_mask.sum(dim=1).tolist(), [5])
+
     def test_empty_dataset_and_disabled_policy(self) -> None:
         empty = encode_runs([])
         self.assertEqual(len(empty), 0)

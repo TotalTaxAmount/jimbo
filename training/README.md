@@ -7,12 +7,14 @@ from macro transition logs. It predicts:
 - **`V_depth`** - a 38-way distribution over terminal antes **1..38**, plus a
   differentiable expected ante `sum(p(ante) * ante)`.
 - **policy logits** - one score per evaluated legal action at the state,
-  distilled from the soft targets in `search.stats`.
+  distilled from the soft targets in `search.stats`, plus behavior-cloning
+  targets for blind Micro intents and blind consumable choices.
 
 The value heads and the policy scorer share one MLP trunk. The policy branch
-encodes each action (kind, slot, blind, target indices) and scores it
-conditional on the state, so it handles variable legal-action lists and
-targeted packs/Tarots without a fixed action vocabulary.
+encodes each action (kind, slot, blind, target indices, and the optional
+`BlindIntent` parameter block) and scores it conditional on the state, so it
+handles variable legal-action lists, targeted packs/Tarots, and blind intent
+pseudo-actions without a fixed action vocabulary.
 
 Training is implemented and smoke-tested. The committed pilot is still a
 smoke-test set, not a large-scale training set; real policy training needs more
@@ -181,10 +183,14 @@ of hidden cards.
 
 ### Action features and policy targets
 
-`jimbo_rl/policy.py` turns one legal action into a **39-float** feature vector:
-15 action-kind one-hots, `has_slot`/`slot_norm`, `has_blind` plus four blind
-one-hots, `target_count / 8`, and eight target slots with `present` and
-`index / 8`. Card identities and hidden information are never read.
+`jimbo_rl/policy.py` turns one legal action or blind intent into a **50-float**
+feature vector (`ACTION_FEATURE_VERSION = 2`): 16 action-kind one-hots
+(including the Python-only `BlindIntent` pseudo-action), `has_slot`/`slot_norm`,
+`has_blind` plus four blind one-hots, `target_count / 8`, eight target slots with
+`present` and `index / 8`, and a fixed 10-float intent block (`has_intent`, the
+Clear/Farm/Dig/Setup one-hots, `play_count / 8`, `discard_count / 8`,
+`risk_floor`, `max_discards / 8`, and `max_hands / 8`). Card identities and
+hidden information are never read.
 
 For records with `search.stats`, the soft policy target is:
 
@@ -199,7 +205,15 @@ summaries carry it directly; older summaries derive it from `final_antes` and
 not mistaken for a win. Defaults are `temperature=0.7`, `win_weight=2.0`,
 `min_trials=2`, and `min_signal=1.0`; states where the best and median
 utilities differ by less than `min_signal` are skipped as uninformative.
-Records without search stats contribute value loss only.
+
+Records without search stats contribute value loss only, except blind records
+with a logged decision. A blind Micro step with `micro.intent` is a one-hot
+behavior target over a fixed candidate set: Clear, `Farm {risk_floor: 0.8}`,
+a feasible `Dig` (`max_discards = min(2, discards_left)`,
+`max_hands = min(2, hands_left)`), both one-card `Setup` shapes, and the logged
+intent appended if it is not already present. A blind macro consumable step is
+a one-hot target over its logged `legal_actions` at `chosen_action_index`.
+Behavior targets ignore `min_signal`/`min_trials`, which stay search-only.
 
 ### Hidden-information contract
 
@@ -241,7 +255,9 @@ python -m jimbo_rl.train \
 ```
 
 Set `--policy-weight 0` for a value-only run. Records without a search summary
-still train the value heads but are masked out of the policy loss.
+or blind behavior target still train the value heads but are masked out of the
+policy loss. Blind intent and blind consumable records are included in the
+policy loss.
 
 Outputs in `runs/value_batch31/`:
 

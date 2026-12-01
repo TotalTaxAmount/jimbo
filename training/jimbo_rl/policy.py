@@ -1,16 +1,17 @@
-"""Action features and soft policy targets for the macro policy model.
+"""Action features and policy targets for the macro policy model.
 
 This module is intentionally standard-library only. It turns one legal macro
-action into a stable, finite feature vector and turns a search summary into a
-soft target distribution over the evaluated actions.
+action (or one blind intent pseudo-action) into a stable, finite feature vector
+and turns either a search summary or a logged blind decision into a target
+distribution.
 
 Action features contain only action structure: the action kind, a small slot
-index, a blind bucket, and up to :data:`MAX_ACTION_TARGETS` target indices.
-Card identities and hidden information are never read or encoded.
+index, a blind bucket, up to :data:`MAX_ACTION_TARGETS` target indices, and the
+fixed :class:`BlindIntent` parameter block. Card identities and hidden
+information are never read or encoded.
 
-Policy targets are built only from ``record.search.stats``. Value-only records
-keep their existing labels and simply have no policy target. Utilities combine
-the search estimate of terminal depth with the game-win rate:
+Search targets are built from ``record.search.stats``. Utilities combine the
+search estimate of terminal depth with the game-win rate:
 
 ``utility = mean_final_ante + win_weight * game_win_rate``
 
@@ -18,6 +19,11 @@ Newer search summaries carry ``game_win_rate`` directly. Older summaries are
 handled by deriving the game-win rate from ``final_antes`` and the configured
 ante cap, with the cap taken from ``search.ante_cap`` or the observation's
 ``ante_end``.
+
+Blind records without search stats use behavior-cloning targets instead: a
+one-hot over a fixed candidate intent set when ``micro.intent`` is logged, or a
+one-hot over the logged legal :class:`UseConsumable` actions. Value-only
+records keep their existing labels and simply have no policy target.
 """
 
 from __future__ import annotations
@@ -29,10 +35,12 @@ from typing import Any, Mapping, Sequence
 
 # Version of the deterministic action feature layout. Bump this whenever
 # ACTION_FEATURE_NAMES changes meaning or order.
-ACTION_FEATURE_VERSION = 1
+ACTION_FEATURE_VERSION = 2
 
-# Order is part of the feature schema. It mirrors the kind names emitted by the
-# Rust ``MacroAction`` serde representation.
+# Order is part of the feature schema. The first 15 entries mirror the kind
+# names emitted by the Rust ``MacroAction`` serde representation. The final
+# ``BlindIntent`` entry is a Python-only pseudo-action used for behavior
+# cloning of Micro's serialized intent.
 ACTION_KINDS: tuple[str, ...] = (
     "SelectBlind",
     "SkipBlind",
@@ -49,7 +57,12 @@ ACTION_KINDS: tuple[str, ...] = (
     "PickPackCard",
     "SkipPack",
     "CashOut",
+    "BlindIntent",
 )
+
+# Serialized ``BlindIntent`` variant names. The order is the fixed candidate
+# order used by the intent one-hot block and by behavior-cloning targets.
+INTENT_KINDS: tuple[str, ...] = ("Clear", "Farm", "Dig", "Setup")
 
 UNIT_ACTION_KINDS = frozenset({"CashOut", "Reroll", "LeaveShop", "SkipPack"})
 BLIND_ACTION_KINDS = frozenset({"SelectBlind", "SkipBlind"})
@@ -69,12 +82,31 @@ TARGET_ACTION_KINDS = frozenset({"UseConsumable", "PickPackCard"})
 BLIND_VALUES: tuple[str, ...] = ("small", "big", "boss", "none")
 
 ACTION_KIND_INDEX = {kind: index for index, kind in enumerate(ACTION_KINDS)}
+INTENT_KIND_INDEX = {kind: index for index, kind in enumerate(INTENT_KINDS)}
 
 MAX_ACTION_TARGETS = 8
+
+# Intent counts use a fixed divisor; the global clamp keeps malformed or huge
+# counts finite.
+INTENT_COUNT_SCALE = 8.0
 
 # Every emitted value is clamped into this range. Action structure never needs
 # values outside it; the clamp also keeps malformed input finite.
 ACTION_CLAMP = 10.0
+
+
+def _build_intent_feature_names() -> tuple[str, ...]:
+    names: list[str] = ["intent/has_intent"]
+    names.extend(f"intent/kind/{kind}" for kind in INTENT_KINDS)
+    names.append("intent/play_count_norm")
+    names.append("intent/discard_count_norm")
+    names.append("intent/risk_floor")
+    names.append("intent/max_discards_norm")
+    names.append("intent/max_hands_norm")
+    return tuple(names)
+
+
+INTENT_FEATURE_NAMES: tuple[str, ...] = _build_intent_feature_names()
 
 
 def _build_feature_names() -> tuple[str, ...]:
@@ -87,6 +119,7 @@ def _build_feature_names() -> tuple[str, ...]:
     for slot in range(MAX_ACTION_TARGETS):
         names.append(f"target_{slot}/present")
         names.append(f"target_{slot}/index")
+    names.extend(INTENT_FEATURE_NAMES)
     return tuple(names)
 
 
@@ -154,10 +187,11 @@ def _action_from_record(record: Any) -> Any:
     if isinstance(record, Mapping):
         if "action" in record:
             return record.get("action")
-        # Also accept a bare serialized action such as ``{"BuyJoker": 0}``.
+        # Also accept a bare serialized action such as ``{"BuyJoker": 0}`` or a
+        # bare intent such as ``{"Farm": {"risk_floor": 0.8}}``.
         if len(record) == 1:
             only_key = next(iter(record))
-            if only_key in ACTION_KIND_INDEX:
+            if only_key in ACTION_KIND_INDEX or only_key in INTENT_KIND_INDEX:
                 return record
         return None
     return getattr(record, "action", None)
@@ -184,23 +218,136 @@ def _parse_action(action: Any) -> tuple[str | None, str, Any]:
     return None, "unknown", None
 
 
+def _is_intent(value: Any) -> bool:
+    """Whether ``value`` names a known serialized ``BlindIntent`` variant."""
+
+    if isinstance(value, str):
+        return value in INTENT_KIND_INDEX
+    if isinstance(value, Mapping) and len(value) == 1:
+        kind = next(iter(value))
+        return isinstance(kind, str) and kind in INTENT_KIND_INDEX
+    return False
+
+
+def _normalize_intent(intent: Any) -> tuple[str, tuple[Any, ...]] | None:
+    """Return a canonical ``(kind, params)`` signature for a valid intent.
+
+    Malformed variants return ``None`` while still being recognized as intents
+    by :func:`_is_intent`, so the encoder can set the ``BlindIntent`` kind and
+    leave the parameter block zeroed.
+    """
+
+    if isinstance(intent, str):
+        return ("Clear", ()) if intent == "Clear" else None
+    if not isinstance(intent, Mapping) or len(intent) != 1:
+        return None
+
+    kind, payload = next(iter(intent.items()))
+    if not isinstance(kind, str) or kind not in INTENT_KIND_INDEX:
+        return None
+    if kind == "Clear":
+        return ("Clear", ()) if payload is None or payload == {} else None
+    if not isinstance(payload, Mapping):
+        return None
+
+    if kind == "Farm":
+        risk_floor = _as_float(payload.get("risk_floor"))
+        if risk_floor is None:
+            return None
+        return ("Farm", (risk_floor,))
+
+    if kind == "Dig":
+        risk_floor = _as_float(payload.get("risk_floor"))
+        max_discards = _as_int(payload.get("max_discards"))
+        max_hands = _as_int(payload.get("max_hands"))
+        if (
+            risk_floor is None
+            or max_discards is None
+            or max_hands is None
+            or max_discards < 0
+            or max_hands < 0
+        ):
+            return None
+        return ("Dig", (risk_floor, max_discards, max_hands))
+
+    # Setup.
+    play_count = _as_int(payload.get("play_count"))
+    discard_count = _as_int(payload.get("discard_count"))
+    if play_count is None or discard_count is None:
+        return None
+    if play_count < 0 or discard_count < 0:
+        return None
+    return ("Setup", (play_count, discard_count))
+
+
+def _intent_key(intent: Any) -> str:
+    signature = _normalize_intent(intent)
+    if signature is None:
+        return f"invalid:{intent!r}"
+    kind, params = signature
+    if not params:
+        return kind
+    return f"{kind}({','.join(str(value) for value in params)})"
+
+
+def _encode_intent_block(intent: Any) -> list[float]:
+    """Encode the fixed 10-float intent block appended to action features."""
+
+    block = [0.0] * len(INTENT_FEATURE_NAMES)
+    signature = _normalize_intent(intent)
+    if signature is None:
+        return block
+
+    kind, params = signature
+    has_intent_index = 0
+    kind_offset = has_intent_index + 1
+    play_count_index = kind_offset + len(INTENT_KINDS)
+    discard_count_index = play_count_index + 1
+    risk_floor_index = discard_count_index + 1
+    max_discards_index = risk_floor_index + 1
+    max_hands_index = max_discards_index + 1
+
+    block[has_intent_index] = 1.0
+    block[kind_offset + INTENT_KIND_INDEX[kind]] = 1.0
+
+    if kind == "Farm":
+        block[risk_floor_index] = max(0.0, min(1.0, float(params[0])))
+    elif kind == "Dig":
+        block[risk_floor_index] = max(0.0, min(1.0, float(params[0])))
+        block[max_discards_index] = _clamp(params[1] / INTENT_COUNT_SCALE)
+        block[max_hands_index] = _clamp(params[2] / INTENT_COUNT_SCALE)
+    elif kind == "Setup":
+        block[play_count_index] = _clamp(params[0] / INTENT_COUNT_SCALE)
+        block[discard_count_index] = _clamp(params[1] / INTENT_COUNT_SCALE)
+    return block
+
+
 def encode_action(
     record: Mapping[str, Any],
     *,
     stage: str | None = None,
     observation: Mapping[str, Any] | None = None,
 ) -> tuple[float, ...]:
-    """Encode one action into a fixed-size finite feature vector.
+    """Encode one action or blind intent into a fixed-size finite vector.
 
     ``record`` may be a legal-action entry with an ``action`` field, a raw
-    transition record, or a bare serialized action. Unknown or malformed
-    shapes produce an all-zero vector instead of raising.
+    transition record, a bare serialized macro action, or a bare serialized
+    ``BlindIntent`` (``"Clear"`` or ``{"Farm": ...}``). Malformed intents still
+    set the ``BlindIntent`` kind but leave the intent parameter block zeroed.
+    Unknown or malformed non-intent shapes produce an all-zero vector.
     """
 
     del stage, observation  # Reserved for future phase gating; unused today.
 
     values = [0.0] * ACTION_FEATURE_DIM
-    kind, payload_kind, payload = _parse_action(_action_from_record(record))
+    raw_action = _action_from_record(record)
+
+    if _is_intent(raw_action):
+        kind = "BlindIntent"
+        payload_kind = "intent"
+        payload = raw_action
+    else:
+        kind, payload_kind, payload = _parse_action(raw_action)
 
     kind_index = ACTION_KIND_INDEX.get(kind) if kind is not None else None
     if kind_index is None:
@@ -213,6 +360,7 @@ def encode_action(
     blind_offset = has_blind_index + 1
     target_count_index = blind_offset + len(BLIND_VALUES)
     target_offset = target_count_index + 1
+    intent_offset = target_offset + MAX_ACTION_TARGETS * 2
 
     if payload_kind == "blind":
         values[has_blind_index] = 1.0
@@ -247,6 +395,10 @@ def encode_action(
             present_index = target_offset + slot_index * 2
             values[present_index] = 1.0
             values[present_index + 1] = _target_norm(target)
+    elif payload_kind == "intent":
+        values[intent_offset : intent_offset + len(INTENT_FEATURE_NAMES)] = (
+            _encode_intent_block(payload)
+        )
 
     return tuple(_clamp(value) for value in values)
 
@@ -351,25 +503,25 @@ def _game_win_rate(
     return sum(1 for ante in antes if ante > 8) / len(antes)
 
 
-def build_policy_target(
+def _resolve_stage(record: Any) -> tuple[str, Any]:
+    observation = _record_get(record, "observation")
+    stage = _record_get(record, "stage")
+    if not isinstance(stage, str):
+        stage = _record_get(observation, "stage", "")
+    if not isinstance(stage, str):
+        stage = ""
+    return stage, observation
+
+
+def _build_search_target(
     record: Mapping[str, Any],
     *,
-    temperature: float = 0.7,
-    win_weight: float = 2.0,
-    min_signal: float = 1.0,
-    min_trials: int = 2,
+    temperature: float,
+    win_weight: float,
+    min_signal: float,
+    min_trials: int,
 ) -> PolicyTarget | None:
-    """Build a soft action target from a record's search summary.
-
-    Returns ``None`` when the record has no evaluated search stats, when fewer
-    than two actions survive filtering, or when the utility spread is below
-    ``min_signal``.
-    """
-
-    if not math.isfinite(temperature) or temperature <= 0.0:
-        raise ValueError("temperature must be a positive finite number")
-    if not math.isfinite(win_weight):
-        raise ValueError("win_weight must be finite")
+    """Existing soft target derived from ``record.search.stats``."""
 
     search = _record_get(record, "search")
     if not isinstance(search, Mapping):
@@ -385,12 +537,7 @@ def build_policy_target(
     ):
         return None
 
-    observation = _record_get(record, "observation")
-    stage = _record_get(record, "stage")
-    if not isinstance(stage, str):
-        stage = _record_get(observation, "stage", "")
-    if not isinstance(stage, str):
-        stage = ""
+    stage, observation = _resolve_stage(record)
 
     action_features: list[tuple[float, ...]] = []
     utilities: list[float] = []
@@ -462,14 +609,216 @@ def build_policy_target(
     )
 
 
+# Fixed intent candidates used by behavior cloning. Dig bounds are narrowed to
+# the observation's remaining hands and discards below.
+INTENT_FARM_RISK_FLOOR = 0.8
+INTENT_DIG_RISK_FLOOR = 0.8
+
+
+def _blind_intent_candidates(observation: Any) -> list[Any]:
+    """Return the fixed, feasible candidate intents for one blind decision."""
+
+    candidates: list[Any] = [
+        "Clear",
+        {"Farm": {"risk_floor": INTENT_FARM_RISK_FLOOR}},
+    ]
+
+    discards_left = _as_int(_record_get(observation, "discards_left"))
+    hands_left = _as_int(_record_get(observation, "hands_left"))
+
+    can_dig = (discards_left is None or discards_left > 0) and (
+        hands_left is None or hands_left > 0
+    )
+    if can_dig:
+        max_discards = 2 if discards_left is None else min(2, discards_left)
+        max_hands = 2 if hands_left is None else min(2, hands_left)
+        candidates.append(
+            {
+                "Dig": {
+                    "risk_floor": INTENT_DIG_RISK_FLOOR,
+                    "max_discards": max_discards,
+                    "max_hands": max_hands,
+                }
+            }
+        )
+
+    if hands_left is None or hands_left > 0:
+        candidates.append({"Setup": {"play_count": 1, "discard_count": 0}})
+    if discards_left is None or discards_left > 0:
+        candidates.append({"Setup": {"play_count": 0, "discard_count": 1}})
+
+    return candidates
+
+
+def _build_intent_target(
+    intent: Any,
+    *,
+    stage: str,
+    observation: Any,
+) -> PolicyTarget:
+    """One-hot behavior target over fixed intent candidates plus the logged one."""
+
+    candidates = _blind_intent_candidates(observation)
+    signatures = [_normalize_intent(candidate) for candidate in candidates]
+    chosen_signature = _normalize_intent(intent)
+    if chosen_signature is None or chosen_signature not in signatures:
+        candidates.append(intent)
+        chosen_index = len(candidates) - 1
+    else:
+        chosen_index = signatures.index(chosen_signature)
+
+    action_features = tuple(
+        encode_action(candidate, stage=stage, observation=observation)
+        for candidate in candidates
+    )
+    target_probs = tuple(
+        1.0 if position == chosen_index else 0.0
+        for position in range(len(candidates))
+    )
+
+    return PolicyTarget(
+        action_features=action_features,
+        action_mask=tuple(True for _ in candidates),
+        target_probs=target_probs,
+        utilities=target_probs,
+        legal_indices=tuple(range(len(candidates))),
+        keys=tuple(_intent_key(candidate) for candidate in candidates),
+        chosen_index=chosen_index,
+        best_index=chosen_index,
+        stage=stage,
+    )
+
+
+def _legal_action_key(entry: Any, position: int) -> str:
+    if isinstance(entry, Mapping):
+        key = entry.get("key")
+        if isinstance(key, str) and key:
+            return key
+    return f"legal:{position}"
+
+
+def _build_legal_action_target(
+    legal_actions: Sequence[Any],
+    chosen_index: int,
+    *,
+    stage: str,
+    observation: Any,
+) -> PolicyTarget:
+    """One-hot behavior target over the logged legal blind actions."""
+
+    action_features = tuple(
+        encode_action(action, stage=stage, observation=observation)
+        for action in legal_actions
+    )
+    target_probs = tuple(
+        1.0 if position == chosen_index else 0.0
+        for position in range(len(legal_actions))
+    )
+
+    return PolicyTarget(
+        action_features=action_features,
+        action_mask=tuple(True for _ in legal_actions),
+        target_probs=target_probs,
+        utilities=target_probs,
+        legal_indices=tuple(range(len(legal_actions))),
+        keys=tuple(
+            _legal_action_key(entry, position)
+            for position, entry in enumerate(legal_actions)
+        ),
+        chosen_index=chosen_index,
+        best_index=chosen_index,
+        stage=stage,
+    )
+
+
+def build_behavior_target(record: Mapping[str, Any]) -> PolicyTarget | None:
+    """Build a one-hot behavior-cloning target for a blind record.
+
+    Search records are handled by :func:`build_policy_target`; this helper
+    returns ``None`` when ``record.search.stats`` exists. Blind Micro steps with
+    ``micro.intent`` use the fixed intent candidate set. Blind macro consumable
+    steps use their logged legal actions. Other records return ``None``.
+    """
+
+    search = _record_get(record, "search")
+    stats = search.get("stats") if isinstance(search, Mapping) else None
+    if isinstance(stats, Sequence) and not isinstance(stats, (str, bytes, bytearray)):
+        return None
+
+    stage, observation = _resolve_stage(record)
+    if stage != "blind":
+        return None
+
+    micro = _record_get(record, "micro")
+    intent = micro.get("intent") if isinstance(micro, Mapping) else None
+    if intent is not None:
+        return _build_intent_target(intent, stage=stage, observation=observation)
+
+    chosen_index = _as_int(_record_get(record, "chosen_action_index"))
+    legal_actions = _record_get(record, "legal_actions")
+    if (
+        chosen_index is not None
+        and isinstance(legal_actions, Sequence)
+        and not isinstance(legal_actions, (str, bytes, bytearray))
+        and len(legal_actions) > 0
+        and 0 <= chosen_index < len(legal_actions)
+    ):
+        return _build_legal_action_target(
+            legal_actions,
+            chosen_index,
+            stage=stage,
+            observation=observation,
+        )
+
+    return None
+
+
+def build_policy_target(
+    record: Mapping[str, Any],
+    *,
+    temperature: float = 0.7,
+    win_weight: float = 2.0,
+    min_signal: float = 1.0,
+    min_trials: int = 2,
+) -> PolicyTarget | None:
+    """Build a policy target for search or blind behavior-cloning records.
+
+    When ``record.search.stats`` exists, this is the existing soft search
+    target and ``min_signal``/``min_trials`` apply. Otherwise blind records use
+    a one-hot behavior target; those thresholds are not applied to behavior
+    targets.
+    """
+
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError("temperature must be a positive finite number")
+    if not math.isfinite(win_weight):
+        raise ValueError("win_weight must be finite")
+
+    search = _record_get(record, "search")
+    stats = search.get("stats") if isinstance(search, Mapping) else None
+    if isinstance(stats, Sequence) and not isinstance(stats, (str, bytes, bytearray)):
+        return _build_search_target(
+            record,
+            temperature=temperature,
+            win_weight=win_weight,
+            min_signal=min_signal,
+            min_trials=min_trials,
+        )
+
+    return build_behavior_target(record)
+
+
 __all__ = [
     "ACTION_FEATURE_DIM",
     "ACTION_FEATURE_NAMES",
     "ACTION_FEATURE_VERSION",
     "ACTION_KINDS",
     "BLIND_VALUES",
+    "INTENT_FEATURE_NAMES",
+    "INTENT_KINDS",
     "MAX_ACTION_TARGETS",
     "PolicyTarget",
+    "build_behavior_target",
     "build_policy_target",
     "encode_action",
 ]

@@ -369,7 +369,9 @@ def iter_samples(
     pre-action observation the chosen action was conditioned on.
 
     ``policy`` is attached to the pre-action sample when the record carries
-    evaluated search stats. The post-action ``next_observation`` sample is a
+    evaluated search stats. Blind records without search stats fall back to a
+    behavior-cloning target: a logged Micro intent or a chosen blind
+    ``UseConsumable`` action. The post-action ``next_observation`` sample is a
     different state and never inherits the pre-action record's policy target.
     """
 
