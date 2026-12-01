@@ -261,11 +261,29 @@ policy loss.
 
 Outputs in `runs/value_batch31/`:
 
-- `checkpoint.pt` - final model, optimizer, config, feature version, label
-  mapping, split, metrics.
-- `best.pt` - best validation loss.
+- `checkpoint.pt` - final epoch: model, optimizer, config, feature version,
+  label mapping, split, metrics.
+- `best.pt` - best total validation loss (value-selected checkpoint).
+- `best_policy.pt` - policy-selected checkpoint, written when validation policy
+  ranking improves (see below).
 - `config.json`, `label_mapping.json`, `feature_manifest.json`,
   `metrics_history.json`.
+
+`best_policy.pt` uses a separate policy-aware validation score, so it can be a
+different epoch from `best.pt`:
+
+- Only epochs with `val.policy.count > 0` and a finite `top1_search` are
+  eligible.
+- The primary score is the highest `top1_search` (agreement with the search
+  choice).
+- Ties break on the lowest `mean_regret`, then on the earliest epoch.
+- Non-finite metric values never win; a missing or non-finite `mean_regret` is
+  treated as the worst regret for tie-breaking.
+
+The selected epoch and its policy metrics are recorded as `best_policy` in
+`config.json`, the final `metrics_history.json` entry, the final result, and
+`checkpoint.pt`. `best.pt` remains the best total-validation-loss checkpoint;
+neither file replaces the other.
 
 Metrics include win AUROC, accuracy, Brier, ECE, and mean probability; depth
 expected MAE, NLL, argmax accuracy, and a per-ante table; and policy top-1
@@ -297,7 +315,8 @@ Evaluation uses the checkpoint's stored run-level split by default, so a run
 cannot move between partitions. `--split train|val|test|all` selects the
 partition; `--json metrics.json` also writes the full report. Policy metrics
 are computed on whichever split contains search-scored records; a split with
-none reports `count=0`.
+none reports `count=0`. Pass `--checkpoint runs/value_batch31/best_policy.pt`
+to evaluate the policy-selected epoch instead of the value-selected `best.pt`.
 
 ## Optional ONNX export
 

@@ -33,6 +33,7 @@ if _HAS_TORCH:
         encode_runs,
         load_model_weights,
         metrics_to_float,
+        policy_checkpoint_score,
         run_loader,
     )
 
@@ -476,6 +477,71 @@ class PolicyMetricsTestCase(unittest.TestCase):
         self.assertIsNone(metrics["top1_search"])
         self.assertEqual(metrics["top1_best"], 1.0)
         self.assertEqual(metrics["mean_regret"], 0.0)
+
+
+@unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")
+class PolicyCheckpointSelectionTestCase(unittest.TestCase):
+    def test_no_policy_rows_returns_none(self) -> None:
+        self.assertIsNone(
+            policy_checkpoint_score(
+                {"count": 0, "top1_search": None, "mean_regret": None}
+            )
+        )
+        self.assertIsNone(policy_checkpoint_score({"policy": {"count": 0}}))
+        self.assertIsNone(policy_checkpoint_score({}))
+
+    def test_higher_top1_wins(self) -> None:
+        lower = policy_checkpoint_score(
+            {"count": 4, "top1_search": 0.25, "mean_regret": 0.1}
+        )
+        higher = policy_checkpoint_score(
+            {"count": 4, "top1_search": 0.50, "mean_regret": 0.9}
+        )
+        self.assertIsNotNone(lower)
+        self.assertIsNotNone(higher)
+        self.assertGreater(higher, lower)
+
+    def test_equal_top1_lower_regret_wins(self) -> None:
+        better = policy_checkpoint_score(
+            {"count": 4, "top1_search": 0.5, "mean_regret": 0.2}
+        )
+        worse = policy_checkpoint_score(
+            {"count": 4, "top1_search": 0.5, "mean_regret": 0.4}
+        )
+        self.assertIsNotNone(better)
+        self.assertIsNotNone(worse)
+        self.assertGreater(better, worse)
+        # A full tie compares equal, so an order-preserving selector keeps the
+        # earliest epoch.
+        tie = policy_checkpoint_score(
+            {"count": 4, "top1_search": 0.5, "mean_regret": 0.2}
+        )
+        self.assertEqual(better, tie)
+
+    def test_non_finite_metrics_are_ignored(self) -> None:
+        # A non-finite primary metric makes the epoch ineligible.
+        for top1 in (math.nan, math.inf, -math.inf):
+            self.assertIsNone(
+                policy_checkpoint_score(
+                    {"count": 3, "top1_search": top1, "mean_regret": 0.1}
+                )
+            )
+        self.assertIsNone(
+            policy_checkpoint_score(
+                {"count": math.nan, "top1_search": 0.5, "mean_regret": 0.1}
+            )
+        )
+        # A non-finite regret is ignored for the tie-break and ranks last, but
+        # it does not disqualify an otherwise valid top-1 score.
+        finite = policy_checkpoint_score(
+            {"count": 3, "top1_search": 0.5, "mean_regret": 0.4}
+        )
+        non_finite = policy_checkpoint_score(
+            {"count": 3, "top1_search": 0.5, "mean_regret": math.nan}
+        )
+        self.assertIsNotNone(finite)
+        self.assertIsNotNone(non_finite)
+        self.assertGreater(finite, non_finite)
 
 
 if __name__ == "__main__":

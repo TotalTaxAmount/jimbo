@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import random
@@ -67,6 +68,8 @@ POLICY_ARG_KEYS: tuple[str, ...] = (
     "policy_min_signal",
     "policy_min_trials",
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 # --- encoded data -----------------------------------------------------------
@@ -747,6 +750,53 @@ def run_loader(
 # --- checkpointing ----------------------------------------------------------
 
 
+def policy_checkpoint_score(
+    metrics: Mapping[str, Any] | None,
+) -> tuple[float, float] | None:
+    """Return a comparable policy score for checkpoint selection.
+
+    ``metrics`` may be either the policy sub-metrics (``metrics["policy"]``) or
+    a full metrics mapping containing a ``"policy"`` key. Epochs with no
+    policy-scored rows or a non-finite ``top1_search`` are ineligible and
+    return ``None``.
+
+    The score is ``(top1_search, -mean_regret)`` so a plain ``>`` comparison
+    prefers a higher search top-1, then a lower mean regret. A missing or
+    non-finite ``mean_regret`` is ignored for the tie-break and treated as the
+    worst possible regret. Callers iterating epochs in order and replacing only
+    on a strict improvement keep the earliest epoch on a full tie.
+    """
+
+    if not isinstance(metrics, Mapping):
+        return None
+    policy = metrics.get("policy", metrics)
+    if not isinstance(policy, Mapping):
+        return None
+
+    count = policy.get("count")
+    if not isinstance(count, (int, float)) or isinstance(count, bool):
+        return None
+    if not math.isfinite(float(count)) or float(count) <= 0.0:
+        return None
+
+    top1 = policy.get("top1_search")
+    if not isinstance(top1, (int, float)) or isinstance(top1, bool):
+        return None
+    top1_value = float(top1)
+    if not math.isfinite(top1_value):
+        return None
+
+    regret = policy.get("mean_regret")
+    if isinstance(regret, (int, float)) and not isinstance(regret, bool):
+        regret_value = float(regret)
+        if not math.isfinite(regret_value):
+            regret_value = math.inf
+    else:
+        regret_value = math.inf
+
+    return top1_value, -regret_value
+
+
 def _atomic_torch_save(payload: Any, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -1087,25 +1137,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         print(f"resumed from {args.resume} at epoch {start_epoch}")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    config_payload: dict[str, Any] = {
+        "args": vars(args),
+        "feature_version": FEATURE_VERSION,
+        "feature_dim": FEATURE_DIM,
+        "action_feature_version": ACTION_FEATURE_VERSION,
+        "action_feature_dim": ACTION_FEATURE_DIM,
+        "model_config": config.to_dict(),
+        "policy_args": {
+            key: getattr(args, key) for key in POLICY_ARG_KEYS
+        },
+    }
     (args.output_dir / "config.json").write_text(
-        json.dumps(
-            _jsonable(
-                {
-                    "args": vars(args),
-                    "feature_version": FEATURE_VERSION,
-                    "feature_dim": FEATURE_DIM,
-                    "action_feature_version": ACTION_FEATURE_VERSION,
-                    "action_feature_dim": ACTION_FEATURE_DIM,
-                    "model_config": config.to_dict(),
-                    "policy_args": {
-                        key: getattr(args, key) for key in POLICY_ARG_KEYS
-                    },
-                }
-            ),
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
+        json.dumps(_jsonable(config_payload), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     (args.output_dir / "label_mapping.json").write_text(
@@ -1135,6 +1179,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     pos_weight = torch.tensor([args.positive_class_weight], dtype=torch.float32, device=device)
     history: list[dict[str, Any]] = []
     best_val_loss = math.inf
+    best_policy_score: tuple[float, float] | None = None
+    best_policy_epoch: int | None = None
+    best_policy_metrics: dict[str, Any] | None = None
 
     for epoch in range(start_epoch, args.epochs):
         train_metrics, train_loss = run_loader(
@@ -1193,6 +1240,41 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 split=split,
                 metrics=entry,
             )
+        epoch_policy_metrics = val_metrics.get("policy", {})
+        epoch_policy_score = policy_checkpoint_score(epoch_policy_metrics)
+        if epoch_policy_score is not None:
+            if best_policy_score is None or epoch_policy_score > best_policy_score:
+                best_policy_score = epoch_policy_score
+                best_policy_epoch = epoch
+                best_policy_metrics = dict(epoch_policy_metrics)
+                LOGGER.info(
+                    "policy checkpoint: epoch %d selected "
+                    "(top1_search=%.4f mean_regret=%s count=%s)",
+                    epoch,
+                    epoch_policy_score[0],
+                    epoch_policy_metrics.get("mean_regret"),
+                    epoch_policy_metrics.get("count"),
+                )
+                save_checkpoint(
+                    args.output_dir / "best_policy.pt",
+                    model=model,
+                    optimizer=optimizer,
+                    epoch=epoch,
+                    train_config=vars(args),
+                    split=split,
+                    metrics=entry,
+                )
+            else:
+                LOGGER.debug(
+                    "policy checkpoint: epoch %d score=%s did not improve on %s",
+                    epoch,
+                    epoch_policy_score,
+                    best_policy_score,
+                )
+        else:
+            LOGGER.debug(
+                "policy checkpoint: epoch %d has no eligible policy metrics", epoch
+            )
 
     final_metrics, final_loss = run_loader(
         model,
@@ -1202,6 +1284,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         depth_loss_weight=args.depth_loss_weight,
         policy_weight=args.policy_weight,
     )
+
+    best_policy_meta: dict[str, Any] | None = None
+    if best_policy_epoch is not None and best_policy_metrics is not None:
+        best_policy_meta = {
+            "epoch": best_policy_epoch,
+            "count": best_policy_metrics.get("count"),
+            "top1_search": best_policy_metrics.get("top1_search"),
+            "top1_best": best_policy_metrics.get("top1_best"),
+            "ndcg_at_1": best_policy_metrics.get("ndcg_at_1"),
+            "mean_regret": best_policy_metrics.get("mean_regret"),
+        }
+    else:
+        LOGGER.info(
+            "policy checkpoint: no epoch had eligible validation policy metrics"
+        )
+
     save_checkpoint(
         args.output_dir / "checkpoint.pt",
         model=model,
@@ -1209,7 +1307,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         epoch=args.epochs - 1,
         train_config=vars(args),
         split=split,
-        metrics={"val": final_metrics, "val_loss": final_loss},
+        metrics={
+            "val": final_metrics,
+            "val_loss": final_loss,
+            "best_policy": best_policy_meta,
+        },
+    )
+
+    if history:
+        history[-1]["best_policy"] = best_policy_meta
+    config_payload["best_policy"] = best_policy_meta
+    (args.output_dir / "config.json").write_text(
+        json.dumps(_jsonable(config_payload), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
     )
 
     test_result: dict[str, Any] | None = None
@@ -1244,6 +1354,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "output_dir": str(args.output_dir),
         "best_val_loss": best_val_loss,
+        "best_policy": best_policy_meta,
         "val": final_metrics,
         "test": test_result,
     }
@@ -1251,6 +1362,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
+        )
     if args.epochs <= 0:
         raise SystemExit("--epochs must be positive")
     if args.batch_size <= 0:
