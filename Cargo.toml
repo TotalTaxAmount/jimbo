@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 default-run = "jimbo"
 
+[[bin]]
+name = "jimbo-env"
+path = "src/bin/jimbo_env.rs"
+
 [dependencies]
 balatro-rs = { path = "third_party/balatro-rs/core" }
 balatro-types = { path = "third_party/balatro-rs/balatro-types" }
