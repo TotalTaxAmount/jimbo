@@ -18,15 +18,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jimbo_rl.closed_loop import (  # noqa: E402
     ClosedLoopError,
     EpisodeFailure,
+    ValueCandidate,
     _legal_positions,
+    _make_value_selector,
     _resolve_seeds,
+    _score_observation_value,
+    _score_value_probe,
     _seed_token,
     aggregate_episodes,
     choose_action,
+    choose_value_action,
     percentile,
     run_episode,
     softmax_probabilities,
 )
+from jimbo_rl.model import ValueNet  # noqa: E402
 from jimbo_rl.policy import ACTION_FEATURE_DIM, encode_action  # noqa: E402
 
 
@@ -120,6 +126,117 @@ class ChooseActionTest(unittest.TestCase):
         self.assertEqual(len(features), ACTION_FEATURE_DIM)
         self.assertEqual(ACTION_FEATURE_DIM, 50)
         self.assertTrue(all(math.isfinite(value) for value in features))
+
+
+class ChooseValueActionTest(unittest.TestCase):
+    def test_higher_win_probability_wins(self) -> None:
+        candidates = [
+            ValueCandidate(0, 0.70, 5.0),
+            ValueCandidate(1, 0.50, 20.0),
+        ]
+        self.assertEqual(
+            choose_value_action(candidates, risk_epsilon=0.05), 0
+        )
+
+    def test_within_epsilon_higher_depth_wins(self) -> None:
+        candidates = [
+            ValueCandidate(0, 0.60, 5.0),
+            ValueCandidate(1, 0.57, 9.0),
+        ]
+        self.assertEqual(
+            choose_value_action(candidates, risk_epsilon=0.05), 1
+        )
+
+    def test_outside_epsilon_higher_win_wins(self) -> None:
+        candidates = [
+            ValueCandidate(0, 0.60, 2.0),
+            ValueCandidate(1, 0.50, 30.0),
+        ]
+        self.assertEqual(
+            choose_value_action(candidates, risk_epsilon=0.05), 0
+        )
+
+    def test_terminal_win_beats_non_terminal_depth(self) -> None:
+        candidates = [
+            ValueCandidate(0, 1.0, 2.0, done=True, end_reason="win"),
+            ValueCandidate(1, 0.50, 38.0),
+        ]
+        self.assertEqual(
+            choose_value_action(candidates, risk_epsilon=0.05), 0
+        )
+
+    def test_ties_choose_the_lower_action_index(self) -> None:
+        candidates = [
+            ValueCandidate(2, 0.60, 8.0),
+            ValueCandidate(1, 0.60, 8.0),
+        ]
+        self.assertEqual(
+            choose_value_action(candidates, risk_epsilon=0.05), 1
+        )
+
+    def test_invalid_candidates_and_epsilon_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            choose_value_action([], risk_epsilon=0.05)
+        with self.assertRaises(ValueError):
+            choose_value_action(
+                [ValueCandidate(0, 1.5, 3.0)], risk_epsilon=0.05
+            )
+        with self.assertRaises(ValueError):
+            choose_value_action(
+                [ValueCandidate(0, 0.5, 3.0)], risk_epsilon=-0.1
+            )
+
+
+class ValueScoringTest(unittest.TestCase):
+    def test_terminal_win_and_step_cap_scores(self) -> None:
+        model = ValueNet()
+        model.eval()
+        device = torch.device("cpu")
+
+        win = _score_value_probe(
+            model,
+            {
+                "action_index": 0,
+                "done": True,
+                "win": True,
+                "final_ante": 8,
+                "end_reason": "win",
+                "observation": None,
+                "micro_context": None,
+            },
+            device,
+        )
+        self.assertEqual(win.action_index, 0)
+        self.assertEqual(win.p_win, 1.0)
+        self.assertEqual(win.expected_ante, 8.0)
+        self.assertTrue(win.done)
+
+        step_cap = _score_value_probe(
+            model,
+            {
+                "action_index": 1,
+                "done": True,
+                "win": False,
+                "final_ante": 12,
+                "end_reason": "step_cap",
+                "observation": None,
+                "micro_context": None,
+            },
+            device,
+        )
+        self.assertEqual(step_cap.p_win, 0.0)
+        self.assertEqual(step_cap.expected_ante, 12.0)
+
+    def test_non_terminal_observation_uses_the_value_heads(self) -> None:
+        model = ValueNet()
+        model.eval()
+        p_win, expected_ante = _score_observation_value(
+            model, {}, torch.device("cpu")
+        )
+        self.assertGreaterEqual(p_win, 0.0)
+        self.assertLessEqual(p_win, 1.0)
+        self.assertGreaterEqual(expected_ante, 1.0)
+        self.assertLessEqual(expected_ante, 38.0)
 
 
 class MetricsTest(unittest.TestCase):
@@ -286,6 +403,88 @@ sys.stdout.flush()
 sys.exit(0)
 '''
 
+_FAKE_VALUE_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    emit({"type": "error", "message": message})
+    sys.exit(1)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 1,
+    "observation": {},
+    "legal_actions": [
+        {"index": 0, "key": "cash_out", "action": "CashOut"},
+        {"index": 1, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+request = json.loads(sys.stdin.readline())
+if request != {"probe": [0, 1]}:
+    fail("unexpected probe request: %r" % (request,))
+
+emit({"type": "probes", "probes": [
+    {"action_index": 0, "done": True, "stage": "end", "ante": 2,
+     "observation": None, "micro_context": None, "win": True,
+     "final_ante": 2, "end_reason": "win"},
+    {"action_index": 1, "done": False, "stage": "shop", "ante": 1,
+     "observation": {}, "micro_context": {}, "win": None,
+     "final_ante": None, "end_reason": None},
+]})
+chosen = json.loads(sys.stdin.readline())
+if chosen != {"action_index": 0}:
+    fail("unexpected chosen action: %r" % (chosen,))
+emit({"type": "done", "win": True, "final_ante": 2,
+      "end_reason": "win", "steps": 1})
+'''
+
+_FAKE_BAD_PROBES_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 1,
+    "observation": {},
+    "legal_actions": [
+        {"index": 0, "key": "cash_out", "action": "CashOut"},
+        {"index": 1, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+sys.stdin.readline()
+emit({"type": "probes", "probes": [
+    {"action_index": 0, "done": True, "stage": "end", "ante": 2,
+     "observation": None, "micro_context": None, "win": True,
+     "final_ante": 2, "end_reason": "win"},
+]})
+sys.exit(0)
+'''
+
 
 @unittest.skipUnless(os.name == "posix", "fake env needs a POSIX shebang")
 class ProtocolTest(unittest.TestCase):
@@ -330,6 +529,80 @@ class ProtocolTest(unittest.TestCase):
                     "steps": 2,
                 },
             )
+
+    def test_value_mode_probes_all_actions_then_chooses(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            script = self._write_script(
+                directory, "fake-value-env", _FAKE_VALUE_ENV
+            )
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+
+            model = ValueNet()
+            model.eval()
+            with torch.no_grad():
+                model.win_head.weight.zero_()
+                model.win_head.bias.fill_(-20.0)
+
+            select_action = _make_value_selector(
+                model,
+                torch.device("cpu"),
+                risk_epsilon=0.05,
+            )
+            episode = run_episode(
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=4,
+                fixture=None,
+                select_action=select_action,
+                supports_probes=True,
+            )
+
+            self.assertEqual(
+                episode,
+                {
+                    "seed": 7,
+                    "win": True,
+                    "final_ante": 2,
+                    "end_reason": "win",
+                    "steps": 1,
+                },
+            )
+
+    def test_value_mode_rejects_a_probe_count_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            script = self._write_script(
+                directory, "fake-bad-probes-env", _FAKE_BAD_PROBES_ENV
+            )
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+
+            model = ValueNet()
+            model.eval()
+            select_action = _make_value_selector(
+                model,
+                torch.device("cpu"),
+                risk_epsilon=0.05,
+            )
+
+            with self.assertRaises(EpisodeFailure) as caught:
+                run_episode(
+                    env_bin=script,
+                    config=config,
+                    seed=7,
+                    ante_cap=1,
+                    max_steps=4,
+                    fixture=None,
+                    select_action=select_action,
+                    supports_probes=True,
+                )
+
+            self.assertIn("1 entries", str(caught.exception))
+            self.assertIn("2 requested", str(caught.exception))
 
     def test_error_message_and_stderr_are_reported(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

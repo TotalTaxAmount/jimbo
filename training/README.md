@@ -329,8 +329,8 @@ repository root:
 cargo build --release --bin jimbo-env
 ```
 
-Then run the heuristic baseline and the trained pointer policy from
-`training/`:
+Then run the heuristic baseline, the trained pointer policy, and one-step value
+lookahead from `training/`:
 
 ```sh
 cd training
@@ -355,6 +355,18 @@ python -m jimbo_rl.closed_loop \
   --device cpu \
   --temperature 0.0 \
   --output runs/closed_loop_model.json
+
+# One-step value lookahead with V_win/V_depth.
+python -m jimbo_rl.closed_loop \
+  --policy value \
+  --checkpoint datasets/runs/stage3_policy_bc3/best.pt \
+  --seeds 1 2 3 4 5 \
+  --ante-cap 8 \
+  --config datasets/stage3/bench.yaml \
+  --env-bin target/release/jimbo-env \
+  --device cpu \
+  --risk-epsilon 0.05 \
+  --output runs/closed_loop_value.json
 ```
 
 Relative input paths are resolved against the current directory first and the
@@ -367,6 +379,30 @@ head. `--temperature 0.0` is greedy argmax; a positive value samples
 `softmax(logits / temperature)`. The checkpoint must contain policy-head
 weights; checkpoints without them are rejected instead of running a randomly
 initialized policy.
+
+Value mode uses the same shared encoder and checkpoint format but never reads
+the policy head. At each external decision it sends
+`{"probe":[...legal action positions...]}` and reads one `probes` response, then
+sends the chosen `{"action_index":N}`. Each probe is scored as follows:
+
+- terminal: `win`/`lose` score `p_win = 1.0`/`0.0` with depth `final_ante`;
+  `step_cap` is a harness stop, not a game win, so it scores `p_win = 0.0`.
+- non-terminal: the next observation is encoded and passed through
+  `model.encode` and `model.value_heads`; `p_win = sigmoid(win_logit)` and
+  `expected_ante = sum(p(ante) * ante)` from the depth logits.
+
+Selection takes the highest `p_win`. Candidates within `--risk-epsilon`
+(default `0.05`) of that best win probability may trade the difference for a
+higher `expected_ante`; exact score ties choose the lower action index. This is
+one-step lookahead, not a search or rollout policy.
+
+`--policy value` defaults `--checkpoint` to
+`datasets/runs/stage3_policy_bc3/best.pt` (the best-validation checkpoint from
+the Stage 3 behavior-cloning run). Pass `--checkpoint PATH` to evaluate another
+value-head checkpoint; checkpoints without value heads are rejected. The
+policy head is not required or used in value mode. `--temperature` is ignored
+(non-zero values print a note), and `--verbose` logs the stage, chosen action,
+and every probe's `p_win`/`expected_ante` to stderr.
 
 Each episode reports `seed`, `win`, `final_ante`, `end_reason`, and `steps`.
 The JSON summary aggregates successful episodes:
@@ -383,8 +419,8 @@ unless `--fail-fast` is passed. `--seeds` also accepts comma lists
 
 For a single saved state, `--fixture PATH` runs one episode and ignores seeds;
 the fixture's cap and seed win. Other useful flags are `--max-steps` and
-`--torch-threads`. Run heuristic and model as separate invocations and compare
-their JSON reports.
+`--torch-threads`. Run heuristic, model, and value as separate invocations and
+compare their JSON reports.
 
 ## Optional ONNX export
 
@@ -417,7 +453,9 @@ Micro-context validation and phase gating, action-feature encoding, and soft
 policy-target construction. The PyTorch tests cover the shared-trunk pointer
 scorer, masked policy loss, ranking metrics, and value-only compatibility.
 `test_closed_loop.py` covers greedy and temperature action selection, aggregate
-metrics, and the `jimbo-env` line protocol with a fake process.
+metrics, the `jimbo-env` line protocol with a fake process, and value
+lookahead selection, terminal scoring, and the probe request/response round
+trip.
 
 ## Compatibility and limitations
 

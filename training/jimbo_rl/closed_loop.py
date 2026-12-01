@@ -2,18 +2,22 @@
 
 ``jimbo-env`` owns the run loop and Micro. In ``external`` mode it blocks on
 stdin once per non-blind macro decision and prints one compact JSON object per
-stdout line. This module drives that protocol for two policies:
+stdout line. This module drives that protocol for three policies:
 
 - ``heuristic``: spawn the binary with ``--policy heuristic`` and only collect
   the terminal result. No checkpoint or PyTorch model is loaded.
 - ``model``: spawn the binary with ``--policy external`` and score every
   decision with a saved :class:`~jimbo_rl.model.ValueNet` pointer policy.
+- ``value``: probe every legal action on a cloned state, score each resulting
+  observation with ``V_win``/``V_depth``, and choose one step of value
+  lookahead.
 
 Blind stages never reach the external policy, so no blind actions are sent.
 
 Run from ``training/``::
 
     python -m jimbo_rl.closed_loop --policy model --seeds 1 2 3 4 5
+    python -m jimbo_rl.closed_loop --policy value --seeds 1 2 3 4 5
 
 Relative input paths are resolved against the current directory first and the
 repository root second, so the documented ``datasets/...`` and ``target/...``
@@ -31,6 +35,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -46,6 +51,9 @@ REACH_THRESHOLDS: tuple[int, ...] = (8, 10, 15, 20, 30, 38)
 DEFAULT_ENV_BIN = Path("target/release/jimbo-env")
 DEFAULT_CONFIG = Path("datasets/stage3/bench.yaml")
 DEFAULT_CHECKPOINT = Path("datasets/runs/stage3_best_policy.pt")
+DEFAULT_VALUE_CHECKPOINT = Path("datasets/runs/stage3_policy_bc3/best.pt")
+
+PROBE_END_REASONS: tuple[str, ...] = ("win", "lose", "step_cap")
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
@@ -266,10 +274,166 @@ def model_action_index(
     return positions[local_index]
 
 
-def load_policy_model(
+# --- one-step value lookahead ------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ValueCandidate:
+    """Value-head score for one probed next state."""
+
+    action_index: int
+    p_win: float
+    expected_ante: float
+    done: bool = False
+    end_reason: str | None = None
+
+
+def _check_value_candidate(candidate: ValueCandidate) -> None:
+    if (
+        isinstance(candidate.action_index, bool)
+        or not isinstance(candidate.action_index, int)
+        or candidate.action_index < 0
+    ):
+        raise ValueError(
+            f"candidate action_index is invalid: {candidate.action_index!r}"
+        )
+    if (
+        not math.isfinite(candidate.p_win)
+        or not 0.0 <= candidate.p_win <= 1.0
+    ):
+        raise ValueError(
+            f"candidate p_win must be in [0, 1], got {candidate.p_win!r}"
+        )
+    if not math.isfinite(candidate.expected_ante):
+        raise ValueError(
+            "candidate expected_ante must be finite, got "
+            f"{candidate.expected_ante!r}"
+        )
+
+
+def choose_value_action(
+    candidates: Sequence[ValueCandidate],
+    *,
+    risk_epsilon: float = 0.05,
+) -> int:
+    """Pick one action from one-step value scores.
+
+    The highest ``p_win`` is the target. Candidates whose ``p_win`` is within
+    ``risk_epsilon`` of that target may trade a little win probability for a
+    higher ``expected_ante``. Exact score ties resolve to the lower action
+    index.
+    """
+
+    if not math.isfinite(risk_epsilon) or risk_epsilon < 0.0:
+        raise ValueError("risk_epsilon must be a non-negative finite number")
+    if not candidates:
+        raise ValueError("at least one value candidate is required")
+
+    for candidate in candidates:
+        _check_value_candidate(candidate)
+
+    best_p_win = max(candidate.p_win for candidate in candidates)
+    risk_floor = best_p_win - risk_epsilon
+    eligible = [
+        candidate
+        for candidate in candidates
+        if candidate.p_win >= risk_floor
+    ]
+
+    best = min(
+        eligible,
+        key=lambda candidate: (
+            -candidate.expected_ante,
+            -candidate.p_win,
+            candidate.action_index,
+        ),
+    )
+    return best.action_index
+
+
+def _score_observation_value(
+    model: ValueNet,
+    observation: Mapping[str, Any],
+    device: torch.device,
+) -> tuple[float, float]:
+    """Return ``(p_win, expected_ante)`` for one observation."""
+
+    try:
+        observation_values = encode_observation(observation)
+    except Exception as error:  # noqa: BLE001 - re-raised with context
+        raise ClosedLoopError(
+            f"encode probe observation: {error}"
+        ) from error
+    if len(observation_values) != model.config.input_dim:
+        raise ClosedLoopError(
+            f"probe observation feature dim {len(observation_values)} != "
+            f"{model.config.input_dim}"
+        )
+
+    features = torch.tensor(
+        [observation_values], dtype=torch.float32, device=device
+    )
+    with torch.no_grad():
+        hidden = model.encode(features)
+        win_logits, depth_logits = model.value_heads(hidden)
+        p_win = float(
+            model.win_probability(win_logits).reshape(-1)[0].item()
+        )
+        expected_ante = float(
+            model.expected_ante(depth_logits).reshape(-1)[0].item()
+        )
+
+    if not math.isfinite(p_win) or not 0.0 <= p_win <= 1.0:
+        raise ClosedLoopError(
+            f"value head produced an invalid p_win {p_win!r}"
+        )
+    if not math.isfinite(expected_ante):
+        raise ClosedLoopError(
+            "value head produced a non-finite expected_ante"
+        )
+    return p_win, expected_ante
+
+
+def _score_value_probe(
+    model: ValueNet,
+    probe: Mapping[str, Any],
+    device: torch.device,
+) -> ValueCandidate:
+    """Score one validated probe entry.
+
+    A terminal probe uses its ``win`` flag and ``final_ante`` directly. A
+    ``step_cap`` end is a harness stop, not a game win, so it scores
+    ``p_win = 0.0`` while keeping its final ante as depth. A non-terminal
+    probe is encoded and scored by the value heads.
+    """
+
+    action_index = probe["action_index"]
+    if probe["done"]:
+        win = probe["win"]
+        final_ante = probe["final_ante"]
+        return ValueCandidate(
+            action_index=action_index,
+            p_win=1.0 if win else 0.0,
+            expected_ante=float(final_ante),
+            done=True,
+            end_reason=probe["end_reason"],
+        )
+
+    observation = probe["observation"]
+    p_win, expected_ante = _score_observation_value(
+        model, observation, device
+    )
+    return ValueCandidate(
+        action_index=action_index,
+        p_win=p_win,
+        expected_ante=expected_ante,
+    )
+
+
+def _load_value_net(
     checkpoint_path: Path, device: torch.device
-) -> ValueNet:
-    """Load the pointer-policy checkpoint once for all seeds."""
+) -> tuple[ValueNet, tuple[str, ...]]:
+    """Load a checkpoint into a ValueNet and return its missing policy keys."""
 
     try:
         checkpoint = load_checkpoint(checkpoint_path, device=device)
@@ -310,15 +474,37 @@ def load_policy_model(
         missing = load_model_weights(model, state)
     except Exception as error:  # noqa: BLE001 - re-raised with context
         raise ClosedLoopError(f"load model weights: {error}") from error
+
+    model.eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    return model, missing
+
+
+def load_policy_model(
+    checkpoint_path: Path, device: torch.device
+) -> ValueNet:
+    """Load the pointer-policy checkpoint once for all seeds."""
+
+    model, missing = _load_value_net(checkpoint_path, device)
     if missing:
         raise ClosedLoopError(
             "checkpoint has no policy-head weights; closed-loop action "
             f"selection would be random (missing: {', '.join(missing[:5])})"
         )
+    return model
 
-    model.eval()
-    for parameter in model.parameters():
-        parameter.requires_grad_(False)
+
+def load_value_model(
+    checkpoint_path: Path, device: torch.device
+) -> ValueNet:
+    """Load a checkpoint for value lookahead.
+
+    A checkpoint without value-head weights fails in weight loading; the
+    policy head is not needed because value mode never uses it.
+    """
+
+    model, _missing = _load_value_net(checkpoint_path, device)
     return model
 
 
@@ -375,6 +561,157 @@ def _stderr_tail(stderr_file: Any, limit: int = STDERR_TAIL_LIMIT) -> str:
         return ""
 
 
+def _validate_probes(
+    message: Mapping[str, Any],
+    requested: Sequence[int],
+) -> list[dict[str, Any]]:
+    """Validate one ``probes`` response against the requested indices."""
+
+    if message.get("type") != "probes":
+        raise EpisodeFailure(
+            f"expected a probes response, got {message.get('type')!r}"
+        )
+    raw_probes = message.get("probes")
+    if (
+        not isinstance(raw_probes, Sequence)
+        or isinstance(raw_probes, (str, bytes, bytearray))
+    ):
+        raise EpisodeFailure("probes response has no probes list")
+    if len(raw_probes) != len(requested):
+        raise EpisodeFailure(
+            f"probes response has {len(raw_probes)} entries for "
+            f"{len(requested)} requested action(s)"
+        )
+
+    probes: list[dict[str, Any]] = []
+    for position, expected_index in enumerate(requested):
+        entry = raw_probes[position]
+        if not isinstance(entry, Mapping):
+            raise EpisodeFailure(f"probe {position} is not an object")
+
+        declared = entry.get("action_index")
+        if (
+            isinstance(declared, bool)
+            or not isinstance(declared, int)
+            or declared != expected_index
+        ):
+            raise EpisodeFailure(
+                f"probe {position} declares action_index {declared!r}; "
+                f"expected {expected_index}"
+            )
+
+        done = entry.get("done")
+        if not isinstance(done, bool):
+            raise EpisodeFailure(
+                f"probe {position} has no boolean done field"
+            )
+
+        if done:
+            if entry.get("observation") is not None:
+                raise EpisodeFailure(
+                    f"terminal probe {position} must have a null observation"
+                )
+            if entry.get("micro_context") is not None:
+                raise EpisodeFailure(
+                    f"terminal probe {position} must have a null micro_context"
+                )
+            win = entry.get("win")
+            if not isinstance(win, bool):
+                raise EpisodeFailure(
+                    f"terminal probe {position} has no boolean win"
+                )
+            final_ante = entry.get("final_ante")
+            if (
+                isinstance(final_ante, bool)
+                or not isinstance(final_ante, int)
+                or final_ante < 0
+            ):
+                raise EpisodeFailure(
+                    f"terminal probe {position} has invalid final_ante "
+                    f"{final_ante!r}"
+                )
+            end_reason = entry.get("end_reason")
+            if end_reason not in PROBE_END_REASONS:
+                raise EpisodeFailure(
+                    f"terminal probe {position} has invalid end_reason "
+                    f"{end_reason!r}"
+                )
+            if win != (end_reason == "win"):
+                raise EpisodeFailure(
+                    f"terminal probe {position} disagrees between win and "
+                    f"end_reason {end_reason!r}"
+                )
+        else:
+            if not isinstance(entry.get("observation"), Mapping):
+                raise EpisodeFailure(
+                    f"non-terminal probe {position} has no observation object"
+                )
+            if not isinstance(entry.get("micro_context"), Mapping):
+                raise EpisodeFailure(
+                    f"non-terminal probe {position} has no micro_context "
+                    "object"
+                )
+            for key in ("win", "final_ante", "end_reason"):
+                if entry.get(key) is not None:
+                    raise EpisodeFailure(
+                        f"non-terminal probe {position} must not set {key}"
+                    )
+
+        probes.append(dict(entry))
+    return probes
+
+
+def _request_probes(
+    process: subprocess.Popen[str],
+    indices: Sequence[int],
+) -> list[dict[str, Any]]:
+    """Send one probe request and read exactly one ``probes`` response."""
+
+    requested = list(indices)
+    if not requested:
+        raise EpisodeFailure("probe request needs at least one action")
+    for index in requested:
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise EpisodeFailure(f"invalid probe action index {index!r}")
+
+    if process.stdin is None:
+        raise EpisodeFailure("jimbo-env stdin is not piped")
+    if process.stdout is None:
+        raise EpisodeFailure("jimbo-env stdout is not piped")
+
+    try:
+        process.stdin.write(json.dumps({"probe": requested}) + "\n")
+        process.stdin.flush()
+    except (BrokenPipeError, OSError) as error:
+        raise EpisodeFailure(
+            f"write probe request to jimbo-env: {error}"
+        ) from error
+
+    line = process.stdout.readline()
+    if line == "":
+        raise EpisodeFailure(
+            "jimbo-env ended while waiting for a probes response"
+        )
+    text = line.strip()
+    if not text:
+        raise EpisodeFailure("jimbo-env emitted an empty probes line")
+    try:
+        message = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise EpisodeFailure(
+            f"malformed probes JSON from jimbo-env: {text[:200]!r}: {error}"
+        ) from error
+    if not isinstance(message, Mapping):
+        raise EpisodeFailure(
+            f"jimbo-env emitted a non-object probes message: {text[:200]!r}"
+        )
+    if message.get("type") == "error":
+        raw = message.get("message", "unknown error")
+        detail = raw if isinstance(raw, str) else str(raw)
+        raise EpisodeFailure(f"jimbo-env error while probing: {detail}")
+    return _validate_probes(message, requested)
+
+
 def _start_seed(
     start: Mapping[str, Any],
     requested_seed: int | None,
@@ -429,11 +766,15 @@ def _episode_from_messages(
 def _drive_episode(
     process: subprocess.Popen[str],
     *,
-    select_action: Callable[[Mapping[str, Any]], int] | None,
+    select_action: Callable[..., int] | None,
     requested_seed: int | None,
+    supports_probes: bool = False,
 ) -> dict[str, Any]:
     if process.stdout is None:
         raise EpisodeFailure("jimbo-env stdout is not piped")
+
+    def request_probes(indices: Sequence[int]) -> list[dict[str, Any]]:
+        return _request_probes(process, indices)
 
     start_message: Mapping[str, Any] | None = None
     done_message: Mapping[str, Any] | None = None
@@ -484,7 +825,10 @@ def _drive_episode(
             ):
                 raise EpisodeFailure("decision has no legal_actions list")
             try:
-                index = select_action(message)
+                if supports_probes:
+                    index = select_action(message, request_probes)
+                else:
+                    index = select_action(message)
             except EpisodeFailure:
                 raise
             except Exception as error:  # noqa: BLE001 - reported per episode
@@ -553,13 +897,16 @@ def run_episode(
     ante_cap: int,
     max_steps: int | None,
     fixture: Path | None,
-    select_action: Callable[[Mapping[str, Any]], int] | None,
+    select_action: Callable[..., int] | None,
+    supports_probes: bool = False,
 ) -> dict[str, Any]:
     """Run one ``jimbo-env`` process and return its terminal metrics.
 
     ``select_action`` is ``None`` for ``--policy heuristic``. Otherwise the
     binary runs in external mode and the callback returns a positional legal
-    action index for every non-blind decision.
+    action index for every non-blind decision. With ``supports_probes`` the
+    callback also receives a probe request function and may ask the env to
+    evaluate cloned next states before choosing.
     """
 
     command = [str(env_bin)]
@@ -600,6 +947,7 @@ def run_episode(
                 process,
                 select_action=select_action,
                 requested_seed=seed,
+                supports_probes=supports_probes,
             )
         finally:
             _terminate_process(process)
@@ -779,19 +1127,90 @@ def _make_selector(
     return select_action
 
 
+def _log_value_decision(
+    decision: Mapping[str, Any],
+    legal: Sequence[Mapping[str, Any]],
+    candidates: Sequence[ValueCandidate],
+    chosen: int,
+) -> None:
+    chosen_key = legal[chosen].get("key") if 0 <= chosen < len(legal) else None
+    ordered = sorted(
+        candidates,
+        key=lambda candidate: (
+            -candidate.p_win,
+            -candidate.expected_ante,
+            candidate.action_index,
+        ),
+    )
+    details = " ".join(
+        f"{candidate.action_index}:{legal[candidate.action_index].get('key')} "
+        f"p_win={candidate.p_win:.4f} "
+        f"ante={candidate.expected_ante:.3f}"
+        + (
+            f" end={candidate.end_reason}"
+            if candidate.end_reason is not None
+            else ""
+        )
+        for candidate in ordered
+    )
+    print(
+        f"value step={decision.get('step')} stage={decision.get('stage')} "
+        f"ante={decision.get('ante')} chosen={chosen}:{chosen_key} "
+        f"{details}",
+        file=sys.stderr,
+    )
+
+
+def _make_value_selector(
+    model: ValueNet,
+    device: torch.device,
+    *,
+    risk_epsilon: float,
+    verbose: bool = False,
+) -> Callable[
+    [Mapping[str, Any], Callable[[Sequence[int]], Sequence[Mapping[str, Any]]]],
+    int,
+]:
+    def select_action(
+        decision: Mapping[str, Any],
+        probe: Callable[[Sequence[int]], Sequence[Mapping[str, Any]]],
+    ) -> int:
+        legal = _legal_actions(decision)
+        positions = _legal_positions(decision, len(legal))
+        probes = probe(positions)
+        candidates = [
+            _score_value_probe(model, entry, device) for entry in probes
+        ]
+        chosen = choose_value_action(
+            candidates, risk_epsilon=risk_epsilon
+        )
+        if verbose:
+            _log_value_decision(decision, legal, candidates, chosen)
+        return chosen
+
+    return select_action
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--policy",
-        choices=("heuristic", "model"),
+        choices=("heuristic", "model", "value"),
         default="model",
-        help="heuristic baseline or checkpoint policy (default: model)",
+        help=(
+            "heuristic baseline, checkpoint pointer policy, or one-step "
+            "value lookahead (default: model)"
+        ),
     )
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        default=DEFAULT_CHECKPOINT,
-        help="model checkpoint (ignored by --policy heuristic)",
+        default=None,
+        help=(
+            "model checkpoint; defaults to "
+            "datasets/runs/stage3_best_policy.pt for --policy model and "
+            "datasets/runs/stage3_policy_bc3/best.pt for --policy value"
+        ),
     )
     parser.add_argument(
         "--seeds",
@@ -823,7 +1242,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--temperature",
         type=float,
         default=0.0,
-        help="0 is greedy; positive samples softmax(logits / temperature)",
+        help=(
+            "0 is greedy; positive samples softmax(logits / temperature); "
+            "ignored by --policy value"
+        ),
+    )
+    parser.add_argument(
+        "--risk-epsilon",
+        type=float,
+        default=0.05,
+        help=(
+            "value mode: how much p_win may be traded for higher expected "
+            "ante (default: 0.05)"
+        ),
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="log per-decision value probes and scores to stderr",
     )
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument(
@@ -861,6 +1297,8 @@ def _print_summary(report: Mapping[str, Any], output: Path | None) -> None:
     print(f"policy: {report['policy']}")
     if report.get("checkpoint"):
         print(f"checkpoint: {report['checkpoint']}")
+    if report.get("risk_epsilon") is not None:
+        print(f"risk epsilon: {report['risk_epsilon']}")
     print(
         f"episodes: {summary['episodes']}  "
         f"wins: {summary['wins']}  "
@@ -895,6 +1333,21 @@ def _run(args: argparse.Namespace) -> int:
         raise ClosedLoopError(
             "--temperature must be a non-negative finite number"
         )
+    if (
+        args.policy == "value"
+        and (
+            not math.isfinite(args.risk_epsilon)
+            or args.risk_epsilon < 0.0
+        )
+    ):
+        raise ClosedLoopError(
+            "--risk-epsilon must be a non-negative finite number"
+        )
+    if args.policy == "value" and args.temperature != 0.0:
+        print(
+            "note: --temperature is ignored by --policy value",
+            file=sys.stderr,
+        )
     if args.max_steps is not None and args.max_steps < 0:
         raise ClosedLoopError("--max-steps must be non-negative")
     if args.torch_threads is not None:
@@ -926,15 +1379,25 @@ def _run(args: argparse.Namespace) -> int:
     device: torch.device | None = None
     model: ValueNet | None = None
     checkpoint: Path | None = None
-    if args.policy == "model":
-        checkpoint = _resolve_input_path(args.checkpoint)
+    if args.policy in ("model", "value"):
+        checkpoint_path = args.checkpoint
+        if checkpoint_path is None:
+            checkpoint_path = (
+                DEFAULT_VALUE_CHECKPOINT
+                if args.policy == "value"
+                else DEFAULT_CHECKPOINT
+            )
+        checkpoint = _resolve_input_path(checkpoint_path)
         if not checkpoint.is_file():
             raise ClosedLoopError(f"checkpoint not found: {checkpoint}")
         try:
             device = resolve_device(args.device)
         except Exception as error:  # noqa: BLE001 - re-raised with context
             raise ClosedLoopError(str(error)) from error
-        model = load_policy_model(checkpoint, device)
+        if args.policy == "value":
+            model = load_value_model(checkpoint, device)
+        else:
+            model = load_policy_model(checkpoint, device)
         print(
             f"loaded checkpoint: {checkpoint} (device={device})",
             file=sys.stderr,
@@ -950,12 +1413,20 @@ def _run(args: argparse.Namespace) -> int:
     failures: list[dict[str, Any]] = []
 
     for seed, fixture_path in runs:
-        select_action: Callable[[Mapping[str, Any]], int] | None = None
+        select_action: Callable[..., int] | None = None
         if model is not None and device is not None:
-            rng = random.Random(0 if seed is None else seed)
-            select_action = _make_selector(
-                model, device, args.temperature, rng
-            )
+            if args.policy == "value":
+                select_action = _make_value_selector(
+                    model,
+                    device,
+                    risk_epsilon=args.risk_epsilon,
+                    verbose=args.verbose,
+                )
+            else:
+                rng = random.Random(0 if seed is None else seed)
+                select_action = _make_selector(
+                    model, device, args.temperature, rng
+                )
 
         try:
             episode = run_episode(
@@ -966,6 +1437,7 @@ def _run(args: argparse.Namespace) -> int:
                 max_steps=args.max_steps,
                 fixture=fixture_path,
                 select_action=select_action,
+                supports_probes=args.policy == "value",
             )
         except EpisodeFailure as error:
             failures.append(
@@ -1003,7 +1475,12 @@ def _run(args: argparse.Namespace) -> int:
         "env_bin": str(env_bin),
         "config": str(config),
         "ante_cap": args.ante_cap,
-        "temperature": args.temperature,
+        "temperature": (
+            None if args.policy == "value" else args.temperature
+        ),
+        "risk_epsilon": (
+            args.risk_epsilon if args.policy == "value" else None
+        ),
         "max_steps": args.max_steps,
         "fixture": str(fixture) if fixture is not None else None,
         "seeds": list(seeds),
@@ -1043,10 +1520,13 @@ __all__ = [
     "REACH_THRESHOLDS",
     "ClosedLoopError",
     "EpisodeFailure",
+    "ValueCandidate",
     "aggregate_episodes",
     "build_arg_parser",
     "choose_action",
+    "choose_value_action",
     "load_policy_model",
+    "load_value_model",
     "main",
     "model_action_index",
     "percentile",
