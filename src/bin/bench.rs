@@ -337,6 +337,7 @@ fn budgets_unlimited(config: &MicroConfig) -> bool {
 struct Cli {
     config_path: PathBuf,
     seed: Option<u64>,
+    run_seed: Option<u64>,
     cases: Option<usize>,
     mode: Option<BenchMode>,
     ante_cap: Option<usize>,
@@ -367,7 +368,15 @@ bench [options]
 
   --config <path>              bench config (default: bench.yaml)
   --seed <n>                   campaign seed (decimal or 0x hex)
-  --cases <n>                  number of generated sim cases
+  --run-seed <n>               with --mode run: play exactly one run from
+                               new_run(n, --ante-cap), using the normal
+                               heuristic/search/exploration options and
+                               writing transitions with --log-transitions;
+                               --seed does not affect the run (decimal or
+                               0x hex)
+  --cases <n>                  number of generated sim cases; --run-seed
+                               overrides a config-file case count and rejects
+                               an explicit --cases other than 1
   --mode states|blind|run      sim mode (default: states); run plays full
                                runs from ante 1 through --ante-cap
   --ante-cap <n>               highest ante a full run plays (default: 8);
@@ -448,6 +457,12 @@ where
                     .next()
                     .ok_or_else(|| "--seed needs a value".to_string())?;
                 cli.seed = Some(parse_u64(&value)?);
+            }
+            "--run-seed" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--run-seed needs a value".to_string())?;
+                cli.run_seed = Some(parse_u64(&value)?);
             }
             "--cases" => {
                 let value = args
@@ -623,6 +638,49 @@ fn parse_u64(value: &str) -> Result<u64, String> {
     } else {
         trimmed.parse().map_err(|_| format!("invalid seed {value}"))
     }
+}
+
+/// Validate `--run-seed` against the effective mode, cases, and fixture, and
+/// pin the invocation to a single exact run.
+///
+/// A config file's campaign-sized `cases` value is overridden because one
+/// exact run has no campaign cases. An explicit `--cases` other than 1 is a
+/// user error instead, so a mistyped campaign size cannot silently collapse.
+fn apply_run_seed_options(
+    cli: &Cli,
+    config: &mut BenchConfig,
+    has_fixture: bool,
+) -> Result<(), String> {
+    if cli.run_seed.is_none() {
+        return Ok(());
+    }
+    if config.mode != BenchMode::Run {
+        return Err("--run-seed requires --mode run".to_string());
+    }
+    if has_fixture {
+        return Err(
+            "--run-seed cannot be combined with --fixture; fixtures have their own seed"
+                .to_string(),
+        );
+    }
+    if cli.seed_suite {
+        return Err("--run-seed cannot be combined with --seed-suite".to_string());
+    }
+    if cli.search_fixture.is_some() {
+        return Err("--run-seed cannot be combined with --search-fixture".to_string());
+    }
+    if cli.replay.is_some() || cli.replay_mismatch.is_some() {
+        return Err("--run-seed cannot be combined with --replay or --replay-mismatch".to_string());
+    }
+    if let Some(cases) = cli.cases
+        && cases != 1
+    {
+        return Err(format!(
+            "--run-seed plays exactly one run; --cases must be 1 (got {cases})"
+        ));
+    }
+    config.cases = 1;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2280,6 +2338,17 @@ fn run_meta(campaign_seed: u64, index: usize, game: &Game) -> CaseMeta {
     }
 }
 
+/// Metadata for a run identified by `--run-seed`. There is no campaign case
+/// generation, so the exact run seed is both the campaign and case seed.
+fn exact_run_meta(run_seed: u64, game: &Game) -> CaseMeta {
+    CaseMeta {
+        index: 0,
+        seed: run_seed,
+        case_seed: run_seed,
+        ..run_meta(run_seed, 0, game)
+    }
+}
+
 fn fixture_name(path: &Path) -> String {
     path.file_stem()
         .and_then(OsStr::to_str)
@@ -2504,10 +2573,15 @@ fn run_search_fixture(
 
 /// Run full simulated runs from ante 1 (or a saved fixture) to
 /// `config.ante_cap`.
+///
+/// `exact_run_seed` selects the single-run `--run-seed` path: one
+/// `new_run(seed, ante_cap)` instead of a campaign case derived from
+/// `campaign_seed`, with `run-<seed>` as the transition-log run id.
 fn run_runs(
     config: &BenchConfig,
     micro: &Micro,
     campaign_seed: u64,
+    exact_run_seed: Option<u64>,
     explore: f64,
     search_config: Option<SearchConfig>,
     transition_path: Option<&Path>,
@@ -2523,7 +2597,11 @@ fn run_runs(
         ante_cap: config.ante_cap,
         ..Summary::default()
     };
-    let total = if fixture.is_some() { 1 } else { config.cases };
+    let total = if fixture.is_some() || exact_run_seed.is_some() {
+        1
+    } else {
+        config.cases
+    };
     let run_config = RunConfig::new(config.ante_cap);
     let macros = Macro::default();
     let search = search_config.map(|config| MacroSearch::new(micro, &macros, config));
@@ -2560,12 +2638,20 @@ fn run_runs(
 
     for index in 0..total {
         summary.cases += 1;
-        let seed = fixture
-            .map(|fixture| fixture.seed)
-            .unwrap_or_else(|| case_seed(campaign_seed, index));
-        let run_id = fixture
-            .map(|fixture| format!("fixture-{}-{index}", fixture.name))
-            .unwrap_or_else(|| format!("{campaign_seed}-{index}"));
+        let seed = match (fixture, exact_run_seed) {
+            (Some(fixture), _) => fixture.seed,
+            (None, Some(run_seed)) => run_seed,
+            (None, None) => case_seed(campaign_seed, index),
+        };
+        let run_id = match (fixture, exact_run_seed) {
+            (Some(fixture), _) => format!("fixture-{}-{index}", fixture.name),
+            (None, Some(run_seed)) => format!("run-{run_seed}"),
+            (None, None) => format!("{campaign_seed}-{index}"),
+        };
+        let meta = |game: &Game| match exact_run_seed {
+            Some(run_seed) => exact_run_meta(run_seed, game),
+            None => run_meta(campaign_seed, index, game),
+        };
         let exploration = Exploration::new(explore, seed, run_id.clone());
         let mut game = match fixture {
             Some(fixture) => fixture.game.clone(),
@@ -2603,7 +2689,7 @@ fn run_runs(
                         record_failure(
                             &mut summary,
                             config,
-                            run_meta(campaign_seed, index, state),
+                            meta(state),
                             state,
                             None,
                             "panic",
@@ -2653,7 +2739,7 @@ fn run_runs(
                         record_failure(
                             &mut summary,
                             config,
-                            run_meta(campaign_seed, index, state),
+                            meta(state),
                             state,
                             Some(&plan),
                             error.kind(),
@@ -2666,7 +2752,7 @@ fn run_runs(
                         record_failure(
                             &mut summary,
                             config,
-                            run_meta(campaign_seed, index, state),
+                            meta(state),
                             state,
                             Some(&plan),
                             "panic",
@@ -2729,7 +2815,7 @@ fn run_runs(
                         record_failure(
                             &mut summary,
                             config,
-                            run_meta(campaign_seed, index, &game),
+                            meta(&game),
                             &game,
                             None,
                             "invalid-plan",
@@ -2788,7 +2874,7 @@ fn run_runs(
                 record_failure(
                     &mut summary,
                     config,
-                    run_meta(campaign_seed, index, &game),
+                    meta(&game),
                     &game,
                     None,
                     "apply",
@@ -4114,6 +4200,18 @@ async fn main() {
     if let Err(error) = config.validate() {
         main_error(error);
     }
+    let configured_cases = config.cases;
+    if let Err(error) = apply_run_seed_options(&cli, &mut config, cli.fixture.is_some()) {
+        main_error(error);
+    }
+    if let Some(run_seed) = cli.run_seed {
+        if cli.cases.is_none() && configured_cases != 1 {
+            println!("run-seed: ignoring config cases={configured_cases}; playing one exact run");
+        }
+        if let Some(seed) = cli.seed {
+            println!("run-seed: ignoring --seed {seed}; exact run seed is {run_seed}");
+        }
+    }
 
     pretty_env_logger::formatted_builder()
         .filter_level(LevelFilter::Warn)
@@ -4312,9 +4410,9 @@ async fn main() {
         main_error("--live requires --replay <file> or --replay-mismatch [file]");
     }
 
-    let campaign_seed = fixture
-        .as_ref()
-        .map(|fixture| fixture.seed)
+    let exact_run_seed = cli.run_seed;
+    let campaign_seed = exact_run_seed
+        .or_else(|| fixture.as_ref().map(|fixture| fixture.seed))
         .or(config.seed)
         .unwrap_or_else(|| rand::rng().random::<u64>());
     let explore = cli.explore.unwrap_or(0.0);
@@ -4336,6 +4434,12 @@ async fn main() {
             campaign_seed,
             config.cases,
             cli.config_path.display()
+        );
+    }
+    if let Some(run_seed) = exact_run_seed {
+        println!(
+            "run-seed: exact new_run({run_seed}, ante cap {})",
+            config.ante_cap
         );
     }
     println!("micro: {:?}", micro_config);
@@ -4374,6 +4478,7 @@ async fn main() {
                 &config,
                 &micro,
                 seed,
+                None,
                 explore,
                 search_config.clone(),
                 cli.log_transitions.as_deref(),
@@ -4396,6 +4501,7 @@ async fn main() {
                 &config,
                 &micro,
                 campaign_seed,
+                exact_run_seed,
                 explore,
                 search_config,
                 cli.log_transitions.as_deref(),
@@ -4426,7 +4532,7 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use jimbo::engine::run::play_run;
+    use jimbo::engine::{macros::TransitionRecord, run::play_run};
 
     use super::*;
 
@@ -4798,6 +4904,150 @@ mod tests {
             },
             ..BenchConfig::default()
         }
+    }
+
+    fn transition_log_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("jimbo-bench-{label}-{}.jsonl", std::process::id()))
+    }
+
+    fn read_transitions(path: &Path) -> Vec<TransitionRecord> {
+        fs::read_to_string(path)
+            .expect("read transition log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("parse transition record"))
+            .collect()
+    }
+
+    #[test]
+    fn run_seed_plays_one_exact_logged_run() {
+        let config = deterministic_run_config();
+        let micro = Micro::with_config(config.micro.clone());
+        let path = transition_log_path("exact-run-seed");
+        let _ = fs::remove_file(&path);
+
+        let summary = run_runs(
+            &config,
+            &micro,
+            0xDEAD_BEEF,
+            Some(3),
+            0.0,
+            None,
+            Some(&path),
+            FixtureRun::default(),
+        )
+        .expect("exact run");
+
+        assert_eq!(summary.cases, 1);
+        assert_eq!(summary.run_ends.len(), 1);
+        let records = read_transitions(&path);
+        assert!(!records.is_empty());
+        assert!(
+            records.iter().all(|record| record.run_id == "run-3"),
+            "--run-seed logs a run-<seed> id"
+        );
+        assert!(
+            records.iter().all(|record| record.seed == 3),
+            "the campaign seed does not affect an exact run"
+        );
+        let terminal = records.last().expect("terminal record");
+        assert!(terminal.done, "the last record is terminal");
+        assert!(terminal.final_ante.is_some());
+        assert!(terminal.end_reason.is_some());
+        fs::remove_file(&path).expect("remove transition log");
+    }
+
+    #[test]
+    fn campaign_runs_keep_case_seed_ids() {
+        let config = deterministic_run_config();
+        let micro = Micro::with_config(config.micro.clone());
+        let campaign_seed = 0x5EED;
+        let path = transition_log_path("campaign-run");
+        let _ = fs::remove_file(&path);
+
+        let summary = run_runs(
+            &config,
+            &micro,
+            campaign_seed,
+            None,
+            0.0,
+            None,
+            Some(&path),
+            FixtureRun::default(),
+        )
+        .expect("campaign run");
+
+        assert_eq!(summary.cases, 1);
+        let records = read_transitions(&path);
+        assert!(!records.is_empty());
+        assert!(
+            records
+                .iter()
+                .all(|record| record.run_id == format!("{campaign_seed}-0")),
+            "default campaigns keep <seed>-<index> run ids"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.seed == case_seed(campaign_seed, 0)),
+            "default campaigns keep case-seed derivation"
+        );
+        fs::remove_file(&path).expect("remove transition log");
+    }
+
+    #[test]
+    fn run_seed_requires_run_mode() {
+        let cli = parse_cli_from(["--run-seed".to_string(), "3".to_string()]).expect("parse");
+        let mut config = BenchConfig::default();
+        let error = apply_run_seed_options(&cli, &mut config, false).expect_err("needs run mode");
+        assert!(error.contains("--mode run"), "{error}");
+    }
+
+    #[test]
+    fn run_seed_rejects_a_fixture() {
+        let cli = parse_cli_from([
+            "--run-seed".to_string(),
+            "3".to_string(),
+            "--mode".to_string(),
+            "run".to_string(),
+        ])
+        .expect("parse");
+        let mut config = BenchConfig {
+            mode: BenchMode::Run,
+            ..BenchConfig::default()
+        };
+        let error = apply_run_seed_options(&cli, &mut config, true).expect_err("needs no fixture");
+        assert!(error.contains("--fixture"), "{error}");
+    }
+
+    #[test]
+    fn run_seed_pins_one_case_and_rejects_an_explicit_size() {
+        let explicit = parse_cli_from([
+            "--run-seed".to_string(),
+            "3".to_string(),
+            "--mode".to_string(),
+            "run".to_string(),
+            "--cases".to_string(),
+            "2".to_string(),
+        ])
+        .expect("parse");
+        let mut config = BenchConfig {
+            mode: BenchMode::Run,
+            cases: 1000,
+            ..BenchConfig::default()
+        };
+        let error =
+            apply_run_seed_options(&explicit, &mut config, false).expect_err("rejects size");
+        assert!(error.contains("--cases"), "{error}");
+
+        let implicit = parse_cli_from([
+            "--run-seed".to_string(),
+            "3".to_string(),
+            "--mode".to_string(),
+            "run".to_string(),
+        ])
+        .expect("parse");
+        apply_run_seed_options(&implicit, &mut config, false).expect("override config cases");
+        assert_eq!(config.cases, 1);
     }
 
     #[test]
