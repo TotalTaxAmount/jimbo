@@ -13,7 +13,7 @@ let
   rustToolchain = pkgs.rust-bin.stable.latest.default;
   python = pkgs.python3.withPackages (ps: [
     (ps.torch.override {
-      # cudaSupport = true;
+#    	cudaSupport = true;
     })
     ps.numpy
     ps.pytest

@@ -6568,7 +6568,14 @@ mod tests {
 
         let game = copy_order_game(vec![Jokers::Juggler(Juggler::default())], 4);
         let hand = game.available.cards();
-        let generator = CandidateGenerator::new();
+        // The default wall-clock joint budget can expire before the second
+        // start when the full test suite runs in parallel, making the
+        // `starts >= 2` assertion load-dependent. This test checks the search
+        // shape, not its latency, so run it without a wall-clock cap.
+        let generator = CandidateGenerator::from_config(&crate::config::MicroConfig {
+            joint_budget_ms: None,
+            ..crate::config::MicroConfig::default()
+        });
 
         let joint = generator
             .best_play_configuration(&game, &hand, &[3, 4], OrderGoal::Score, None)
