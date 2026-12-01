@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from jimbo_rl.dataset import RunGroup  # noqa: E402
+from jimbo_rl.dataset import DatasetSplit, RunGroup  # noqa: E402
 from jimbo_rl.features import FEATURE_DIM  # noqa: E402
 from jimbo_rl.policy import ACTION_FEATURE_DIM  # noqa: E402
 
@@ -30,11 +31,15 @@ if _HAS_TORCH:
         _empty_encoded,
         batch_loss,
         compute_policy_metrics,
+        compute_q_metrics,
         encode_runs,
+        load_checkpoint,
         load_model_weights,
         metrics_to_float,
+        missing_q_weights,
         policy_checkpoint_score,
         run_loader,
+        save_checkpoint,
     )
 
 
@@ -188,6 +193,25 @@ class ModelPolicyTestCase(unittest.TestCase):
         self.assertTrue(torch.allclose(logits[:, :2], padded_logits[:, :2]))
         self.assertTrue(bool(torch.isfinite(padded_logits[:, :2]).all()))
 
+    def test_q_scorer_empty_and_nonempty(self) -> None:
+        model = ValueNet(input_dim=FEATURE_DIM, hidden_sizes=(16,), dropout=0.0)
+        model.eval()
+        features = torch.zeros((2, FEATURE_DIM), dtype=torch.float32)
+        hidden = model.encode(features)
+
+        empty_win, empty_depth = model.score_q(
+            hidden, torch.zeros((2, 0, ACTION_FEATURE_DIM))
+        )
+        self.assertEqual(tuple(empty_win.shape), (2, 0))
+        self.assertEqual(tuple(empty_depth.shape), (2, 0, 38))
+
+        actions = torch.randn((2, 4, ACTION_FEATURE_DIM))
+        q_win, q_depth = model.score_q(hidden, actions)
+        self.assertEqual(tuple(q_win.shape), (2, 4))
+        self.assertEqual(tuple(q_depth.shape), (2, 4, 38))
+        self.assertTrue(bool(torch.isfinite(q_win).all()))
+        self.assertTrue(bool(torch.isfinite(q_depth).all()))
+
     def test_config_round_trip_and_old_config_defaults(self) -> None:
         config = ValueNetConfig(
             input_dim=FEATURE_DIM,
@@ -196,10 +220,12 @@ class ModelPolicyTestCase(unittest.TestCase):
             action_feature_dim=ACTION_FEATURE_DIM,
             action_hidden_sizes=(8, 4),
             policy_hidden_sizes=(16,),
+            q_hidden_sizes=(32, 16),
         )
         restored = ValueNetConfig.from_dict(config.to_dict())
         self.assertEqual(restored, config)
         self.assertEqual(restored.action_feature_dim, ACTION_FEATURE_DIM)
+        self.assertEqual(restored.q_hidden_sizes, (32, 16))
 
         old = {
             "input_dim": FEATURE_DIM,
@@ -212,6 +238,7 @@ class ModelPolicyTestCase(unittest.TestCase):
         self.assertEqual(loaded.action_feature_dim, ACTION_FEATURE_DIM)
         self.assertEqual(loaded.action_hidden_sizes, (64, 64))
         self.assertEqual(loaded.policy_hidden_sizes, (128,))
+        self.assertEqual(loaded.q_hidden_sizes, (128,))
 
     def test_invalid_action_config_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -220,6 +247,10 @@ class ModelPolicyTestCase(unittest.TestCase):
             ValueNetConfig(action_hidden_sizes=())
         with self.assertRaises(ValueError):
             ValueNetConfig(policy_hidden_sizes=(0,))
+        with self.assertRaises(ValueError):
+            ValueNetConfig(q_hidden_sizes=())
+        with self.assertRaises(ValueError):
+            ValueNetConfig(q_hidden_sizes=(0,))
 
     def test_old_checkpoint_state_loads_without_policy_weights(self) -> None:
         source = ValueNet(input_dim=FEATURE_DIM, hidden_sizes=(16,), dropout=0.0)
@@ -242,6 +273,47 @@ class ModelPolicyTestCase(unittest.TestCase):
         unexpected["not_a_real_weight"] = torch.zeros(1)
         with self.assertRaises(ValueError):
             load_model_weights(target, unexpected)
+
+    def test_old_checkpoint_without_q_heads_requires_q_only_in_q_mode(self) -> None:
+        source = ValueNet(input_dim=FEATURE_DIM, hidden_sizes=(16,), dropout=0.0)
+        state = {
+            key: value
+            for key, value in source.state_dict().items()
+            if not key.startswith(("q_encoder.", "q_win_head.", "q_depth_head."))
+        }
+
+        value_target = ValueNet(input_dim=FEATURE_DIM, hidden_sizes=(16,), dropout=0.0)
+        self.assertEqual(load_model_weights(value_target, state), ())
+        self.assertTrue(missing_q_weights(value_target, state))
+
+        q_target = ValueNet(input_dim=FEATURE_DIM, hidden_sizes=(16,), dropout=0.0)
+        with self.assertRaisesRegex(ValueError, "no Q-head weights"):
+            load_model_weights(q_target, state, require_q=True)
+
+    def test_checkpoint_config_round_trip_includes_q(self) -> None:
+        model = ValueNet(
+            input_dim=FEATURE_DIM,
+            hidden_sizes=(8,),
+            dropout=0.0,
+            q_hidden_sizes=(4,),
+        )
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "checkpoint.pt"
+            save_checkpoint(
+                path,
+                model=model,
+                optimizer=optimizer,
+                epoch=0,
+                train_config={"q_loss_weight": 0.25},
+                split=DatasetSplit(train=(), val=(), test=()),
+                metrics={},
+            )
+            checkpoint = load_checkpoint(path)
+        self.assertEqual(checkpoint["model_config"]["q_hidden_sizes"], [4])
+        self.assertEqual(checkpoint["q_args"], {"q_loss_weight": 0.25})
+        restored = ValueNetConfig.from_dict(checkpoint["model_config"])
+        self.assertEqual(restored.q_hidden_sizes, (4,))
 
 
 @unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")
@@ -334,9 +406,17 @@ class EncodeRunsTestCase(unittest.TestCase):
         empty = encode_runs([])
         self.assertEqual(len(empty), 0)
         self.assertEqual(empty.action_count, 0)
+        self.assertEqual(empty.q_action_count, 0)
         self.assertEqual(
             tuple(empty.action_features.shape), (0, 0, ACTION_FEATURE_DIM)
         )
+        self.assertEqual(
+            tuple(empty.q_action_features.shape), (0, 0, ACTION_FEATURE_DIM)
+        )
+        self.assertEqual(tuple(empty.q_action_mask.shape), (0, 0))
+        self.assertEqual(tuple(empty.q_win_targets.shape), (0, 0))
+        self.assertEqual(tuple(empty.q_depth_targets.shape), (0, 0, 38))
+        self.assertEqual(tuple(empty.q_loss_mask.shape), (0, 0))
         self.assertIsInstance(empty, EncodedData)
         self.assertEqual(len(_empty_encoded()), 0)
 
@@ -344,14 +424,70 @@ class EncodeRunsTestCase(unittest.TestCase):
         disabled = encode_runs([with_policy], include_policy=False)
         self.assertFalse(bool(disabled.policy_loss_mask.any()))
         self.assertEqual(disabled.action_count, 0)
+        # Q targets are independent of policy-target construction.
+        self.assertEqual(disabled.q_action_count, 3)
+        self.assertEqual(disabled.q_loss_mask.sum(dim=1).tolist(), [2, 3, 0])
+
+    def test_q_tensors_are_padded_and_masked(self) -> None:
+        with_policy, _ = _policy_runs()
+        data = encode_runs([with_policy], policy_min_signal=0.5)
+
+        self.assertEqual(data.q_action_count, 3)
+        self.assertEqual(
+            tuple(data.q_action_features.shape), (3, 3, ACTION_FEATURE_DIM)
+        )
+        self.assertEqual(tuple(data.q_action_mask.shape), (3, 3))
+        self.assertEqual(tuple(data.q_win_targets.shape), (3, 3))
+        self.assertEqual(tuple(data.q_depth_targets.shape), (3, 3, 38))
+        self.assertEqual(tuple(data.q_loss_mask.shape), (3, 3))
+
+        self.assertEqual(data.q_loss_mask.sum(dim=1).tolist(), [2, 3, 0])
+        self.assertEqual(data.q_action_mask.sum(dim=1).tolist(), [2, 3, 0])
+        self.assertEqual(data.policy_loss_mask.tolist(), [True, True, False])
+        for row in range(2):
+            self.assertAlmostEqual(
+                float(data.q_depth_targets[row].sum(dim=1).max()), 1.0, places=5
+            )
+        # Behavior-only row has no Q target and all Q padding stays zero.
+        self.assertTrue(bool((data.q_loss_mask[2] == 0).all()))
+        self.assertTrue(bool((data.q_action_features[2] == 0).all()))
+        self.assertTrue(bool((data.q_win_targets[2] == 0).all()))
+        self.assertTrue(bool((data.q_depth_targets[2] == 0).all()))
+
+    def test_q_is_attached_when_policy_is_low_signal(self) -> None:
+        actions = [
+            _action(0, "cash_out", "CashOut"),
+            _action(1, "buy_joker:0", {"BuyJoker": 0}),
+        ]
+        tied_stats = [
+            _stat("cash_out", 0, 5.0),
+            _stat("buy_joker:0", 1, 5.0),
+        ]
+        q_only = _record(actions, tied_stats, step=0)
+        behavior_only = _record(actions, None, step=1)
+        behavior_only.chosen_action_index = 0
+        data = encode_runs([_run([q_only, behavior_only])], policy_min_signal=1.0)
+
+        # The tied search row has no policy target but keeps its Q target.
+        self.assertEqual(data.policy_loss_mask.tolist(), [False, True])
+        self.assertEqual(data.q_loss_mask.sum(dim=1).tolist(), [2, 0])
+        self.assertEqual(data.action_count, 2)
+        self.assertEqual(data.q_action_count, 2)
+        self.assertEqual(data.policy_chosen.tolist(), [-1, 0])
+        self.assertEqual(data.q_win_targets[0].tolist(), [0.0, 0.0])
 
     def test_dataset_item_has_extended_tuple(self) -> None:
         with_policy, _ = _policy_runs()
         data = encode_runs([with_policy], policy_min_signal=0.5)
         item = TransitionDataset(data)[0]
-        self.assertEqual(len(item), 13)
+        self.assertEqual(len(item), 18)
         self.assertEqual(tuple(item[0].shape), (FEATURE_DIM,))
         self.assertEqual(tuple(item[6].shape), (3, ACTION_FEATURE_DIM))
+        self.assertEqual(tuple(item[13].shape), (3, ACTION_FEATURE_DIM))
+        self.assertEqual(tuple(item[14].shape), (3,))
+        self.assertEqual(tuple(item[15].shape), (3,))
+        self.assertEqual(tuple(item[16].shape), (3, 38))
+        self.assertEqual(tuple(item[17].shape), (3,))
 
 
 @unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")
@@ -378,6 +514,7 @@ class BatchLossTestCase(unittest.TestCase):
             pos_weight=pos_weight,
             depth_loss_weight=1.0,
             policy_weight=0.5,
+            q_loss_weight=0.0,
         )
         self.assertTrue(math.isfinite(float(loss.detach())))
         self.assertIn("policy_loss", components)
@@ -402,6 +539,7 @@ class BatchLossTestCase(unittest.TestCase):
             pos_weight=pos_weight,
             depth_loss_weight=0.5,
             policy_weight=0.0,
+            q_loss_weight=0.0,
         )
         self.assertEqual(components["policy_loss"], 0.0)
         value_only = components["win_loss"] + 0.5 * components["depth_loss"]
@@ -424,6 +562,64 @@ class BatchLossTestCase(unittest.TestCase):
         self.assertTrue(math.isfinite(float(loss.detach())))
         self.assertEqual(components["policy_loss"], 0.0)
         self.assertEqual(components["policy_count"], 0.0)
+        self.assertEqual(components["q_loss"], 0.0)
+        self.assertEqual(components["q_count"], 0.0)
+
+    def test_q_loss_is_finite_and_added(self) -> None:
+        with_policy, _ = _policy_runs()
+        data = encode_runs([with_policy], policy_min_signal=0.5)
+        batch = self._batch(data)
+        model = self._model()
+
+        loss, components = batch_loss(
+            model,
+            batch,
+            pos_weight=torch.tensor([1.0]),
+            depth_loss_weight=1.0,
+            policy_weight=0.0,
+            q_loss_weight=0.5,
+        )
+        self.assertTrue(math.isfinite(float(loss.detach())))
+        self.assertTrue(math.isfinite(components["q_loss"]))
+        self.assertTrue(math.isfinite(components["q_win_loss"]))
+        self.assertTrue(math.isfinite(components["q_depth_loss"]))
+        self.assertEqual(components["q_count"], 5.0)
+        self.assertAlmostEqual(
+            components["q_loss"],
+            components["q_win_loss"] + components["q_depth_loss"],
+            places=5,
+        )
+        expected = (
+            components["win_loss"]
+            + components["depth_loss"]
+            + 0.5 * components["q_loss"]
+        )
+        self.assertAlmostEqual(float(loss.detach()), expected, places=5)
+
+    def test_zero_q_loss_weight_matches_value_and_policy_only(self) -> None:
+        with_policy, _ = _policy_runs()
+        data = encode_runs([with_policy], policy_min_signal=0.5)
+        batch = self._batch(data)
+        model = self._model()
+
+        loss, components = batch_loss(
+            model,
+            batch,
+            pos_weight=torch.tensor([1.0]),
+            depth_loss_weight=1.0,
+            policy_weight=0.5,
+            q_loss_weight=0.0,
+        )
+        self.assertEqual(components["q_loss"], 0.0)
+        self.assertEqual(components["q_win_loss"], 0.0)
+        self.assertEqual(components["q_depth_loss"], 0.0)
+        self.assertEqual(components["q_count"], 5.0)
+        expected = (
+            components["win_loss"]
+            + components["depth_loss"]
+            + 0.5 * components["policy_loss"]
+        )
+        self.assertAlmostEqual(float(loss.detach()), expected, places=5)
 
     def test_run_loader_merges_policy_metrics(self) -> None:
         with_policy, _ = _policy_runs()
@@ -439,9 +635,33 @@ class BatchLossTestCase(unittest.TestCase):
         )
         self.assertIn("policy", metrics)
         self.assertEqual(metrics["policy"]["count"], 2)
+        self.assertIn("q", metrics)
+        self.assertEqual(metrics["q"]["count"], 2)
+        self.assertIsNotNone(metrics["q"]["top1"])
         flattened = metrics_to_float(metrics)
         self.assertIn("policy_count", flattened)
         self.assertIn("policy_top1_best", flattened)
+        self.assertIn("q_count", flattened)
+        self.assertIn("q_top1", flattened)
+        self.assertTrue(math.isfinite(components["loss"]))
+
+    def test_run_loader_without_q_targets_is_finite(self) -> None:
+        _, without_policy = _policy_runs()
+        data = encode_runs([without_policy])
+        self.assertEqual(data.q_action_count, 0)
+        loader = DataLoader(TransitionDataset(data), batch_size=2)
+        metrics, components = run_loader(
+            self._model(),
+            loader,
+            device=torch.device("cpu"),
+            pos_weight=torch.tensor([1.0]),
+            depth_loss_weight=1.0,
+            policy_weight=0.5,
+            q_loss_weight=0.5,
+        )
+        self.assertEqual(metrics["q"]["count"], 0)
+        self.assertIsNone(metrics["q"]["top1"])
+        self.assertIsNone(metrics["q"]["mean_regret"])
         self.assertTrue(math.isfinite(components["loss"]))
 
 
@@ -494,6 +714,49 @@ class PolicyMetricsTestCase(unittest.TestCase):
         self.assertIsNone(metrics["top1_search"])
         self.assertEqual(metrics["top1_best"], 1.0)
         self.assertEqual(metrics["mean_regret"], 0.0)
+
+
+@unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")
+class QMetricsTestCase(unittest.TestCase):
+    def test_ranking_uses_masks_and_expected_depth_tie_break(self) -> None:
+        q_win_logits = torch.tensor(
+            [[2.0, 0.0, 100.0], [2.0, 0.0, 100.0], [0.0, 0.0, 100.0]]
+        )
+        q_win_targets = torch.tensor(
+            [[0.9, 0.1, 1.0], [0.2, 0.5, 1.0], [0.5, 0.5, 1.0]]
+        )
+        q_depth_logits = torch.zeros((3, 3, 38))
+        q_depth_logits[2, 0, 0] = 1.0
+        q_depth_logits[2, 1, 10] = 1.0
+        q_depth_targets = torch.zeros((3, 3, 38))
+        q_depth_targets[2, 0, 0] = 1.0
+        q_depth_targets[2, 1, 10] = 1.0
+        mask = torch.tensor(
+            [[True, True, False], [True, True, False], [True, True, False]]
+        )
+
+        metrics = compute_q_metrics(
+            q_win_logits,
+            q_depth_logits,
+            q_win_targets,
+            q_depth_targets,
+            mask,
+        )
+        self.assertEqual(metrics["count"], 3)
+        self.assertAlmostEqual(metrics["top1"], 2 / 3)
+        self.assertAlmostEqual(metrics["mean_regret"], 0.1)
+
+    def test_undefined_metrics_are_none(self) -> None:
+        metrics = compute_q_metrics(
+            torch.zeros((2, 2)),
+            torch.zeros((2, 2, 38)),
+            torch.zeros((2, 2)),
+            torch.zeros((2, 2, 38)),
+            torch.zeros((2, 2), dtype=torch.bool),
+        )
+        self.assertEqual(metrics["count"], 0)
+        self.assertIsNone(metrics["top1"])
+        self.assertIsNone(metrics["mean_regret"])
 
 
 @unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")

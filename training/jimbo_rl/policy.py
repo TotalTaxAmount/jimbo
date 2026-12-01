@@ -29,6 +29,11 @@ exploration decisions act as a bootstrap prior. Exploratory records never get
 a behavior target because their actions are random; search targets still apply
 to them because search stats are counterfactual. Value-only records keep their
 existing labels and simply have no policy target.
+
+Q targets are separate from policy targets. :func:`build_q_target` reads the
+same ``search.stats`` but keeps one target per evaluated action: the
+game-relative win rate and a normalized distribution over terminal antes. Q
+targets skip stale/unknown legal indices and apply no low-signal filter.
 """
 
 from __future__ import annotations
@@ -37,6 +42,8 @@ import math
 import statistics
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
+
+from .schema import DEPTH_BINS, DEPTH_MIN_ANTE
 
 # Version of the deterministic action feature layout. Bump this whenever
 # ACTION_FEATURE_NAMES changes meaning or order.
@@ -822,6 +829,165 @@ def build_policy_target(
     return build_behavior_target(record)
 
 
+# --- counterfactual Q targets -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class QTarget:
+    """Per-action counterfactual targets from evaluated search stats.
+
+    ``q_win`` is the game-relative win rate of taking each action, and
+    ``q_depth`` is the normalized distribution over terminal antes 1..38 for
+    that action. Only actions that search actually evaluated are present; the
+    mask is therefore all ``True`` and exists so callers can treat Q targets
+    exactly like the policy action axis.
+    """
+
+    action_features: tuple[tuple[float, ...], ...]
+    action_mask: tuple[bool, ...]
+    q_win: tuple[float, ...]
+    q_depth: tuple[tuple[float, ...], ...]
+    legal_indices: tuple[int, ...]
+    keys: tuple[str, ...]
+    stage: str
+
+
+def _q_depth_histogram(stat: Mapping[str, Any]) -> tuple[float, ...] | None:
+    """Return a normalized 38-bin terminal-ante histogram, or ``None``.
+
+    Antes outside ``[DEPTH_MIN_ANTE, DEPTH_MAX_ANTE]`` are clamped into the
+    first/last bin. Non-numeric entries are ignored; a stat with no usable
+    ``final_antes`` returns ``None`` and is dropped from the Q target.
+    """
+
+    final_antes = stat.get("final_antes")
+    if not isinstance(final_antes, Sequence) or isinstance(
+        final_antes, (str, bytes, bytearray)
+    ):
+        return None
+
+    counts = [0.0] * DEPTH_BINS
+    total = 0
+    for raw_ante in final_antes:
+        ante = _as_int(raw_ante)
+        if ante is None:
+            continue
+        index = min(DEPTH_BINS - 1, max(0, ante - DEPTH_MIN_ANTE))
+        counts[index] += 1.0
+        total += 1
+
+    if total == 0:
+        return None
+    return tuple(count / total for count in counts)
+
+
+def _resolve_q_action(
+    legal_actions: Sequence[Any], stat: Mapping[str, Any]
+) -> tuple[int, Mapping[str, Any], str] | None:
+    """Map a stat onto its exact legal action, skipping stale/unknown rows.
+
+    Unlike the policy builder, Q targets never recover a stale ``legal_index``
+    by searching for the key elsewhere: search stats are counterfactual and a
+    mismatched index means the stat no longer describes the current legal
+    action list.
+    """
+
+    key = stat.get("key")
+    if not isinstance(key, str) or not key:
+        return None
+
+    legal_index = _as_int(stat.get("legal_index"))
+    if legal_index is None or not 0 <= legal_index < len(legal_actions):
+        return None
+
+    candidate = legal_actions[legal_index]
+    if not isinstance(candidate, Mapping) or candidate.get("key") != key:
+        return None
+    return legal_index, candidate, key
+
+
+def build_q_target(
+    record: Mapping[str, Any],
+    *,
+    min_trials: int = 2,
+) -> QTarget | None:
+    """Build per-action Q targets from ``record.search.stats``.
+
+    Returns ``None`` when the record has no search stats, fewer than two
+    actions survive filtering, or the record has no usable legal actions.
+    Unlike policy targets, Q targets apply no low-signal filter and are built
+    for exploratory records too, because search stats are counterfactual.
+    """
+
+    search = _record_get(record, "search")
+    if not isinstance(search, Mapping):
+        return None
+
+    stats = search.get("stats")
+    if not isinstance(stats, Sequence) or isinstance(stats, (str, bytes, bytearray)):
+        return None
+
+    legal_actions = _record_get(record, "legal_actions")
+    if not isinstance(legal_actions, Sequence) or isinstance(
+        legal_actions, (str, bytes, bytearray)
+    ):
+        return None
+
+    stage, observation = _resolve_stage(record)
+
+    action_features: list[tuple[float, ...]] = []
+    q_win: list[float] = []
+    q_depth: list[tuple[float, ...]] = []
+    legal_indices: list[int] = []
+    keys: list[str] = []
+    seen_indices: set[int] = set()
+
+    for raw_stat in stats:
+        if not isinstance(raw_stat, Mapping):
+            continue
+
+        trials = _as_int(raw_stat.get("trials"))
+        if trials is None or trials < min_trials:
+            continue
+
+        resolved = _resolve_q_action(legal_actions, raw_stat)
+        if resolved is None:
+            continue
+        legal_index, action, key = resolved
+        if legal_index in seen_indices:
+            continue
+
+        depth = _q_depth_histogram(raw_stat)
+        if depth is None:
+            continue
+
+        win_rate = _game_win_rate(raw_stat, search, observation)
+        if not math.isfinite(win_rate):
+            continue
+
+        seen_indices.add(legal_index)
+        action_features.append(
+            encode_action(action, stage=stage, observation=observation)
+        )
+        q_win.append(win_rate)
+        q_depth.append(depth)
+        legal_indices.append(legal_index)
+        keys.append(key)
+
+    if len(q_win) < 2:
+        return None
+
+    return QTarget(
+        action_features=tuple(action_features),
+        action_mask=tuple(True for _ in q_win),
+        q_win=tuple(q_win),
+        q_depth=tuple(q_depth),
+        legal_indices=tuple(legal_indices),
+        keys=tuple(keys),
+        stage=stage,
+    )
+
+
 __all__ = [
     "ACTION_FEATURE_DIM",
     "ACTION_FEATURE_NAMES",
@@ -832,7 +998,9 @@ __all__ = [
     "INTENT_KINDS",
     "MAX_ACTION_TARGETS",
     "PolicyTarget",
+    "QTarget",
     "build_behavior_target",
     "build_policy_target",
+    "build_q_target",
     "encode_action",
 ]

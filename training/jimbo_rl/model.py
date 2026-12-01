@@ -9,7 +9,9 @@ The pointer policy head scores every evaluated action from the shared trunk
 embedding and that action's feature vector, so scores for different legal
 actions are produced by one conditional scorer instead of a fixed action logit
 table. ``forward`` stays value-only; ``forward_with_policy`` adds the action
-logits.
+logits. A separate Q head scores the same combined action representation with
+a per-action win logit and a 38-bin terminal-ante distribution for
+Q-lookahead inference (``score_q``).
 
 Importing this module requires PyTorch. The rest of the package (``schema``,
 ``dataset``, ``features``, ``policy``) is standard-library only.
@@ -44,6 +46,7 @@ class ValueNetConfig:
     action_feature_dim: int = ACTION_FEATURE_DIM
     action_hidden_sizes: tuple[int, ...] = (64, 64)
     policy_hidden_sizes: tuple[int, ...] = (128,)
+    q_hidden_sizes: tuple[int, ...] = (128,)
 
     def __post_init__(self) -> None:
         if self.input_dim <= 0:
@@ -69,6 +72,8 @@ class ValueNetConfig:
             size <= 0 for size in self.policy_hidden_sizes
         ):
             raise ValueError("policy_hidden_sizes must contain positive sizes")
+        if not self.q_hidden_sizes or any(size <= 0 for size in self.q_hidden_sizes):
+            raise ValueError("q_hidden_sizes must contain positive sizes")
 
     @property
     def depth_bins(self) -> int:
@@ -88,22 +93,28 @@ class ValueNetConfig:
             "action_feature_dim": self.action_feature_dim,
             "action_hidden_sizes": list(self.action_hidden_sizes),
             "policy_hidden_sizes": list(self.policy_hidden_sizes),
+            "q_hidden_sizes": list(self.q_hidden_sizes),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ValueNetConfig":
         known = {field.name for field in fields(cls)}
         values = {key: value for key, value in data.items() if key in known}
-        for key in ("hidden_sizes", "action_hidden_sizes", "policy_hidden_sizes"):
+        for key in (
+            "hidden_sizes",
+            "action_hidden_sizes",
+            "policy_hidden_sizes",
+            "q_hidden_sizes",
+        ):
             if key in values and values[key] is not None:
                 values[key] = tuple(int(size) for size in values[key])
-        # Missing action/policy fields fall back to the dataclass defaults so
-        # checkpoints written before the policy head still load.
+        # Missing action/policy/Q fields fall back to the dataclass defaults
+        # so checkpoints written before those heads still load.
         return cls(**values)
 
 
 class ValueNet(nn.Module):
-    """Shared MLP trunk with win, depth, and pointer-policy heads."""
+    """Shared MLP trunk with win, depth, pointer-policy, and Q heads."""
 
     def __init__(
         self,
@@ -117,6 +128,7 @@ class ValueNet(nn.Module):
         action_feature_dim: int | None = None,
         action_hidden_sizes: tuple[int, ...] | None = None,
         policy_hidden_sizes: tuple[int, ...] | None = None,
+        q_hidden_sizes: tuple[int, ...] | None = None,
     ) -> None:
         super().__init__()
         if config is None:
@@ -137,6 +149,8 @@ class ValueNet(nn.Module):
                 overrides["action_hidden_sizes"] = tuple(action_hidden_sizes)
             if policy_hidden_sizes is not None:
                 overrides["policy_hidden_sizes"] = tuple(policy_hidden_sizes)
+            if q_hidden_sizes is not None:
+                overrides["q_hidden_sizes"] = tuple(q_hidden_sizes)
             config = ValueNetConfig(**overrides)
         self.config = config
 
@@ -170,6 +184,15 @@ class ValueNet(nn.Module):
             policy_dim = width
         policy_layers.append(nn.Linear(policy_dim, 1))
         self.policy_head = nn.Sequential(*policy_layers)
+
+        q_layers: list[nn.Module] = []
+        q_dim = previous + action_dim
+        for width in config.q_hidden_sizes:
+            q_layers.extend([nn.Linear(q_dim, width), nn.ReLU()])
+            q_dim = width
+        self.q_encoder = nn.Sequential(*q_layers)
+        self.q_win_head = nn.Linear(q_dim, 1)
+        self.q_depth_head = nn.Linear(q_dim, config.depth_bins)
 
         self.register_buffer(
             "ante_values",
@@ -208,6 +231,30 @@ class ValueNet(nn.Module):
 
         return self.value_heads(self.encode(features))
 
+    def encode_actions(self, hidden: Tensor, action_features: Tensor) -> Tensor:
+        """Return the combined ``[state_hidden, action_embedding]`` tensor.
+
+        Input action features are ``[B, A, action_feature_dim]``; the output is
+        ``[B, A, state_hidden_dim + action_hidden_dim]`` and is shared by the
+        pointer policy and Q heads. An empty action axis returns ``[B, 0, C]``.
+        """
+
+        if action_features.dim() != 3:
+            raise ValueError("action_features must be [batch, actions, features]")
+        if action_features.shape[-1] != self.config.action_feature_dim:
+            raise ValueError(
+                f"action feature dim {action_features.shape[-1]} != "
+                f"{self.config.action_feature_dim}"
+            )
+        batch = action_features.shape[0]
+        if hidden.shape[0] != batch:
+            raise ValueError("hidden and action_features disagree on batch size")
+
+        action_count = action_features.shape[1]
+        action_embedding = self.action_encoder(action_features)
+        expanded = hidden.unsqueeze(1).expand(-1, action_count, -1)
+        return torch.cat([expanded, action_embedding], dim=-1)
+
     def score_actions(
         self,
         hidden: Tensor,
@@ -222,6 +269,21 @@ class ValueNet(nn.Module):
         """
 
         del action_mask  # Callers mask the returned logits.
+        combined = self.encode_actions(hidden, action_features)
+        return self.policy_head(combined).squeeze(-1)
+
+    def score_q(
+        self,
+        hidden: Tensor,
+        action_features: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Return per-action Q logits from the shared action representation.
+
+        ``q_win_logits`` is ``[B, A]`` and ``q_depth_logits`` is
+        ``[B, A, depth_bins]``. An empty action axis returns ``[B, 0]`` and
+        ``[B, 0, depth_bins]``. Masking and padding are left to the caller.
+        """
+
         if action_features.dim() != 3:
             raise ValueError("action_features must be [batch, actions, features]")
         if action_features.shape[-1] != self.config.action_feature_dim:
@@ -232,14 +294,18 @@ class ValueNet(nn.Module):
         batch = action_features.shape[0]
         if hidden.shape[0] != batch:
             raise ValueError("hidden and action_features disagree on batch size")
-        action_count = action_features.shape[1]
-        if action_count == 0:
-            return hidden.new_zeros((batch, 0))
+        if action_features.shape[1] == 0:
+            return (
+                hidden.new_zeros((batch, 0)),
+                hidden.new_zeros((batch, 0, self.depth_bins)),
+            )
 
-        action_embedding = self.action_encoder(action_features)
-        expanded = hidden.unsqueeze(1).expand(-1, action_count, -1)
-        combined = torch.cat([expanded, action_embedding], dim=-1)
-        return self.policy_head(combined).squeeze(-1)
+        combined = self.encode_actions(hidden, action_features)
+        q_hidden = self.q_encoder(combined)
+        return (
+            self.q_win_head(q_hidden).squeeze(-1),
+            self.q_depth_head(q_hidden),
+        )
 
     def forward_with_policy(
         self,

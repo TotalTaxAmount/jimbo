@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
-from .policy import PolicyTarget, build_policy_target
+from .policy import PolicyTarget, QTarget, build_policy_target, build_q_target
 from .schema import (
     DEPTH_MAX_ANTE,
     DEPTH_MIN_ANTE,
@@ -122,6 +122,7 @@ class Sample:
     end_reason: str | None
     is_next_observation: bool = False
     policy: PolicyTarget | None = None
+    q: QTarget | None = None
 
     @property
     def win_mask(self) -> bool:
@@ -374,6 +375,10 @@ def iter_samples(
     search stats prefer a logged Micro intent, then a chosen blind
     ``UseConsumable`` action. The post-action ``next_observation`` sample is a
     different state and never inherits the pre-action record's policy target.
+
+    ``q`` is attached only when the same record carries ``search.stats``; the
+    Q-path is independent of the policy target, so behavior-only records never
+    get Q targets even when policy cloning is enabled.
     """
 
     for run in runs:
@@ -389,6 +394,7 @@ def iter_samples(
                     min_signal=policy_min_signal,
                     min_trials=policy_min_trials,
                 )
+            q = build_q_target(record)
             yield Sample(
                 run_id=run.run_id,
                 seed=run.seed,
@@ -403,6 +409,7 @@ def iter_samples(
                 end_reason=run.end_reason,
                 is_next_observation=False,
                 policy=policy,
+                q=q,
             )
             if include_next_observation and record.next_observation is not None:
                 yield Sample(
@@ -419,6 +426,7 @@ def iter_samples(
                     end_reason=run.end_reason,
                     is_next_observation=True,
                     policy=None,
+                    q=None,
                 )
 
 
@@ -463,6 +471,7 @@ __all__ = [
     "DatasetBuild",
     "DatasetSplit",
     "PolicyTarget",
+    "QTarget",
     "RunGroup",
     "Sample",
     "SkippedRun",

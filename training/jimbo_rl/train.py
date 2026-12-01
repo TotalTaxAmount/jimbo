@@ -7,6 +7,11 @@ Training is run-level: all steps from one run share its terminal win/depth
 labels, and the train/val/test split is by ``run_id``. Step-capped or
 incomplete runs are excluded by default; when included their labels are masked
 out of both losses.
+
+The Q path is independent of policy targets: per-action search stats produce a
+game-relative win target and a 38-bin terminal-ante distribution, and only
+actions search actually evaluated contribute to the Q loss. Policy loss and
+policy-target semantics are unchanged.
 """
 
 from __future__ import annotations
@@ -69,6 +74,8 @@ POLICY_ARG_KEYS: tuple[str, ...] = (
     "policy_min_trials",
 )
 
+Q_ARG_KEYS: tuple[str, ...] = ("q_loss_weight",)
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -91,10 +98,19 @@ class EncodedData:
     policy_loss_mask: Tensor
     policy_chosen: Tensor
     policy_best: Tensor
+    q_action_features: Tensor
+    q_action_mask: Tensor
+    q_win_targets: Tensor
+    q_depth_targets: Tensor
+    q_loss_mask: Tensor
 
     @property
     def action_count(self) -> int:
         return int(self.action_features.shape[1])
+
+    @property
+    def q_action_count(self) -> int:
+        return int(self.q_action_features.shape[1])
 
     def __len__(self) -> int:
         return int(self.features.shape[0])
@@ -116,6 +132,13 @@ def _empty_encoded(samples: tuple[Sample, ...] = ()) -> EncodedData:
         policy_loss_mask=torch.empty((0,), dtype=torch.bool),
         policy_chosen=torch.empty((0,), dtype=torch.long),
         policy_best=torch.empty((0,), dtype=torch.long),
+        q_action_features=torch.empty(
+            (0, 0, ACTION_FEATURE_DIM), dtype=torch.float32
+        ),
+        q_action_mask=torch.empty((0, 0), dtype=torch.bool),
+        q_win_targets=torch.empty((0, 0), dtype=torch.float32),
+        q_depth_targets=torch.empty((0, 0, DEPTH_BINS), dtype=torch.float32),
+        q_loss_mask=torch.empty((0, 0), dtype=torch.bool),
     )
 
 
@@ -135,6 +158,8 @@ def encode_runs(
 
     Policy tensors are padded to the dataset-wide maximum evaluated-action
     count. Samples without a policy target keep ``policy_loss_mask == False``.
+    Q tensors use their own dataset-wide action padding and come from
+    ``sample.q`` only: behavior-only samples keep every Q mask ``False``.
     """
 
     samples = list(
@@ -229,6 +254,50 @@ def encode_runs(
         if policy.best_index is not None and 0 <= policy.best_index < count:
             policy_best[row] = policy.best_index
 
+    q_action_count = max(
+        (
+            len(sample.q.action_features)
+            for sample in samples
+            if sample.q is not None
+        ),
+        default=0,
+    )
+    q_action_features = torch.zeros(
+        (len(samples), q_action_count, ACTION_FEATURE_DIM), dtype=torch.float32
+    )
+    q_action_mask = torch.zeros((len(samples), q_action_count), dtype=torch.bool)
+    q_win_targets = torch.zeros((len(samples), q_action_count), dtype=torch.float32)
+    q_depth_targets = torch.zeros(
+        (len(samples), q_action_count, DEPTH_BINS), dtype=torch.float32
+    )
+    q_loss_mask = torch.zeros((len(samples), q_action_count), dtype=torch.bool)
+
+    for row, sample in enumerate(samples):
+        q = sample.q
+        if q is None:
+            continue
+        count = min(
+            len(q.action_features),
+            len(q.action_mask),
+            len(q.q_win),
+            len(q.q_depth),
+        )
+        if count == 0:
+            continue
+        q_action_features[row, :count] = torch.tensor(
+            q.action_features[:count], dtype=torch.float32
+        )
+        q_action_mask[row, :count] = torch.tensor(
+            q.action_mask[:count], dtype=torch.bool
+        )
+        q_win_targets[row, :count] = torch.tensor(q.q_win[:count], dtype=torch.float32)
+        q_depth_targets[row, :count] = torch.tensor(
+            q.q_depth[:count], dtype=torch.float32
+        )
+        q_loss_mask[row, :count] = torch.tensor(
+            q.action_mask[:count], dtype=torch.bool
+        )
+
     return EncodedData(
         features=features,
         win_targets=win_targets,
@@ -244,6 +313,11 @@ def encode_runs(
         policy_loss_mask=policy_loss_mask,
         policy_chosen=policy_chosen,
         policy_best=policy_best,
+        q_action_features=q_action_features,
+        q_action_mask=q_action_mask,
+        q_win_targets=q_win_targets,
+        q_depth_targets=q_depth_targets,
+        q_loss_mask=q_loss_mask,
     )
 
 
@@ -270,6 +344,11 @@ class TransitionDataset(Dataset):
             data.policy_loss_mask[index],
             data.policy_chosen[index],
             data.policy_best[index],
+            data.q_action_features[index],
+            data.q_action_mask[index],
+            data.q_win_targets[index],
+            data.q_depth_targets[index],
+            data.q_loss_mask[index],
         )
 
 
@@ -485,6 +564,11 @@ def metrics_to_float(metrics: Mapping[str, Any]) -> dict[str, float]:
         value = policy.get(key) if isinstance(policy, Mapping) else None
         if isinstance(value, (int, float)) and math.isfinite(float(value)):
             output[f"policy_{key}"] = float(value)
+    q = metrics.get("q", {})
+    for key in ("top1", "mean_regret", "count"):
+        value = q.get(key) if isinstance(q, Mapping) else None
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            output[f"q_{key}"] = float(value)
     return output
 
 
@@ -565,6 +649,121 @@ def compute_policy_metrics(
     }
 
 
+def _cube(
+    value: Tensor | Sequence[Sequence[Sequence[float]]],
+) -> list[list[list[float]]]:
+    """Convert a ``[N, A, D]`` tensor or nested sequence to nested lists."""
+
+    if isinstance(value, Tensor):
+        return [
+            [[float(item) for item in action] for action in row]
+            for row in value.detach().cpu().tolist()
+        ]
+    return [
+        [[float(item) for item in action] for action in row] for row in value
+    ]
+
+
+def compute_q_metrics(
+    q_win_logits: Tensor | Sequence[Sequence[float]],
+    q_depth_logits: Tensor | Sequence[Sequence[Sequence[float]]],
+    q_win_targets: Tensor | Sequence[Sequence[float]],
+    q_depth_targets: Tensor | Sequence[Sequence[Sequence[float]]],
+    q_loss_mask: Tensor | Sequence[Sequence[bool]],
+    *,
+    depth_min: int = DEPTH_MIN_ANTE,
+) -> dict[str, Any]:
+    """Q ranking metrics over valid per-action rows.
+
+    The target best action maximizes ``q_win`` first and expected target depth
+    second. The predicted action maximizes the Q win logit first and expected
+    predicted depth second. ``mean_regret`` is in win-rate units: the target
+    win rate of the best action minus the target win rate of the prediction.
+    """
+
+    win_logit_rows = _rows(q_win_logits)
+    win_target_rows = _rows(q_win_targets)
+    depth_logit_rows = _cube(q_depth_logits)
+    depth_target_rows = _cube(q_depth_targets)
+    mask_rows = _flags(q_loss_mask)
+
+    count = 0
+    hits = 0
+    regrets: list[float] = []
+
+    for row in range(len(mask_rows)):
+        if (
+            row >= len(win_logit_rows)
+            or row >= len(win_target_rows)
+            or row >= len(depth_logit_rows)
+            or row >= len(depth_target_rows)
+        ):
+            continue
+        logits_row = win_logit_rows[row]
+        targets_row = win_target_rows[row]
+        depth_logits_row = depth_logit_rows[row]
+        depth_targets_row = depth_target_rows[row]
+        mask = mask_rows[row]
+        valid = [
+            index
+            for index, is_valid in enumerate(mask)
+            if is_valid
+            and index < len(logits_row)
+            and index < len(targets_row)
+            and index < len(depth_logits_row)
+            and index < len(depth_targets_row)
+        ]
+        if not valid:
+            continue
+
+        target_expected = [
+            sum(
+                probability * (depth_min + bin_index)
+                for bin_index, probability in enumerate(depth_targets_row[index])
+            )
+            for index in valid
+        ]
+        predicted_expected = [
+            sum(
+                probability * (depth_min + bin_index)
+                for bin_index, probability in enumerate(
+                    _softmax(depth_logits_row[index])
+                )
+            )
+            for index in valid
+        ]
+
+        local_target_best = max(
+            range(len(valid)),
+            key=lambda position: (
+                targets_row[valid[position]],
+                target_expected[position],
+            ),
+        )
+        local_predicted = max(
+            range(len(valid)),
+            key=lambda position: (
+                logits_row[valid[position]],
+                predicted_expected[position],
+            ),
+        )
+
+        count += 1
+        if local_predicted == local_target_best:
+            hits += 1
+        target_best_index = valid[local_target_best]
+        predicted_index = valid[local_predicted]
+        regrets.append(
+            targets_row[target_best_index] - targets_row[predicted_index]
+        )
+
+    return {
+        "count": count,
+        "top1": hits / count if count else None,
+        "mean_regret": sum(regrets) / len(regrets) if regrets else None,
+    }
+
+
 # --- loss / passes ----------------------------------------------------------
 
 
@@ -575,6 +774,7 @@ def batch_loss(
     pos_weight: Tensor,
     depth_loss_weight: float,
     policy_weight: float = 0.0,
+    q_loss_weight: float = 0.5,
 ) -> tuple[Tensor, dict[str, float]]:
     (
         features,
@@ -590,6 +790,11 @@ def batch_loss(
         policy_loss_mask,
         _policy_chosen,
         _policy_best,
+        q_action_features,
+        _q_action_mask,
+        q_win_targets,
+        q_depth_targets,
+        q_loss_mask,
     ) = batch
     win_logits, depth_logits = model(features)
     bce = F.binary_cross_entropy_with_logits(
@@ -605,10 +810,15 @@ def batch_loss(
     depth_loss = (ce * depth_mask.to(ce.dtype)).sum() / depth_denominator
     loss = win_loss + depth_loss_weight * depth_loss
 
-    policy_loss = features.new_zeros(())
     policy_count = int(policy_loss_mask.sum()) if policy_loss_mask.numel() else 0
-    if policy_weight > 0.0 and policy_count > 0:
-        hidden = model.encode(features)
+    q_count = int(q_loss_mask.sum()) if q_loss_mask.numel() else 0
+    needs_actions = (policy_weight > 0.0 and policy_count > 0) or (
+        q_loss_weight > 0.0 and q_count > 0
+    )
+    hidden = model.encode(features) if needs_actions else None
+
+    policy_loss = features.new_zeros(())
+    if policy_weight > 0.0 and policy_count > 0 and hidden is not None:
         action_logits = model.score_actions(hidden, action_features, action_mask)
         valid_logits = action_logits[policy_loss_mask]
         valid_mask = action_mask[policy_loss_mask]
@@ -621,12 +831,36 @@ def batch_loss(
             policy_loss = -(valid_targets * log_probs).sum(dim=1).mean()
             loss = loss + policy_weight * policy_loss
 
+    q_loss = features.new_zeros(())
+    q_win_loss = features.new_zeros(())
+    q_depth_loss = features.new_zeros(())
+    if q_loss_weight > 0.0 and q_count > 0 and hidden is not None:
+        q_win_logits, q_depth_logits = model.score_q(hidden, q_action_features)
+        valid_win_logits = q_win_logits[q_loss_mask]
+        valid_depth_logits = q_depth_logits[q_loss_mask]
+        valid_win_targets = q_win_targets[q_loss_mask]
+        valid_depth_targets = q_depth_targets[q_loss_mask]
+        if valid_win_logits.numel() > 0:
+            q_win_loss = F.binary_cross_entropy_with_logits(
+                valid_win_logits, valid_win_targets
+            )
+            depth_log_probs = F.log_softmax(valid_depth_logits, dim=-1)
+            q_depth_loss = -(
+                valid_depth_targets * depth_log_probs
+            ).sum(dim=-1).mean()
+            q_loss = q_win_loss + q_depth_loss
+            loss = loss + q_loss_weight * q_loss
+
     return loss, {
         "loss": float(loss.detach()),
         "win_loss": float(win_loss.detach()),
         "depth_loss": float(depth_loss.detach()),
         "policy_loss": float(policy_loss.detach()),
         "policy_count": float(policy_count),
+        "q_loss": float(q_loss.detach()),
+        "q_win_loss": float(q_win_loss.detach()),
+        "q_depth_loss": float(q_depth_loss.detach()),
+        "q_count": float(q_count),
     }
 
 
@@ -638,6 +872,7 @@ def run_loader(
     pos_weight: Tensor,
     depth_loss_weight: float,
     policy_weight: float = 0.0,
+    q_loss_weight: float = 0.5,
     optimizer: torch.optim.Optimizer | None = None,
     gradient_clip: float | None = None,
 ) -> tuple[dict[str, Any], dict[str, float]]:
@@ -656,6 +891,11 @@ def run_loader(
     policy_loss_mask_all: list[Tensor] = []
     policy_chosen_all: list[Tensor] = []
     policy_best_all: list[Tensor] = []
+    q_win_logits_all: list[Tensor] = []
+    q_depth_logits_all: list[Tensor] = []
+    q_win_targets_all: list[Tensor] = []
+    q_depth_targets_all: list[Tensor] = []
+    q_loss_mask_all: list[Tensor] = []
 
     context = torch.enable_grad() if training else torch.no_grad()
     with context:
@@ -675,6 +915,11 @@ def run_loader(
                 policy_loss_mask,
                 policy_chosen,
                 policy_best,
+                q_action_features,
+                q_action_mask,
+                q_win_targets,
+                q_depth_targets,
+                q_loss_mask,
             ) = tensors
             if training:
                 optimizer.zero_grad(set_to_none=True)
@@ -684,6 +929,7 @@ def run_loader(
                 pos_weight=pos_weight,
                 depth_loss_weight=depth_loss_weight,
                 policy_weight=policy_weight,
+                q_loss_weight=q_loss_weight,
             )
             if training:
                 loss.backward()
@@ -695,6 +941,7 @@ def run_loader(
                 hidden = model.encode(features)
                 win_logits, depth_logits = model.value_heads(hidden)
                 action_logits = model.score_actions(hidden, action_features, action_mask)
+                q_win_logits, q_depth_logits = model.score_q(hidden, q_action_features)
             win_logits_all.append(win_logits.detach().cpu())
             win_targets_all.append(win_targets.detach().cpu())
             win_mask_all.append(win_mask.detach().cpu())
@@ -707,6 +954,11 @@ def run_loader(
             policy_loss_mask_all.append(policy_loss_mask.detach().cpu())
             policy_chosen_all.append(policy_chosen.detach().cpu())
             policy_best_all.append(policy_best.detach().cpu())
+            q_win_logits_all.append(q_win_logits.detach().cpu())
+            q_depth_logits_all.append(q_depth_logits.detach().cpu())
+            q_win_targets_all.append(q_win_targets.detach().cpu())
+            q_depth_targets_all.append(q_depth_targets.detach().cpu())
+            q_loss_mask_all.append(q_loss_mask.detach().cpu())
 
     if win_logits_all:
         win_logits_tensor = torch.cat(win_logits_all)
@@ -717,6 +969,11 @@ def run_loader(
         policy_loss_mask_tensor = torch.cat(policy_loss_mask_all)
         policy_chosen_tensor = torch.cat(policy_chosen_all)
         policy_best_tensor = torch.cat(policy_best_all)
+        q_win_logits_tensor = torch.cat(q_win_logits_all)
+        q_depth_logits_tensor = torch.cat(q_depth_logits_all)
+        q_win_targets_tensor = torch.cat(q_win_targets_all)
+        q_depth_targets_tensor = torch.cat(q_depth_targets_all)
+        q_loss_mask_tensor = torch.cat(q_loss_mask_all)
     else:
         win_logits_tensor = torch.empty((0,))
         depth_logits_tensor = torch.empty((0, DEPTH_BINS))
@@ -726,6 +983,11 @@ def run_loader(
         policy_loss_mask_tensor = torch.empty((0,), dtype=torch.bool)
         policy_chosen_tensor = torch.empty((0,), dtype=torch.long)
         policy_best_tensor = torch.empty((0,), dtype=torch.long)
+        q_win_logits_tensor = torch.empty((0, 0))
+        q_depth_logits_tensor = torch.empty((0, 0, DEPTH_BINS))
+        q_win_targets_tensor = torch.empty((0, 0))
+        q_depth_targets_tensor = torch.empty((0, 0, DEPTH_BINS))
+        q_loss_mask_tensor = torch.empty((0, 0), dtype=torch.bool)
     metrics = compute_metrics(
         win_logits_tensor,
         torch.cat(win_targets_all) if win_targets_all else torch.empty((0,)),
@@ -742,6 +1004,14 @@ def run_loader(
         policy_utilities_tensor,
         policy_chosen_tensor,
         policy_best_tensor,
+    )
+    metrics["q"] = compute_q_metrics(
+        q_win_logits_tensor,
+        q_depth_logits_tensor,
+        q_win_targets_tensor,
+        q_depth_targets_tensor,
+        q_loss_mask_tensor,
+        depth_min=model.depth_min,
     )
     components = {"loss": sum(losses) / len(losses)} if losses else {"loss": 0.0}
     return metrics, components
@@ -829,6 +1099,9 @@ def save_checkpoint(
             "policy_args": {
                 key: train_config.get(key) for key in POLICY_ARG_KEYS
             },
+            "q_args": {
+                key: train_config.get(key) for key in Q_ARG_KEYS
+            },
             "label_mapping": LABEL_MAPPING,
             "split": {
                 "train": [run.run_id for run in split.train],
@@ -856,33 +1129,65 @@ def load_checkpoint(path: str | Path, *, device: torch.device | str = "cpu") -> 
 
 
 POLICY_STATE_PREFIXES: tuple[str, ...] = ("action_encoder.", "policy_head.")
+Q_STATE_PREFIXES: tuple[str, ...] = ("q_encoder.", "q_win_head.", "q_depth_head.")
+
+
+def missing_q_weights(
+    model: ValueNet, state: Mapping[str, Tensor]
+) -> tuple[str, ...]:
+    """Return Q-head state keys absent from ``state``."""
+
+    return tuple(
+        sorted(
+            key
+            for key in model.state_dict()
+            if key.startswith(Q_STATE_PREFIXES) and key not in state
+        )
+    )
 
 
 def load_model_weights(
-    model: ValueNet, state: Mapping[str, Tensor]
+    model: ValueNet,
+    state: Mapping[str, Tensor],
+    *,
+    require_q: bool = False,
 ) -> tuple[str, ...]:
-    """Load a checkpoint state, tolerating only missing policy weights.
+    """Load a checkpoint state, tolerating missing policy and Q weights.
 
     Returns the names of missing policy-head tensors (empty for a full match).
     Checkpoints written before the pointer head lack only the action/policy
-    weights; anything else mismatched is an error.
+    weights, and checkpoints written before the Q heads lack the ``q_*``
+    weights; anything else mismatched is an error. Value/policy callers keep
+    their existing behavior. Q inference callers pass ``require_q=True`` so a
+    checkpoint without Q heads is rejected instead of silently scoring random
+    weights (``missing_q_weights`` exposes the same check separately).
     """
 
     expected = set(model.state_dict())
     actual = set(state)
     missing = expected - actual
     unexpected = actual - expected
-    non_policy_missing = [
-        key for key in missing if not key.startswith(POLICY_STATE_PREFIXES)
+    missing_policy = [key for key in missing if key.startswith(POLICY_STATE_PREFIXES)]
+    missing_q = [key for key in missing if key.startswith(Q_STATE_PREFIXES)]
+    non_head_missing = [
+        key
+        for key in missing
+        if not key.startswith(POLICY_STATE_PREFIXES)
+        and not key.startswith(Q_STATE_PREFIXES)
     ]
-    if unexpected or non_policy_missing:
+    if unexpected or non_head_missing:
         raise ValueError(
             "checkpoint state does not match the model "
             f"(unexpected: {sorted(unexpected)[:5]}, "
-            f"missing: {sorted(non_policy_missing)[:5]})"
+            f"missing: {sorted(non_head_missing)[:5]})"
+        )
+    if require_q and missing_q:
+        raise ValueError(
+            "checkpoint has no Q-head weights; Q inference would be random "
+            f"(missing: {sorted(missing_q)[:5]})"
         )
     model.load_state_dict(state, strict=not missing)
-    return tuple(sorted(missing))
+    return tuple(sorted(missing_policy))
 
 
 def _jsonable(value: Any) -> Any:
@@ -959,6 +1264,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         help="minimum search trials per action required for a policy target",
+    )
+    parser.add_argument(
+        "--q-loss-weight",
+        type=float,
+        default=0.5,
+        help="weight on the per-action Q win+depth losses (0 disables Q training)",
     )
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--output-dir", type=Path, default=Path("training/runs/value_batch31"))
@@ -1147,6 +1458,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "policy_args": {
             key: getattr(args, key) for key in POLICY_ARG_KEYS
         },
+        "q_args": {
+            key: getattr(args, key) for key in Q_ARG_KEYS
+        },
     }
     (args.output_dir / "config.json").write_text(
         json.dumps(_jsonable(config_payload), indent=2, sort_keys=True) + "\n",
@@ -1191,6 +1505,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             pos_weight=pos_weight,
             depth_loss_weight=args.depth_loss_weight,
             policy_weight=args.policy_weight,
+            q_loss_weight=args.q_loss_weight,
             optimizer=optimizer,
             gradient_clip=args.gradient_clip,
         )
@@ -1201,6 +1516,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             pos_weight=pos_weight,
             depth_loss_weight=args.depth_loss_weight,
             policy_weight=args.policy_weight,
+            q_loss_weight=args.q_loss_weight,
         )
         entry = {
             "epoch": epoch,
@@ -1212,6 +1528,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         history.append(entry)
         if epoch % max(1, args.log_every) == 0:
             policy_metrics = val_metrics.get("policy", {})
+            q_metrics = val_metrics.get("q", {})
             print(
                 f"epoch {epoch:3d} train_loss={train_loss['loss']:.4f} "
                 f"val_loss={val_loss['loss']:.4f} "
@@ -1221,7 +1538,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"depth_nll={val_metrics['depth'].get('nll')} "
                 f"policy_count={policy_metrics.get('count')} "
                 f"policy_top1_best={policy_metrics.get('top1_best')} "
-                f"policy_regret={policy_metrics.get('mean_regret')}",
+                f"policy_regret={policy_metrics.get('mean_regret')} "
+                f"q_count={q_metrics.get('count')} "
+                f"q_top1={q_metrics.get('top1')} "
+                f"q_regret={q_metrics.get('mean_regret')}",
                 flush=True,
             )
         if epoch % max(1, args.log_every) == 0 or epoch == args.epochs - 1:
@@ -1283,6 +1603,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         pos_weight=pos_weight,
         depth_loss_weight=args.depth_loss_weight,
         policy_weight=args.policy_weight,
+        q_loss_weight=args.q_loss_weight,
     )
 
     best_policy_meta: dict[str, Any] | None = None
@@ -1343,6 +1664,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             pos_weight=pos_weight,
             depth_loss_weight=args.depth_loss_weight,
             policy_weight=args.policy_weight,
+            q_loss_weight=args.q_loss_weight,
         )
         test_result = {"loss": test_loss, "metrics": test_metrics}
         print(json.dumps(_jsonable(test_result), indent=2, sort_keys=True))
@@ -1372,6 +1694,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--batch-size must be positive")
     if args.policy_weight < 0.0:
         raise SystemExit("--policy-weight must be >= 0")
+    if args.q_loss_weight < 0.0:
+        raise SystemExit("--q-loss-weight must be >= 0")
     if args.policy_temperature <= 0.0:
         raise SystemExit("--policy-temperature must be positive")
     if args.policy_min_trials < 1:

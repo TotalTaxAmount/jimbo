@@ -22,6 +22,7 @@ from jimbo_rl.policy import (  # noqa: E402
     _game_win_rate,
     build_behavior_target,
     build_policy_target,
+    build_q_target,
     encode_action,
 )
 from jimbo_rl.schema import load_jsonl  # noqa: E402
@@ -724,6 +725,143 @@ class PolicyTargetTestCase(unittest.TestCase):
         self.assertEqual(target.legal_indices, (1, 0))
 
 
+class QTargetTestCase(unittest.TestCase):
+    def test_q_win_uses_explicit_rate_then_fallback(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        stats = [
+            _stat("a", 0, final_antes=(8, 8), game_win_rate=0.25),
+            _stat("b", 1, final_antes=(4, 8)),
+        ]
+        target = build_q_target(_record(actions, stats, ante_cap=8))
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.stage, "shop")
+        self.assertEqual(target.keys, ("a", "b"))
+        self.assertEqual(target.legal_indices, (0, 1))
+        self.assertEqual(target.action_mask, (True, True))
+        self.assertAlmostEqual(target.q_win[0], 0.25)
+        self.assertAlmostEqual(target.q_win[1], 0.5)
+        self.assertEqual(len(target.action_features), 2)
+        self.assertEqual(len(target.action_features[0]), ACTION_FEATURE_DIM)
+        self.assertEqual(target.action_features[1], encode_action(actions[1]))
+
+    def test_depth_histogram_sums_to_one_and_clamps_antes(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        stats = [
+            _stat("a", 0, final_antes=(0, 1, 39, 40)),
+            _stat("b", 1, final_antes=(5,)),
+        ]
+        target = build_q_target(_record(actions, stats))
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(len(target.q_depth), 2)
+        self.assertEqual(len(target.q_depth[0]), 38)
+        self.assertAlmostEqual(sum(target.q_depth[0]), 1.0)
+        self.assertAlmostEqual(target.q_depth[0][0], 0.5)
+        self.assertAlmostEqual(target.q_depth[0][-1], 0.5)
+        self.assertAlmostEqual(sum(target.q_depth[1]), 1.0)
+        self.assertAlmostEqual(target.q_depth[1][4], 1.0)
+
+    def test_min_trials_filters_actions(self) -> None:
+        actions = [
+            _action(0, "a", "Reroll"),
+            _action(1, "b", "LeaveShop"),
+            _action(2, "c", "CashOut"),
+        ]
+        stats = [
+            _stat("a", 0, trials=1, final_antes=(1,)),
+            _stat("b", 1, trials=2, final_antes=(2,)),
+            _stat("c", 2, trials=2, final_antes=(3,)),
+        ]
+        target = build_q_target(_record(actions, stats))
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.keys, ("b", "c"))
+
+        relaxed = build_q_target(_record(actions, stats), min_trials=1)
+        self.assertIsNotNone(relaxed)
+        assert relaxed is not None
+        self.assertEqual(relaxed.keys, ("a", "b", "c"))
+
+    def test_missing_final_antes_and_fewer_than_two_actions(self) -> None:
+        actions = [
+            _action(0, "a", "Reroll"),
+            _action(1, "b", "LeaveShop"),
+            _action(2, "c", "CashOut"),
+        ]
+        stats = [
+            _stat("a", 0, final_antes=()),
+            _stat("b", 1, final_antes=(2,)),
+            _stat("c", 2, final_antes=(3,)),
+        ]
+        target = build_q_target(_record(actions, stats))
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.keys, ("b", "c"))
+
+        self.assertIsNone(
+            build_q_target(
+                _record(
+                    actions[:2],
+                    [
+                        _stat("a", 0, final_antes=()),
+                        _stat("b", 1, final_antes=(2,)),
+                    ],
+                )
+            )
+        )
+
+        self.assertIsNone(build_q_target(_record(actions, [])))
+        self.assertIsNone(
+            build_q_target({"stage": "shop", "legal_actions": actions, "search": {}})
+        )
+        self.assertIsNone(build_q_target({"stage": "shop", "legal_actions": actions}))
+        self.assertIsNone(
+            build_q_target({"stage": "shop", "legal_actions": actions, "search": None})
+        )
+
+    def test_stale_and_unknown_indices_are_skipped(self) -> None:
+        actions = [
+            _action(0, "a", "Reroll"),
+            _action(1, "b", "LeaveShop"),
+            _action(2, "c", "CashOut"),
+        ]
+        stats = [
+            # Stale index: "b" lives at 1, not 0. Q never recovers by key.
+            _stat("b", 0, final_antes=(5,)),
+            # Out-of-range index and unknown key.
+            _stat("a", 5, final_antes=(9,)),
+            _stat("ghost", 2, final_antes=(9,)),
+            _stat("a", 0, final_antes=(1,)),
+            _stat("c", 2, final_antes=(3,)),
+        ]
+        target = build_q_target(_record(actions, stats))
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.keys, ("a", "c"))
+        self.assertEqual(target.legal_indices, (0, 2))
+        self.assertEqual(len(target.q_win), 2)
+
+        only_stale = build_q_target(
+            _record(actions, [_stat("b", 0, final_antes=(5,))])
+        )
+        self.assertIsNone(only_stale)
+
+    def test_tied_actions_keep_a_q_target(self) -> None:
+        actions = [_action(0, "a", "Reroll"), _action(1, "b", "LeaveShop")]
+        stats = [
+            _stat("a", 0, mean_final_ante=5.0, final_antes=(5,)),
+            _stat("b", 1, mean_final_ante=5.0, final_antes=(5,)),
+        ]
+        record = _record(actions, stats)
+        self.assertIsNone(build_policy_target(record, min_signal=1.0))
+        target = build_q_target(record)
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target.q_win, (0.0, 0.0))
+        self.assertEqual(target.q_depth[0], target.q_depth[1])
+
+
 class GameWinRateFallbackTestCase(unittest.TestCase):
     def _rate(
         self,
@@ -822,6 +960,36 @@ class DatasetPolicyIntegrationTestCase(unittest.TestCase):
 
         disabled = list(iter_samples([with_search], include_policy=False))
         self.assertIsNone(disabled[0].policy)
+        # Q is independent of policy construction.
+        self.assertIsNotNone(disabled[0].q)
+
+    def test_q_attachment_is_search_only(self) -> None:
+        stats = [
+            _stat("buy_joker:0", 0, mean_final_ante=3.0, final_antes=(3,)),
+            _stat("buy_consumable:0", 1, mean_final_ante=7.0, final_antes=(7,)),
+        ]
+        with_search = self._run_with_search(
+            {"chosen_key": "buy_joker:0", "stats": stats}
+        )
+        samples = list(iter_samples([with_search]))
+        self.assertEqual(len(samples), 1)
+        self.assertIsNotNone(samples[0].q)
+        assert samples[0].q is not None
+        self.assertEqual(
+            samples[0].q.keys, ("buy_joker:0", "buy_consumable:0")
+        )
+        self.assertEqual(samples[0].q.legal_indices, (0, 1))
+
+        behavior_record = dataclasses.replace(
+            self.records[0],
+            search=None,
+            exploratory=False,
+            chosen_action_index=0,
+        )
+        behavior_run = build_runs([behavior_record], include_incomplete=True).runs[0]
+        behavior_sample = list(iter_samples([behavior_run]))[0]
+        self.assertIsNotNone(behavior_sample.policy)
+        self.assertIsNone(behavior_sample.q)
 
     def test_next_observation_does_not_inherit_policy(self) -> None:
         stats = [
@@ -835,8 +1003,10 @@ class DatasetPolicyIntegrationTestCase(unittest.TestCase):
         self.assertEqual(len(samples), 2)
         self.assertFalse(samples[0].is_next_observation)
         self.assertIsNotNone(samples[0].policy)
+        self.assertIsNotNone(samples[0].q)
         self.assertTrue(samples[1].is_next_observation)
         self.assertIsNone(samples[1].policy)
+        self.assertIsNone(samples[1].q)
 
     def test_policy_is_attached_to_heuristic_macro_records(self) -> None:
         record = dataclasses.replace(

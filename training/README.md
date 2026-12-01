@@ -250,6 +250,7 @@ python -m jimbo_rl.train \
   --policy-win-weight 2.0 \
   --policy-min-signal 1.0 \
   --policy-min-trials 2 \
+  --q-loss-weight 0.5 \
   --device auto \
   --output-dir runs/value_batch31
 ```
@@ -258,6 +259,12 @@ Set `--policy-weight 0` for a value-only run. Records without a search summary
 or blind behavior target still train the value heads but are masked out of the
 policy loss. Blind intent and blind consumable records are included in the
 policy loss.
+
+Q heads are trained separately from the policy head on the same search stats,
+which are counterfactual. Every search-evaluated action contributes a
+game-relative win target and a normalized 38-bin terminal-ante distribution;
+behavior-only records are masked out of the Q loss. `--q-loss-weight 0`
+disables Q training while keeping the Q heads in the model config.
 
 Outputs in `runs/value_batch31/`:
 
@@ -286,9 +293,11 @@ The selected epoch and its policy metrics are recorded as `best_policy` in
 neither file replaces the other.
 
 Metrics include win AUROC, accuracy, Brier, ECE, and mean probability; depth
-expected MAE, NLL, argmax accuracy, and a per-ante table; and policy top-1
+expected MAE, NLL, argmax accuracy, and a per-ante table; policy top-1
 agreement with the search choice, top-1 best/NDCG@1, mean utility regret, and
-the number of policy-scored states.
+the number of policy-scored states; and Q top-1 against the target best action
+(max `q_win`, then expected depth), mean Q win-rate regret, and the number of
+Q-scored actions.
 
 Useful flags:
 
@@ -298,6 +307,8 @@ Useful flags:
 - `--policy-weight`, `--policy-temperature`, `--policy-win-weight`,
   `--policy-min-signal`, `--policy-min-trials` - tune the soft policy target
   and its loss.
+- `--q-loss-weight` - tune the per-action Q win+depth loss (0 disables Q
+  training while the heads stay in the checkpoint config).
 - `--resume runs/value_batch31/checkpoint.pt` - continue training.
 - `--deterministic` - cuDNN deterministic mode.
 
