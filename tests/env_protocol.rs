@@ -104,6 +104,25 @@ fn decision(messages: &[Value], index: usize) -> &Value {
         .expect("decision message")
 }
 
+fn probes(messages: &[Value]) -> Vec<&Value> {
+    messages
+        .iter()
+        .filter(|message| message["type"] == "probes")
+        .flat_map(|message| message["probes"].as_array().expect("probes array").iter())
+        .collect()
+}
+
+/// A scripted exchange that probes action 0 before every decision and then
+/// still sends a normal action line.
+fn probe_zero_then_action_input(rounds: usize) -> String {
+    let mut input = String::new();
+    for _ in 0..rounds {
+        input.push_str("{\"probe\":[0]}\n");
+        input.push_str("{\"action_index\":0}\n");
+    }
+    input
+}
+
 #[test]
 fn heuristic_policy_reaches_a_done_with_a_legal_end_reason() {
     let dir = temp_dir("heuristic");
@@ -209,6 +228,286 @@ fn external_policy_executes_a_legal_action_and_rejects_an_invalid_index() {
             .contains("out of range"),
         "{last}"
     );
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_probe_of_all_legal_actions_predicts_each_next_state_without_consuming_the_decision() {
+    let dir = temp_dir("probe-all");
+    let config = tiny_config(&dir);
+    let mut input = String::from("{\"probe\":[0,1]}\n{\"action_index\":0}\n");
+    for _ in 0..30 {
+        input.push_str("{\"action_index\":0}\n");
+    }
+
+    let output = run_env(
+        &[
+            "--seed",
+            "1",
+            "--ante-cap",
+            "1",
+            "--config",
+            config.to_str().expect("path"),
+            "--policy",
+            "external",
+            "--max-steps",
+            "30",
+        ],
+        Some(&input),
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let messages = messages(&output);
+    let responses: Vec<&Value> = messages
+        .iter()
+        .filter(|message| message["type"] == "probes")
+        .collect();
+    assert_eq!(responses.len(), 1, "one response per probe request");
+    let list = responses[0]["probes"].as_array().expect("probes array");
+    assert_eq!(list.len(), 2, "one probe per requested legal index");
+    for (index, probe) in list.iter().enumerate() {
+        assert_eq!(probe["action_index"], index);
+        assert!(probe["done"].is_boolean());
+        assert!(probe["stage"].is_string());
+        assert_eq!(probe["ante"], 1);
+        assert!(probe.get("observation").is_some());
+        assert!(probe.get("micro_context").is_some());
+        assert!(probe.get("win").is_some());
+        assert!(probe.get("final_ante").is_some());
+        assert!(probe.get("end_reason").is_some());
+    }
+
+    // SelectBlind enters the blind; the probe must run the same Micro loop and
+    // stop at the next macro stage with its Micro context.
+    let select = &list[0];
+    assert_eq!(select["done"], false);
+    assert_eq!(select["stage"], "post_blind");
+    assert_eq!(select["observation"]["stage"], "post_blind");
+    assert_eq!(
+        select["observation"]["micro_context"], select["micro_context"],
+        "the top-level copy mirrors the observation context"
+    );
+    assert_eq!(
+        select["observation"]["micro_context"]["last_blind"]["blind"],
+        "small"
+    );
+    assert_eq!(
+        select["observation"]["micro_context"]["last_blind"]["cleared"],
+        true
+    );
+    assert!(select["win"].is_null());
+    assert!(select["final_ante"].is_null());
+    assert!(select["end_reason"].is_null());
+
+    // SkipBlind stays at a macro decision stage with the pre-existing context.
+    let skip = &list[1];
+    assert_eq!(skip["done"], false);
+    assert_eq!(skip["stage"], "pre_blind");
+    assert!(skip["observation"].is_object());
+    assert!(skip["micro_context"].is_object());
+
+    // The main run still accepted the normal action afterwards and advanced.
+    let decisions: Vec<&Value> = messages
+        .iter()
+        .filter(|message| message["type"] == "decision")
+        .collect();
+    assert!(
+        decisions.len() > 1,
+        "the unprobed run must continue to another decision"
+    );
+    assert!(decisions[1]["step"].as_u64().expect("step") > 0);
+    assert!(done(&messages)["steps"].as_u64().expect("steps") > 0);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_probe_that_ends_the_run_reports_terminal_fields() {
+    let dir = temp_dir("probe-terminal");
+    let config = tiny_config(&dir);
+    let config = config.to_str().expect("path");
+
+    // Action 0 selects the next blind at every PreBlind decision. With these
+    // seeds and the tiny Micro config, that speculation reaches the final
+    // blind and terminates inside the probe: seed 1 wins, seed 2 loses.
+    for (seed, win, reason) in [("1", true, "win"), ("2", false, "lose")] {
+        let input = probe_zero_then_action_input(60);
+        let output = run_env(
+            &[
+                "--seed",
+                seed,
+                "--ante-cap",
+                "1",
+                "--config",
+                config,
+                "--policy",
+                "external",
+                "--max-steps",
+                "100",
+            ],
+            Some(&input),
+        );
+        assert!(
+            output.status.success(),
+            "seed {seed} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let messages = messages(&output);
+        let terminal: Vec<&Value> = probes(&messages)
+            .into_iter()
+            .filter(|probe| probe["done"] == true)
+            .collect();
+        assert_eq!(
+            terminal.len(),
+            1,
+            "seed {seed} should produce exactly one terminal probe"
+        );
+        let probe = terminal[0];
+        assert_eq!(probe["action_index"], 0);
+        assert_eq!(probe["stage"], "end");
+        assert_eq!(probe["win"], win);
+        assert_eq!(probe["final_ante"], 1);
+        assert_eq!(probe["end_reason"], reason);
+        assert!(probe["observation"].is_null());
+        assert!(probe["micro_context"].is_null());
+    }
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_probe_that_reaches_the_step_cap_reports_the_harness_end() {
+    let dir = temp_dir("probe-step-cap");
+    let config = tiny_config(&dir);
+
+    let output = run_env(
+        &[
+            "--seed",
+            "1",
+            "--ante-cap",
+            "1",
+            "--config",
+            config.to_str().expect("path"),
+            "--policy",
+            "external",
+            "--max-steps",
+            "1",
+        ],
+        Some("{\"probe\":[0]}\n{\"action_index\":0}\n"),
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let messages = messages(&output);
+    let list = probes(&messages);
+    assert_eq!(list.len(), 1);
+    let probe = &list[0];
+    assert_eq!(probe["done"], true);
+    assert_eq!(probe["stage"], "blind");
+    assert_eq!(probe["win"], false);
+    assert_eq!(probe["final_ante"], 1);
+    assert_eq!(probe["end_reason"], "step_cap");
+    assert!(probe["observation"].is_null());
+    assert!(probe["micro_context"].is_null());
+
+    // The main action lands on the identical harness end.
+    let done = done(&messages);
+    assert_eq!(done["end_reason"], "step_cap");
+    assert_eq!(done["steps"], 1);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn probes_do_not_mutate_the_main_run() {
+    let dir = temp_dir("probe-nomutate");
+    let config = tiny_config(&dir);
+    let config = config.to_str().expect("path");
+    let args = [
+        "--seed",
+        "1",
+        "--ante-cap",
+        "1",
+        "--config",
+        config,
+        "--policy",
+        "external",
+        "--max-steps",
+        "30",
+    ];
+
+    let control = run_env(&args, Some(&"{\"action_index\":0}\n".repeat(60)));
+    let probed = run_env(&args, Some(&probe_zero_then_action_input(60)));
+    assert!(
+        control.status.success(),
+        "control stderr: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    assert!(
+        probed.status.success(),
+        "probed stderr: {}",
+        String::from_utf8_lossy(&probed.stderr)
+    );
+
+    let run_messages = |output: &Output| -> Vec<Value> {
+        messages(output)
+            .into_iter()
+            .filter(|message| message["type"] == "decision" || message["type"] == "done")
+            .collect()
+    };
+    assert_eq!(
+        run_messages(&probed),
+        run_messages(&control),
+        "probing must leave the main decision stream unchanged"
+    );
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn invalid_probe_indices_are_protocol_errors() {
+    let dir = temp_dir("probe-invalid");
+    let config = tiny_config(&dir);
+    let config = config.to_str().expect("path");
+    let args = [
+        "--seed",
+        "1",
+        "--ante-cap",
+        "1",
+        "--config",
+        config,
+        "--policy",
+        "external",
+        "--max-steps",
+        "1",
+    ];
+
+    for (input, expected) in [
+        ("{\"probe\":[999]}\n", "out of range"),
+        ("{\"probe\":[0,0,0]}\n", "only 2 are legal"),
+    ] {
+        let output = run_env(&args, Some(input));
+        assert!(!output.status.success(), "invalid probe must exit nonzero");
+        let messages = messages(&output);
+        let last = messages.last().expect("error message");
+        assert_eq!(last["type"], "error");
+        assert!(
+            last["message"]
+                .as_str()
+                .expect("message")
+                .contains(expected),
+            "{last}"
+        );
+    }
 
     fs::remove_dir_all(dir).ok();
 }

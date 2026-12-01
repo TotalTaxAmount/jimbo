@@ -11,14 +11,27 @@
 //! ```text
 //! {"type":"start","seed":123,"ante_cap":8,"policy":"external","fixture":null}
 //! {"type":"decision","step":12,"stage":"shop",...,"legal_actions":[...]}
+//! {"probe":[0,1]}
+//! {"type":"probes","probes":[{"action_index":0,"done":false,...},...]}
 //! {"action_index":3}
 //! {"type":"done","win":true,"final_ante":8,"end_reason":"win","steps":42}
 //! ```
 //!
 //! `--policy heuristic` runs the existing `Macro`/`Micro` policies to
 //! termination without reading stdin. `--policy external` blocks for one
-//! response per non-blind decision. A malformed or out-of-range response emits
-//! a final `{"type":"error"}` line and exits nonzero.
+//! response per non-blind decision.
+//!
+//! A response may instead be a probe request: a list of legal-action indices
+//! from the current decision. For each index the env clones the game and Micro
+//! context, applies the action to the clone, and (when the clone enters a
+//! blind) advances the clone through the same Macro consumable/Micro loop the
+//! main env uses until it reaches another macro decision stage or a terminal.
+//! Probing never mutates the main game or advances the main run's step count;
+//! after the `probes` response the client still sends the normal
+//! `{"action_index":N}` for the main run.
+//!
+//! A malformed, out-of-range, or otherwise invalid response emits a final
+//! `{"type":"error"}` line and exits nonzero.
 
 use std::{
     fs,
@@ -33,7 +46,7 @@ use balatro_rs::{
 use jimbo::{
     config::MicroConfig,
     engine::{
-        Macro,
+        Macro, MacroAction,
         fixture::RunFixture,
         macros::{
             LastBlindFeedback, MacroObservation, MicroContext, MicroEstimate, legal_action_records,
@@ -103,10 +116,21 @@ struct DatasetConfig {
     micro: Option<MicroConfig>,
 }
 
-/// One external-policy response.
+/// One external-policy response line: either the chosen action or a probe
+/// request over legal-action indices.
 #[derive(Debug, Deserialize)]
-struct ActionResponse {
-    action_index: usize,
+struct ClientResponse {
+    #[serde(default)]
+    action_index: Option<usize>,
+    #[serde(default)]
+    probe: Option<Vec<usize>>,
+}
+
+/// A validated client response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Request {
+    Action(usize),
+    Probe(Vec<usize>),
 }
 
 fn main() {
@@ -180,7 +204,6 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
             reader,
             writer,
             steps: 0,
-            blind_steps: 0,
             micro_context: MicroContext::default(),
         };
         let end = env.run()?;
@@ -210,11 +233,9 @@ struct Env<'a, R: BufRead, W: Write> {
     macros: &'a Macro,
     reader: &'a mut R,
     writer: &'a mut W,
-    /// Completed macro decisions plus blind Micro plans.
+    /// Completed macro decisions plus blind Micro plans. Probes never
+    /// increment it.
     steps: usize,
-    /// Micro decisions inside the current blind, used for the same defensive
-    /// cap as `play_run_inner`.
-    blind_steps: usize,
     micro_context: MicroContext,
 }
 
@@ -239,19 +260,23 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
 
             match self.game.stage {
                 Stage::Blind(_) => {
-                    self.blind_steps += 1;
-                    if self.blind_steps > self.run_config.max_blind_steps {
-                        return Err(format!(
-                            "blind {:?} did not terminate within {} decisions",
-                            self.game.blind, self.run_config.max_blind_steps
-                        ));
+                    // Micro owns every step of a blind; the helper also
+                    // enforces the blind and harness step caps.
+                    if let Some(end) = advance_blind_until_macro(
+                        self.game,
+                        &mut self.micro_context,
+                        self.micro,
+                        self.macros,
+                        self.run_config,
+                        self.ante_cap,
+                        &mut self.steps,
+                    )? {
+                        return Ok(end);
                     }
-                    self.blind_step()?;
                 }
                 Stage::End(End::Win) => return Ok(RunEnd::Win),
                 Stage::End(End::Lose) => return Ok(RunEnd::Lose),
                 Stage::PreBlind() | Stage::PostBlind() | Stage::Shop() | Stage::PackOpen() => {
-                    self.blind_steps = 0;
                     self.macro_step()?;
                 }
                 Stage::TarotHand(_) | Stage::SpectralHand(_) => {
@@ -306,13 +331,51 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
                     }),
                 )?;
 
-                let index = read_action_index(self.reader)?;
-                legal.get(index).cloned().ok_or_else(|| {
-                    format!(
-                        "action_index {index} is out of range: {} legal action(s) at step {step}",
-                        legal.len()
-                    )
-                })?
+                loop {
+                    match read_request(self.reader)? {
+                        Request::Action(index) => {
+                            break legal.get(index).cloned().ok_or_else(|| {
+                                format!(
+                                    "action_index {index} is out of range: {} legal action(s) \
+                                     at step {step}",
+                                    legal.len()
+                                )
+                            })?;
+                        }
+                        Request::Probe(indices) => {
+                            if indices.len() > legal.len() {
+                                return Err(format!(
+                                    "probe requests {} actions but only {} are legal at step \
+                                     {step}",
+                                    indices.len(),
+                                    legal.len()
+                                ));
+                            }
+                            let mut probes = Vec::with_capacity(indices.len());
+                            for index in indices {
+                                let action = legal.get(index).ok_or_else(|| {
+                                    format!(
+                                        "probe action index {index} is out of range: {} legal \
+                                         action(s) at step {step}",
+                                        legal.len()
+                                    )
+                                })?;
+                                probes.push(probe_action(
+                                    self.game,
+                                    &self.micro_context,
+                                    index,
+                                    action,
+                                    self.micro,
+                                    self.macros,
+                                    self.run_config,
+                                    self.ante_cap,
+                                    self.steps,
+                                )?);
+                            }
+                            write_json(self.writer, &json!({"type": "probes", "probes": probes}))?;
+                        }
+                    }
+                }
             }
         };
 
@@ -323,50 +386,201 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
         self.steps += 1;
         Ok(())
     }
+}
 
-    /// Macro may spend an in-hand consumable, then Micro owns the blind.
-    fn blind_step(&mut self) -> Result<(), String> {
-        if let Some(action) = self.macros.blind_consumable(self.game) {
-            let step = self.steps;
-            action.execute_sim(self.game).map_err(|error| {
-                format!("blind consumable {action:?} failed at step {step}: {error}")
-            })?;
-            self.steps += 1;
-            return Ok(());
+/// Run Micro (and Macro's in-hand consumable) until the stage is no longer
+/// `Blind`, the run ends, or the harness step cap fires.
+///
+/// This is the single blind-advancement path shared by the main env loop and
+/// speculative probes, so a probe predicts exactly what the main run would do.
+/// `steps` is the caller's main-run step count; a probe passes its speculative
+/// counter.
+#[allow(clippy::too_many_arguments)]
+fn advance_blind_until_macro(
+    game: &mut Game,
+    micro_context: &mut MicroContext,
+    micro: &Micro,
+    macros: &Macro,
+    run_config: &RunConfig,
+    ante_cap: usize,
+    steps: &mut usize,
+) -> Result<Option<RunEnd>, String> {
+    let mut blind_steps = 0usize;
+    loop {
+        if let Some(end) = terminal_end(game) {
+            micro_context.current_blind = None;
+            return Ok(Some(end));
+        }
+        if !matches!(game.stage, Stage::Blind(_)) {
+            // The current-blind estimate only applies while a blind is in
+            // progress; the main loop applies the same clear at this point.
+            micro_context.current_blind = None;
+            return Ok(None);
+        }
+        if *steps >= run_config.max_steps {
+            return Ok(Some(RunEnd::StepCap));
         }
 
-        let blind_ante = self.game.ante_current.as_usize();
-        let blind_name = self.game.blind.map(blind_name);
-        let score_before = self.game.score;
-        let required_score = self.game.required_score();
-        let intent = self.macros.blind_intent(self.game);
-        let plan = match intent {
-            Some(intent) => self.micro.decide_with_intent(self.game, intent),
-            None => self.micro.decide(self.game),
-        };
-        let applied = apply_micro_plan(self.game, &plan)
-            .map_err(|error| format!("apply micro plan at step {}: {error}", self.steps))?;
+        blind_steps += 1;
+        if blind_steps > run_config.max_blind_steps {
+            return Err(format!(
+                "blind {:?} did not terminate within {} decisions",
+                game.blind, run_config.max_blind_steps
+            ));
+        }
+        blind_step(game, micro_context, micro, macros, *steps)?;
+        *steps += 1;
 
-        let margin = if applied.cleared {
-            plan.predicted
-                .as_ref()
-                .map(|prediction| (score_before + prediction.score - required_score).max(0.0))
-        } else {
-            None
-        };
-        update_micro_context(
-            &mut self.micro_context,
-            &plan,
-            &applied,
-            margin,
-            blind_ante,
-            blind_name,
-        );
-
-        *self.game = applied.game;
-        self.steps += 1;
-        Ok(())
+        if game.ante_current.as_usize() > ante_cap {
+            // Defensive: a cap mismatch must not walk into endless antes.
+            return Ok(Some(if matches!(game.stage, Stage::End(End::Win)) {
+                RunEnd::Win
+            } else {
+                RunEnd::Lose
+            }));
+        }
     }
+}
+
+/// Macro may spend an in-hand consumable, then Micro owns the blind.
+fn blind_step(
+    game: &mut Game,
+    micro_context: &mut MicroContext,
+    micro: &Micro,
+    macros: &Macro,
+    step: usize,
+) -> Result<(), String> {
+    if let Some(action) = macros.blind_consumable(game) {
+        action.execute_sim(game).map_err(|error| {
+            format!("blind consumable {action:?} failed at step {step}: {error}")
+        })?;
+        return Ok(());
+    }
+
+    let blind_ante = game.ante_current.as_usize();
+    let blind_name = game.blind.map(blind_name);
+    let score_before = game.score;
+    let required_score = game.required_score();
+    let intent = macros.blind_intent(game);
+    let plan = match intent {
+        Some(intent) => micro.decide_with_intent(game, intent),
+        None => micro.decide(game),
+    };
+    let applied = apply_micro_plan(game, &plan)
+        .map_err(|error| format!("apply micro plan at step {step}: {error}"))?;
+
+    let margin = if applied.cleared {
+        plan.predicted
+            .as_ref()
+            .map(|prediction| (score_before + prediction.score - required_score).max(0.0))
+    } else {
+        None
+    };
+    update_micro_context(
+        micro_context,
+        &plan,
+        &applied,
+        margin,
+        blind_ante,
+        blind_name,
+    );
+
+    *game = applied.game;
+    Ok(())
+}
+
+/// Speculatively apply one legal action on a clone and encode the next macro
+/// decision or terminal state.
+///
+/// The clone uses the main run's current `steps` as its step-counter baseline,
+/// so a probe that reaches the harness cap reports the same `step_cap` end the
+/// main loop would. The main game and context are never mutated.
+#[allow(clippy::too_many_arguments)]
+fn probe_action(
+    game: &Game,
+    micro_context: &MicroContext,
+    action_index: usize,
+    action: &MacroAction,
+    micro: &Micro,
+    macros: &Macro,
+    run_config: &RunConfig,
+    ante_cap: usize,
+    steps: usize,
+) -> Result<JsonValue, String> {
+    let mut simulated = game.clone();
+    let mut context = micro_context.clone();
+    action.execute_sim(&mut simulated).map_err(|error| {
+        format!("probe action {action_index} ({action:?}) failed at step {steps}: {error}")
+    })?;
+
+    let mut probe_steps = steps.saturating_add(1);
+    let mut end = terminal_end(&simulated);
+    if end.is_none() && matches!(simulated.stage, Stage::Blind(_)) {
+        end = advance_blind_until_macro(
+            &mut simulated,
+            &mut context,
+            micro,
+            macros,
+            run_config,
+            ante_cap,
+            &mut probe_steps,
+        )?;
+    }
+
+    // Match the main loop's end-of-iteration ante guard before its step-cap
+    // check.
+    if end.is_none() && simulated.ante_current.as_usize() > ante_cap {
+        end = Some(if matches!(simulated.stage, Stage::End(End::Win)) {
+            RunEnd::Win
+        } else {
+            RunEnd::Lose
+        });
+    }
+    if end.is_none() && probe_steps >= run_config.max_steps {
+        end = Some(RunEnd::StepCap);
+    }
+    if end.is_none()
+        && matches!(
+            simulated.stage,
+            Stage::TarotHand(_) | Stage::SpectralHand(_)
+        )
+    {
+        return Err(format!(
+            "probe action {action_index} reached unsupported stage {:?}",
+            simulated.stage
+        ));
+    }
+
+    let observation = MacroObservation::from_game_with_context(&simulated, Some(&context));
+    let stage = observation.stage.clone();
+    let ante = observation.ante;
+    let micro_context = serde_json::to_value(&observation.micro_context)
+        .map_err(|error| format!("encode probe micro_context: {error}"))?;
+
+    Ok(match end {
+        Some(end) => json!({
+            "action_index": action_index,
+            "done": true,
+            "stage": stage,
+            "ante": ante,
+            "observation": JsonValue::Null,
+            "micro_context": JsonValue::Null,
+            "win": end == RunEnd::Win,
+            "final_ante": simulated.ante_current.as_usize(),
+            "end_reason": end_reason(end),
+        }),
+        None => json!({
+            "action_index": action_index,
+            "done": false,
+            "stage": stage,
+            "ante": ante,
+            "observation": observation,
+            "micro_context": micro_context,
+            "win": JsonValue::Null,
+            "final_ante": JsonValue::Null,
+            "end_reason": JsonValue::Null,
+        }),
+    })
 }
 
 fn update_micro_context(
@@ -429,7 +643,7 @@ fn write_json<W: Write>(writer: &mut W, value: &JsonValue) -> Result<(), String>
         .map_err(|error| format!("flush stdout: {error}"))
 }
 
-fn read_action_index<R: BufRead>(reader: &mut R) -> Result<usize, String> {
+fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, String> {
     let mut line = String::new();
     let read = reader
         .read_line(&mut line)
@@ -437,9 +651,20 @@ fn read_action_index<R: BufRead>(reader: &mut R) -> Result<usize, String> {
     if read == 0 {
         return Err("unexpected end of stdin while waiting for an action response".to_string());
     }
-    let response: ActionResponse = serde_json::from_str(line.trim())
+    let response: ClientResponse = serde_json::from_str(line.trim())
         .map_err(|error| format!("invalid action response {:?}: {error}", line.trim()))?;
-    Ok(response.action_index)
+    match (response.action_index, response.probe) {
+        (Some(index), None) => Ok(Request::Action(index)),
+        (None, Some(indices)) => Ok(Request::Probe(indices)),
+        (Some(_), Some(_)) => Err(format!(
+            "invalid action response {:?}: include either action_index or probe, not both",
+            line.trim()
+        )),
+        (None, None) => Err(format!(
+            "invalid action response {:?}: include action_index or probe",
+            line.trim()
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
