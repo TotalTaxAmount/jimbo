@@ -2,7 +2,7 @@
 
 ``jimbo-env`` owns the run loop and Micro. In ``external`` mode it blocks on
 stdin once per non-blind macro decision and prints one compact JSON object per
-stdout line. This module drives that protocol for three policies:
+stdout line. This module drives that protocol for four policies:
 
 - ``heuristic``: spawn the binary with ``--policy heuristic`` and only collect
   the terminal result. No checkpoint or PyTorch model is loaded.
@@ -11,6 +11,9 @@ stdout line. This module drives that protocol for three policies:
 - ``value``: probe every legal action on a cloned state, score each resulting
   observation with ``V_win``/``V_depth``, and choose one step of value
   lookahead.
+- ``q``: score every legal action directly with the per-action Q heads
+  (``q_win`` logit and terminal-ante distribution) and choose one action. No
+  probe is sent; the decision already carries every legal action.
 
 Blind stages never reach the external policy, so no blind actions are sent.
 
@@ -18,6 +21,7 @@ Run from ``training/``::
 
     python -m jimbo_rl.closed_loop --policy model --seeds 1 2 3 4 5
     python -m jimbo_rl.closed_loop --policy value --seeds 1 2 3 4 5
+    python -m jimbo_rl.closed_loop --policy q --seeds 1 2 3 4 5
 
 Relative input paths are resolved against the current directory first and the
 repository root second, so the documented ``datasets/...`` and ``target/...``
@@ -44,6 +48,7 @@ import torch
 from .features import FEATURE_DIM, encode_observation
 from .model import ValueNet, ValueNetConfig
 from .policy import ACTION_FEATURE_DIM, encode_action
+from .schema import DEPTH_BINS, DEPTH_MAX_ANTE, DEPTH_MIN_ANTE
 from .train import load_checkpoint, load_model_weights, resolve_device
 
 REACH_THRESHOLDS: tuple[int, ...] = (8, 10, 15, 20, 30, 38)
@@ -52,6 +57,16 @@ DEFAULT_ENV_BIN = Path("target/release/jimbo-env")
 DEFAULT_CONFIG = Path("datasets/stage3/bench.yaml")
 DEFAULT_CHECKPOINT = Path("datasets/runs/stage3_best_policy.pt")
 DEFAULT_VALUE_CHECKPOINT = Path("datasets/runs/stage3_policy_bc3/best.pt")
+DEFAULT_Q_CHECKPOINT = Path("datasets/runs/stage3_q/best.pt")
+
+# Ante values behind each depth-bin logit, in bin order. The Q depth head
+# shares the ``V_depth`` layout, so the expected terminal ante is
+# ``sum(softmax(q_depth_logits) * DEPTH_ANTE_VALUES)``.
+DEPTH_ANTE_VALUES: tuple[int, ...] = tuple(
+    range(DEPTH_MIN_ANTE, DEPTH_MAX_ANTE + 1)
+)
+if len(DEPTH_ANTE_VALUES) != DEPTH_BINS:  # pragma: no cover - schema invariant
+    raise RuntimeError("depth ante values disagree with DEPTH_BINS")
 
 PROBE_END_REASONS: tuple[str, ...] = ("win", "lose", "step_cap")
 
@@ -431,9 +446,16 @@ def _score_value_probe(
 
 
 def _load_value_net(
-    checkpoint_path: Path, device: torch.device
+    checkpoint_path: Path,
+    device: torch.device,
+    *,
+    require_q: bool = False,
 ) -> tuple[ValueNet, tuple[str, ...]]:
-    """Load a checkpoint into a ValueNet and return its missing policy keys."""
+    """Load a checkpoint into a ValueNet and return its missing policy keys.
+
+    With ``require_q`` the checkpoint must also carry every Q-head tensor;
+    otherwise loading fails instead of silently scoring random Q weights.
+    """
 
     try:
         checkpoint = load_checkpoint(checkpoint_path, device=device)
@@ -471,9 +493,11 @@ def _load_value_net(
             f"checkpoint {checkpoint_path} has no model_state mapping"
         )
     try:
-        missing = load_model_weights(model, state)
+        missing = load_model_weights(model, state, require_q=require_q)
     except Exception as error:  # noqa: BLE001 - re-raised with context
-        raise ClosedLoopError(f"load model weights: {error}") from error
+        raise ClosedLoopError(
+            f"load model weights from {checkpoint_path}: {error}"
+        ) from error
 
     model.eval()
     for parameter in model.parameters():
@@ -506,6 +530,270 @@ def load_value_model(
 
     model, _missing = _load_value_net(checkpoint_path, device)
     return model
+
+
+def load_q_model(checkpoint_path: Path, device: torch.device) -> ValueNet:
+    """Load a Q-lookahead checkpoint once for all seeds.
+
+    Q mode needs the ``q_encoder``/``q_win_head``/``q_depth_head`` weights.
+    A checkpoint without them is rejected instead of scoring random Q values.
+    Policy-head weights are not required.
+    """
+
+    model, _missing_policy = _load_value_net(
+        checkpoint_path, device, require_q=True
+    )
+    return model
+
+
+# --- Q lookahead ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class QActionScore:
+    """Q-head scores for one legal action at the current state."""
+
+    action_index: int
+    key: str | None
+    p_win: float
+    expected_ante: float
+
+
+def _sigmoid(value: float) -> float:
+    """Return a numerically stable logistic value for one finite logit."""
+
+    if value >= 0.0:
+        return 1.0 / (1.0 + math.exp(-value))
+    exponential = math.exp(value)
+    return exponential / (1.0 + exponential)
+
+
+def _check_q_score(score: QActionScore) -> None:
+    if (
+        isinstance(score.action_index, bool)
+        or not isinstance(score.action_index, int)
+        or score.action_index < 0
+    ):
+        raise ValueError(
+            f"Q score action_index is invalid: {score.action_index!r}"
+        )
+    if not math.isfinite(score.p_win) or not 0.0 <= score.p_win <= 1.0:
+        raise ValueError(
+            f"Q score p_win must be in [0, 1], got {score.p_win!r}"
+        )
+    if not math.isfinite(score.expected_ante):
+        raise ValueError(
+            "Q score expected_ante must be finite, got "
+            f"{score.expected_ante!r}"
+        )
+
+
+def choose_q_action(
+    scores: Sequence[QActionScore],
+    *,
+    risk_epsilon: float = 0.05,
+) -> int:
+    """Pick one action from per-action Q scores.
+
+    The highest ``p_win`` is the target. Candidates whose ``p_win`` is within
+    ``risk_epsilon`` of that target may trade a little win probability for a
+    higher ``expected_ante``. Exact score ties resolve to the lower action
+    index.
+    """
+
+    if not math.isfinite(risk_epsilon) or risk_epsilon < 0.0:
+        raise ValueError("risk_epsilon must be a non-negative finite number")
+    if not scores:
+        raise ValueError("at least one Q action score is required")
+
+    for score in scores:
+        _check_q_score(score)
+
+    best_p_win = max(score.p_win for score in scores)
+    risk_floor = best_p_win - risk_epsilon
+    eligible = [
+        score for score in scores if score.p_win >= risk_floor
+    ]
+
+    best = min(
+        eligible,
+        key=lambda score: (
+            -score.expected_ante,
+            -score.p_win,
+            score.action_index,
+        ),
+    )
+    return best.action_index
+
+
+def _score_q_decision(
+    model: ValueNet,
+    decision: Mapping[str, Any],
+    device: torch.device,
+) -> list[QActionScore]:
+    """Score every legal action of one decision with the Q heads.
+
+    The model may score padding rows too; only positions marked legal by
+    ``legal_mask`` are returned. ``p_win`` is ``sigmoid(q_win_logit)`` and
+    ``expected_ante`` is ``sum(softmax(q_depth_logits) * ante)``.
+    """
+
+    legal = _legal_actions(decision)
+    positions = _legal_positions(decision, len(legal))
+
+    observation = decision.get("observation")
+    if not isinstance(observation, Mapping):
+        raise ClosedLoopError("decision observation is not an object")
+
+    action_rows: list[tuple[float, ...]] = []
+    for entry in legal:
+        row = encode_action(entry)
+        if len(row) != model.config.action_feature_dim:
+            raise ClosedLoopError(
+                f"action feature dim {len(row)} != "
+                f"{model.config.action_feature_dim}"
+            )
+        action_rows.append(row)
+
+    observation_values = encode_observation(observation)
+    if len(observation_values) != model.config.input_dim:
+        raise ClosedLoopError(
+            f"observation feature dim {len(observation_values)} != "
+            f"{model.config.input_dim}"
+        )
+
+    observation_features = torch.tensor(
+        [observation_values], dtype=torch.float32, device=device
+    )
+    action_features = torch.tensor(
+        [action_rows], dtype=torch.float32, device=device
+    )
+
+    with torch.no_grad():
+        hidden = model.encode(observation_features)
+        q_win_logits, q_depth_logits = model.score_q(
+            hidden, action_features
+        )
+
+    win_rows = q_win_logits.detach().cpu().tolist()
+    depth_rows = q_depth_logits.detach().cpu().tolist()
+    if (
+        not isinstance(win_rows, list)
+        or len(win_rows) != 1
+        or not isinstance(win_rows[0], list)
+    ):
+        raise ClosedLoopError("Q win logits have an unexpected shape")
+    if (
+        not isinstance(depth_rows, list)
+        or len(depth_rows) != 1
+        or not isinstance(depth_rows[0], list)
+    ):
+        raise ClosedLoopError("Q depth logits have an unexpected shape")
+    win_values = win_rows[0]
+    depth_values = depth_rows[0]
+
+    if len(win_values) != len(legal):
+        raise ClosedLoopError(
+            f"Q win head returned {len(win_values)} scores for "
+            f"{len(legal)} legal action(s)"
+        )
+    if len(depth_values) != len(legal):
+        raise ClosedLoopError(
+            f"Q depth head returned {len(depth_values)} rows for "
+            f"{len(legal)} legal action(s)"
+        )
+
+    scores: list[QActionScore] = []
+    for position in positions:
+        win_value = win_values[position]
+        if isinstance(win_value, bool) or not isinstance(
+            win_value, (int, float)
+        ):
+            raise ClosedLoopError(
+                f"Q win logit {position} is not a real number: "
+                f"{win_value!r}"
+            )
+        win_logit = float(win_value)
+        if not math.isfinite(win_logit):
+            raise ClosedLoopError(
+                f"Q win logit {position} is not finite"
+            )
+
+        depth_logits = _logit_values(depth_values[position])
+        if len(depth_logits) != DEPTH_BINS:
+            raise ClosedLoopError(
+                f"Q depth row {position} has {len(depth_logits)} logits != "
+                f"{DEPTH_BINS}"
+            )
+        probabilities = softmax_probabilities(depth_logits, 1.0)
+        expected_ante = sum(
+            probability * ante
+            for probability, ante in zip(
+                probabilities, DEPTH_ANTE_VALUES
+            )
+        )
+
+        key = legal[position].get("key")
+        scores.append(
+            QActionScore(
+                action_index=position,
+                key=key if isinstance(key, str) else None,
+                p_win=_sigmoid(win_logit),
+                expected_ante=float(expected_ante),
+            )
+        )
+
+    for score in scores:
+        _check_q_score(score)
+    return scores
+
+
+def _log_q_decision(
+    decision: Mapping[str, Any],
+    legal: Sequence[Mapping[str, Any]],
+    scores: Sequence[QActionScore],
+    chosen: int,
+) -> None:
+    chosen_key = legal[chosen].get("key") if 0 <= chosen < len(legal) else None
+    ordered = sorted(
+        scores,
+        key=lambda score: (
+            -score.p_win,
+            -score.expected_ante,
+            score.action_index,
+        ),
+    )
+    details = " ".join(
+        f"{score.action_index}:{score.key} "
+        f"p_win={score.p_win:.4f} ante={score.expected_ante:.3f}"
+        for score in ordered
+    )
+    print(
+        f"q step={decision.get('step')} stage={decision.get('stage')} "
+        f"ante={decision.get('ante')} chosen={chosen}:{chosen_key} "
+        f"{details}",
+        file=sys.stderr,
+    )
+
+
+def _make_q_selector(
+    model: ValueNet,
+    device: torch.device,
+    *,
+    risk_epsilon: float,
+    verbose: bool = False,
+) -> Callable[[Mapping[str, Any]], int]:
+    """Return a selector that scores the decision's own legal actions."""
+
+    def select_action(decision: Mapping[str, Any]) -> int:
+        legal = _legal_actions(decision)
+        scores = _score_q_decision(model, decision, device)
+        chosen = choose_q_action(scores, risk_epsilon=risk_epsilon)
+        if verbose:
+            _log_q_decision(decision, legal, scores, chosen)
+        return chosen
+
+    return select_action
 
 
 # --- process protocol -------------------------------------------------------
@@ -1195,11 +1483,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--policy",
-        choices=("heuristic", "model", "value"),
+        choices=("heuristic", "model", "value", "q"),
         default="model",
         help=(
-            "heuristic baseline, checkpoint pointer policy, or one-step "
-            "value lookahead (default: model)"
+            "heuristic baseline, checkpoint pointer policy, one-step value "
+            "lookahead, or direct per-action Q scoring (default: model)"
         ),
     )
     parser.add_argument(
@@ -1208,8 +1496,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "model checkpoint; defaults to "
-            "datasets/runs/stage3_best_policy.pt for --policy model and "
-            "datasets/runs/stage3_policy_bc3/best.pt for --policy value"
+            "datasets/runs/stage3_best_policy.pt for --policy model, "
+            "datasets/runs/stage3_policy_bc3/best.pt for --policy value, and "
+            "datasets/runs/stage3_q/best.pt for --policy q"
         ),
     )
     parser.add_argument(
@@ -1244,7 +1533,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help=(
             "0 is greedy; positive samples softmax(logits / temperature); "
-            "ignored by --policy value"
+            "ignored by --policy value and --policy q"
         ),
     )
     parser.add_argument(
@@ -1252,14 +1541,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.05,
         help=(
-            "value mode: how much p_win may be traded for higher expected "
-            "ante (default: 0.05)"
+            "value and q modes: how much p_win may be traded for higher "
+            "expected ante (default: 0.05)"
         ),
     )
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="log per-decision value probes and scores to stderr",
+        help="log per-decision probe/Q scores to stderr",
     )
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument(
@@ -1334,7 +1623,7 @@ def _run(args: argparse.Namespace) -> int:
             "--temperature must be a non-negative finite number"
         )
     if (
-        args.policy == "value"
+        args.policy in ("value", "q")
         and (
             not math.isfinite(args.risk_epsilon)
             or args.risk_epsilon < 0.0
@@ -1343,9 +1632,9 @@ def _run(args: argparse.Namespace) -> int:
         raise ClosedLoopError(
             "--risk-epsilon must be a non-negative finite number"
         )
-    if args.policy == "value" and args.temperature != 0.0:
+    if args.policy in ("value", "q") and args.temperature != 0.0:
         print(
-            "note: --temperature is ignored by --policy value",
+            f"note: --temperature is ignored by --policy {args.policy}",
             file=sys.stderr,
         )
     if args.max_steps is not None and args.max_steps < 0:
@@ -1379,23 +1668,34 @@ def _run(args: argparse.Namespace) -> int:
     device: torch.device | None = None
     model: ValueNet | None = None
     checkpoint: Path | None = None
-    if args.policy in ("model", "value"):
+    if args.policy in ("model", "value", "q"):
         checkpoint_path = args.checkpoint
         if checkpoint_path is None:
-            checkpoint_path = (
-                DEFAULT_VALUE_CHECKPOINT
-                if args.policy == "value"
-                else DEFAULT_CHECKPOINT
-            )
+            if args.policy == "value":
+                checkpoint_path = DEFAULT_VALUE_CHECKPOINT
+            elif args.policy == "q":
+                checkpoint_path = DEFAULT_Q_CHECKPOINT
+            else:
+                checkpoint_path = DEFAULT_CHECKPOINT
         checkpoint = _resolve_input_path(checkpoint_path)
         if not checkpoint.is_file():
-            raise ClosedLoopError(f"checkpoint not found: {checkpoint}")
+            raise ClosedLoopError(
+                f"checkpoint not found: {checkpoint}"
+                + (
+                    " (Q mode requires a checkpoint trained with Q heads; "
+                    "pass --checkpoint PATH)"
+                    if args.policy == "q"
+                    else ""
+                )
+            )
         try:
             device = resolve_device(args.device)
         except Exception as error:  # noqa: BLE001 - re-raised with context
             raise ClosedLoopError(str(error)) from error
         if args.policy == "value":
             model = load_value_model(checkpoint, device)
+        elif args.policy == "q":
+            model = load_q_model(checkpoint, device)
         else:
             model = load_policy_model(checkpoint, device)
         print(
@@ -1417,6 +1717,13 @@ def _run(args: argparse.Namespace) -> int:
         if model is not None and device is not None:
             if args.policy == "value":
                 select_action = _make_value_selector(
+                    model,
+                    device,
+                    risk_epsilon=args.risk_epsilon,
+                    verbose=args.verbose,
+                )
+            elif args.policy == "q":
+                select_action = _make_q_selector(
                     model,
                     device,
                     risk_epsilon=args.risk_epsilon,
@@ -1476,10 +1783,10 @@ def _run(args: argparse.Namespace) -> int:
         "config": str(config),
         "ante_cap": args.ante_cap,
         "temperature": (
-            None if args.policy == "value" else args.temperature
+            None if args.policy in ("value", "q") else args.temperature
         ),
         "risk_epsilon": (
-            args.risk_epsilon if args.policy == "value" else None
+            args.risk_epsilon if args.policy in ("value", "q") else None
         ),
         "max_steps": args.max_steps,
         "fixture": str(fixture) if fixture is not None else None,
@@ -1520,12 +1827,15 @@ __all__ = [
     "REACH_THRESHOLDS",
     "ClosedLoopError",
     "EpisodeFailure",
+    "QActionScore",
     "ValueCandidate",
     "aggregate_episodes",
     "build_arg_parser",
     "choose_action",
+    "choose_q_action",
     "choose_value_action",
     "load_policy_model",
+    "load_q_model",
     "load_value_model",
     "main",
     "model_action_index",

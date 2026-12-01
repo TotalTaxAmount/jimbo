@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -18,22 +19,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jimbo_rl.closed_loop import (  # noqa: E402
     ClosedLoopError,
     EpisodeFailure,
+    QActionScore,
     ValueCandidate,
     _legal_positions,
+    _make_q_selector,
     _make_value_selector,
     _resolve_seeds,
     _score_observation_value,
+    _score_q_decision,
     _score_value_probe,
     _seed_token,
     aggregate_episodes,
+    build_arg_parser,
     choose_action,
+    choose_q_action,
     choose_value_action,
+    load_q_model,
     percentile,
     run_episode,
     softmax_probabilities,
 )
+from jimbo_rl.features import FEATURE_DIM  # noqa: E402
 from jimbo_rl.model import ValueNet  # noqa: E402
 from jimbo_rl.policy import ACTION_FEATURE_DIM, encode_action  # noqa: E402
+from jimbo_rl.schema import DEPTH_BINS, FEATURE_VERSION  # noqa: E402
 
 
 class _FixedRandom:
@@ -237,6 +246,215 @@ class ValueScoringTest(unittest.TestCase):
         self.assertLessEqual(p_win, 1.0)
         self.assertGreaterEqual(expected_ante, 1.0)
         self.assertLessEqual(expected_ante, 38.0)
+
+
+class ChooseQActionTest(unittest.TestCase):
+    def test_higher_win_probability_wins(self) -> None:
+        scores = [
+            QActionScore(0, "cash_out", 0.70, 5.0),
+            QActionScore(1, "buy_joker:0", 0.50, 20.0),
+        ]
+        self.assertEqual(choose_q_action(scores, risk_epsilon=0.05), 0)
+
+    def test_within_epsilon_higher_depth_wins(self) -> None:
+        scores = [
+            QActionScore(0, "cash_out", 0.60, 5.0),
+            QActionScore(1, "buy_joker:0", 0.57, 9.0),
+        ]
+        self.assertEqual(choose_q_action(scores, risk_epsilon=0.05), 1)
+
+    def test_outside_epsilon_higher_win_wins(self) -> None:
+        scores = [
+            QActionScore(0, "cash_out", 0.60, 2.0),
+            QActionScore(1, "buy_joker:0", 0.50, 30.0),
+        ]
+        self.assertEqual(choose_q_action(scores, risk_epsilon=0.05), 0)
+
+    def test_ties_choose_the_lower_action_index(self) -> None:
+        scores = [
+            QActionScore(2, "buy_joker:1", 0.60, 8.0),
+            QActionScore(1, "buy_joker:0", 0.60, 8.0),
+        ]
+        self.assertEqual(choose_q_action(scores, risk_epsilon=0.05), 1)
+
+    def test_invalid_scores_and_epsilon_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            choose_q_action([], risk_epsilon=0.05)
+        with self.assertRaises(ValueError):
+            choose_q_action(
+                [QActionScore(0, None, 1.5, 3.0)], risk_epsilon=0.05
+            )
+        with self.assertRaises(ValueError):
+            choose_q_action(
+                [QActionScore(0, None, 0.5, 3.0)], risk_epsilon=-0.1
+            )
+
+
+class _FakeQModel:
+    """Duck-typed ValueNet exposing only what Q scoring reads."""
+
+    def __init__(
+        self,
+        win_logits: list[float],
+        depth_logits: list[list[float]],
+    ) -> None:
+        self.config = SimpleNamespace(
+            input_dim=FEATURE_DIM,
+            action_feature_dim=ACTION_FEATURE_DIM,
+        )
+        self._win = torch.tensor([win_logits], dtype=torch.float32)
+        self._depth = torch.tensor([depth_logits], dtype=torch.float32)
+        self.scored_actions: int | None = None
+
+    def encode(self, features: torch.Tensor) -> torch.Tensor:
+        return torch.zeros(
+            (features.shape[0], 4), dtype=torch.float32, device=features.device
+        )
+
+    def score_q(
+        self,
+        hidden: torch.Tensor,
+        action_features: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.scored_actions = int(action_features.shape[1])
+        return (
+            self._win.to(action_features.device),
+            self._depth.to(action_features.device),
+        )
+
+
+def _q_decision(legal_mask: list[int] | None = None) -> dict[str, object]:
+    decision: dict[str, object] = {
+        "step": 0,
+        "stage": "shop",
+        "ante": 1,
+        "observation": {},
+        "legal_actions": [
+            {"index": 0, "key": "cash_out", "action": "CashOut"},
+            {"index": 1, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+            {"index": 2, "key": "leave_shop", "action": "LeaveShop"},
+        ],
+    }
+    if legal_mask is not None:
+        decision["legal_mask"] = legal_mask
+    return decision
+
+
+class QScoringTest(unittest.TestCase):
+    def test_q_scores_use_sigmoid_and_expected_depth(self) -> None:
+        uniform = [0.0] * DEPTH_BINS
+        peaked = [0.0] * DEPTH_BINS
+        peaked[-1] = 100.0
+        model = _FakeQModel([0.0, 1.0, -2.0], [uniform, peaked, uniform])
+
+        scores = _score_q_decision(
+            model, _q_decision(), torch.device("cpu")  # type: ignore[arg-type]
+        )
+
+        self.assertEqual(
+            [score.action_index for score in scores], [0, 1, 2]
+        )
+        self.assertEqual(
+            [score.key for score in scores],
+            ["cash_out", "buy_joker:0", "leave_shop"],
+        )
+        self.assertAlmostEqual(scores[0].p_win, 0.5)
+        self.assertAlmostEqual(
+            scores[1].p_win, 1.0 / (1.0 + math.exp(-1.0))
+        )
+        # A uniform 38-bin distribution has mean ante (1 + 38) / 2.
+        self.assertAlmostEqual(scores[0].expected_ante, 19.5)
+        self.assertAlmostEqual(scores[1].expected_ante, 38.0)
+        self.assertEqual(model.scored_actions, 3)
+
+    def test_only_legal_positions_are_returned(self) -> None:
+        uniform = [0.0] * DEPTH_BINS
+        model = _FakeQModel([0.0, 10.0, -1.0], [uniform, uniform, uniform])
+
+        scores = _score_q_decision(
+            model,
+            _q_decision([1, 0, 1]),
+            torch.device("cpu"),  # type: ignore[arg-type]
+        )
+
+        # The illegitimate middle action scored best but is excluded.
+        self.assertEqual([score.action_index for score in scores], [0, 2])
+        self.assertEqual(model.scored_actions, 3)
+
+    def test_observation_dimension_mismatch_is_rejected(self) -> None:
+        model = _FakeQModel([0.0, 0.0, 0.0], [[0.0] * DEPTH_BINS] * 3)
+        model.config.input_dim = FEATURE_DIM + 1
+        with self.assertRaises(ClosedLoopError):
+            _score_q_decision(
+                model, _q_decision(), torch.device("cpu")  # type: ignore[arg-type]
+            )
+
+    def test_real_model_q_scores_are_in_range(self) -> None:
+        model = ValueNet(
+            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
+        )
+        model.eval()
+        scores = _score_q_decision(
+            model, _q_decision(), torch.device("cpu")
+        )
+        self.assertEqual([score.action_index for score in scores], [0, 1, 2])
+        for score in scores:
+            self.assertGreaterEqual(score.p_win, 0.0)
+            self.assertLessEqual(score.p_win, 1.0)
+            self.assertGreaterEqual(score.expected_ante, 1.0)
+            self.assertLessEqual(score.expected_ante, 38.0)
+
+
+class QCliTest(unittest.TestCase):
+    def test_q_policy_and_defaults(self) -> None:
+        args = build_arg_parser().parse_args(["--policy", "q"])
+        self.assertEqual(args.policy, "q")
+        self.assertIsNone(args.checkpoint)
+        self.assertEqual(args.risk_epsilon, 0.05)
+
+
+class QCheckpointTest(unittest.TestCase):
+    def _save(self, path: Path, state: dict[str, torch.Tensor]) -> None:
+        source = ValueNet(
+            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
+        )
+        torch.save(
+            {
+                "model_state": state,
+                "model_config": source.config.to_dict(),
+                "feature_version": FEATURE_VERSION,
+                "feature_dim": FEATURE_DIM,
+            },
+            path,
+        )
+
+    def test_checkpoint_with_q_weights_loads(self) -> None:
+        source = ValueNet(
+            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "with_q.pt"
+            self._save(path, source.state_dict())
+            model = load_q_model(path, torch.device("cpu"))
+        self.assertIsInstance(model, ValueNet)
+        self.assertFalse(model.training)
+
+    def test_checkpoint_without_q_weights_is_rejected(self) -> None:
+        source = ValueNet(
+            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
+        )
+        state = {
+            key: value
+            for key, value in source.state_dict().items()
+            if not key.startswith(
+                ("q_encoder.", "q_win_head.", "q_depth_head.")
+            )
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "no_q.pt"
+            self._save(path, state)
+            with self.assertRaisesRegex(ClosedLoopError, "no Q-head weights"):
+                load_q_model(path, torch.device("cpu"))
 
 
 class MetricsTest(unittest.TestCase):
@@ -486,6 +704,44 @@ sys.exit(0)
 '''
 
 
+_FAKE_Q_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    emit({"type": "error", "message": message})
+    sys.exit(1)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 1,
+    "observation": {},
+    "legal_actions": [
+        {"index": 0, "key": "cash_out", "action": "CashOut"},
+        {"index": 1, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+request = json.loads(sys.stdin.readline())
+if request != {"action_index": 1}:
+    fail("unexpected Q response: %r" % (request,))
+emit({"type": "done", "win": True, "final_ante": 2,
+      "end_reason": "win", "steps": 1})
+'''
+
+
 @unittest.skipUnless(os.name == "posix", "fake env needs a POSIX shebang")
 class ProtocolTest(unittest.TestCase):
     def _write_script(self, directory: Path, name: str, body: str) -> Path:
@@ -561,6 +817,45 @@ class ProtocolTest(unittest.TestCase):
                 supports_probes=True,
             )
 
+            self.assertEqual(
+                episode,
+                {
+                    "seed": 7,
+                    "win": True,
+                    "final_ante": 2,
+                    "end_reason": "win",
+                    "steps": 1,
+                },
+            )
+
+    def test_q_mode_chooses_without_a_probe_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            script = self._write_script(
+                directory, "fake-q-env", _FAKE_Q_ENV
+            )
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+
+            uniform = [0.0] * DEPTH_BINS
+            model = _FakeQModel([0.0, 2.0], [uniform, uniform])
+            select_action = _make_q_selector(
+                model,  # type: ignore[arg-type]
+                torch.device("cpu"),
+                risk_epsilon=0.05,
+            )
+            episode = run_episode(
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=4,
+                fixture=None,
+                select_action=select_action,
+                supports_probes=False,
+            )
+
+            self.assertEqual(model.scored_actions, 2)
             self.assertEqual(
                 episode,
                 {
