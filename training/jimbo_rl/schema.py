@@ -8,6 +8,12 @@ independent of the configured ante cap; older records still omit them. Each
 record embeds a ``jimbo.macro.observation`` v1 or v2 object before the action
 and, for real steps, another one after it.
 
+Version 5 also extends the ``blind`` stage semantics: a Micro-owned blind step
+may carry non-empty ``legal_actions``, but only ``UseConsumable`` entries. Macro
+can spend an in-hand Tarot/Spectral on its own targets before Micro acts, and
+that macro step is logged like any other transition. All other macro actions are
+still rejected at ``blind``.
+
 This module deliberately uses only the standard library. It validates the
 parts the supervised pipeline relies on and enforces the hidden-information
 contract:
@@ -678,6 +684,37 @@ def validate_observation(data: Any, *, path: str = "observation") -> Observation
 # --- transition validation --------------------------------------------------
 
 
+def _is_use_consumable_action(value: Any) -> bool:
+    """True for a ``UseConsumable`` variant or a record wrapping one.
+
+    The Rust enum is externally tagged: a bare action is
+    ``{"UseConsumable": {"index": 0, "targets": [...]}}`` and a legal-action
+    record wraps it under ``action``.
+    """
+
+    if not isinstance(value, Mapping):
+        return False
+    if "UseConsumable" in value:
+        payload = value["UseConsumable"]
+        if not isinstance(payload, Mapping):
+            return False
+        index = payload.get("index")
+        targets = payload.get("targets")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            return False
+        if not isinstance(targets, Sequence) or isinstance(
+            targets, (str, bytes, bytearray)
+        ):
+            return False
+        return all(
+            isinstance(target, int) and not isinstance(target, bool) and target >= 0
+            for target in targets
+        )
+    if "action" in value:
+        return _is_use_consumable_action(value["action"])
+    return False
+
+
 def _validate_legal_actions(actions: Any, legal_mask: Any, stage: str, path: str) -> None:
     items = _require_sequence(actions, f"{path}.legal_actions")
     mask = _require_sequence(legal_mask, f"{path}.legal_mask")
@@ -701,7 +738,12 @@ def _validate_legal_actions(actions: Any, legal_mask: Any, stage: str, path: str
             _require_mapping(action, f"{action_path}.action")
 
     if stage == "blind" and items:
-        _fail(f"{path}.legal_actions", "blind (micro) steps must have no macro actions")
+        for position, action in enumerate(items):
+            if not _is_use_consumable_action(action):
+                _fail(
+                    f"{path}.legal_actions[{position}]",
+                    "blind (micro) steps may only list UseConsumable macro actions",
+                )
 
 
 def validate_transition(data: Any, *, path: str = "record") -> TransitionRecord:

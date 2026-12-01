@@ -790,6 +790,35 @@ fn play_run_inner(
 
         match game.stage {
             Stage::Blind(_) => {
+                // Macro may spend an in-hand Tarot/Spectral on its own targets
+                // before handing the blind to Micro. This uses no hand or
+                // discard, so Micro's last-blind context is untouched.
+                if let Some(action) = macros.blind_consumable(game) {
+                    let pending = logging.is_some().then(|| {
+                        PendingTransition::capture(game, Some(&action), Some(&micro_context))
+                    });
+                    perform(game, action.clone(), &mut macro_counts)?;
+                    steps += 1;
+                    let end = terminal_end(game);
+                    let next = capture_next_observation(&logging, game, Some(&micro_context));
+                    log_transition(
+                        &mut logging,
+                        steps,
+                        pending,
+                        Some(&action),
+                        false,
+                        next,
+                        None,
+                        None,
+                        end,
+                        game.ante_current.as_usize(),
+                        config.ante_cap,
+                    )?;
+                    if let Some(end) = end {
+                        break end;
+                    }
+                    continue;
+                }
                 let pending = logging
                     .is_some()
                     .then(|| PendingTransition::capture(game, None, Some(&micro_context)));
@@ -1000,9 +1029,11 @@ mod tests {
     use balatro_rs::{
         available::Available,
         card::{Card, Suit, Value},
+        consumable::Consumable,
         deck::Deck,
         joker::{Dna, Jokers, TheJoker, TradingCard},
         shop::ShopOffer,
+        tarot::Tarot,
     };
 
     use super::*;
@@ -1795,6 +1826,82 @@ mod tests {
 
             fs::remove_file(path).ok();
         }
+    }
+
+    #[test]
+    fn blind_consumable_runs_before_micro_and_keeps_the_next_step() {
+        let path = temp_log_path();
+        let mut logger = TransitionLogger::create(&path).expect("create log");
+        let mut game = blind_setup_game(Jokers::TheJoker(TheJoker::default()));
+        game.consumables = vec![Consumable::Tarot(Tarot::Star)];
+        let mut micro_calls = 0usize;
+
+        let outcome = play_run_logged(
+            &mut game,
+            &RunConfig::new(1),
+            &Macro::default(),
+            Exploration::disabled(),
+            Some(RunLogging {
+                logger: &mut logger,
+                run_id: "blind-consumable-run".to_string(),
+                seed: 1,
+            }),
+            |state, _intent| {
+                micro_calls += 1;
+                state.stage = Stage::End(End::Lose);
+                Ok(None)
+            },
+        )
+        .expect("logged run");
+
+        assert_eq!(outcome.end, RunEnd::Lose);
+        assert_eq!(
+            micro_calls, 1,
+            "the consumable step must not call the Micro callback"
+        );
+        assert_eq!(outcome.macro_counts.use_consumable, 1);
+        assert_eq!(outcome.macro_counts.select_blind, 0);
+
+        logger.flush().expect("flush");
+        drop(logger);
+
+        let records = logged_records(&path);
+        let first = &records[0];
+        assert_eq!(first["stage"], "blind");
+        assert_eq!(first["chosen_action"]["UseConsumable"]["index"], 0);
+        assert_eq!(first["exploratory"], false);
+        assert!(
+            first["micro"].is_null(),
+            "a macro consumable step has no Micro summary"
+        );
+        assert!(
+            first.get("search").is_none(),
+            "a macro consumable step has no search target"
+        );
+        assert_eq!(first["next_observation"]["stage"], "blind");
+
+        // The chosen index must address one of the logged blind consumables.
+        let legal = first["legal_actions"].as_array().expect("legal actions");
+        assert!(!legal.is_empty());
+        assert!(legal.iter().all(|action| {
+            action["action"]
+                .get("UseConsumable")
+                .is_some_and(|value| value.get("index").is_some())
+        }));
+        let chosen_index = first["chosen_action_index"].as_u64().expect("chosen index") as usize;
+        assert_eq!(
+            legal[chosen_index]["action"]["UseConsumable"]["index"], 0,
+            "chosen_action_index resolves to the executed consumable"
+        );
+
+        // The next blind record is Micro's, and it still reaches a terminal.
+        let second = &records[1];
+        assert_eq!(second["stage"], "blind");
+        assert!(second["chosen_action"].is_null());
+        assert!(second["micro"].is_null());
+        assert_eq!(second["next_observation"]["stage"], "end");
+
+        fs::remove_file(path).ok();
     }
 
     #[test]

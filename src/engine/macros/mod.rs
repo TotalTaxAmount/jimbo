@@ -91,6 +91,19 @@ impl Macro {
         policy::shop_action_with_floor(game, self.config.interest_floor)
     }
 
+    /// An in-hand Tarot/Spectral Macro wants to use before Micro takes a blind
+    /// step.
+    ///
+    /// `None` keeps the existing Micro intent/decide path. The returned action
+    /// uses neither a hand nor a discard, so the blind still needs a later
+    /// Micro decision unless the effect ends it.
+    pub fn blind_consumable(&self, game: &Game) -> Option<MacroAction> {
+        if !matches!(game.stage, Stage::Blind(_)) {
+            return None;
+        }
+        policy::blind_consumable_action(game)
+    }
+
     /// The blind intent Macro wants Micro to plan for, if any.
     ///
     /// `None` means "use the existing Micro planner unchanged". Only the
@@ -139,9 +152,12 @@ mod tests {
         available::Available,
         card::{Card, Suit, Value},
         config::Config as GameConfig,
+        consumable::Consumable,
         deck::Deck,
         joker::{Dna, Jokers, TradingCard},
+        spectral::Spectral,
         stage::Blind,
+        tarot::Tarot,
     };
 
     use super::*;
@@ -231,5 +247,102 @@ mod tests {
 
         let unrelated = blind_game(Vec::new(), Stage::Blind(Blind::Small));
         assert_eq!(Macro::default().blind_intent(&unrelated), None);
+    }
+
+    #[test]
+    fn blind_consumable_picks_a_target_tarot_with_legal_targets() {
+        let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+        game.consumables = vec![Consumable::Tarot(Tarot::Star)];
+
+        let action = Macro::default()
+            .blind_consumable(&game)
+            .expect("The Star is useful");
+        let MacroAction::UseConsumable { index, targets } = action else {
+            panic!("expected a consumable use");
+        };
+        assert_eq!(index, 0);
+        assert!(!targets.is_empty() && targets.len() <= 3);
+        assert!(
+            targets
+                .iter()
+                .all(|target| *target < game.available.cards().len())
+        );
+    }
+
+    #[test]
+    fn blind_consumable_skips_a_dead_fool() {
+        let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+        game.consumables = vec![Consumable::Tarot(Tarot::Fool)];
+        assert_eq!(Macro::default().blind_consumable(&game), None);
+
+        // With a copy target the Fool is a real effect again.
+        game.last_consumable_used = Some(Consumable::Tarot(Tarot::Hermit));
+        assert_eq!(
+            Macro::default().blind_consumable(&game),
+            Some(MacroAction::UseConsumable {
+                index: 0,
+                targets: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn blind_consumable_prefers_death_over_weaker_target_tarots() {
+        let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+        game.consumables = vec![
+            Consumable::Tarot(Tarot::Star),
+            Consumable::Tarot(Tarot::Death),
+            Consumable::Tarot(Tarot::HangedMan),
+        ];
+
+        let action = Macro::default()
+            .blind_consumable(&game)
+            .expect("Death is the strongest available effect");
+        let MacroAction::UseConsumable { index, targets } = action else {
+            panic!("expected a consumable use");
+        };
+        assert_eq!(index, 1, "Death outranks The Star and The Hanged Man");
+        assert_eq!(targets.len(), 2);
+        assert_ne!(targets[0], targets[1]);
+    }
+
+    #[test]
+    fn blind_consumable_picks_hanged_man_when_it_is_the_best() {
+        let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+        game.consumables = vec![Consumable::Tarot(Tarot::HangedMan)];
+
+        let action = Macro::default()
+            .blind_consumable(&game)
+            .expect("The Hanged Man is useful");
+        let MacroAction::UseConsumable { index, targets } = action else {
+            panic!("expected a consumable use");
+        };
+        assert_eq!(index, 0);
+        assert_eq!(targets.len(), 1);
+    }
+
+    #[test]
+    fn blind_consumable_picks_a_target_spectral() {
+        let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+        game.consumables = vec![Consumable::Spectral(Spectral::Talisman)];
+
+        let action = Macro::default()
+            .blind_consumable(&game)
+            .expect("Talisman is useful");
+        let MacroAction::UseConsumable { index, targets } = action else {
+            panic!("expected a consumable use");
+        };
+        assert_eq!(index, 0);
+        assert_eq!(targets.len(), 1);
+    }
+
+    #[test]
+    fn blind_consumable_is_none_outside_a_blind_or_with_no_consumables() {
+        let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+        assert_eq!(Macro::default().blind_consumable(&game), None);
+
+        game.consumables = vec![Consumable::Tarot(Tarot::Star)];
+        game.stage = Stage::Shop();
+        assert_eq!(Macro::default().blind_consumable(&game), None);
     }
 }

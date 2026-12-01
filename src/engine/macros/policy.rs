@@ -66,6 +66,47 @@ pub(super) fn shop_action_with_floor(game: &Game, interest_floor: usize) -> Opti
     None
 }
 
+/// Choose an in-hand Tarot/Spectral to use during a blind.
+///
+/// Only positive-value effects are considered. A target-bearing card must have
+/// a legal target set (the same helper the pack picker uses); a dead effect
+/// such as the Fool with nothing to copy or the Hermit at $0 stays unused.
+pub(super) fn blind_consumable_action(game: &Game) -> Option<MacroAction> {
+    if !matches!(game.stage, Stage::Blind(_)) {
+        return None;
+    }
+
+    let mut best: Option<(i32, MacroAction)> = None;
+    for (index, consumable) in game.consumables.iter().enumerate() {
+        let choice = match consumable {
+            Consumable::Tarot(tarot) => {
+                let Some((targets, bonus)) = tarot_targets(game, *tarot) else {
+                    continue;
+                };
+                (tarot_score(game, *tarot) + bonus, targets)
+            }
+            Consumable::Spectral(spectral) => {
+                let Some((targets, bonus)) = spectral_targets(game, *spectral) else {
+                    continue;
+                };
+                (spectral_score(game, *spectral) + bonus, targets)
+            }
+            Consumable::Planet(_) => continue,
+        };
+        let (score, targets) = choice;
+        if score <= 0 {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, MacroAction::UseConsumable { index, targets }));
+        }
+    }
+    best.map(|(_, action)| action)
+}
+
 fn affordable(cost: usize, money: usize, floor: usize) -> bool {
     cost == 0 || (cost <= money && money - cost >= floor)
 }

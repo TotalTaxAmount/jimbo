@@ -9,7 +9,8 @@
 //! | `PostBlind` | `CashOut` |
 //! | `Shop` | affordable buys, sells, usable consumables, `Reroll`, `LeaveShop` |
 //! | `PackOpen` | `PickPackCard` for each legal pick/target set, `SkipPack` |
-//! | `Blind`, `TarotHand`, `SpectralHand`, `End` | none (Micro/blind controller owns these) |
+//! | `Blind` | `UseConsumable` for in-hand Tarots/Spectrals and legal target sets |
+//! | `TarotHand`, `SpectralHand`, `End` | none (Micro/pack controller owns these) |
 //!
 //! Order is deterministic: shelf and inventory indices ascend, and the
 //! transition actions come last. An action's position in this list is its
@@ -49,9 +50,8 @@ pub fn legal_macro_actions(game: &Game) -> Vec<MacroAction> {
         Stage::PostBlind() => vec![MacroAction::CashOut],
         Stage::Shop() => shop_actions(game),
         Stage::PackOpen() => pack_actions(game),
-        Stage::Blind(_) | Stage::TarotHand(_) | Stage::SpectralHand(_) | Stage::End(_) => {
-            Vec::new()
-        }
+        Stage::Blind(_) => blind_actions(game),
+        Stage::TarotHand(_) | Stage::SpectralHand(_) | Stage::End(_) => Vec::new(),
     }
 }
 
@@ -144,6 +144,26 @@ fn shop_actions(game: &Game) -> Vec<MacroAction> {
         actions.push(MacroAction::Reroll);
     }
     actions.push(MacroAction::LeaveShop);
+    actions
+}
+
+/// In-hand Tarot/Spectral uses that are legal while a blind is running.
+///
+/// Planets are excluded: the shop path already spends them. A target set is
+/// enumerated with the same cardinality helper the pack path uses, so the list
+/// never contains an out-of-range, duplicate, or wrong-size target.
+fn blind_actions(game: &Game) -> Vec<MacroAction> {
+    let hand_len = game.available.cards().len();
+    let mut actions = Vec::new();
+    for (index, consumable) in game.consumables.iter().enumerate() {
+        if !matches!(consumable, Consumable::Tarot(_) | Consumable::Spectral(_)) {
+            continue;
+        }
+        let (min_targets, max_targets) = consumable_target_range(consumable);
+        for targets in target_combinations(hand_len, min_targets, max_targets) {
+            actions.push(MacroAction::UseConsumable { index, targets });
+        }
+    }
     actions
 }
 
@@ -483,13 +503,107 @@ mod tests {
     }
 
     #[test]
-    fn blind_and_end_stages_have_no_macro_actions() {
+    fn blind_without_consumables_has_no_macro_actions() {
         let game = blind_game();
         assert!(legal_macro_actions(&game).is_empty());
 
         let mut game = blind_game();
         game.stage = Stage::End(balatro_rs::stage::End::Lose);
         assert!(legal_macro_actions(&game).is_empty());
+    }
+
+    #[test]
+    fn blind_enumerates_target_tarot_uses() {
+        let mut game = blind_game();
+        game.consumables = vec![Consumable::Tarot(Tarot::Star)];
+
+        let actions = legal_macro_actions(&game);
+        // The Star accepts 1..=3 targets from a 3-card hand.
+        for targets in [
+            vec![0],
+            vec![1],
+            vec![2],
+            vec![0, 1],
+            vec![0, 2],
+            vec![1, 2],
+            vec![0, 1, 2],
+        ] {
+            assert!(
+                actions.contains(&MacroAction::UseConsumable { index: 0, targets }),
+                "missing Star target set"
+            );
+        }
+        assert_eq!(actions.len(), 7, "only the Star's legal sets are listed");
+    }
+
+    #[test]
+    fn blind_enumerates_target_spectral_uses() {
+        let mut game = blind_game();
+        game.consumables = vec![Consumable::Spectral(Spectral::Talisman)];
+
+        let actions = legal_macro_actions(&game);
+        // Talisman takes exactly one target.
+        for target in 0..3 {
+            assert!(actions.contains(&MacroAction::UseConsumable {
+                index: 0,
+                targets: vec![target]
+            }));
+        }
+        assert_eq!(actions.len(), 3);
+    }
+
+    #[test]
+    fn blind_enumerates_a_no_target_tarot() {
+        let mut game = blind_game();
+        game.consumables = vec![Consumable::Tarot(Tarot::Hermit)];
+
+        assert_eq!(
+            legal_macro_actions(&game),
+            vec![MacroAction::UseConsumable {
+                index: 0,
+                targets: Vec::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn blind_target_lists_are_legal_and_duplicate_free() {
+        let mut game = blind_game();
+        game.consumables = vec![
+            Consumable::Tarot(Tarot::Death),
+            Consumable::Spectral(Spectral::Talisman),
+            Consumable::Tarot(Tarot::Star),
+        ];
+
+        let hand_len = game.available.cards().len();
+        let actions = legal_macro_actions(&game);
+        assert!(!actions.is_empty());
+        for action in &actions {
+            let MacroAction::UseConsumable { index, targets } = action else {
+                panic!("blind action list must only contain consumable uses: {action:?}");
+            };
+            assert!(*index < game.consumables.len());
+            let consumable = game.consumables[*index];
+            let (min, max) = consumable_target_range(&consumable);
+            assert!(targets.len() >= min && targets.len() <= max);
+            let unique: std::collections::HashSet<_> = targets.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                targets.len(),
+                "duplicate target in {targets:?}"
+            );
+            assert!(targets.iter().all(|target| *target < hand_len));
+        }
+
+        // Death needs two distinct targets and Star can take up to three.
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            MacroAction::UseConsumable { index: 0, targets } if targets.len() == 2
+        )));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            MacroAction::UseConsumable { index: 2, targets } if targets.len() == 3
+        )));
     }
 
     #[test]

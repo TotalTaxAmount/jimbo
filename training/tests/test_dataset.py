@@ -124,6 +124,52 @@ class FixtureTestCase(unittest.TestCase):
             validate_transition(raw)
 
 
+    def _blind_with_legal_actions(self, actions, *, mask=None):
+        raw = copy.deepcopy(self.records[2].raw)
+        raw["schema_version"] = 5
+        raw["legal_actions"] = actions
+        raw["legal_mask"] = mask if mask is not None else [1] * len(actions)
+        return raw
+
+    def test_blind_accepts_use_consumable_legal_actions(self) -> None:
+        raw = self._blind_with_legal_actions(
+            [
+                {
+                    "index": 0,
+                    "key": "use_consumable:0:[0]",
+                    "action": {"UseConsumable": {"index": 0, "targets": [0]}},
+                },
+                {
+                    "index": 1,
+                    "key": "use_consumable:0:[0,1]",
+                    "action": {"UseConsumable": {"index": 0, "targets": [0, 1]}},
+                },
+            ]
+        )
+        raw["chosen_action_index"] = 1
+        raw["chosen_action"] = {"UseConsumable": {"index": 0, "targets": [0, 1]}}
+
+        record = validate_transition(raw)
+        self.assertEqual(record.stage, "blind")
+        self.assertEqual(len(record.legal_actions), 2)
+        self.assertEqual(record.chosen_action_index, 1)
+        self.assertEqual(
+            record.chosen_action,
+            {"UseConsumable": {"index": 0, "targets": [0, 1]}},
+        )
+
+    def test_blind_rejects_non_consumable_legal_actions(self) -> None:
+        for action in (
+            "Reroll",
+            {"BuyJoker": 0},
+            {"PickPackCard": {"index": 0, "targets": []}},
+        ):
+            raw = self._blind_with_legal_actions(
+                [{"index": 0, "key": "other", "action": action}]
+            )
+            with self.assertRaisesRegex(SchemaError, "UseConsumable"):
+                validate_transition(raw)
+
     def test_build_runs_attaches_terminal_labels(self) -> None:
         build = build_runs(self.records)
         self.assertEqual(len(build.runs), 1)

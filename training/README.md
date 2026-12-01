@@ -56,7 +56,8 @@ optional extra.
 
 Transitions are JSONL from `bench --mode run --log-transitions`, schema
 `jimbo.macro.transition` **v3/v4/v5** (v4 adds optional search-target metadata;
-v5 adds terminal-only, game-relative win labels), embedding observation schema
+v5 adds terminal-only, game-relative win labels and allows a `blind` step to
+carry `UseConsumable` legal actions), embedding observation schema
 `jimbo.macro.observation` **v1 or v2**. Observation v2 adds a phase-gated
 `micro_context` block with the Micro planner's survival estimates; v1 records
 load with an empty context.
@@ -318,7 +319,10 @@ scorer, masked policy loss, ranking metrics, and value-only compatibility.
 - Transition schema v3, v4, and v5 are accepted; observation schema v1 and v2
   are accepted. Other versions are rejected with a line-numbered error. v5
   terminal records carry the game-relative `won_game` and its `ante_cap`;
-  earlier records keep deserializing with those fields absent. Observation v1
+  earlier records keep deserializing with those fields absent. v5 also permits
+  non-empty `legal_actions` at `blind`, but every entry must be a
+  `UseConsumable` action (Macro may spend an in-hand Tarot/Spectral before
+  Micro acts); other blind macro actions are rejected. Observation v1
   records have no `micro_context`, so their `micro` feature block is zero.
 - Depth targets cover terminal antes 1..38, so early losses keep their exact
   ante instead of collapsing onto ante 7; `depth_label_exact` records the rare
