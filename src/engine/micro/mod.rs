@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use balatro_rs::{
     action::Action as EngineAction,
     available::Available as EngineAvailable,
-    card::{Card, Enhancement, card_display},
+    card::{Card, Edition, Enhancement, card_display},
     game::{Game, ScoreEvaluation},
     hand::SelectHand,
     joker::{Jokers, SelectorValue},
@@ -19,10 +19,13 @@ use rayon::prelude::*;
 
 use crate::config::MicroConfig;
 
+mod intent;
 mod rollout;
 mod search;
 
 pub mod belief;
+
+pub use intent::BlindIntent;
 
 use belief::BeliefHand;
 use rollout::{RootAction, Strategy, Trial, World};
@@ -1984,7 +1987,7 @@ impl Micro {
     /// [`Self::decide_with_belief`] with patterns observed from the client.
     pub fn decide(&self, game: &Game) -> Plan {
         let belief = hand_has_hidden(game).then(|| self.simulation_belief(game));
-        self.decide_inner(game, belief)
+        self.decide_inner(game, belief, None)
     }
 
     /// Plan using a caller-supplied belief over hidden hand slots.
@@ -1996,10 +1999,44 @@ impl Micro {
     /// current hand's ids/positions, or that samples no world, also falls back
     /// to the masked placeholder path.
     pub fn decide_with_belief(&self, game: &Game, belief: Option<BeliefHand>) -> Plan {
-        self.decide_inner(game, belief)
+        self.decide_inner(game, belief, None)
     }
 
-    fn decide_inner(&self, game: &Game, belief: Option<BeliefHand>) -> Plan {
+    /// Plan for the current game under a macro-selected [`BlindIntent`].
+    ///
+    /// `Clear` and `Farm` use the same candidate enumeration, ordering, and
+    /// rollout planner as [`Self::decide`], with farming forced off or on.
+    /// `Setup` and `Dig` reuse the same candidate scoring but return a
+    /// shape-constrained plan directly instead of rolling out the blind.
+    ///
+    /// Like [`Self::decide`], this auto-builds a simulation belief for hidden
+    /// hands, so live callers must use
+    /// [`Self::decide_with_intent_and_belief`] instead.
+    pub fn decide_with_intent(&self, game: &Game, intent: BlindIntent) -> Plan {
+        let belief = hand_has_hidden(game).then(|| self.simulation_belief(game));
+        self.decide_inner(game, belief, Some(intent))
+    }
+
+    /// [`Self::decide_with_intent`] with a caller-supplied hand belief.
+    ///
+    /// This is the live-safe intent entry point: unlike
+    /// [`Self::decide_with_intent`] it never derives hidden sort patterns from
+    /// the true hand.
+    pub fn decide_with_intent_and_belief(
+        &self,
+        game: &Game,
+        belief: Option<BeliefHand>,
+        intent: BlindIntent,
+    ) -> Plan {
+        self.decide_inner(game, belief, Some(intent))
+    }
+
+    fn decide_inner(
+        &self,
+        game: &Game,
+        belief: Option<BeliefHand>,
+        intent: Option<BlindIntent>,
+    ) -> Plan {
         let start = Instant::now();
         // A/B switch: force the exact branch enumeration for internal
         // ranking. Full predictions are exact either way.
@@ -2110,6 +2147,27 @@ impl Micro {
                 }
             },
         };
+
+        // `Setup` and `Dig` answer directly from the shared candidate
+        // enumeration and do not roll the blind out. A satisfiable shape
+        // returns its plan here; an unsatisfiable one returns `None` and the
+        // normal Clear path below produces a valid fallback.
+        if let Some(intent) = intent
+            && let Some(plan) = self.intent_plan(
+                game,
+                &hand,
+                &base_set,
+                &best,
+                intent,
+                scoring_worlds,
+                belief_active,
+                joint_deadline,
+                joint_evals,
+                start,
+            )
+        {
+            return plan;
+        }
 
         // Per-play joker ordering. The first order seeds a second round of
         // candidate generation, so plays that only rank highly under a
@@ -2296,7 +2354,20 @@ impl Micro {
                 joint_evals,
             )
         {
-            if (self.allow_farming || self.econ_discards)
+            // Intent gate: `Clear` never farms, `Farm` always tries the
+            // economy path and uses the requested floor. `None` keeps the
+            // legacy automatic policy. Setup/Dig that reach here could not be
+            // satisfied and fall back to Clear.
+            let (allow_economy, farm_floor) = match intent {
+                None => (self.allow_farming || self.econ_discards, None),
+                Some(BlindIntent::Farm { risk_floor }) => {
+                    (true, Some(BlindIntent::clamp_probability(risk_floor)))
+                }
+                Some(BlindIntent::Clear | BlindIntent::Setup { .. } | BlindIntent::Dig { .. }) => {
+                    (false, None)
+                }
+            };
+            if allow_economy
                 && let Some(economy) = self.blind_economy(
                     game,
                     &hand,
@@ -2307,6 +2378,7 @@ impl Micro {
                     joint_deadline,
                     joint_evals,
                     scoring_worlds,
+                    farm_floor,
                 )
             {
                 return economy;
@@ -2391,6 +2463,271 @@ impl Micro {
         );
 
         self.plan_from_root(game, &hand, root, stat, belief_active)
+    }
+
+    /// Dispatch a macro-selected intent onto the existing candidate data.
+    ///
+    /// `Clear` and `Farm` return `None`: they continue through the normal
+    /// planner, which forces economy off/on at the `immediate_clear` gate.
+    /// `Setup`/`Dig` either return a direct plan or `None` when the request
+    /// cannot be satisfied, in which case the Clear path below is the valid
+    /// fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn intent_plan(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        set: &CandidateSet,
+        best: &Candidate,
+        intent: BlindIntent,
+        scoring_worlds: Option<&ScoringWorlds>,
+        belief_active: bool,
+        joint_deadline: Option<Instant>,
+        joint_evals: Option<usize>,
+        start: Instant,
+    ) -> Option<Plan> {
+        match intent {
+            BlindIntent::Clear | BlindIntent::Farm { .. } => None,
+            BlindIntent::Setup {
+                play_count,
+                discard_count,
+            } => match (play_count, discard_count) {
+                (play_count, 0) => self.setup_play_plan(
+                    game,
+                    hand,
+                    set,
+                    play_count,
+                    scoring_worlds,
+                    belief_active,
+                    joint_deadline,
+                    joint_evals,
+                ),
+                (0, discard_count) => self.setup_discard_plan(game, hand, best, discard_count),
+                // Both zero or both positive: the intent is ambiguous. Fall
+                // back to Clear instead of emitting an arbitrary shape.
+                _ => None,
+            },
+            BlindIntent::Dig {
+                risk_floor,
+                max_discards,
+                max_hands,
+            } => self.dig_plan(
+                game,
+                hand,
+                best,
+                risk_floor,
+                max_discards,
+                max_hands,
+                scoring_worlds,
+                belief_active,
+                start,
+            ),
+        }
+    }
+
+    /// Best legal play of exactly `play_count` cards, ordered and configured
+    /// like a normal play. Returns `None` when the hand cannot produce a legal
+    /// play of that size, so the caller falls back to Clear.
+    #[allow(clippy::too_many_arguments)]
+    fn setup_play_plan(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        set: &CandidateSet,
+        play_count: usize,
+        scoring_worlds: Option<&ScoringWorlds>,
+        belief_active: bool,
+        joint_deadline: Option<Instant>,
+        joint_evals: Option<usize>,
+    ) -> Option<Plan> {
+        if play_count == 0 || play_count > 5 || play_count > hand.len() {
+            return None;
+        }
+        let mut chosen = set
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.indices.len() == play_count)
+            .min_by(|left, right| compare_scores(&left.evaluation, &right.evaluation))?
+            .clone();
+
+        if let Some(choice) = self.inner.best_play_configuration_until(
+            game,
+            hand,
+            &chosen.indices,
+            OrderGoal::Score,
+            chosen.joker_order.as_deref(),
+            joint_deadline,
+            joint_evals,
+        ) {
+            chosen.indices = choice.indices;
+            chosen.joker_order = choice.order;
+            chosen.evaluation = aggregate_order_evaluation(
+                scoring_worlds,
+                &chosen.indices,
+                chosen.joker_order.as_deref(),
+            )
+            .unwrap_or(choice.evaluation);
+            chosen.joint = Some(choice.stats);
+        } else {
+            chosen = self.inner.order_candidate(game, hand, &chosen);
+        }
+        // Ordering must preserve the requested card count.
+        if chosen.indices.len() != play_count {
+            return None;
+        }
+
+        // The setup play's own clear probability is only known when the play
+        // wins immediately. Macro re-plans after the setup action anyway, so
+        // no blind rollout is spent here; unavailable estimates stay `None`.
+        let remaining = (game.required_score() - game.score).max(0.0);
+        let (p_clear, expected_cash) = if chosen.evaluation.min_score + 1e-9 >= remaining {
+            let cash = cash_if_clears_with_order(
+                game,
+                hand,
+                &chosen.indices,
+                chosen.joker_order.as_deref(),
+            );
+            (Some(1.0), cash.map(|cash| cash as f64))
+        } else {
+            (None, None)
+        };
+
+        Some(self.plan_for_candidate(game, hand, &chosen, belief_active, p_clear, expected_cash))
+    }
+
+    /// Discard exactly `discard_count` cards, preferring the lowest keep-value
+    /// cards that are not part of the current best play. Used for setup
+    /// effects that pay per discarded card.
+    fn setup_discard_plan(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        best: &Candidate,
+        discard_count: usize,
+    ) -> Option<Plan> {
+        if discard_count == 0
+            || discard_count > 5
+            || discard_count >= hand.len()
+            || game.discards_remaining == 0
+        {
+            return None;
+        }
+        let indices = lowest_keep_indices(hand, discard_count, &best.indices);
+        if indices.len() != discard_count {
+            return None;
+        }
+        Some(self.discard_plan(indices, None, None))
+    }
+
+    /// First-approximation dig: discard low-value cards while the rollout
+    /// estimate of still clearing stays at/above `risk_floor`.
+    ///
+    /// TODO: replace the generic keep-value discard with a target-aware card
+    /// search (face cards for Faceless, particular ranks for Mail-In Rebate,
+    /// and similar) once the macro supplies a target. Micro must stay general.
+    #[allow(clippy::too_many_arguments)]
+    fn dig_plan(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        best: &Candidate,
+        risk_floor: f64,
+        max_discards: usize,
+        max_hands: usize,
+        scoring_worlds: Option<&ScoringWorlds>,
+        belief_active: bool,
+        start: Instant,
+    ) -> Option<Plan> {
+        let floor = BlindIntent::clamp_probability(risk_floor);
+        // Leave at least one card in hand and one hand to clear with. Micro
+        // makes one decision at a time, so `max_hands` bounds this decision's
+        // dig and the remaining hands; it is not a cumulative dig counter.
+        let count = max_discards
+            .min(5)
+            .min(game.discards_remaining)
+            .min(hand.len().saturating_sub(1));
+        let hands_for_dig = game.plays.saturating_sub(1).min(max_hands);
+        if count == 0 || hands_for_dig == 0 {
+            return None;
+        }
+
+        let indices = lowest_keep_indices(hand, count, &best.indices);
+        if indices.is_empty() {
+            return None;
+        }
+
+        let worlds = self.rollout_worlds(game, scoring_worlds);
+        if worlds.is_empty() {
+            return None;
+        }
+        let deadline = self.search_budget.map(|budget| start + budget);
+
+        let play_action = RootAction {
+            play: Some(best.indices.iter().map(|index| hand[*index]).collect()),
+            discard: None,
+            play_indices: Some(best.indices.clone()),
+            discard_indices: None,
+            joker_order: best.joker_order.clone(),
+        };
+        let discard_action = RootAction {
+            play: None,
+            discard: Some(indices.iter().map(|index| hand[*index]).collect()),
+            play_indices: None,
+            discard_indices: Some(indices.clone()),
+            joker_order: None,
+        };
+
+        let play_stats = self.action_stats(game, &play_action, &worlds, deadline);
+        let discard_stats = self.action_stats(game, &discard_action, &worlds, deadline);
+
+        if let Some(stats) = discard_stats
+            && stats.trials > 0
+            && stats.p() + 1e-9 >= floor
+        {
+            return Some(self.discard_plan(indices, Some(stats.p()), Some(stats.mean_cash())));
+        }
+
+        let (p_clear, expected_cash) = match play_stats {
+            Some(stats) if stats.trials > 0 => (Some(stats.p()), Some(stats.mean_cash())),
+            _ => (None, None),
+        };
+        Some(self.plan_for_candidate(game, hand, best, belief_active, p_clear, expected_cash))
+    }
+
+    /// Plan for a concrete play candidate, using the same prediction path as a
+    /// planner root and then overriding the optional rollout estimates.
+    fn plan_for_candidate(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        candidate: &Candidate,
+        belief_active: bool,
+        p_clear: Option<f64>,
+        expected_cash: Option<f64>,
+    ) -> Plan {
+        let root = play_root("intent", hand, candidate);
+        let mut plan = self.plan_from_root(game, hand, &root, &Stats::default(), belief_active);
+        plan.p_clear = p_clear;
+        plan.expected_cash = expected_cash;
+        plan
+    }
+
+    fn discard_plan(
+        &self,
+        indices: Vec<usize>,
+        p_clear: Option<f64>,
+        expected_cash: Option<f64>,
+    ) -> Plan {
+        Plan {
+            joker_order: None,
+            hand_order: None,
+            action: Action::Discard(indices),
+            play_count: 0,
+            fallback_play: Vec::new(),
+            predicted: None,
+            p_clear,
+            expected_cash,
+        }
     }
 
     /// If any play is guaranteed to clear the blind, take the best one by
@@ -2700,8 +3037,13 @@ impl Micro {
         joint_deadline: Option<Instant>,
         joint_evals: Option<usize>,
         belief_worlds: Option<&ScoringWorlds>,
+        farm_floor: Option<f64>,
     ) -> Option<Plan> {
-        if !self.allow_farming && !self.econ_discards {
+        // `Farm` intent forces the economy path even when the config leaves
+        // farming and economic discards off.
+        let force = farm_floor.is_some();
+        let floor = farm_floor.unwrap_or(1.0 - self.farm_risk);
+        if !self.allow_farming && !self.econ_discards && !force {
             return None;
         }
 
@@ -2736,7 +3078,7 @@ impl Micro {
             let Some(rush_stats) = self.action_stats(game, &rush_action, &worlds, deadline) else {
                 continue;
             };
-            if rush_stats.trials != worlds.len() || rush_stats.p() + 1e-9 < 1.0 - self.farm_risk {
+            if rush_stats.trials != worlds.len() || rush_stats.p() + 1e-9 < floor {
                 continue;
             }
             let reserve: HashSet<usize> = if self.reserve_finisher {
@@ -2770,7 +3112,7 @@ impl Micro {
             let mut finisher_best: Option<(f64, usize)> = None;
 
             let max_k = game.plays.saturating_sub(1).min(self.farm_max_k);
-            if self.allow_farming && max_k > 0 {
+            if (self.allow_farming || force) && max_k > 0 {
                 let roots = self.farm_roots(
                     game,
                     hand,
@@ -2809,7 +3151,7 @@ impl Micro {
                         ) else {
                             continue;
                         };
-                        if stats.trials != worlds.len() || stats.p() + 1e-9 < 1.0 - self.farm_risk {
+                        if stats.trials != worlds.len() || stats.p() + 1e-9 < floor {
                             continue;
                         }
                         let cash = stats.mean_cash() * self.money_weight;
@@ -2842,7 +3184,7 @@ impl Micro {
                 }
             }
 
-            if self.econ_discards && game.discards() > 0 {
+            if (self.econ_discards || force) && game.discards() > 0 {
                 for indices in econ_discard_candidates(game, hand, &finisher.reserve) {
                     let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
                     let action = RootAction {
@@ -2877,7 +3219,7 @@ impl Micro {
                         ) else {
                             continue;
                         };
-                        if stats.trials != worlds.len() || stats.p() + 1e-9 < 1.0 - self.farm_risk {
+                        if stats.trials != worlds.len() || stats.p() + 1e-9 < floor {
                             continue;
                         }
                         let cash = stats.mean_cash() * self.money_weight;
@@ -3602,6 +3944,63 @@ fn sorted_key(indices: &[usize]) -> Vec<usize> {
     key
 }
 
+/// A rough "how much would I lose if this card disappeared" value used by
+/// intent-driven discards. This is a generic card heuristic (rank chips plus
+/// enhancement/seal/edition), deliberately not a Joker-specific target search.
+fn card_keep_value(card: &Card) -> i32 {
+    let mut value = card.chips() as i32;
+    if card.enhancement.is_some() {
+        value += 4;
+    }
+    if card.seal.is_some() {
+        value += 3;
+    }
+    value
+        + match card.edition {
+            Edition::Base => 0,
+            Edition::Foil => 6,
+            Edition::Holographic => 8,
+            Edition::Polychrome | Edition::Negative => 10,
+        }
+}
+
+/// Lowest keep-value indices, preferring cards that are not part of
+/// `essential` (the current best play). Ties break on card id, then position,
+/// so the selection is deterministic.
+fn lowest_keep_indices(hand: &[Card], count: usize, essential: &[usize]) -> Vec<usize> {
+    let essential: HashSet<usize> = essential.iter().copied().collect();
+    let mut indices: Vec<usize> = (0..hand.len()).collect();
+    indices.sort_by_key(|&index| {
+        (
+            essential.contains(&index),
+            card_keep_value(&hand[index]),
+            hand[index].id,
+            index,
+        )
+    });
+    indices.truncate(count.min(hand.len()));
+    indices.sort_unstable();
+    indices
+}
+
+fn play_root(label: impl Into<String>, hand: &[Card], candidate: &Candidate) -> RootCandidate {
+    RootCandidate {
+        label: label.into(),
+        kind: RootKind::Play {
+            indices: candidate.indices.clone(),
+            evaluation: candidate.evaluation.clone(),
+        },
+        action: RootAction {
+            play: Some(candidate.indices.iter().map(|index| hand[*index]).collect()),
+            discard: None,
+            play_indices: Some(candidate.indices.clone()),
+            discard_indices: None,
+            joker_order: candidate.joker_order.clone(),
+        },
+        joint: candidate.joint.clone(),
+    }
+}
+
 fn add_play_root(
     roots: &mut Vec<RootCandidate>,
     seen: &mut HashSet<(u8, Vec<usize>)>,
@@ -3614,22 +4013,7 @@ fn add_play_root(
     if !seen.insert((0, key)) {
         return;
     }
-    let cards: Vec<Card> = candidate.indices.iter().map(|index| hand[*index]).collect();
-    roots.push(RootCandidate {
-        label,
-        kind: RootKind::Play {
-            indices: candidate.indices.clone(),
-            evaluation: candidate.evaluation.clone(),
-        },
-        action: RootAction {
-            play: Some(cards),
-            discard: None,
-            play_indices: Some(candidate.indices.clone()),
-            discard_indices: None,
-            joker_order: candidate.joker_order.clone(),
-        },
-        joint: candidate.joint.clone(),
-    });
+    roots.push(play_root(label, hand, candidate));
 }
 
 fn roots_placeholder(candidate: &Candidate) -> RootCandidate {
@@ -5347,6 +5731,211 @@ mod tests {
             (Action::Play, Action::Play) => {}
             (Action::Discard(left), Action::Discard(right)) => assert_eq!(left, right),
             _ => panic!("action kind changed between runs"),
+        }
+    }
+
+    #[test]
+    fn clear_and_farm_intents_return_valid_plans() {
+        use crate::engine::run::apply_micro_plan;
+
+        let micro = economy_micro();
+        let mut game = deterministic_game();
+        game.required_score_override = Some(40.0);
+        game.discards_remaining = 2;
+
+        for intent in [BlindIntent::Clear, BlindIntent::Farm { risk_floor: 0.5 }] {
+            let plan = micro.decide_with_intent(&game, intent);
+            apply_micro_plan(&game, &plan)
+                .unwrap_or_else(|error| panic!("{intent:?} produced an invalid plan: {error}"));
+        }
+    }
+
+    #[test]
+    fn setup_play_uses_exactly_one_card() {
+        use crate::engine::run::apply_micro_plan;
+
+        let micro = economy_micro();
+        let mut game = deterministic_game();
+        game.required_score_override = Some(99_999.0);
+        game.discards_remaining = 2;
+        let plays = game.plays;
+
+        let plan = micro.decide_with_intent(
+            &game,
+            BlindIntent::Setup {
+                play_count: 1,
+                discard_count: 0,
+            },
+        );
+        assert!(matches!(plan.action, Action::Play));
+        assert_eq!(plan.play_count, 1);
+        assert_eq!(plan.fallback_play.len(), 1);
+
+        let applied = apply_micro_plan(&game, &plan).expect("valid one-card setup play");
+        assert!(matches!(applied.game.stage, Stage::Blind(_)));
+        assert_eq!(applied.game.plays, plays - 1);
+    }
+
+    #[test]
+    fn setup_discard_uses_exactly_one_lowest_value_card() {
+        use crate::engine::run::apply_micro_plan;
+
+        let micro = economy_micro();
+        let hand = vec![
+            Card::new(Value::Nine, Suit::Heart),
+            Card::new(Value::Two, Suit::Club),
+            Card::new(Value::King, Suit::Spade),
+            Card::new(Value::Five, Suit::Diamond),
+            Card::new(Value::Jack, Suit::Heart),
+        ];
+        let mut game = game_with(hand, Vec::new());
+        game.deck = deterministic_game().deck;
+        game.required_score_override = Some(99_999.0);
+        game.discards_remaining = 2;
+        let discards = game.discards_remaining;
+        let two = game
+            .available
+            .cards()
+            .iter()
+            .position(|card| card.value == Value::Two)
+            .expect("two of clubs in hand");
+
+        let plan = micro.decide_with_intent(
+            &game,
+            BlindIntent::Setup {
+                play_count: 0,
+                discard_count: 1,
+            },
+        );
+        match &plan.action {
+            Action::Discard(indices) => assert_eq!(indices, &vec![two]),
+            Action::Play => panic!("setup discard returned a play"),
+        }
+
+        let applied = apply_micro_plan(&game, &plan).expect("valid one-card setup discard");
+        assert_eq!(applied.game.discards_remaining, discards - 1);
+    }
+
+    #[test]
+    fn setup_zero_counts_falls_back_to_clear() {
+        let micro = economy_micro();
+        let mut game = deterministic_game();
+        game.required_score_override = Some(40.0);
+        game.discards_remaining = 2;
+
+        let setup = micro.decide_with_intent(
+            &game,
+            BlindIntent::Setup {
+                play_count: 0,
+                discard_count: 0,
+            },
+        );
+        let clear = micro.decide_with_intent(&game, BlindIntent::Clear);
+        assert_eq!(plan_signature(&setup), plan_signature(&clear));
+    }
+
+    fn dig_game() -> Game {
+        let hand = vec![
+            Card::new(Value::Two, Suit::Heart),
+            Card::new(Value::Five, Suit::Club),
+            Card::new(Value::Nine, Suit::Spade),
+            Card::new(Value::Jack, Suit::Diamond),
+            Card::new(Value::King, Suit::Heart),
+        ];
+        let mut game = game_with(hand, Vec::new());
+        game.deck = deterministic_game().deck;
+        game.required_score_override = Some(99_999.0);
+        game.discards_remaining = 1;
+        game
+    }
+
+    #[test]
+    fn dig_never_discards_when_none_remain() {
+        use crate::engine::run::apply_micro_plan;
+
+        let micro = economy_micro();
+        let mut game = dig_game();
+        game.discards_remaining = 0;
+
+        let plan = micro.decide_with_intent(
+            &game,
+            BlindIntent::Dig {
+                risk_floor: 0.0,
+                max_discards: 3,
+                max_hands: 2,
+            },
+        );
+        assert!(
+            matches!(plan.action, Action::Play),
+            "dig must not emit an illegal discard with zero discards left"
+        );
+        apply_micro_plan(&game, &plan).expect("valid dig fallback play");
+    }
+
+    #[test]
+    fn dig_respects_the_risk_floor() {
+        use crate::engine::run::apply_micro_plan;
+
+        let micro = economy_micro();
+        let game = dig_game();
+
+        // Neither play nor discard can reach 99,999 in this state, so the
+        // rollout clear probability is 0.
+        let reckless = micro.decide_with_intent(
+            &game,
+            BlindIntent::Dig {
+                risk_floor: 0.0,
+                max_discards: 1,
+                max_hands: 3,
+            },
+        );
+        assert!(
+            matches!(&reckless.action, Action::Discard(indices) if indices.len() == 1),
+            "a zero floor should allow a low-value discard"
+        );
+        apply_micro_plan(&game, &reckless).expect("valid dig discard plan");
+
+        let cautious = micro.decide_with_intent(
+            &game,
+            BlindIntent::Dig {
+                risk_floor: 1.0,
+                max_discards: 1,
+                max_hands: 3,
+            },
+        );
+        assert!(
+            matches!(cautious.action, Action::Play),
+            "a p_clear of 0 cannot satisfy a 1.0 risk floor"
+        );
+        let p = cautious
+            .p_clear
+            .expect("dig play reports its rollout p_clear");
+        assert!(p < 1.0);
+        apply_micro_plan(&game, &cautious).expect("valid dig play plan");
+    }
+
+    #[test]
+    fn intent_decisions_are_deterministic() {
+        let micro = economy_micro();
+        let mut game = deterministic_game();
+        game.required_score_override = Some(40.0);
+        game.discards_remaining = 2;
+
+        for intent in [
+            BlindIntent::Clear,
+            BlindIntent::Farm { risk_floor: 0.25 },
+            BlindIntent::Setup {
+                play_count: 1,
+                discard_count: 0,
+            },
+        ] {
+            let first = micro.decide_with_intent(&game, intent);
+            let second = micro.decide_with_intent(&game, intent);
+            assert_eq!(
+                plan_signature(&first),
+                plan_signature(&second),
+                "intent {intent:?} was not deterministic"
+            );
         }
     }
 
