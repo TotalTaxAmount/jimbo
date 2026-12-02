@@ -35,9 +35,11 @@ pub(crate) struct BuildEstimate {
     pub coverage: f64,
     /// Score of the best reliable hand.
     pub best_score: f64,
-    /// Available hands used by the estimate.
+    /// Available hands used by the estimate (kept for audit/tests).
+    #[allow(dead_code)]
     pub hands: f64,
-    /// Per-hand estimates, best first.
+    /// Per-hand estimates, best first (kept for audit/tests).
+    #[allow(dead_code)]
     pub hands_detail: Vec<HandEstimate>,
 }
 
@@ -193,7 +195,6 @@ fn played_cards(rank: HandRank) -> usize {
 struct DeckStats {
     ranks: BTreeMap<u8, usize>,
     suits: BTreeMap<u8, usize>,
-    total: usize,
     average_chip: f64,
     /// Highest number of distinct consecutive ranks in any 5-card window.
     straight_window: bool,
@@ -223,7 +224,6 @@ fn deck_stats(game: &Game) -> DeckStats {
     DeckStats {
         ranks,
         suits,
-        total,
         average_chip,
         straight_window,
     }
@@ -266,6 +266,61 @@ fn availability(rank: HandRank, stats: &DeckStats, hand_size: usize, discards: f
         HandRank::RoyalFlush => 0.0001,
     };
     (base * (0.8 + 0.2 * density) + 0.03 * discards).min(0.9)
+}
+
+/// Jokers with an explicit effect estimate in this module.
+///
+/// Unknown Jokers may still be bought from a small tier-score prior, but a
+/// known-neutral Joker (for example Throwback with zero skips) must not be.
+pub(crate) fn joker_supported(id: &str) -> bool {
+    matches!(
+        id,
+        "j_joker"
+            | "j_gros_michel"
+            | "j_abstract"
+            | "j_half"
+            | "j_mystic_summit"
+            | "j_misprint"
+            | "j_smiley"
+            | "j_fibonacci"
+            | "j_even_steven"
+            | "j_odd_todd"
+            | "j_scholar"
+            | "j_scary_face"
+            | "j_banner"
+            | "j_blue_joker"
+            | "j_stuntman"
+            | "j_bull"
+            | "j_bootstraps"
+            | "j_ice_cream"
+            | "j_popcorn"
+            | "j_runner"
+            | "j_square"
+            | "j_green_joker"
+            | "j_ride_the_bus"
+            | "j_spare_trousers"
+            | "j_flash"
+            | "j_red_card"
+            | "j_supernova"
+            | "j_fortune_teller"
+            | "j_cavendish"
+            | "j_card_sharp"
+            | "j_photograph"
+            | "j_blackboard"
+            | "j_hologram"
+            | "j_constellation"
+            | "j_lucky_cat"
+            | "j_campfire"
+            | "j_throwback"
+            | "j_drivers_license"
+            | "j_duo"
+            | "j_trio"
+            | "j_family"
+            | "j_order"
+            | "j_tribe"
+            | "j_blueprint"
+            | "j_brainstorm"
+    )
 }
 
 /// Estimated effect of one Joker. Unsupported Jokers return a neutral effect.

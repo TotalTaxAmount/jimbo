@@ -213,3 +213,28 @@ fn emergency_floor_spends_the_last_dollar_on_a_scoring_joker() {
         "Ante 1 with no scoring sources must reach a zero reserve"
     );
 }
+
+#[test]
+fn unsupported_mid_tier_joker_is_bought_on_the_tier_prior() {
+    let mut game = shop_game(20);
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::Swashbuckler(Swashbuckler::default()),
+        4,
+        false,
+    ));
+    assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(0)));
+}
+
+#[test]
+fn known_neutral_joker_is_not_bought_for_its_tier() {
+    let mut game = shop_game(20);
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::Throwback(Throwback::default()),
+        4,
+        false,
+    ));
+    assert!(
+        !matches!(shop_action(&game), Some(MacroAction::BuyJoker(_))),
+        "Throwback with zero skips is known to be neutral"
+    );
+}

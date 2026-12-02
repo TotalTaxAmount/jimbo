@@ -18,12 +18,6 @@ use super::suits::{
 /// Jokers below this score are not worth a shelf slot.
 pub(crate) const MIN_JOKER_SCORE: i32 = 1;
 
-/// Required heuristic lineup gain for a replacement; protects strong Jokers.
-const JOKER_UPGRADE_MARGIN: i32 = 15;
-
-/// Above this score a current Joker counts as strong.
-const STRONG_JOKER_SCORE: i32 = 200;
-
 /// Plays needed before an off-focus hand-type Joker is treated as dead weight.
 const FOCUS_EVIDENCE_PLAYS: i32 = 6;
 
@@ -37,16 +31,6 @@ enum JokerRole {
     Econ,
     Utility,
     Unusable,
-}
-
-pub(crate) fn upgrade_margin(worst_score: i32) -> i32 {
-    if worst_score >= STRONG_JOKER_SCORE {
-        JOKER_UPGRADE_MARGIN * 2 + 10
-    } else if worst_score >= 140 {
-        JOKER_UPGRADE_MARGIN + 10
-    } else {
-        JOKER_UPGRADE_MARGIN
-    }
 }
 
 pub(crate) fn worst_non_negative_joker(game: &Game) -> Option<(usize, i32)> {
@@ -651,16 +635,4 @@ fn joker_score_in_lineup(game: &Game, joker: &Jokers, lineup: &[&Jokers]) -> i32
 
 pub(crate) fn joker_fits(game: &Game, joker: &Jokers) -> bool {
     joker.edition() == Edition::Negative || game.jokers.len() < game.joker_slots()
-}
-
-#[cfg(test)]
-mod heuristic_regression_tests {
-    use super::upgrade_margin;
-
-    #[test]
-    fn replacement_margin_increases_with_incumbent_quality() {
-        assert_eq!(upgrade_margin(100), 15);
-        assert_eq!(upgrade_margin(140), 25);
-        assert_eq!(upgrade_margin(200), 40);
-    }
 }

@@ -4,7 +4,6 @@ use balatro_rs::{
     card::{Card, Edition},
     game::Game,
     pack::{PackCategory, PackContent, PackSize},
-    spectral::Spectral,
 };
 use balatro_types::Ante;
 

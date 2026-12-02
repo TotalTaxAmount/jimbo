@@ -9,7 +9,8 @@ use balatro_rs::{
     game::Game,
     joker::{
         AbstractJoker, Baron, Blueprint, Constellation, Dna, FortuneTeller, GreenJoker, GrosMichel,
-        HalfJoker, Hologram, IceCream, Jokers, Popcorn, SpareTrousers, TheJoker, TradingCard,
+        Hologram, IceCream, Jokers, Popcorn, SpareTrousers, Swashbuckler, TheJoker, Throwback,
+        TradingCard,
     },
     pack::{OpenPackState, Pack, PackCategory, PackContent, PackSize},
     planet::Planets,

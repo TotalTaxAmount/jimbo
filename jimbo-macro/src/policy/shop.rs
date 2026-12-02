@@ -9,7 +9,7 @@ use super::consumables::{
     best_direct_consumable, best_primary_planet, best_shop_consumable_use, card_keep_value,
     consumable_keep_value, use_reason, worst_sellable_consumable,
 };
-use super::evaluation::evaluate_build;
+use super::evaluation::{evaluate_build, joker_supported};
 use super::jokers::{
     MIN_JOKER_SCORE, effective_xmult_count, has_joker, joker_fits, joker_purchase_gain,
     joker_score, joker_upgrade_sell, lineup_has_xmult, scoring_source_count, unusable_joker_index,
@@ -427,9 +427,13 @@ pub(crate) fn best_joker(game: &Game, floor: usize) -> Option<usize> {
             continue;
         }
         let mut gain = joker_purchase_gain(game, &offer.item, game.money.saturating_sub(cost));
-        // Tier scores are a prior only for Jokers the estimator cannot score.
-        if gain <= 0.0 && joker_score(game, &offer.item) >= 140 {
-            gain = 0.01;
+        // Unknown Jokers get a small tier-score prior so the policy does not
+        // stop buying from the half of the pool the estimator does not model.
+        // Known-neutral Jokers (Throwback with no skips, x1 engines) stay at
+        // zero and are not bought just for their tier.
+        let id = offer.item.id();
+        if gain <= 0.0 && !joker_supported(id) {
+            gain = (joker_score(game, &offer.item).max(0) as f64) * 0.0002;
         }
         if gain <= threshold {
             continue;
