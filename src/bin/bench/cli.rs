@@ -30,6 +30,8 @@ pub(super) struct Cli {
     pub(super) search_fixture: Option<PathBuf>,
     pub(super) search_fast: bool,
     pub(super) search_serial: bool,
+    pub(super) search_shadow: bool,
+    pub(super) search_hard_only: bool,
     pub(super) search_max_actions: Option<usize>,
     pub(super) fixture: Option<PathBuf>,
     pub(super) save_fixture: Option<PathBuf>,
@@ -87,6 +89,12 @@ bench [options]
                                rollouts (two belief worlds, no lookahead)
   --search-serial              evaluate search trials sequentially instead of
                                with Rayon (useful for timing comparisons)
+  --search-shadow              log search stats but execute the baseline
+                               policy action (counterfactual Q labels without
+                               letting noisy search steer the run)
+  --search-hard-only           search only strategic decisions: blind
+                               select/skip, shop exit, Joker/consumable
+                               inventory changes, and reroll
   --search-actions <n>         maximum macro actions evaluated per search state
                                (default: 8)
   --fixture <path>             with --mode run: start from a saved-run JSON
@@ -235,6 +243,8 @@ where
             }
             "--search-fast" => cli.search_fast = true,
             "--search-serial" => cli.search_serial = true,
+            "--search-shadow" => cli.search_shadow = true,
+            "--search-hard-only" => cli.search_hard_only = true,
             "--search-actions" => {
                 let value = args
                     .next()

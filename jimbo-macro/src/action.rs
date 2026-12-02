@@ -87,6 +87,27 @@ pub enum MacroAction {
 }
 
 impl MacroAction {
+    /// Whether this is a strategic macro decision worth spending search
+    /// rollouts on.
+    ///
+    /// Routine, Micro-driven steps (pack picks, cash-out, and shelf buys that
+    /// do not change the build) are skipped by `--search-hard-only`; blind
+    /// selection, shop exit, Joker/consumable inventory changes, and rerolls
+    /// keep search.
+    pub fn is_hard_decision(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectBlind(_)
+                | Self::SkipBlind(_)
+                | Self::BuyJoker(_)
+                | Self::SellJoker(_)
+                | Self::SellConsumable(_)
+                | Self::UseConsumable { .. }
+                | Self::Reroll
+                | Self::LeaveShop
+        )
+    }
+
     /// Stable, human-readable encoding used by logs and dataset manifests.
     ///
     /// The key is independent of Rust's `Debug` output, so it can be compared

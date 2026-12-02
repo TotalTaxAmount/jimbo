@@ -39,12 +39,26 @@ pub(super) fn play_run_inner(
                 search: search_summary,
             };
         }
-        match search {
+        let searchable = search.is_some_and(|search| {
+            !search.config().hard_only
+                || choice
+                    .action
+                    .as_ref()
+                    .is_some_and(MacroAction::is_hard_decision)
+        });
+        match search.filter(|_| searchable) {
             Some(search) => match search.choose(game) {
                 Some(decision) => {
-                    let summary = SearchSummary::from_decision(&decision, true, search.config());
+                    let shadow = search.config().shadow;
+                    let summary =
+                        SearchSummary::from_decision(&decision, !shadow, search.config());
+                    let action = if shadow {
+                        choice.action.clone().or(Some(decision.chosen))
+                    } else {
+                        Some(decision.chosen)
+                    };
                     MacroChoice {
-                        action: Some(decision.chosen),
+                        action,
                         exploratory: false,
                         search: Some(summary),
                     }

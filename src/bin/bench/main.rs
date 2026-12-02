@@ -213,6 +213,8 @@ async fn main() {
     if (cli.search_rollouts.is_some()
         || cli.search_extra_rollouts.is_some()
         || cli.search_keep_fraction.is_some()
+        || cli.search_shadow
+        || cli.search_hard_only
         || cli.no_search_halving)
         && config.mode != BenchMode::Run
         && cli.search_fixture.is_none()
@@ -354,13 +356,15 @@ async fn main() {
     }
     if let Some(search) = &search_config {
         println!(
-            "search: rollouts_per_action={} max_actions={} parallel={} crn={} fast_micro={} halving={}",
+            "search: rollouts_per_action={} max_actions={} parallel={} crn={} fast_micro={} halving={} shadow={} hard_only={}",
             search.rollouts_per_action,
             search.max_actions,
             search.parallel,
             search.common_random_numbers,
             search.fast_micro.is_some(),
-            halving_label(search)
+            halving_label(search),
+            search.shadow,
+            search.hard_only
         );
     }
     if !deterministic {

@@ -192,6 +192,8 @@ pub(super) fn build_search_config(cli: &Cli, rollouts: usize) -> SearchConfig {
         parallel: !cli.search_serial,
         fast_micro: cli.search_fast.then(fast_micro_config),
         successive_halving,
+        shadow: cli.search_shadow,
+        hard_only: cli.search_hard_only,
         ..SearchConfig::default()
     }
 }

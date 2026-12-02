@@ -102,6 +102,16 @@ pub struct SearchConfig {
     /// every action `rollouts_per_action` trials and chooses among all of them.
     #[serde(default = "default_successive_halving")]
     pub successive_halving: Option<SuccessiveHalvingConfig>,
+    /// Log search statistics but keep the baseline action.
+    ///
+    /// Low-trial search is noisy enough to pick skips and shop exits that the
+    /// teacher avoids, so data generation can collect counterfactual Q labels
+    /// without letting search steer the run.
+    #[serde(default)]
+    pub shadow: bool,
+    /// Only search when the baseline action is a strategic macro decision.
+    #[serde(default)]
+    pub hard_only: bool,
 }
 
 fn default_successive_halving() -> Option<SuccessiveHalvingConfig> {
@@ -120,6 +130,8 @@ impl Default for SearchConfig {
             parallel: true,
             fast_micro: None,
             successive_halving: default_successive_halving(),
+            shadow: false,
+            hard_only: false,
         }
     }
 }
@@ -170,6 +182,12 @@ pub struct SearchConfigSummary {
     /// be interpreted with today's game-relative rule.
     #[serde(default = "default_game_win_ante")]
     pub game_win_ante: usize,
+    /// Search stats were logged but the baseline action was executed.
+    #[serde(default)]
+    pub shadow: bool,
+    /// Search ran only on strategic macro decisions.
+    #[serde(default)]
+    pub hard_only: bool,
 }
 
 fn default_game_win_ante() -> usize {
@@ -190,6 +208,8 @@ impl From<&SearchConfig> for SearchConfigSummary {
             successive_halving: config.successive_halving,
             fast_micro_profile: fast_micro_profile(config),
             game_win_ante: GAME_WIN_ANTE,
+            shadow: config.shadow,
+            hard_only: config.hard_only,
         }
     }
 }
