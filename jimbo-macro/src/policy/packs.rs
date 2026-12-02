@@ -10,9 +10,7 @@ use balatro_types::Ante;
 use super::consumables::{
     card_keep_value, planet_score, spectral_score, spectral_targets, tarot_score, tarot_targets,
 };
-use super::jokers::{
-    MIN_JOKER_SCORE, has_joker, joker_fits, joker_score, joker_tier_purchase_gain,
-};
+use super::jokers::{MIN_JOKER_SCORE, has_joker, joker_fits, joker_purchase_gain, joker_score};
 use super::shop::affordable;
 use super::suits::{is_flush_run, primary_suit};
 use crate::MacroAction;
@@ -171,7 +169,7 @@ pub(crate) fn pack_content_raw(game: &Game, content: &PackContent) -> Option<i32
             if score < MIN_JOKER_SCORE || !joker_fits(game, joker) {
                 return None;
             }
-            let gain = joker_tier_purchase_gain(game, joker);
+            let gain = joker_purchase_gain(game, joker);
             (gain >= MIN_JOKER_SCORE).then_some(gain)
         }
         PackContent::Planet(planet) => Some(planet_score(game, *planet)),

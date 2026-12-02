@@ -9,7 +9,7 @@ use super::consumables::{
     best_direct_consumable, best_primary_planet, best_shop_consumable_use, card_keep_value,
     consumable_keep_value, use_reason, worst_sellable_consumable,
 };
-use super::evaluation::{evaluate_build, joker_supported};
+use super::evaluation::evaluate_build;
 use super::jokers::{
     MIN_JOKER_SCORE, effective_xmult_count, has_joker, joker_fits, joker_purchase_gain,
     joker_score, joker_upgrade_sell, lineup_has_xmult, scoring_source_count, unusable_joker_index,
@@ -182,13 +182,12 @@ pub(crate) fn shop_action_with_floor(game: &Game, core: usize) -> Option<MacroAc
     // 3a. Buy fitting Jokers first, including Negative editions. This avoids
     // selling a slot for an offer that never required one.
     if let Some(index) = best_joker(game, core) {
-        let offer = &game.shop.jokers[index];
-        let cost = offer.effective_cost(game.vouchers.discount_pct());
+        let joker = &game.shop.jokers[index].item;
         info!(
-            "shop: buy joker #{} {} (coverage gain {:.4}); money {}",
+            "shop: buy joker #{} {} (marginal score {}); money {}",
             index,
-            offer.item.name(),
-            joker_purchase_gain(game, &offer.item, game.money.saturating_sub(cost)),
+            joker.name(),
+            joker_purchase_gain(game, joker),
             game.money
         );
         return Some(MacroAction::BuyJoker(index));
@@ -414,36 +413,24 @@ pub(crate) fn best_shop_joker_score(game: &Game, floor: usize) -> Option<(i32, u
 
 pub(crate) fn best_joker(game: &Game, floor: usize) -> Option<usize> {
     let discount = game.vouchers.discount_pct();
-    let before = evaluate_build(game, game.money);
-    let threshold = if before.finite() && before.coverage < 1.0 {
-        0.0
-    } else {
-        0.02
-    };
-    let mut best: Option<(f64, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>)> = None;
-    for (index, offer) in game.shop.jokers.iter().enumerate() {
-        let cost = offer.effective_cost(discount);
-        if !affordable(cost, game.money, floor) || !joker_fits(game, &offer.item) {
-            continue;
-        }
-        let mut gain = joker_purchase_gain(game, &offer.item, game.money.saturating_sub(cost));
-        // Unknown Jokers get a small tier-score prior so the policy does not
-        // stop buying from the half of the pool the estimator does not model.
-        // Known-neutral Jokers (Throwback with no skips, x1 engines) stay at
-        // zero and are not bought just for their tier.
-        let id = offer.item.id();
-        if gain <= 0.0 && !joker_supported(id) {
-            gain = (joker_score(game, &offer.item).max(0) as f64) * 0.0002;
-        }
-        if gain <= threshold {
-            continue;
-        }
-        let candidate = (gain, std::cmp::Reverse(cost), std::cmp::Reverse(index));
-        if best.is_none_or(|current| candidate > current) {
-            best = Some(candidate);
-        }
-    }
-    best.map(|(_, _, std::cmp::Reverse(index))| index)
+    game.shop
+        .jokers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, offer)| {
+            let cost = offer.effective_cost(discount);
+            let score = joker_score(game, &offer.item);
+            if score < MIN_JOKER_SCORE
+                || !affordable(cost, game.money, floor)
+                || !joker_fits(game, &offer.item)
+            {
+                return None;
+            }
+            let gain = joker_purchase_gain(game, &offer.item);
+            (gain >= MIN_JOKER_SCORE).then_some((gain - cost.min(20) as i32, index))
+        })
+        .max_by_key(|(score, index)| (*score, *index))
+        .map(|(_, index)| index)
 }
 
 /// Search for improvement even with a nominally full lineup. Late antes

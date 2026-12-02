@@ -272,6 +272,7 @@ fn availability(rank: HandRank, stats: &DeckStats, hand_size: usize, discards: f
 ///
 /// Unknown Jokers may still be bought from a small tier-score prior, but a
 /// known-neutral Joker (for example Throwback with zero skips) must not be.
+#[allow(dead_code)]
 pub(crate) fn joker_supported(id: &str) -> bool {
     matches!(
         id,
