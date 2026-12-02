@@ -17,6 +17,8 @@ use crate::{
     engine::micro::{Action, BlindIntent, Micro, Plan, belief::BeliefHand},
 };
 
+use crate::engine::live::ExecuteLive;
+
 pub mod fixture;
 pub mod live;
 pub mod macros;

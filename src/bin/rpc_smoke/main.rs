@@ -35,6 +35,8 @@ use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
     engine::macros::MacroAction,
 };
+
+use jimbo::engine::live::ExecuteLive;
 use serde_json::json;
 use tokio::time::sleep;
 

@@ -718,7 +718,6 @@ dependencies = [
  "balatro-rs",
  "balatro-types",
  "itertools 0.15.0",
- "jimbo-client",
  "jimbo-types",
  "log",
  "rand 0.10.2",

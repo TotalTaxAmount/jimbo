@@ -13,7 +13,7 @@ use balatro_rs::{
 };
 use itertools::Itertools;
 
-use super::CandidateGenerator;
+use super::candidates::CandidateGenerator;
 
 /// How many policy steps (plays/discards) one rollout may take. Farming adds
 /// a few plays before the finisher, so leave headroom over the old limit.

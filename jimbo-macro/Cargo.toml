@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 balatro-rs.workspace = true
 balatro-types.workspace = true
-jimbo-client.workspace = true
 jimbo-types.workspace = true
 itertools.workspace = true
 log.workspace = true

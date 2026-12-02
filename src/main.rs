@@ -3,12 +3,21 @@ use std::sync::Arc;
 use balatro_rs::card::card_display;
 use balatro_rs::game::Game;
 use balatro_rs::joker::JokerEffects;
+use std::io::{self, Write};
+
 use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST, DEFAULT_PORT},
     engine::Engine,
-    get_input,
 };
 use log::{info, warn};
+
+fn get_input() -> String {
+    print!("> ");
+    let _ = io::stdout().flush();
+    let mut input = String::new();
+    let _ = io::stdin().read_line(&mut input);
+    input.trim().to_string()
+}
 
 #[tokio::main]
 async fn main() {

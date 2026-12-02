@@ -22,6 +22,8 @@ use jimbo::{
         score_delta_in_range, score_delta_matches,
     },
 };
+
+use jimbo::engine::live::ExecuteLive;
 use serde_json::{Value as JsonValue, json};
 use tokio::time::sleep;
 

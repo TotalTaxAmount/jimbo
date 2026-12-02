@@ -11,6 +11,8 @@ use balatro_rs::{
 };
 use balatro_types::Rarity;
 use jimbo::{balatrobot::BalatroBot, engine::macros::MacroAction};
+
+use jimbo::engine::live::ExecuteLive;
 use serde_json::{Value as JsonValue, json};
 use tokio::time::sleep;
 

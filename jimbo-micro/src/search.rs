@@ -3,8 +3,9 @@ use std::time::Instant;
 
 use balatro_rs::{action::Action, card::Card, deck::Deck, game::Game, stage::Stage};
 
+use super::candidates::{Candidate, CandidateGenerator};
 use super::rollout::{self, RootAction, Strategy, Trial, World};
-use super::{Candidate, CandidateGenerator, discard_candidates};
+use super::roots::{cash_if_clears, discard_candidates};
 
 /// Evaluate a root action with a one-ply recursive expectimax: after the
 /// root's draw, the next decision is chosen by lookahead rather than a fixed
@@ -87,7 +88,7 @@ fn search(
         if game.score + best.evaluation.score >= game.required_score() {
             let mut cash_best: Option<(usize, Candidate)> = None;
             for candidate in generator.top_plays(game, &hand, 2) {
-                if let Some(cash) = super::cash_if_clears(game, &hand, &candidate.indices)
+                if let Some(cash) = cash_if_clears(game, &hand, &candidate.indices)
                     && cash_best
                         .as_ref()
                         .is_none_or(|(best_cash, _)| cash > *best_cash)

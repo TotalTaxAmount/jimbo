@@ -1,12 +1,28 @@
 use super::*;
+use std::collections::HashSet;
+use std::time::Instant;
+
 use balatro_rs::{
-    available::Available,
-    card::{Enhancement, Suit, Value},
+    action::Action as EngineAction,
+    available::{Available, Available as EngineAvailable},
+    card::{Card, Enhancement, Suit, Value},
     config::Config,
     deck::Deck,
+    hand::SelectHand,
     joker::Jokers,
+    rank::HandRank,
     stage::{Blind, Stage},
 };
+use balatro_types::BossBlind;
+use itertools::Itertools;
+use rand::{SeedableRng, seq::SliceRandom};
+
+use super::WORLD_DOMAIN;
+use super::candidates::{compare_money, compare_scores};
+use super::economy::farm_rank_allowed;
+use super::rollout::{Trial, World};
+use super::roots::cash_if_clears;
+use super::worlds::{aggregate_evaluations, splitmix64, state_seed};
 
 fn game_with(hand: Vec<Card>, jokers: Vec<Jokers>) -> Game {
     let mut config = Config::new();
