@@ -38,6 +38,7 @@ if _HAS_TORCH:
         metrics_to_float,
         missing_q_weights,
         policy_checkpoint_score,
+        q_checkpoint_score,
         run_loader,
         save_checkpoint,
     )
@@ -818,6 +819,57 @@ class PolicyCheckpointSelectionTestCase(unittest.TestCase):
         )
         non_finite = policy_checkpoint_score(
             {"count": 3, "top1_search": 0.5, "mean_regret": math.nan}
+        )
+        self.assertIsNotNone(finite)
+        self.assertIsNotNone(non_finite)
+        self.assertGreater(finite, non_finite)
+
+
+@unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")
+class QCheckpointSelectionTestCase(unittest.TestCase):
+    def test_no_q_rows_returns_none(self) -> None:
+        self.assertIsNone(
+            q_checkpoint_score(
+                {"count": 0, "top1": None, "mean_regret": None}
+            )
+        )
+        self.assertIsNone(q_checkpoint_score({"q": {"count": 0}}))
+        self.assertIsNone(q_checkpoint_score({}))
+
+    def test_higher_top1_wins(self) -> None:
+        lower = q_checkpoint_score(
+            {"count": 4, "top1": 0.25, "mean_regret": 0.1}
+        )
+        higher = q_checkpoint_score(
+            {"count": 4, "top1": 0.50, "mean_regret": 0.9}
+        )
+        self.assertIsNotNone(lower)
+        self.assertIsNotNone(higher)
+        self.assertGreater(higher, lower)
+
+    def test_equal_top1_lower_regret_wins(self) -> None:
+        better = q_checkpoint_score(
+            {"count": 4, "top1": 0.5, "mean_regret": 0.2}
+        )
+        worse = q_checkpoint_score(
+            {"count": 4, "top1": 0.5, "mean_regret": 0.4}
+        )
+        self.assertIsNotNone(better)
+        self.assertIsNotNone(worse)
+        self.assertGreater(better, worse)
+
+    def test_non_finite_metrics_are_ignored(self) -> None:
+        for top1 in (math.nan, math.inf, -math.inf):
+            self.assertIsNone(
+                q_checkpoint_score(
+                    {"count": 3, "top1": top1, "mean_regret": 0.1}
+                )
+            )
+        finite = q_checkpoint_score(
+            {"count": 3, "top1": 0.5, "mean_regret": 0.4}
+        )
+        non_finite = q_checkpoint_score(
+            {"count": 3, "top1": 0.5, "mean_regret": math.nan}
         )
         self.assertIsNotNone(finite)
         self.assertIsNotNone(non_finite)

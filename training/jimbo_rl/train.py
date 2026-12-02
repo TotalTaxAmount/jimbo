@@ -1067,6 +1067,52 @@ def policy_checkpoint_score(
     return top1_value, -regret_value
 
 
+def q_checkpoint_score(
+    metrics: Mapping[str, Any] | None,
+) -> tuple[float, float] | None:
+    """Return a comparable Q score for checkpoint selection.
+
+    ``metrics`` may be either the Q sub-metrics (``metrics["q"]``) or a full
+    metrics mapping containing a ``"q"`` key. Epochs with no Q-scored rows or
+    a non-finite ``top1`` are ineligible and return ``None``.
+
+    The score is ``(top1, -mean_regret)`` so a plain ``>`` comparison prefers a
+    higher Q top-1, then a lower mean regret. A missing or non-finite
+    ``mean_regret`` is treated as the worst possible regret. Callers iterating
+    epochs in order and replacing only on a strict improvement keep the
+    earliest epoch on a full tie.
+    """
+
+    if not isinstance(metrics, Mapping):
+        return None
+    q = metrics.get("q", metrics)
+    if not isinstance(q, Mapping):
+        return None
+
+    count = q.get("count")
+    if not isinstance(count, (int, float)) or isinstance(count, bool):
+        return None
+    if not math.isfinite(float(count)) or float(count) <= 0.0:
+        return None
+
+    top1 = q.get("top1")
+    if not isinstance(top1, (int, float)) or isinstance(top1, bool):
+        return None
+    top1_value = float(top1)
+    if not math.isfinite(top1_value):
+        return None
+
+    regret = q.get("mean_regret")
+    if isinstance(regret, (int, float)) and not isinstance(regret, bool):
+        regret_value = float(regret)
+        if not math.isfinite(regret_value):
+            regret_value = math.inf
+    else:
+        regret_value = math.inf
+
+    return top1_value, -regret_value
+
+
 def _atomic_torch_save(payload: Any, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -1496,6 +1542,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     best_policy_score: tuple[float, float] | None = None
     best_policy_epoch: int | None = None
     best_policy_metrics: dict[str, Any] | None = None
+    best_q_score: tuple[float, float] | None = None
+    best_q_epoch: int | None = None
+    best_q_metrics: dict[str, Any] | None = None
 
     for epoch in range(start_epoch, args.epochs):
         train_metrics, train_loss = run_loader(
@@ -1596,6 +1645,40 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "policy checkpoint: epoch %d has no eligible policy metrics", epoch
             )
 
+        epoch_q_metrics = val_metrics.get("q", {})
+        epoch_q_score = q_checkpoint_score(epoch_q_metrics)
+        if epoch_q_score is not None:
+            if best_q_score is None or epoch_q_score > best_q_score:
+                best_q_score = epoch_q_score
+                best_q_epoch = epoch
+                best_q_metrics = dict(epoch_q_metrics)
+                LOGGER.info(
+                    "q checkpoint: epoch %d selected "
+                    "(top1=%.4f mean_regret=%s count=%s)",
+                    epoch,
+                    epoch_q_score[0],
+                    epoch_q_metrics.get("mean_regret"),
+                    epoch_q_metrics.get("count"),
+                )
+                save_checkpoint(
+                    args.output_dir / "best_q.pt",
+                    model=model,
+                    optimizer=optimizer,
+                    epoch=epoch,
+                    train_config=vars(args),
+                    split=split,
+                    metrics=entry,
+                )
+            else:
+                LOGGER.debug(
+                    "q checkpoint: epoch %d score=%s did not improve on %s",
+                    epoch,
+                    epoch_q_score,
+                    best_q_score,
+                )
+        else:
+            LOGGER.debug("q checkpoint: epoch %d has no eligible Q metrics", epoch)
+
     final_metrics, final_loss = run_loader(
         model,
         val_loader,
@@ -1621,6 +1704,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "policy checkpoint: no epoch had eligible validation policy metrics"
         )
 
+    best_q_meta: dict[str, Any] | None = None
+    if best_q_epoch is not None and best_q_metrics is not None:
+        best_q_meta = {
+            "epoch": best_q_epoch,
+            "count": best_q_metrics.get("count"),
+            "top1": best_q_metrics.get("top1"),
+            "mean_regret": best_q_metrics.get("mean_regret"),
+        }
+    else:
+        LOGGER.info("q checkpoint: no epoch had eligible validation Q metrics")
+
     save_checkpoint(
         args.output_dir / "checkpoint.pt",
         model=model,
@@ -1632,12 +1726,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "val": final_metrics,
             "val_loss": final_loss,
             "best_policy": best_policy_meta,
+            "best_q": best_q_meta,
         },
     )
 
     if history:
         history[-1]["best_policy"] = best_policy_meta
+        history[-1]["best_q"] = best_q_meta
     config_payload["best_policy"] = best_policy_meta
+    config_payload["best_q"] = best_q_meta
     (args.output_dir / "config.json").write_text(
         json.dumps(_jsonable(config_payload), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

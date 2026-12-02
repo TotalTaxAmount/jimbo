@@ -29,9 +29,7 @@ from jimbo_rl.schema import (  # noqa: E402
 )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = (
-    REPOSITORY_ROOT / "src" / "engine" / "macros" / "fixtures" / "transitions_v3_sample.jsonl"
-)
+FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v3_sample.jsonl"
 
 
 class FixtureTestCase(unittest.TestCase):

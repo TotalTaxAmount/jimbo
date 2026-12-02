@@ -28,9 +28,7 @@ from jimbo_rl.policy import (  # noqa: E402
 from jimbo_rl.schema import load_jsonl  # noqa: E402
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = (
-    REPOSITORY_ROOT / "src" / "engine" / "macros" / "fixtures" / "transitions_v3_sample.jsonl"
-)
+FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v3_sample.jsonl"
 
 
 def _at(features: tuple[float, ...], name: str) -> float:

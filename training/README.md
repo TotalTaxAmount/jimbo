@@ -273,6 +273,8 @@ Outputs in `runs/value_batch31/`:
 - `best.pt` - best total validation loss (value-selected checkpoint).
 - `best_policy.pt` - policy-selected checkpoint, written when validation policy
   ranking improves (see below).
+- `best_q.pt` - Q-selected checkpoint, written when validation Q ranking
+  improves (see below).
 - `config.json`, `label_mapping.json`, `feature_manifest.json`,
   `metrics_history.json`.
 
@@ -291,6 +293,14 @@ The selected epoch and its policy metrics are recorded as `best_policy` in
 `config.json`, the final `metrics_history.json` entry, the final result, and
 `checkpoint.pt`. `best.pt` remains the best total-validation-loss checkpoint;
 neither file replaces the other.
+
+`best_q.pt` uses the analogous Q-aware validation score for Q inference:
+
+- Only epochs with `val.q.count > 0` and a finite `top1` are eligible.
+- The primary score is the highest Q top-1.
+- Ties break on the lowest Q `mean_regret`, then on the earliest epoch.
+- The selected epoch and its Q metrics are recorded as `best_q` next to
+  `best_policy`.
 
 Metrics include win AUROC, accuracy, Brier, ECE, and mean probability; depth
 expected MAE, NLL, argmax accuracy, and a per-ante table; policy top-1
