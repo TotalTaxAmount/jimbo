@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -20,12 +21,27 @@ fn dirty(dir: &Path) -> &'static str {
     }
 }
 
+/// Tell Cargo to rerun when the current branch/ref moves, not just when
+/// `.git/HEAD` itself changes. Watching only `.git/HEAD` leaves the embedded
+/// revision stale after the next commit.
+fn watch_git_ref(root: &Path) {
+    let head_path = root.join(".git").join("HEAD");
+    let head = fs::read_to_string(&head_path).unwrap_or_default();
+    if let Some(reference) = head.strip_prefix("ref: ") {
+        let reference = reference.trim();
+        println!("cargo:rerun-if-changed=.git/{reference}");
+    }
+    println!("cargo:rerun-if-changed=.git/index");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=.git/HEAD");
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let sim = root.join("third_party").join("balatro-rs");
+
+    watch_git_ref(root);
 
     let rev = git(&["rev-parse", "--short", "HEAD"], root);
     let sim_rev = git(&["rev-parse", "--short", "HEAD"], &sim);

@@ -35,6 +35,7 @@ mod restore;
 mod tests;
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 use jimbo::engine::{
@@ -88,6 +89,38 @@ fn fnv1a(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+fn git_output(args: &[&str], dir: &Path) -> String {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn git_dirty(dir: &Path) -> &'static str {
+    if git_output(&["status", "--porcelain"], dir).is_empty() {
+        "clean"
+    } else {
+        "dirty"
+    }
+}
+
+/// Run-time provenance: unlike the compile-time values, this reflects the
+/// checkout the binary is actually launched from.
+fn runtime_provenance() -> (String, &'static str, String, &'static str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sim = root.join("third_party").join("balatro-rs");
+    (
+        git_output(&["rev-parse", "--short", "HEAD"], root),
+        git_dirty(root),
+        git_output(&["rev-parse", "--short", "HEAD"], &sim),
+        git_dirty(&sim),
+    )
 }
 
 fn config_fingerprint(path: &Path, cli_debug: &str, micro_debug: &str) -> u64 {
@@ -418,10 +451,12 @@ async fn main() {
             .unwrap_or(0),
         config_fingerprint(
             &cli.config_path,
-            &format!("{cli:?}"),
+            &format!("{config:?}|{search_config:?}"),
             &format!("{micro_config:?}")
         )
     );
+    let (rev, dirty, sim_rev, sim_dirty) = runtime_provenance();
+    println!("runtime: rev={rev} dirty={dirty} sim_rev={sim_rev} sim_dirty={sim_dirty}");
     println!("micro: {:?}", micro_config);
     println!("deterministic budgets: {deterministic}");
     if explore > 0.0 {
