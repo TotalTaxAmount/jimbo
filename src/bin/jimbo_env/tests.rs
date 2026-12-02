@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use balatro_rs::stage::Blind;
+use balatro_types::{DeckVariant, Stake};
 use jimbo::engine::MacroAction;
 use serde_json::json;
 
@@ -23,6 +24,10 @@ fn parses_the_documented_cli() {
             "1",
             "--ante-cap",
             "3",
+            "--deck",
+            "blue deck",
+            "--stake",
+            "RED",
             "--config",
             "custom.yaml",
             "--policy",
@@ -38,10 +43,34 @@ fn parses_the_documented_cli() {
     .expect("cli");
     assert_eq!(cli.seed, Some(1));
     assert_eq!(cli.ante_cap, Some(3));
+    assert_eq!(cli.deck, Some(DeckVariant::Blue));
+    assert_eq!(cli.stake, Some(Stake::Red));
     assert_eq!(cli.config, Some(PathBuf::from("custom.yaml")));
     assert_eq!(cli.policy, Some(Policy::External));
     assert_eq!(cli.max_steps, Some(9));
     assert_eq!(cli.fixture, Some(PathBuf::from("fixture.json")));
+}
+
+#[test]
+fn deck_and_stake_parsers_accept_cli_forms() {
+    let cli = parse_cli_from(
+        ["--seed", "1", "--deck", "b_red", "--stake", "White Stake"]
+            .into_iter()
+            .map(str::to_string),
+    )
+    .expect("cli");
+    assert_eq!(cli.deck, Some(DeckVariant::Red));
+    assert_eq!(cli.stake, Some(Stake::White));
+
+    let error = parse_cli_from(["--deck", "Platinum"].into_iter().map(str::to_string))
+        .expect_err("unknown deck");
+    assert!(error.contains("--deck"), "{error}");
+    assert!(error.contains("Platinum"), "{error}");
+
+    let error = parse_cli_from(["--stake", "Diamond"].into_iter().map(str::to_string))
+        .expect_err("unknown stake");
+    assert!(error.contains("--stake"), "{error}");
+    assert!(error.contains("Diamond"), "{error}");
 }
 
 #[test]

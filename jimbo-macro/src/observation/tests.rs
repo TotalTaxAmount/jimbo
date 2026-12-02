@@ -79,14 +79,22 @@ fn observation_round_trips_through_json() {
     assert_eq!(decoded, observation);
     assert_eq!(observation.schema_version, SCHEMA_VERSION);
     assert_eq!(observation.schema_name, SCHEMA_NAME);
+    assert_eq!(observation.deck, "Red");
+    assert_eq!(observation.stake, "White");
     assert_eq!(observation.micro_context, MicroContextObs::default());
 }
 
 #[test]
-fn observation_v2_round_trips_with_micro_context() {
-    let game = shop_game();
+fn observation_v3_round_trips_with_setup_and_micro_context() {
+    let mut game = shop_game();
+    game.config.deck = balatro_types::DeckVariant::Blue;
+    game.config.stake = balatro_types::Stake::Red;
+    game.deck_variant = balatro_types::DeckVariant::Blue;
+    game.stake = balatro_types::Stake::Red;
     let observation = MacroObservation::from_game_with_context(&game, Some(&sample_context()));
-    assert_eq!(observation.schema_version, 2);
+    assert_eq!(observation.schema_version, 3);
+    assert_eq!(observation.deck, "Blue");
+    assert_eq!(observation.stake, "Red");
     let last = observation
         .micro_context
         .last_blind
@@ -103,10 +111,26 @@ fn observation_v2_round_trips_with_micro_context() {
     let line = observation.to_json_line().expect("serialize");
     let decoded: MacroObservation = serde_json::from_str(&line).expect("deserialize");
     assert_eq!(decoded, observation);
+    assert_eq!(decoded.deck, "Blue");
+    assert_eq!(decoded.stake, "Red");
     assert_eq!(
         decoded.micro_context.last_blind,
         observation.micro_context.last_blind
     );
+}
+
+#[test]
+fn version_two_observation_without_setup_defaults_to_red_white() {
+    let observation = MacroObservation::from_game(&shop_game());
+    let mut value = serde_json::to_value(&observation).expect("json value");
+    value["schema_version"] = serde_json::json!(2);
+    value.as_object_mut().expect("object").remove("deck");
+    value.as_object_mut().expect("object").remove("stake");
+
+    let decoded: MacroObservation = serde_json::from_value(value).expect("v2 observation");
+    assert_eq!(decoded.schema_version, 2);
+    assert_eq!(decoded.deck, "Red");
+    assert_eq!(decoded.stake, "White");
 }
 
 #[test]
@@ -115,13 +139,15 @@ fn version_one_observation_without_micro_context_is_empty() {
     let observation = MacroObservation::from_game_with_context(&game, Some(&sample_context()));
     let mut value = serde_json::to_value(&observation).expect("json value");
     value["schema_version"] = serde_json::json!(1);
-    value
-        .as_object_mut()
-        .expect("object")
-        .remove("micro_context");
+    let object = value.as_object_mut().expect("object");
+    object.remove("micro_context");
+    object.remove("deck");
+    object.remove("stake");
 
     let decoded: MacroObservation = serde_json::from_value(value).expect("v1 observation");
     assert_eq!(decoded.schema_version, 1);
+    assert_eq!(decoded.deck, "Red");
+    assert_eq!(decoded.stake, "White");
     assert_eq!(decoded.micro_context, MicroContextObs::default());
     assert!(decoded.micro_context.last_blind.is_none());
     assert!(decoded.micro_context.current_blind.is_none());

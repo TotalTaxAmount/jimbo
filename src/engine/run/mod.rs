@@ -31,6 +31,8 @@ use balatro_rs::{
     game::Game,
     stage::{Blind, End, Stage},
 };
+use balatro_types::{DeckVariant, Stake};
+use strum::IntoEnumIterator;
 
 pub use jimbo_micro::{AppliedMicroPlan, MicroPlanError, apply_micro_plan};
 
@@ -311,11 +313,52 @@ impl fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// Build a fresh deterministic run at ante 1.
+/// Build a fresh deterministic run at ante 1 with the baseline Red Deck /
+/// White Stake setup.
 ///
 /// The starting money matches the real game's White Stake ($4), and
 /// `ante_cap` is the ante whose Boss Blind ends the run.
+///
+/// Use [`new_run_with_setup`] to select a different deck or stake.
 pub fn new_run(seed: u64, ante_cap: usize) -> Game {
+    new_run_with_setup(seed, ante_cap, DeckVariant::Red, Stake::White)
+        .expect("the Red Deck / White Stake baseline is always supported")
+}
+
+/// Build a fresh deterministic run at ante 1 for a specific deck and stake.
+///
+/// `money_start` is $4 before the deck's starting-money bonus (Yellow adds
+/// $10), and `ante_cap` is the ante whose Boss Blind ends the run. The setup is
+/// rejected before `Game::new` when any modifier is not modeled by the
+/// simulator, so callers that collect data never train on a silently
+/// non-faithful game. The returned run has already been started.
+pub fn new_run_with_setup(
+    seed: u64,
+    ante_cap: usize,
+    deck: DeckVariant,
+    stake: Stake,
+) -> Result<Game, String> {
+    let config = run_config(seed, ante_cap, deck, stake)?;
+    let mut game = Game::new(config);
+    game.start();
+    Ok(game)
+}
+
+/// Validate a deck/stake pair without constructing a run.
+///
+/// Returns the same clear error [`new_run_with_setup`] would return for an
+/// unsupported combination.
+pub fn validate_run_setup(deck: DeckVariant, stake: Stake) -> Result<(), String> {
+    run_config(0, 1, deck, stake).map(|_| ())
+}
+
+/// Build the shared `GameConfig` for a run, rejecting unsupported modifiers.
+fn run_config(
+    seed: u64,
+    ante_cap: usize,
+    deck: DeckVariant,
+    stake: Stake,
+) -> Result<GameConfig, String> {
     let ante_cap = ante_cap.max(1);
     let mut config = GameConfig::new();
     config.seed = Some(seed);
@@ -324,9 +367,72 @@ pub fn new_run(seed: u64, ante_cap: usize) -> Game {
     config.ante_end = ante_cap;
     config.round_start = 1;
     config.money_start = 4;
-    let mut game = Game::new(config);
-    game.start();
-    game
+    config.deck = deck;
+    config.stake = stake;
+    if let Some(reason) = config.unsupported_simulation_reason() {
+        return Err(format!(
+            "unsupported deck/stake combination ({deck:?} deck, {stake:?} stake): {reason}"
+        ));
+    }
+    Ok(config)
+}
+
+/// Parse a deck name from a CLI flag or config file.
+///
+/// Accepts the canonical name (`Red`), the display name (`Red Deck`), and the
+/// save id (`b_red`), case-insensitively. Hyphens and underscores are treated
+/// as spaces, so `red-deck` and `RED_DECK` also work.
+pub fn parse_deck_variant(value: &str) -> Result<DeckVariant, String> {
+    let normalized = normalize_setup_name(value);
+    if let Some(deck) = DeckVariant::iter().find(|deck| {
+        let canonical = format!("{deck:?}").to_ascii_lowercase();
+        let id = deck.id().replace('_', " ").to_ascii_lowercase();
+        normalized == canonical
+            || normalized == format!("{canonical} deck")
+            || normalized == id
+            || normalized == format!("{id} deck")
+    }) {
+        return Ok(deck);
+    }
+    let names = DeckVariant::iter()
+        .map(|deck| format!("{deck:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "unknown deck {value:?}; expected one of {names}, \"<Name> Deck\", \
+         or a save id such as b_red"
+    ))
+}
+
+/// Parse a stake name from a CLI flag or config file.
+///
+/// Accepts the canonical name (`White`) and the display name (`White Stake`),
+/// case-insensitively. Hyphens and underscores are treated as spaces.
+pub fn parse_stake(value: &str) -> Result<Stake, String> {
+    let normalized = normalize_setup_name(value);
+    if let Some(stake) = Stake::iter().find(|stake| {
+        let canonical = format!("{stake:?}").to_ascii_lowercase();
+        normalized == canonical || normalized == format!("{canonical} stake")
+    }) {
+        return Ok(stake);
+    }
+    let names = Stake::iter()
+        .map(|stake| format!("{stake:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "unknown stake {value:?}; expected one of {names} or \"<Name> Stake\""
+    ))
+}
+
+fn normalize_setup_name(value: &str) -> String {
+    value
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', '-'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Play one run from ante 1 until it wins, loses, or hits a cap.

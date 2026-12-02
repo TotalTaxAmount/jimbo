@@ -109,6 +109,73 @@ fn shop_omits_unaffordable_buys_and_slot_blocked_jokers() {
 }
 
 #[test]
+fn joker_slot_gating_uses_effective_deck_slots() {
+    fn game(deck: balatro_types::DeckVariant) -> Game {
+        let mut game = Game::new(Config {
+            deck,
+            ..Config::new()
+        });
+        game.stage = Stage::Shop();
+        game.money = 100;
+        game
+    }
+
+    fn negative_offer() -> ShopOffer<Jokers> {
+        let mut joker = Jokers::TheJoker(TheJoker::default());
+        joker.set_edition(balatro_rs::card::Edition::Negative);
+        ShopOffer::with_cost(joker, 0, true)
+    }
+
+    // Black Deck's extra slot is already accounted for by `joker_slots()`.
+    // A full six-Joker lineup still has room for a Negative Joker.
+    let mut black = game(balatro_types::DeckVariant::Black);
+    black.jokers = (0..black.joker_slots())
+        .map(|_| Jokers::TheJoker(TheJoker::default()))
+        .collect();
+    assert_eq!(black.jokers.len(), 6);
+    assert_eq!(black.joker_slots(), 6);
+    black.shop.jokers.push(negative_offer());
+    black.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::TheJoker(TheJoker::default()),
+        0,
+        true,
+    ));
+    let actions = legal_macro_actions(&black);
+    assert!(
+        actions.contains(&MacroAction::BuyJoker(0)),
+        "Negative Joker must fit the effective Black Deck slots: {actions:?}"
+    );
+    assert!(
+        !actions.contains(&MacroAction::BuyJoker(1)),
+        "a base Joker must not exceed the full lineup: {actions:?}"
+    );
+
+    // Painted Deck's Joker-slot penalty must also come from the effective
+    // limit, not the raw config baseline.
+    let mut painted = game(balatro_types::DeckVariant::Painted);
+    painted.jokers = (0..painted.joker_slots())
+        .map(|_| Jokers::TheJoker(TheJoker::default()))
+        .collect();
+    assert_eq!(painted.jokers.len(), 4);
+    assert_eq!(painted.joker_slots(), 4);
+    painted.shop.jokers.push(negative_offer());
+    painted.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::TheJoker(TheJoker::default()),
+        0,
+        true,
+    ));
+    let actions = legal_macro_actions(&painted);
+    assert!(
+        actions.contains(&MacroAction::BuyJoker(0)),
+        "Negative Joker must fit the effective Painted Deck slots: {actions:?}"
+    );
+    assert!(
+        !actions.contains(&MacroAction::BuyJoker(1)),
+        "a base Joker must not exceed the full Painted lineup: {actions:?}"
+    );
+}
+
+#[test]
 fn preblind_selects_and_skips_the_next_blind_but_not_a_boss() {
     let mut game = Game::new(Config::new());
     assert_eq!(game.next_blind(), Blind::Small);

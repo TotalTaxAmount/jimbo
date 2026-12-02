@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+use balatro_types::{DeckVariant, Stake};
+use jimbo::engine::run::{parse_deck_variant, parse_stake};
+
 use crate::config::{BenchConfig, BenchMode};
 
 const BENCH_CONFIG_ENV: &str = "JIMBO_BENCH_CONFIG";
@@ -14,6 +17,8 @@ pub(super) struct Cli {
     pub(super) run_seed: Option<u64>,
     pub(super) cases: Option<usize>,
     pub(super) mode: Option<BenchMode>,
+    pub(super) deck: Option<DeckVariant>,
+    pub(super) stake: Option<Stake>,
     pub(super) ante_cap: Option<usize>,
     pub(super) live: bool,
     pub(super) quick: bool,
@@ -58,6 +63,12 @@ bench [options]
                                an explicit --cases other than 1
   --mode states|blind|run      sim mode (default: states); run plays full
                                runs from ante 1 through --ante-cap
+  --deck <name>                starting deck for generated cases and exact
+                               runs (default: Red); accepts Red, Red Deck, or
+                               b_red, case-insensitively
+  --stake <name>               stake for generated cases and exact runs
+                               (default: White); accepts White or White Stake,
+                               case-insensitively
   --ante-cap <n>               highest ante a full run plays (default: 8);
                                beating that ante's Boss Blind wins
   --quick                      cap search budgets for a faster campaign
@@ -189,6 +200,19 @@ where
                         .parse()
                         .map_err(|_| format!("--ante-cap must be a number, got {value}"))?,
                 );
+            }
+            "--deck" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--deck needs a value".to_string())?;
+                cli.deck =
+                    Some(parse_deck_variant(&value).map_err(|error| format!("--deck: {error}"))?);
+            }
+            "--stake" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--stake needs a value".to_string())?;
+                cli.stake = Some(parse_stake(&value).map_err(|error| format!("--stake: {error}"))?);
             }
             "--log-transitions" => {
                 cli.log_transitions =

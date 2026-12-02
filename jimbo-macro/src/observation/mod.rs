@@ -30,6 +30,13 @@
 //! exposed at `pre_blind`, `post_blind`, `shop`, and `pack_open`, where it is
 //! still relevant to the next decision. Version-1 observations deserialize with
 //! an empty context.
+//!
+//! ## Run setup (version 3)
+//!
+//! Version 3 adds `deck` and `stake`, the run's starting-deck and difficulty
+//! choices encoded as canonical `DeckVariant` / `Stake` names (for example
+//! `"Red"` and `"White"`). Version-1 and version-2 observations have no such
+//! fields and deserialize as the historical Red Deck / White Stake baseline.
 
 mod cards;
 mod convert;
@@ -37,6 +44,7 @@ mod offers;
 mod state;
 
 use balatro_rs::{game::Game, rank::HandRank, stage::Stage};
+use balatro_types::{DeckVariant, Stake};
 use serde::{Deserialize, Serialize};
 
 pub use self::cards::{CardObs, HandLevelObs, JokerStateObs, RunStatsObs, StickersObs};
@@ -51,9 +59,10 @@ use self::state::{consumable_obs, joker_obs};
 
 /// Version of the observation JSON schema.
 ///
-/// Version 2 adds the optional [`MicroContextObs`] block. Version-1 records
-/// lack the field and deserialize with an empty context.
-pub const SCHEMA_VERSION: u32 = 2;
+/// Version 2 adds the optional [`MicroContextObs`] block. Version 3 adds the
+/// required `deck` and `stake` run-setup strings. Version-1 and version-2
+/// records lack those fields and deserialize as Red Deck / White Stake.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Stable schema identifier for logs and dataset manifests.
 pub const SCHEMA_NAME: &str = "jimbo.macro.observation";
@@ -66,6 +75,18 @@ pub const fn observation_schema_version() -> u32 {
 /// The observation schema name, without importing [`SCHEMA_NAME`].
 pub const fn observation_schema_name() -> &'static str {
     SCHEMA_NAME
+}
+
+/// Version-1/2 observations have no deck field; they describe the historical
+/// Red Deck baseline.
+fn default_deck_name() -> String {
+    format!("{:?}", DeckVariant::Red)
+}
+
+/// Version-1/2 observations have no stake field; they describe the historical
+/// White Stake baseline.
+fn default_stake_name() -> String {
+    format!("{:?}", Stake::White)
 }
 
 /// The twelve distinct scoring hand ranks, in `Planetarium` order.
@@ -92,6 +113,14 @@ const SCORING_RANKS: [HandRank; 12] = [
 pub struct MacroObservation {
     pub schema_version: u32,
     pub schema_name: String,
+
+    // --- run setup (version 3) -------------------------------------------
+    /// Canonical starting-deck name (`DeckVariant` Debug name, e.g. "Red").
+    #[serde(default = "default_deck_name")]
+    pub deck: String,
+    /// Canonical stake name (`Stake` Debug name, e.g. "White").
+    #[serde(default = "default_stake_name")]
+    pub stake: String,
 
     // --- global run / blind state ---------------------------------------
     pub stage: String,
@@ -328,6 +357,8 @@ impl MacroObservation {
         Self {
             schema_version: SCHEMA_VERSION,
             schema_name: SCHEMA_NAME.to_string(),
+            deck: format!("{:?}", game.deck_variant),
+            stake: format!("{:?}", game.stake),
             stage: stage_key(&game.stage).to_string(),
             ante: game.ante_current.as_usize(),
             ante_end: game.ante_end.as_usize(),

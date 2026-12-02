@@ -255,8 +255,9 @@ fn joker_slots_after(game: &Game, joker: &Jokers) -> usize {
     if joker.edition() != balatro_rs::card::Edition::Negative {
         return game.joker_slots();
     }
-    let base = (game.config.joker_slots + 1).min(game.config.joker_slots_max);
-    (base + game.vouchers.joker_slot_bonus()).min(game.config.joker_slots_max)
+    // A Negative Joker still occupies a slot but grants one more. Start from
+    // the effective limit so deck deltas (Black +1, Painted -1) apply.
+    (game.joker_slots() + 1).min(game.config.joker_slots_max)
 }
 
 fn can_afford(game: &Game, cost: usize) -> bool {

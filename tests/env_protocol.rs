@@ -148,7 +148,10 @@ fn heuristic_policy_reaches_a_done_with_a_legal_end_reason() {
     );
 
     let messages = messages(&output);
-    assert_eq!(messages.first().expect("start")["type"], "start");
+    let start = messages.first().expect("start");
+    assert_eq!(start["type"], "start");
+    assert_eq!(start["deck"], "Red");
+    assert_eq!(start["stake"], "White");
     assert!(
         messages.iter().all(|message| message["type"] != "decision"),
         "the heuristic policy must not ask for external decisions"
@@ -163,6 +166,46 @@ fn heuristic_policy_reaches_a_done_with_a_legal_end_reason() {
     );
     assert_eq!(done["win"], end_reason == "win");
     assert!(done["final_ante"].as_u64().expect("final ante") >= 1);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn start_message_reports_the_selected_deck_and_stake() {
+    let dir = temp_dir("setup");
+    let config = tiny_config(&dir);
+
+    let output = run_env(
+        &[
+            "--seed",
+            "1",
+            "--ante-cap",
+            "1",
+            "--config",
+            config.to_str().expect("path"),
+            "--policy",
+            "heuristic",
+            "--max-steps",
+            "0",
+            "--deck",
+            "blue deck",
+            "--stake",
+            "red",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let messages = messages(&output);
+    let start = messages.first().expect("start");
+    assert_eq!(start["type"], "start");
+    assert_eq!(start["deck"], "Blue");
+    assert_eq!(start["stake"], "Red");
+    assert_eq!(done(&messages)["end_reason"], "step_cap");
 
     fs::remove_dir_all(dir).ok();
 }

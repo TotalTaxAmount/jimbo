@@ -12,7 +12,7 @@ use balatro_rs::{
     rank::HandRank,
     stage::{Blind, Stage},
 };
-use balatro_types::{Ante, BossBlind};
+use balatro_types::{Ante, BossBlind, DeckVariant, Stake};
 use rand::{
     RngExt, SeedableRng,
     rngs::StdRng,
@@ -46,6 +46,8 @@ pub(super) struct CaseMeta {
     pub(super) index: usize,
     pub(super) seed: u64,
     pub(super) case_seed: u64,
+    pub(super) deck: DeckVariant,
+    pub(super) stake: Stake,
     pub(super) virtual_ante: usize,
     pub(super) blind: Blind,
     pub(super) boss: BossBlind,
@@ -91,6 +93,13 @@ pub(super) fn generate_case(
     game_config.ante_start = virtual_ante;
     game_config.ante_end = ante_end.as_usize();
     game_config.round_start = round;
+    game_config.deck = config.deck;
+    game_config.stake = config.stake;
+    if let Some(reason) = game_config.unsupported_simulation_reason() {
+        return Err(format!(
+            "case {index} uses an unsupported deck/stake combination: {reason}"
+        ));
+    }
     let mut game = Game::new(game_config);
 
     game.ante_start = ante_enum;
@@ -125,21 +134,34 @@ pub(super) fn generate_case(
     game.reroll_boss_hand_debuff();
 
     // Generate a hand of the requested size, back-solving the base hand size
-    // from the jokers' hand-size modifiers so the initial state is coherent.
+    // from the deck and jokers' hand-size modifiers so the initial state is
+    // coherent.
     let desired_hand = rng.random_range(config.hand_min..=config.hand_max);
-    let hand_delta = game.joker_hand_delta();
+    let hand_delta = game.config.deck_hand_size_delta() + game.joker_hand_delta();
     let base_hand =
         (desired_hand as isize - hand_delta).clamp(1, game.config.available_max as isize) as usize;
     game.config.available = base_hand;
     game.config.available_max = 24usize.max(base_hand + 16);
-    game.config.joker_slots = joker_count.max(5).min(game.config.joker_slots_max);
+    // `config.joker_slots` is the unmodified baseline; back out the deck's
+    // delta so the effective `Game::joker_slots()` still fits the lineup.
+    let max_joker_slots = game.config.joker_slots_max.max(1) as isize;
+    let base_joker_slots = joker_count.max(5) as isize - game.config.deck_joker_slot_delta();
+    game.config.joker_slots = base_joker_slots.clamp(1, max_joker_slots) as usize;
     let hand_len = game.hand_size().clamp(1, 12);
 
     let play_jitter = rng.random_range(-1i64..=1i64);
-    let plays = (4i64 + game.joker_play_delta() as i64 + play_jitter).clamp(1, 10) as usize;
+    let plays = (4i64
+        + game.config.deck_play_delta() as i64
+        + game.joker_play_delta() as i64
+        + play_jitter)
+        .clamp(1, 10) as usize;
     let discard_jitter = rng.random_range(-1i64..=1i64);
-    let discards =
-        (4i64 + game.joker_discard_delta() as i64 + discard_jitter).clamp(0, 10) as usize;
+    let discards = (4i64
+        + game.config.deck_discard_delta() as i64
+        + game.config.stake_discard_delta() as i64
+        + game.joker_discard_delta() as i64
+        + discard_jitter)
+        .clamp(0, 10) as usize;
     game.plays = plays;
     game.discards_remaining = discards;
 
@@ -169,6 +191,8 @@ pub(super) fn generate_case(
             index,
             seed: campaign_seed,
             case_seed: seed,
+            deck: config.deck,
+            stake: config.stake,
             virtual_ante,
             blind,
             boss,

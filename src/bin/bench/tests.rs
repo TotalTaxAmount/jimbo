@@ -10,7 +10,7 @@ use balatro_rs::{
     joker::Jokers,
     stage::{Blind, Stage},
 };
-use balatro_types::BossBlind;
+use balatro_types::{BossBlind, DeckVariant, Stake};
 use jimbo::{
     config::MicroConfig,
     engine::{
@@ -112,6 +112,50 @@ fn generated_states_are_well_formed() {
             assert!(ids.insert(joker.instance_id()));
         }
     }
+}
+
+#[test]
+fn generated_cases_carry_the_selected_deck_and_stake() {
+    let config = BenchConfig {
+        jokers_min: 0,
+        jokers_max: 0,
+        deck: DeckVariant::Blue,
+        stake: Stake::Red,
+        ..BenchConfig::default()
+    };
+    let case = generate_case(&config, 7, 2).expect("case");
+
+    assert_eq!(case.meta.deck, DeckVariant::Blue);
+    assert_eq!(case.meta.stake, Stake::Red);
+    assert_eq!(case.game.deck_variant, DeckVariant::Blue);
+    assert_eq!(case.game.stake, Stake::Red);
+    assert_eq!(case.game.config.deck, DeckVariant::Blue);
+    assert_eq!(case.game.config.stake, Stake::Red);
+    assert_eq!(case.game.plays_per_round(), 5, "Blue Deck's extra hand");
+    assert_eq!(
+        case.game.discards_per_round(),
+        3,
+        "non-Red decks start from the base three discards"
+    );
+    assert!((4..=6).contains(&case.game.plays), "{}", case.game.plays);
+    assert!(
+        (2..=4).contains(&case.game.discards_remaining),
+        "{}",
+        case.game.discards_remaining
+    );
+}
+
+#[test]
+fn generated_cases_reject_unsupported_setups() {
+    let config = BenchConfig {
+        deck: DeckVariant::Erratic,
+        ..BenchConfig::default()
+    };
+    let error = generate_case(&config, 7, 0)
+        .err()
+        .expect("Erratic is unsupported");
+    assert!(error.contains("unsupported deck/stake"), "{error}");
+    assert!(error.contains("Erratic Deck"), "{error}");
 }
 
 #[test]
@@ -463,6 +507,42 @@ fn run_seed_plays_one_exact_logged_run() {
 }
 
 #[test]
+fn exact_run_seed_uses_the_selected_setup() {
+    let config = BenchConfig {
+        deck: DeckVariant::Blue,
+        stake: Stake::Red,
+        ..deterministic_run_config()
+    };
+    let micro = Micro::with_config(config.micro.clone());
+    let path = transition_log_path("exact-run-setup");
+    let _ = fs::remove_file(&path);
+
+    let summary = run_runs(
+        &config,
+        &micro,
+        0xDEAD_BEEF,
+        Some(3),
+        0.0,
+        None,
+        Some(&path),
+        None,
+        FixtureRun::default(),
+    )
+    .expect("exact run");
+
+    assert_eq!(summary.cases, 1);
+    let records = read_transitions(&path);
+    assert!(!records.is_empty());
+    assert!(
+        records
+            .iter()
+            .all(|record| record.observation.deck == "Blue" && record.observation.stake == "Red"),
+        "exact runs must expose the selected setup in every observation"
+    );
+    fs::remove_file(&path).expect("remove transition log");
+}
+
+#[test]
 fn campaign_runs_keep_case_seed_ids() {
     let config = deterministic_run_config();
     let micro = Micro::with_config(config.micro.clone());
@@ -499,6 +579,58 @@ fn campaign_runs_keep_case_seed_ids() {
         "default campaigns keep case-seed derivation"
     );
     fs::remove_file(&path).expect("remove transition log");
+}
+
+#[test]
+fn deck_and_stake_flags_parse_cli_names() {
+    let cli = parse_cli_from(
+        ["--deck", "blue deck", "--stake", "RED STAKE"]
+            .into_iter()
+            .map(str::to_string),
+    )
+    .expect("parse");
+    assert_eq!(cli.deck, Some(DeckVariant::Blue));
+    assert_eq!(cli.stake, Some(Stake::Red));
+
+    let cli = parse_cli_from(
+        ["--deck", "b_yellow", "--stake", "white"]
+            .into_iter()
+            .map(str::to_string),
+    )
+    .expect("parse");
+    assert_eq!(cli.deck, Some(DeckVariant::Yellow));
+    assert_eq!(cli.stake, Some(Stake::White));
+
+    assert_eq!(BenchConfig::default().deck, DeckVariant::Red);
+    assert_eq!(BenchConfig::default().stake, Stake::White);
+
+    let error =
+        parse_cli_from(["--deck".to_string(), "Platinum".to_string()]).expect_err("unknown deck");
+    assert!(error.contains("--deck"), "{error}");
+    assert!(error.contains("Platinum"), "{error}");
+
+    let error =
+        parse_cli_from(["--stake".to_string(), "Diamond".to_string()]).expect_err("unknown stake");
+    assert!(error.contains("--stake"), "{error}");
+    assert!(error.contains("Diamond"), "{error}");
+}
+
+#[test]
+fn bench_config_validation_rejects_unsupported_setup() {
+    let config = BenchConfig {
+        deck: DeckVariant::Erratic,
+        ..BenchConfig::default()
+    };
+    let error = config.validate().expect_err("Erratic is unsupported");
+    assert!(error.contains("unsupported deck/stake"), "{error}");
+    assert!(error.contains("Erratic Deck"), "{error}");
+
+    let config = BenchConfig {
+        stake: Stake::Gold,
+        ..BenchConfig::default()
+    };
+    let error = config.validate().expect_err("Gold is unsupported");
+    assert!(error.contains("Gold Stake"), "{error}");
 }
 
 #[test]

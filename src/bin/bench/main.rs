@@ -157,6 +157,12 @@ async fn main() {
     if let Some(mode) = cli.mode {
         config.mode = mode;
     }
+    if let Some(deck) = cli.deck {
+        config.deck = deck;
+    }
+    if let Some(stake) = cli.stake {
+        config.stake = stake;
+    }
     if let Some(ante_cap) = cli.ante_cap {
         config.ante_cap = ante_cap;
     }
@@ -419,25 +425,29 @@ async fn main() {
         .map(|rollouts| build_search_config(&cli, rollouts));
     if cli.seed_suite {
         println!(
-            "bench: mode={} seed-suite ({} seeds) cases={} config={}",
+            "bench: mode={} seed-suite ({} seeds) cases={} deck={:?} stake={:?} config={}",
             config.mode.as_str(),
             SEED_SUITE.len(),
             config.cases,
+            config.deck,
+            config.stake,
             cli.config_path.display()
         );
     } else {
         println!(
-            "bench: mode={} seed={} (0x{campaign_seed:x}) cases={} config={}",
+            "bench: mode={} seed={} (0x{campaign_seed:x}) cases={} deck={:?} stake={:?} config={}",
             config.mode.as_str(),
             campaign_seed,
             config.cases,
+            config.deck,
+            config.stake,
             cli.config_path.display()
         );
     }
     if let Some(run_seed) = exact_run_seed {
         println!(
-            "run-seed: exact new_run({run_seed}, ante cap {})",
-            config.ante_cap
+            "run-seed: exact new_run_with_setup({run_seed}, ante cap {}) deck={:?} stake={:?}",
+            config.ante_cap, config.deck, config.stake
         );
     }
     println!(

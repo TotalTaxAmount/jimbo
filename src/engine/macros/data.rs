@@ -82,6 +82,13 @@
 //! clear. All three values are belief-aware planner estimates, not hidden-card
 //! reveals.
 //!
+//! ## Run setup (observation v3)
+//!
+//! Observation version 3 adds `deck` and `stake`, the canonical
+//! `DeckVariant`/`Stake` names for the run. They are carried on each embedded
+//! observation, so `observation` and `next_observation` are self-describing.
+//! Older observations deserialize as Red/White.
+//!
 //! ## File format
 //!
 //! One compact JSON object per line, UTF-8, no ordering guarantees across
@@ -110,7 +117,8 @@ use crate::engine::micro::BlindIntent;
 /// the terminal-only `ante_cap` and `won_game` fields, also defaulted to `None`,
 /// so version-1 through version-4 records still deserialize. The observation
 /// schema is versioned separately; observation v2 adds the optional
-/// `micro_context` block, and v1 observations default it to empty.
+/// `micro_context` block, v3 adds the required `deck` and `stake` run-setup
+/// strings, and older observations default to empty context and Red/White.
 pub const SCHEMA_VERSION: u32 = 5;
 
 /// Stable schema identifier for dataset manifests.

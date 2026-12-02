@@ -9,7 +9,7 @@
 //! Protocol:
 //!
 //! ```text
-//! {"type":"start","seed":123,"ante_cap":8,"policy":"external","fixture":null}
+//! {"type":"start","seed":123,"ante_cap":8,"policy":"external","fixture":null,"deck":"Red","stake":"White"}
 //! {"type":"decision","step":12,"stage":"shop",...,"legal_actions":[...]}
 //! {"probe":[0,1]}
 //! {"type":"probes","probes":[{"action_index":0,"done":false,...},...]}
@@ -39,6 +39,7 @@ use balatro_rs::{
     game::Game,
     stage::{End, Stage},
 };
+use balatro_types::{DeckVariant, Stake};
 use jimbo::engine::{
     Macro,
     fixture::RunFixture,
@@ -46,7 +47,7 @@ use jimbo::engine::{
         MacroObservation, MicroContext, legal_action_records, legal_macro_actions, legal_mask,
     },
     micro::Micro,
-    run::{RunConfig, RunEnd, new_run},
+    run::{RunConfig, RunEnd, new_run_with_setup},
 };
 use serde_json::json;
 
@@ -82,10 +83,19 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
     let micro_config = load_micro_config(&config_path)?;
     let policy = cli.policy.unwrap_or(Policy::Heuristic);
 
-    let (mut game, seed, ante_cap, fixture) = match &cli.fixture {
+    let (mut game, seed, ante_cap, fixture, deck, stake) = match &cli.fixture {
         Some(path) => {
             let fixture = RunFixture::load(path)?;
-            (fixture.game, fixture.seed, fixture.cap, Some(path.clone()))
+            let deck = fixture.game.deck_variant;
+            let stake = fixture.game.stake;
+            (
+                fixture.game,
+                fixture.seed,
+                fixture.cap,
+                Some(path.clone()),
+                deck,
+                stake,
+            )
         }
         None => {
             let seed = cli
@@ -95,7 +105,10 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
             if ante_cap == 0 {
                 return Err("--ante-cap must be at least 1".to_string());
             }
-            (new_run(seed, ante_cap), seed, ante_cap, None)
+            let deck = cli.deck.unwrap_or(DeckVariant::Red);
+            let stake = cli.stake.unwrap_or(Stake::White);
+            let game = new_run_with_setup(seed, ante_cap, deck, stake)?;
+            (game, seed, ante_cap, None, deck, stake)
         }
     };
     if ante_cap == 0 {
@@ -110,6 +123,8 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
             "ante_cap": ante_cap,
             "policy": policy.as_str(),
             "fixture": fixture.as_ref().map(|path| path.display().to_string()),
+            "deck": format!("{deck:?}"),
+            "stake": format!("{stake:?}"),
         }),
     )?;
 

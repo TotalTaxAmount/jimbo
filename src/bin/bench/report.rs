@@ -324,6 +324,8 @@ pub(super) fn write_failure(
         "campaign_seed": meta.seed,
         "case": meta.index,
         "case_seed": meta.case_seed,
+        "deck": format!("{:?}", meta.deck),
+        "stake": format!("{:?}", meta.stake),
         "virtual_ante": meta.virtual_ante,
         "blind": format!("{:?}", meta.blind),
         "boss": format!("{:?}", meta.boss),

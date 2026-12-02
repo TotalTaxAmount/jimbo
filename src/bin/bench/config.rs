@@ -6,10 +6,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use balatro_types::{DeckVariant, Stake};
 use jimbo::{
     balatrobot::{DEFAULT_HOST, DEFAULT_PORT},
     config::{Config as JimboConfig, MicroConfig},
-    engine::macros::fast_micro_config,
+    engine::{macros::fast_micro_config, run::validate_run_setup},
 };
 use serde::Deserialize;
 
@@ -39,6 +40,8 @@ pub(super) struct BenchConfig {
     pub(super) seed: Option<u64>,
     pub(super) cases: usize,
     pub(super) mode: BenchMode,
+    pub(super) deck: DeckVariant,
+    pub(super) stake: Stake,
     pub(super) ante_cap: usize,
     pub(super) ante_min: usize,
     pub(super) ante_max: usize,
@@ -84,6 +87,8 @@ impl Default for BenchConfig {
             seed: None,
             cases: 1000,
             mode: BenchMode::States,
+            deck: DeckVariant::Red,
+            stake: Stake::White,
             ante_cap: 8,
             ante_min: 1,
             ante_max: 12,
@@ -124,6 +129,7 @@ impl BenchConfig {
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {
+        validate_run_setup(self.deck, self.stake)?;
         if self.ante_cap == 0 || self.ante_cap > u32::MAX as usize {
             return Err(format!(
                 "ante_cap must be within 1..={} (got {})",

@@ -23,7 +23,7 @@ use jimbo::engine::{
     },
     micro::{Action as MicroAction, BlindIntent, Micro},
     run::{
-        DecisionCapture, MacroCounts, RunConfig, RunEnd, RunError, RunLogging, new_run,
+        DecisionCapture, MacroCounts, RunConfig, RunEnd, RunError, RunLogging, new_run_with_setup,
         play_run_logged, play_run_searched,
     },
 };
@@ -160,6 +160,8 @@ fn run_meta(campaign_seed: u64, index: usize, game: &Game) -> CaseMeta {
         index,
         seed: campaign_seed,
         case_seed: case_seed(campaign_seed, index),
+        deck: game.deck_variant,
+        stake: game.stake,
         virtual_ante: game.ante_current.as_usize(),
         blind: game.blind.unwrap_or(Blind::Small),
         boss: game.current_boss.unwrap_or(BossBlind::Hook),
@@ -374,8 +376,9 @@ pub(super) fn run_search_fixture(
 /// `config.ante_cap`.
 ///
 /// `exact_run_seed` selects the single-run `--run-seed` path: one
-/// `new_run(seed, ante_cap)` instead of a campaign case derived from
-/// `campaign_seed`, with `run-<seed>` as the transition-log run id.
+/// `new_run_with_setup(seed, ante_cap, deck, stake)` instead of a campaign
+/// case derived from `campaign_seed`, with `run-<seed>` as the
+/// transition-log run id.
 pub(super) fn run_runs(
     config: &BenchConfig,
     micro: &Micro,
@@ -456,7 +459,8 @@ pub(super) fn run_runs(
         let exploration = Exploration::new(explore, seed, run_id.clone());
         let mut game = match fixture {
             Some(fixture) => fixture.game.clone(),
-            None => new_run(seed, config.ante_cap),
+            None => new_run_with_setup(seed, config.ante_cap, config.deck, config.stake)
+                .map_err(|error| boxed(format!("case {index}: {error}")))?,
         };
         let mut save_snapshot: Option<Game> = None;
 

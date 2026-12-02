@@ -5,7 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use jimbo::config::MicroConfig;
+use balatro_types::{DeckVariant, Stake};
+use jimbo::{
+    config::MicroConfig,
+    engine::run::{parse_deck_variant, parse_stake},
+};
 use serde::Deserialize;
 
 const DEFAULT_DATASET_CONFIG: &str = "datasets/stage3/bench.yaml";
@@ -19,6 +23,12 @@ jimbo-env [options]
                              --fixture is given
   --ante-cap <n>             highest ante the run plays (default: 8); the
                              fixture cap wins when --fixture is given
+  --deck <name>              starting deck for a new run (default: Red);
+                             accepts Red, Red Deck, or b_red,
+                             case-insensitively; ignored with --fixture
+  --stake <name>             stake for a new run (default: White); accepts
+                             White or White Stake, case-insensitively;
+                             ignored with --fixture
   --config <path>            YAML file whose `micro` block configures the
                              planner (default: datasets/stage3/bench.yaml,
                              then bench.yaml)
@@ -51,6 +61,8 @@ impl Policy {
 pub(crate) struct Cli {
     pub(crate) seed: Option<u64>,
     pub(crate) ante_cap: Option<usize>,
+    pub(crate) deck: Option<DeckVariant>,
+    pub(crate) stake: Option<Stake>,
     pub(crate) config: Option<PathBuf>,
     pub(crate) policy: Option<Policy>,
     pub(crate) max_steps: Option<usize>,
@@ -92,6 +104,19 @@ where
                     .next()
                     .ok_or_else(|| "--ante-cap needs a value".to_string())?;
                 cli.ante_cap = Some(parse_number("--ante-cap", &value)?);
+            }
+            "--deck" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--deck needs a value".to_string())?;
+                cli.deck =
+                    Some(parse_deck_variant(&value).map_err(|error| format!("--deck: {error}"))?);
+            }
+            "--stake" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--stake needs a value".to_string())?;
+                cli.stake = Some(parse_stake(&value).map_err(|error| format!("--stake: {error}"))?);
             }
             "--config" => {
                 cli.config = Some(PathBuf::from(
