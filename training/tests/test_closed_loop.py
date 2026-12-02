@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import random
@@ -11,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -21,6 +23,7 @@ from jimbo_rl.closed_loop import (  # noqa: E402
     EpisodeFailure,
     QActionScore,
     ValueCandidate,
+    _episode_from_messages,
     _legal_positions,
     _make_q_selector,
     _make_value_selector,
@@ -413,6 +416,89 @@ class QCliTest(unittest.TestCase):
         self.assertEqual(args.risk_epsilon, 0.05)
 
 
+class DeckStakeCliTest(unittest.TestCase):
+    def test_defaults_are_red_and_white(self) -> None:
+        args = build_arg_parser().parse_args([])
+        self.assertEqual(args.deck, "Red")
+        self.assertEqual(args.stake, "White")
+
+    def test_custom_values_pass_through_unchanged(self) -> None:
+        args = build_arg_parser().parse_args(
+            ["--deck", "b_blue", "--stake", "RED STAKE"]
+        )
+        self.assertEqual(args.deck, "b_blue")
+        self.assertEqual(args.stake, "RED STAKE")
+
+    def test_empty_deck_name_is_rejected_before_spawning(self) -> None:
+        with self.assertRaises(ClosedLoopError):
+            run_episode(
+                env_bin=Path("jimbo-env"),
+                config=Path("bench.yaml"),
+                seed=1,
+                ante_cap=8,
+                max_steps=None,
+                fixture=None,
+                deck="  ",
+                select_action=None,
+            )
+
+
+class StartMessageSetupTest(unittest.TestCase):
+    def _done(self) -> dict[str, object]:
+        return {
+            "type": "done",
+            "win": True,
+            "final_ante": 2,
+            "end_reason": "win",
+            "steps": 1,
+        }
+
+    def test_old_start_messages_default_to_red_and_white(self) -> None:
+        episode = _episode_from_messages(
+            {"type": "start", "seed": 7}, self._done(), None
+        )
+        self.assertEqual(episode["seed"], 7)
+        self.assertEqual(episode["deck"], "Red")
+        self.assertEqual(episode["stake"], "White")
+
+    def test_start_message_deck_and_stake_are_reported(self) -> None:
+        episode = _episode_from_messages(
+            {
+                "type": "start",
+                "seed": 7,
+                "deck": "Blue",
+                "stake": "Red",
+            },
+            self._done(),
+            7,
+        )
+        self.assertEqual(episode["seed"], 7)
+        self.assertEqual(episode["deck"], "Blue")
+        self.assertEqual(episode["stake"], "Red")
+
+    def test_null_setup_falls_back_and_non_strings_are_rejected(self) -> None:
+        episode = _episode_from_messages(
+            {"type": "start", "seed": 7, "deck": None, "stake": None},
+            self._done(),
+            7,
+        )
+        self.assertEqual(episode["deck"], "Red")
+        self.assertEqual(episode["stake"], "White")
+
+        with self.assertRaises(EpisodeFailure):
+            _episode_from_messages(
+                {"type": "start", "seed": 7, "deck": 3},
+                self._done(),
+                7,
+            )
+        with self.assertRaises(EpisodeFailure):
+            _episode_from_messages(
+                {"type": "start", "seed": 7, "stake": ""},
+                self._done(),
+                7,
+            )
+
+
 class QCheckpointTest(unittest.TestCase):
     def _save(self, path: Path, state: dict[str, torch.Tensor]) -> None:
         source = ValueNet(
@@ -742,6 +828,25 @@ emit({"type": "done", "win": True, "final_ante": 2,
 '''
 
 
+_ARGV_ENV = r'''
+import json
+import os
+import sys
+
+with open(os.environ["CLOSED_LOOP_ARGV_LOG"], "w", encoding="utf-8") as handle:
+    json.dump(sys.argv[1:], handle)
+
+emit = lambda message: print(
+    json.dumps(message, separators=(",", ":")), flush=True
+)
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "heuristic",
+      "fixture": None, "deck": "Blue", "stake": "Red"})
+emit({"type": "done", "win": True, "final_ante": 2,
+      "end_reason": "win", "steps": 1})
+'''
+
+
 @unittest.skipUnless(os.name == "posix", "fake env needs a POSIX shebang")
 class ProtocolTest(unittest.TestCase):
     def _write_script(self, directory: Path, name: str, body: str) -> Path:
@@ -779,6 +884,8 @@ class ProtocolTest(unittest.TestCase):
                 episode,
                 {
                     "seed": 7,
+                    "deck": "Red",
+                    "stake": "White",
                     "win": True,
                     "final_ante": 2,
                     "end_reason": "win",
@@ -821,6 +928,8 @@ class ProtocolTest(unittest.TestCase):
                 episode,
                 {
                     "seed": 7,
+                    "deck": "Red",
+                    "stake": "White",
                     "win": True,
                     "final_ante": 2,
                     "end_reason": "win",
@@ -860,6 +969,8 @@ class ProtocolTest(unittest.TestCase):
                 episode,
                 {
                     "seed": 7,
+                    "deck": "Red",
+                    "stake": "White",
                     "win": True,
                     "final_ante": 2,
                     "end_reason": "win",
@@ -943,6 +1054,69 @@ class ProtocolTest(unittest.TestCase):
                 )
 
             self.assertIn("malformed JSON", str(caught.exception))
+
+
+@unittest.skipUnless(os.name == "posix", "fake env needs a POSIX shebang")
+class EnvCommandTest(unittest.TestCase):
+    def _write_script(self, directory: Path, name: str, body: str) -> Path:
+        script = directory / name
+        script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    def _capture_command(
+        self, fixture: Path | None, **kwargs: str
+    ) -> list[str]:
+        """Run the argv-recording fake env and return its command line."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            script = self._write_script(directory, "fake-argv-env", _ARGV_ENV)
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+            log = directory / "argv.json"
+            with mock.patch.dict(
+                os.environ, {"CLOSED_LOOP_ARGV_LOG": str(log)}
+            ):
+                episode = run_episode(
+                    env_bin=script,
+                    config=config,
+                    seed=7,
+                    ante_cap=1,
+                    max_steps=None,
+                    fixture=fixture,
+                    select_action=None,
+                    **kwargs,
+                )
+            command = json.loads(log.read_text(encoding="utf-8"))
+
+        # The fake env always reports Blue/Red, so the episode result follows
+        # the start message rather than the requested flags.
+        self.assertEqual(episode["seed"], 7)
+        self.assertEqual(episode["deck"], "Blue")
+        self.assertEqual(episode["stake"], "Red")
+        self.assertTrue(episode["win"])
+        return command
+
+    @staticmethod
+    def _flag_value(command: list[str], flag: str) -> str:
+        return command[command.index(flag) + 1]
+
+    def test_generated_runs_pass_the_requested_deck_and_stake(self) -> None:
+        command = self._capture_command(None, deck="Blue", stake="Red")
+        self.assertEqual(self._flag_value(command, "--deck"), "Blue")
+        self.assertEqual(self._flag_value(command, "--stake"), "Red")
+
+    def test_generated_runs_default_to_red_and_white(self) -> None:
+        command = self._capture_command(None)
+        self.assertEqual(self._flag_value(command, "--deck"), "Red")
+        self.assertEqual(self._flag_value(command, "--stake"), "White")
+
+    def test_fixture_runs_do_not_pass_deck_or_stake(self) -> None:
+        command = self._capture_command(Path("test_fixture.json"))
+        self.assertIn("--fixture", command)
+        self.assertNotIn("--deck", command)
+        self.assertNotIn("--stake", command)
 
 
 if __name__ == "__main__":  # pragma: no cover

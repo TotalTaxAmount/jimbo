@@ -22,6 +22,12 @@ Run from ``training/``::
     python -m jimbo_rl.closed_loop --policy model --seeds 1 2 3 4 5
     python -m jimbo_rl.closed_loop --policy value --seeds 1 2 3 4 5
     python -m jimbo_rl.closed_loop --policy q --seeds 1 2 3 4 5
+    python -m jimbo_rl.closed_loop --policy q --deck Blue --stake Red
+
+``--deck``/``--stake`` select the setup for generated runs and are ignored
+with ``--fixture``, which carries its own setup. The env validates the names
+and echoes the canonical ones (for example ``"Red"``) in its start message;
+each episode result records them.
 
 Relative input paths are resolved against the current directory first and the
 repository root second, so the documented ``datasets/...`` and ``target/...``
@@ -58,6 +64,8 @@ DEFAULT_CONFIG = Path("datasets/stage3/bench.yaml")
 DEFAULT_CHECKPOINT = Path("datasets/runs/stage3_best_policy.pt")
 DEFAULT_VALUE_CHECKPOINT = Path("datasets/runs/stage3_policy_bc3/best.pt")
 DEFAULT_Q_CHECKPOINT = Path("datasets/runs/stage3_q/best.pt")
+DEFAULT_DECK = "Red"
+DEFAULT_STAKE = "White"
 
 # Ante values behind each depth-bin logit, in bin order. The Q depth head
 # shares the ``V_depth`` layout, so the expected terminal ante is
@@ -1010,6 +1018,27 @@ def _start_seed(
     return seed
 
 
+def _start_setup(
+    start: Mapping[str, Any],
+    key: str,
+    default: str,
+) -> str:
+    """Return one canonical setup name from a start message.
+
+    Envs older than the deck/stake fields omit them (or serialize them as
+    ``null``); those runs keep the historical Red/White defaults. Present
+    names are passed through unchanged because ``jimbo-env`` owns
+    canonicalization and validation.
+    """
+
+    value = start.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise EpisodeFailure(f"start message has invalid {key} {value!r}")
+    return value
+
+
 def _episode_from_messages(
     start: Mapping[str, Any],
     done: Mapping[str, Any],
@@ -1044,6 +1073,8 @@ def _episode_from_messages(
 
     return {
         "seed": seed,
+        "deck": _start_setup(start, "deck", DEFAULT_DECK),
+        "stake": _start_setup(start, "stake", DEFAULT_STAKE),
         "win": win,
         "final_ante": final_ante,
         "end_reason": end_reason,
@@ -1185,6 +1216,8 @@ def run_episode(
     ante_cap: int,
     max_steps: int | None,
     fixture: Path | None,
+    deck: str = DEFAULT_DECK,
+    stake: str = DEFAULT_STAKE,
     select_action: Callable[..., int] | None,
     supports_probes: bool = False,
 ) -> dict[str, Any]:
@@ -1195,6 +1228,10 @@ def run_episode(
     action index for every non-blind decision. With ``supports_probes`` the
     callback also receives a probe request function and may ask the env to
     evaluate cloned next states before choosing.
+
+    ``deck`` and ``stake`` are passed straight through to ``jimbo-env`` for
+    generated runs and ignored with ``fixture``, which carries its own setup.
+    ``jimbo-env`` validates the names.
     """
 
     command = [str(env_bin)]
@@ -1203,7 +1240,21 @@ def run_episode(
     else:
         if seed is None:
             raise ClosedLoopError("a seed is required without --fixture")
-        command.extend(["--seed", str(seed), "--ante-cap", str(ante_cap)])
+        for flag, value in (("--deck", deck), ("--stake", stake)):
+            if not isinstance(value, str) or not value.strip():
+                raise ClosedLoopError(f"{flag} must be a non-empty name")
+        command.extend(
+            [
+                "--seed",
+                str(seed),
+                "--ante-cap",
+                str(ante_cap),
+                "--deck",
+                deck,
+                "--stake",
+                stake,
+            ]
+        )
     command.extend(["--config", str(config)])
     command.extend(
         ["--policy", "external" if select_action is not None else "heuristic"]
@@ -1522,6 +1573,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="number of consecutive seeds from --seed-start",
     )
     parser.add_argument("--ante-cap", type=int, default=8)
+    parser.add_argument(
+        "--deck",
+        default=DEFAULT_DECK,
+        metavar="NAME",
+        help=(
+            "starting deck for a new run, passed through to jimbo-env "
+            f"(default: {DEFAULT_DECK}); ignored with --fixture"
+        ),
+    )
+    parser.add_argument(
+        "--stake",
+        default=DEFAULT_STAKE,
+        metavar="NAME",
+        help=(
+            "stake for a new run, passed through to jimbo-env "
+            f"(default: {DEFAULT_STAKE}); ignored with --fixture"
+        ),
+    )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--env-bin", type=Path, default=DEFAULT_ENV_BIN)
     parser.add_argument(
@@ -1588,6 +1657,8 @@ def _print_summary(report: Mapping[str, Any], output: Path | None) -> None:
         print(f"checkpoint: {report['checkpoint']}")
     if report.get("risk_epsilon") is not None:
         print(f"risk epsilon: {report['risk_epsilon']}")
+    if report.get("deck") and report.get("stake"):
+        print(f"deck: {report['deck']}  stake: {report['stake']}")
     print(
         f"episodes: {summary['episodes']}  "
         f"wins: {summary['wins']}  "
@@ -1743,6 +1814,8 @@ def _run(args: argparse.Namespace) -> int:
                 ante_cap=args.ante_cap,
                 max_steps=args.max_steps,
                 fixture=fixture_path,
+                deck=args.deck,
+                stake=args.stake,
                 select_action=select_action,
                 supports_probes=args.policy == "value",
             )
@@ -1782,6 +1855,11 @@ def _run(args: argparse.Namespace) -> int:
         "env_bin": str(env_bin),
         "config": str(config),
         "ante_cap": args.ante_cap,
+        # With --fixture the env uses the fixture's own setup, so the CLI
+        # values are not part of the run; each episode still reports the
+        # setup the env echoed in its start message.
+        "deck": None if fixture is not None else args.deck,
+        "stake": None if fixture is not None else args.stake,
         "temperature": (
             None if args.policy in ("value", "q") else args.temperature
         ),
