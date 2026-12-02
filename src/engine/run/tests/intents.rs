@@ -9,7 +9,7 @@ use balatro_rs::{
 use super::super::*;
 use super::*;
 use crate::engine::{
-    macros::data::{MicroConfigSummary, MicroOutcome},
+    macros::logging::{MicroConfigSummary, MicroOutcome},
     micro::Action as MicroAction,
 };
 

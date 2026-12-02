@@ -104,7 +104,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     MacroAction,
-    actions::{LegalActionRecord, legal_action_records, legal_mask},
+    legal_actions::{LegalActionRecord, legal_action_records, legal_mask},
     observation::MacroObservation,
     search::SearchSummary,
 };

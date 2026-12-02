@@ -13,7 +13,7 @@ use balatro_rs::{
 };
 
 use super::*;
-use crate::engine::macros::actions::legal_macro_actions;
+use crate::engine::macros::legal_actions::legal_macro_actions;
 use crate::test_support::shop_game;
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);

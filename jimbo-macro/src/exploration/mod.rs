@@ -16,10 +16,10 @@
 //! `legal_macro_actions` is empty there anyway.
 
 use balatro_rs::{game::Game, stage::Stage};
-use jimbo_types::rng::splitmix64;
+use jimbo_types::rng::{fnv1a, splitmix64};
 use rand::{RngExt, SeedableRng, rngs::StdRng, seq::IndexedRandom};
 
-use super::{MacroAction, actions::legal_macro_actions};
+use super::{MacroAction, legal_actions::legal_macro_actions};
 
 /// Exploration settings for one simulated run.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -153,16 +153,6 @@ pub fn exploration_seed(seed: u64, run_id: &str, step: usize) -> u64 {
 /// Deterministic RNG for one decision.
 pub fn exploration_rng(seed: u64, run_id: &str, step: usize) -> StdRng {
     StdRng::seed_from_u64(exploration_seed(seed, run_id, step))
-}
-
-/// FNV-1a over the run id. Stable across Rust versions and platforms.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 #[cfg(test)]

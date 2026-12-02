@@ -7,7 +7,7 @@ use balatro_rs::{
 };
 
 use super::*;
-use crate::roots::cash_if_clears;
+use crate::search::roots::cash_if_clears;
 use crate::worlds::{aggregate_evaluations, state_seed};
 use crate::*;
 

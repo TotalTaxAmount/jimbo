@@ -1,20 +1,20 @@
 //! Run-level (macro) policy and actions.
 //!
-//! `Macro` chooses run and blind decisions; `action` maps those decisions to
-//! the simulator and the live client. It does not execute Micro itself — the
+//! `Macro` chooses run and blind decisions; `macro_action` maps those decisions
+//! to the simulator and the live client. It does not execute Micro itself — the
 //! engine and the simulation run loop orchestrate the two layers.
 //!
 //! Around the policy:
 //!
 //! - `observation` encodes a versioned, hidden-safe macro observation,
-//! - `actions` enumerates legal macro actions with stable indices,
+//! - `legal_actions` enumerates legal macro actions with stable indices,
 //! - `exploration` adds deterministic epsilon-greedy sampling for RL data.
 //!
 //! The root `jimbo` crate layers the transition logger and Monte Carlo search
 //! on top because both need the run loop.
 
-mod action;
-pub mod actions;
+mod macro_action;
+pub mod legal_actions;
 pub mod exploration;
 pub mod observation;
 pub mod policy;
@@ -22,8 +22,8 @@ pub mod policy;
 mod test_support;
 mod util;
 
-pub use action::{MacroAction, consumable_target_range, content_targets, validate_targets};
-pub use actions::{
+pub use macro_action::{MacroAction, consumable_target_range, content_targets, validate_targets};
+pub use legal_actions::{
     LegalActionRecord, legal_action_index, legal_action_records, legal_macro_actions, legal_mask,
 };
 pub use exploration::{Choice, Exploration};

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{MacroAction, macros::actions::legal_action_index};
+use crate::engine::{MacroAction, macros::legal_actions::legal_action_index};
 
 use super::config::{GAME_WIN_ANTE, SearchConfig, SearchConfigSummary};
 
@@ -85,7 +85,7 @@ pub struct SearchDecision {
 /// `chosen` is the action search recommended. `chosen_by_search` is `false`
 /// when exploration overrode that recommendation; the executed action and its
 /// provenance remain in the parent
-/// [`TransitionRecord`](super::super::data::TransitionRecord).
+/// [`TransitionRecord`](super::super::logging::TransitionRecord).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchSummary {
     pub chosen: MacroAction,

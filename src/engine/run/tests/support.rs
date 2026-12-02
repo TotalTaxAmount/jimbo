@@ -15,7 +15,7 @@ use balatro_rs::{
 
 use super::super::*;
 pub(crate) use crate::test_support::shop_game;
-use crate::{config::MicroConfig, engine::macros::SearchConfig};
+use crate::{config::MicroConfig, engine::macros::SearchConfig, engine::micro::Micro};
 
 pub(crate) fn tiny_micro() -> Micro {
     Micro::with_config(MicroConfig {

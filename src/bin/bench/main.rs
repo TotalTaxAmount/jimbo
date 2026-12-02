@@ -41,6 +41,7 @@ use std::sync::Arc;
 use jimbo::engine::{
     fixture::RunFixture, macros::SearchConfig, micro::Micro, run::DecisionCapture,
 };
+use jimbo_types::rng::fnv1a;
 use log::LevelFilter;
 use rand::RngExt;
 
@@ -79,16 +80,6 @@ const SEED_SUITE: [u64; 8] = [
 fn main_error(error: impl std::fmt::Display) -> ! {
     eprintln!("bench: {error}");
     std::process::exit(1)
-}
-
-/// Stable FNV-1a hash used for the benchmark configuration fingerprint.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 fn git_output(args: &[&str], dir: &Path) -> String {

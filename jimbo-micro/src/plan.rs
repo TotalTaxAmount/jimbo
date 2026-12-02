@@ -13,10 +13,10 @@ use rayon::prelude::*;
 
 use super::candidates::{Candidate, CandidateSet, compare_scores};
 use super::economy::ClearLine;
-use super::evaluate::Stats;
 use super::order::{OrderGoal, log_joint, reordered_game};
 use super::rollout::{RootAction, Strategy, Trial, World};
-use super::roots::{
+use super::search::evaluate::Stats;
+use super::search::roots::{
     RootCandidate, RootKind, cash_if_clears_with_order, hand_permutation, play_root,
 };
 use super::worlds::aggregate_order_evaluation;

@@ -2,7 +2,7 @@ use std::fs;
 
 use super::super::*;
 use super::*;
-use crate::engine::macros::data::{MicroConfigSummary, MicroOutcome};
+use crate::engine::macros::logging::{MicroConfigSummary, MicroOutcome};
 
 #[test]
 fn logged_run_writes_shop_blind_and_terminal_records() {
@@ -67,7 +67,7 @@ fn logged_run_writes_shop_blind_and_terminal_records() {
     assert!(
         records
             .iter()
-            .all(|record| record["schema_version"] == crate::engine::macros::data::SCHEMA_VERSION)
+            .all(|record| record["schema_version"] == crate::engine::macros::logging::SCHEMA_VERSION)
     );
     assert!(
         records

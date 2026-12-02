@@ -2,18 +2,18 @@
 //!
 //! [`Micro`] is the public decision entry point. The implementation is split
 //! into private modules: candidate enumeration (`candidates`), card and Joker
-//! ordering (`order`), belief-scoring worlds (`worlds`), rollout statistics
-//! (`evaluate`), root actions (`roots`), economy planning (`economy`), and
-//! plan construction (`plan`).
+//! ordering (`order`), belief-scoring worlds (`worlds`), simulation and trial
+//! rollouts (`rollout`), the decision search (`search`, which contains trial
+//! statistics in `evaluate` and root actions in `roots`), economy planning
+//! (`economy`), plan construction (`plan`), and plan application (`apply`).
+//! The hidden-hand belief model is the public `belief` module.
 
 mod apply;
 mod candidates;
 mod economy;
-mod evaluate;
 mod order;
 mod plan;
 mod rollout;
-mod roots;
 mod search;
 mod worlds;
 
@@ -35,9 +35,9 @@ use belief::BeliefHand;
 use candidates::{Candidate, CandidateGenerator, compare_scores, sorted_key};
 #[cfg(test)]
 use economy::play_rank;
-use evaluate::{Stats, choose, log_top_lines};
 use order::{JointChoice, OrderGoal, log_joint, reordered_game};
-use roots::{RootKind, mouth_fallback_discard, roots_placeholder};
+use search::evaluate::{Stats, choose, log_top_lines};
+use search::roots::{RootKind, mouth_fallback_discard, roots_placeholder};
 use worlds::{ScoringWorlds, aggregate_order_evaluation, hand_has_hidden, joker_order_is_hidden};
 
 pub struct Plan {

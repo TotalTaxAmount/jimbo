@@ -7,14 +7,15 @@ use crate::{
     config::MicroConfig,
     engine::{
         Macro, MacroAction,
-        macros::actions::legal_macro_actions,
+        macros::legal_actions::legal_macro_actions,
         micro::Micro,
-        run::{RunConfig, RunEnd, rollout},
+        run::{RunConfig, RunEnd},
     },
 };
 
 use super::{
     config::SearchConfig,
+    rollout,
     stats::{
         ActionSearchStats, SearchDecision, capped_action_indices, promotion_order,
         select_best_index_among,

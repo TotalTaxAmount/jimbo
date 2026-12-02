@@ -5,7 +5,11 @@ use balatro_rs::{action::Action, card::Card, deck::Deck, game::Game, stage::Stag
 
 use super::candidates::{Candidate, CandidateGenerator};
 use super::rollout::{self, RootAction, Strategy, Trial, World};
-use super::roots::{cash_if_clears, discard_candidates};
+
+pub(crate) mod evaluate;
+pub(crate) mod roots;
+
+use self::roots::{cash_if_clears, discard_candidates};
 
 /// Evaluate a root action with a one-ply recursive expectimax: after the
 /// root's draw, the next decision is chosen by lookahead rather than a fixed

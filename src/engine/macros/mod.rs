@@ -6,10 +6,10 @@
 
 pub use jimbo_macro::*;
 
-pub mod data;
+pub mod logging;
 pub mod search;
 
-pub use data::{
+pub use logging::{
     MicroConfigSummary, MicroOutcome, MicroSummary, SCHEMA_NAME, SCHEMA_VERSION, TransitionLogger,
     TransitionRecord,
 };

@@ -18,10 +18,10 @@ use log::info;
 use rayon::prelude::*;
 
 use super::candidates::{Candidate, CandidateSet};
-use super::evaluate::Stats;
 use super::order::{JointChoice, OrderGoal, reordered_game};
 use super::rollout::{self, RootAction, Strategy, Trial, World};
-use super::roots::hand_permutation;
+use super::search::evaluate::Stats;
+use super::search::roots::hand_permutation;
 use super::{Action, Micro, Plan, ScoringWorlds};
 
 /// One guaranteed clearing play, used as both the rush baseline and a

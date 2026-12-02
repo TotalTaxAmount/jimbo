@@ -46,7 +46,10 @@
 
 mod config;
 mod engine;
+mod run_rollout;
 mod stats;
+
+pub(crate) use run_rollout::rollout;
 
 pub use config::{
     FAST_MICRO_PROFILE, FAST_MICRO_WORLDS, GAME_WIN_ANTE, SearchConfig, SearchConfigSummary,

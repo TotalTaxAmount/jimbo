@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     MacroAction,
-    action::{consumable_target_range, content_targets},
+    macro_action::{consumable_target_range, content_targets},
 };
 use crate::util::deck_has_room;
 

@@ -40,24 +40,22 @@ use crate::engine::{
     Macro, MacroAction,
     macros::{
         Exploration,
-        actions::{legal_action_index, legal_macro_actions},
-        data::{MicroSummary, TransitionLogger, TransitionRecord},
+        legal_actions::{legal_action_index, legal_macro_actions},
+        logging::{MicroSummary, TransitionLogger, TransitionRecord},
         observation::{
             LastBlindFeedback, MacroObservation, MicroContext, MicroEstimate, blind_key,
         },
         search::{MacroSearch, SearchSummary},
     },
-    micro::{BlindIntent, Micro},
+    micro::BlindIntent,
 };
 
 mod driver;
 mod logging;
-mod rollout_impl;
 
 pub use logging::RunLogging;
 #[cfg(test)]
 pub(crate) use logging::won_game;
-pub use rollout_impl::rollout;
 
 use driver::play_run_inner;
 

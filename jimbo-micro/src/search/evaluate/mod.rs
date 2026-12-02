@@ -6,9 +6,9 @@ use balatro_rs::{card::card_display, game::Game};
 use log::debug;
 use rayon::prelude::*;
 
-use super::rollout::{Strategy, Trial, World};
-use super::roots::{RootCandidate, RootKind};
-use super::{Micro, TOP_LINE_LOG_LIMIT, rollout, search};
+use crate::rollout::{self, Strategy, Trial, World};
+use crate::search::roots::{RootCandidate, RootKind};
+use crate::{Micro, TOP_LINE_LOG_LIMIT, search};
 
 #[derive(Default, Clone)]
 pub(crate) struct Stats {

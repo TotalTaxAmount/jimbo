@@ -15,9 +15,9 @@ use crate::{
     config::MicroConfig,
     engine::{
         Macro, MacroAction,
-        macros::actions::legal_macro_actions,
+        macros::legal_actions::legal_macro_actions,
         micro::Micro,
-        run::{RunConfig, new_run, rollout},
+        run::{RunConfig, new_run},
     },
 };
 
