@@ -3,6 +3,20 @@
 use super::*;
 
 #[test]
+fn gros_michel_is_prioritized_until_cavendish_unlocks() {
+    let gros = Jokers::GrosMichel(balatro_rs::joker::GrosMichel::default());
+    let mut game = Game::default();
+    let locked = joker_score(&game, &gros);
+    game.gros_michel_extinct = true;
+    let unlocked = joker_score(&game, &gros);
+    assert!(
+        locked > unlocked,
+        "Gros Michel should be worth more while Cavendish is still locked \
+         ({locked} vs {unlocked})"
+    );
+}
+
+#[test]
 fn dna_and_trading_card_are_not_top_tier() {
     let dna = Jokers::Dna(Dna::default());
     let trading = Jokers::TradingCard(TradingCard::default());

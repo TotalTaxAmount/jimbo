@@ -313,6 +313,11 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
 
     // Specific synergies and anti-synergies.
     let mut synergy_adj = 0;
+    if id == "j_gros_michel" && !game.gros_michel_extinct {
+        // Destroying Gros Michel is the only way to unlock Cavendish (x3
+        // Mult), so the teacher should buy it and keep it in the lineup.
+        synergy_adj += 80;
+    }
     if (id == "j_photograph" && has_chad) || (id == "j_hanging_chad" && has_photo) {
         synergy_adj += 80; // Photochad is an instant run-winner
     }
