@@ -934,3 +934,6 @@ pub(crate) fn reordered_game(game: &Game, order: Option<&[usize]>) -> Game {
     variant.register_jokers();
     variant
 }
+
+#[cfg(test)]
+mod tests;

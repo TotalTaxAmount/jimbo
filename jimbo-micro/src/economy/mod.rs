@@ -602,3 +602,6 @@ pub(crate) fn farm_rank_allowed(
         _ => true,
     }
 }
+
+#[cfg(test)]
+mod tests;

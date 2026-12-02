@@ -235,17 +235,3 @@ pub(crate) fn suit_tarot_score(game: &Game, suit: Suit) -> i32 {
         0
     }
 }
-
-#[cfg(test)]
-mod heuristic_regression_tests {
-    use super::hand_contains;
-    use balatro_rs::rank::HandRank as H;
-
-    #[test]
-    fn hand_requirements_include_stronger_compatible_hands() {
-        assert!(hand_contains(H::FullHouse, H::OnePair));
-        assert!(hand_contains(H::FlushHouse, H::TwoPair));
-        assert!(hand_contains(H::StraightFlush, H::Straight));
-        assert!(!hand_contains(H::HighCard, H::OnePair));
-    }
-}

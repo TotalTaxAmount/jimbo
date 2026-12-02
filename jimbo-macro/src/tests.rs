@@ -1,7 +1,6 @@
 use balatro_rs::{
     available::Available,
     card::{Card, Suit, Value},
-    config::Config as GameConfig,
     consumable::Consumable,
     deck::Deck,
     joker::{Dna, Jokers, TradingCard},
@@ -12,18 +11,7 @@ use balatro_rs::{
 
 use super::*;
 
-fn blind_game(jokers: Vec<Jokers>, stage: Stage) -> Game {
-    let mut game = Game::new(GameConfig::new());
-    game.stage = stage;
-    game.blind = Some(Blind::Small);
-    game.available = Available::from_cards(vec![
-        (Card::new(Value::Ace, Suit::Heart), false),
-        (Card::new(Value::King, Suit::Club), false),
-    ]);
-    game.deck = Deck::new();
-    game.jokers = jokers;
-    game
-}
+use crate::test_support::blind_game_with;
 
 fn dna() -> Jokers {
     Jokers::Dna(Dna::default())
@@ -35,7 +23,7 @@ fn trading_card() -> Jokers {
 
 #[test]
 fn dna_on_the_first_hand_requests_a_one_card_play() {
-    let game = blind_game(vec![dna()], Stage::Blind(Blind::Small));
+    let game = blind_game_with(vec![dna()], Stage::Blind(Blind::Small));
     assert_eq!(game.hands_played_this_round, 0);
     assert_eq!(
         Macro::default().blind_intent(&game),
@@ -48,14 +36,14 @@ fn dna_on_the_first_hand_requests_a_one_card_play() {
 
 #[test]
 fn dna_after_the_first_hand_requests_no_intent() {
-    let mut game = blind_game(vec![dna()], Stage::Blind(Blind::Small));
+    let mut game = blind_game_with(vec![dna()], Stage::Blind(Blind::Small));
     game.hands_played_this_round = 1;
     assert_eq!(Macro::default().blind_intent(&game), None);
 }
 
 #[test]
 fn trading_card_on_the_first_discard_requests_a_one_card_discard() {
-    let game = blind_game(vec![trading_card()], Stage::Blind(Blind::Small));
+    let game = blind_game_with(vec![trading_card()], Stage::Blind(Blind::Small));
     assert_eq!(
         game.discards_remaining,
         game.discards_per_round(),
@@ -72,14 +60,14 @@ fn trading_card_on_the_first_discard_requests_a_one_card_discard() {
 
 #[test]
 fn trading_card_after_the_first_discard_requests_no_intent() {
-    let mut game = blind_game(vec![trading_card()], Stage::Blind(Blind::Small));
+    let mut game = blind_game_with(vec![trading_card()], Stage::Blind(Blind::Small));
     game.discards_remaining -= 1;
     assert_eq!(Macro::default().blind_intent(&game), None);
 }
 
 #[test]
 fn dna_wins_over_trading_card_on_the_first_hand() {
-    let game = blind_game(vec![dna(), trading_card()], Stage::Blind(Blind::Small));
+    let game = blind_game_with(vec![dna(), trading_card()], Stage::Blind(Blind::Small));
     assert_eq!(
         Macro::default().blind_intent(&game),
         Some(BlindIntent::Setup {
@@ -92,16 +80,16 @@ fn dna_wins_over_trading_card_on_the_first_hand() {
 
 #[test]
 fn non_blind_stages_and_unrelated_jokers_request_no_intent() {
-    let shop = blind_game(vec![dna(), trading_card()], Stage::Shop());
+    let shop = blind_game_with(vec![dna(), trading_card()], Stage::Shop());
     assert_eq!(Macro::default().blind_intent(&shop), None);
 
-    let unrelated = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+    let unrelated = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
     assert_eq!(Macro::default().blind_intent(&unrelated), None);
 }
 
 #[test]
 fn blind_consumable_picks_a_target_tarot_with_legal_targets() {
-    let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+    let mut game = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
     // Three Diamonds plus two off-suit cards: The Star completes the flush.
     game.available = Available::from_cards(
         [
@@ -134,7 +122,7 @@ fn blind_consumable_picks_a_target_tarot_with_legal_targets() {
 
 #[test]
 fn blind_consumable_skips_a_dead_fool() {
-    let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+    let mut game = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
     game.consumables = vec![Consumable::Tarot(Tarot::Fool)];
     assert_eq!(Macro::default().blind_consumable(&game), None);
 
@@ -151,7 +139,7 @@ fn blind_consumable_skips_a_dead_fool() {
 
 #[test]
 fn blind_consumable_prefers_death_over_weaker_target_tarots() {
-    let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+    let mut game = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
     game.consumables = vec![
         Consumable::Tarot(Tarot::Star),
         Consumable::Tarot(Tarot::Death),
@@ -171,7 +159,7 @@ fn blind_consumable_prefers_death_over_weaker_target_tarots() {
 
 #[test]
 fn blind_consumable_picks_hanged_man_when_it_is_the_best() {
-    let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+    let mut game = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
     // The Hanged Man only thins a deck with room to spare; a full deck makes
     // it a real effect again instead of a self-destructive one.
     game.deck = Deck::default();
@@ -189,7 +177,7 @@ fn blind_consumable_picks_hanged_man_when_it_is_the_best() {
 
 #[test]
 fn blind_consumable_picks_a_target_spectral() {
-    let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+    let mut game = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
     game.consumables = vec![Consumable::Spectral(Spectral::Talisman)];
 
     let action = Macro::default()
@@ -204,7 +192,7 @@ fn blind_consumable_picks_a_target_spectral() {
 
 #[test]
 fn blind_consumable_is_none_outside_a_blind_or_with_no_consumables() {
-    let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+    let mut game = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
     assert_eq!(Macro::default().blind_consumable(&game), None);
 
     game.consumables = vec![Consumable::Tarot(Tarot::Star)];

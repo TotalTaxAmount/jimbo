@@ -4,6 +4,7 @@ use balatro_rs::card::{Card, Suit, Value};
 
 use super::*;
 use crate::rollout::Trial;
+use crate::test_support::*;
 use crate::worlds::aggregate_evaluations;
 use crate::*;
 

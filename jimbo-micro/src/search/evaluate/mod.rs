@@ -315,3 +315,6 @@ pub(crate) fn log_top_lines(roots: &[RootCandidate], stats: &[Stats], chosen: Op
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

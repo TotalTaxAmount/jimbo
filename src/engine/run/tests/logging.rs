@@ -65,9 +65,9 @@ fn logged_run_writes_shop_blind_and_terminal_records() {
         .map(|line| serde_json::from_str(line).expect("valid JSONL"))
         .collect();
     assert!(
-        records
-            .iter()
-            .all(|record| record["schema_version"] == crate::engine::macros::logging::SCHEMA_VERSION)
+        records.iter().all(
+            |record| record["schema_version"] == crate::engine::macros::logging::SCHEMA_VERSION
+        )
     );
     assert!(
         records

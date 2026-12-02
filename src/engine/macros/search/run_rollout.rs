@@ -10,9 +10,7 @@ use crate::engine::{
     Macro,
     macros::Exploration,
     micro::Micro,
-    run::{
-        RunConfig, RunError, RunOutcome, apply_micro_plan, play_run_logged,
-    },
+    run::{RunConfig, RunError, RunOutcome, apply_micro_plan, play_run_logged},
 };
 
 /// Play `game` to the end with `macros` choosing macro actions and `micro`

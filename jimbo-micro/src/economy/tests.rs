@@ -10,6 +10,7 @@ use balatro_rs::{
 
 use super::*;
 use crate::economy::farm_rank_allowed;
+use crate::test_support::*;
 use crate::*;
 
 #[test]

@@ -657,4 +657,4 @@ const JOKER_WORLD_DOMAIN: u64 = 0xA3B1_95F0_2C7E_11D9;
 const TOP_LINE_LOG_LIMIT: usize = 8;
 
 #[cfg(test)]
-mod tests;
+mod test_support;

@@ -199,7 +199,7 @@ fn recursive_actions_include_the_last_hand_rank() {
                 .iter()
                 .filter_map(|card| hand.iter().position(|candidate| candidate.id == card.id))
                 .collect();
-            super::super::play_rank(&game, &hand, &indices) == Some(HandRank::OnePair)
+            crate::play_rank(&game, &hand, &indices) == Some(HandRank::OnePair)
         });
 
     assert!(repeats_pair);

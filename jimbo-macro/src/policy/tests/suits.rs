@@ -2,6 +2,8 @@
 
 use super::*;
 
+use balatro_rs::rank::HandRank as H;
+
 #[test]
 fn primary_suit_counts_deck_and_joker_synergy() {
     let mut game = test_game();
@@ -139,4 +141,12 @@ fn pack_action_skips_off_suit_tarots() {
         pack_action(&off_suit),
         Some(MacroAction::PickPackCard { index: 0, .. })
     ));
+}
+
+#[test]
+fn hand_requirements_include_stronger_compatible_hands() {
+    assert!(hand_contains(H::FullHouse, H::OnePair));
+    assert!(hand_contains(H::FlushHouse, H::TwoPair));
+    assert!(hand_contains(H::StraightFlush, H::Straight));
+    assert!(!hand_contains(H::HighCard, H::OnePair));
 }

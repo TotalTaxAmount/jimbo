@@ -1,8 +1,3 @@
-use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
-
 use balatro_rs::{
     available::Available,
     card::{Card, Suit, Value},
@@ -14,21 +9,7 @@ use balatro_rs::{
 
 use super::*;
 use crate::engine::macros::legal_actions::legal_macro_actions;
-use crate::test_support::shop_game;
-
-static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
-
-fn temp_path(label: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let unique = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "jimbo-transition-{label}-{}-{nanos}-{unique}.jsonl",
-        std::process::id()
-    ))
-}
+use crate::test_support::{shop_game, temp_path};
 
 fn hidden_hand_game() -> Game {
     let hidden = Card::new(Value::Ace, Suit::Heart);

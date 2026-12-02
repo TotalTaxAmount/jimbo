@@ -4,6 +4,7 @@ use balatro_rs::{
 };
 
 use super::*;
+use crate::test_support::*;
 use crate::*;
 
 #[test]

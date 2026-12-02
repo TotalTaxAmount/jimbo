@@ -18,15 +18,17 @@ pub(crate) use self::consumables::{
     CONSTELLATION_PLANET_BONUS, best_consumable, best_direct_consumable, planet_score, tarot_score,
 };
 #[cfg(test)]
+pub(crate) use self::evaluation::{evaluate_build, evaluate_lineup};
+#[cfg(test)]
 pub(crate) use self::jokers::{MIN_JOKER_SCORE, joker_score, joker_state_adj};
 #[cfg(test)]
 pub(crate) use self::packs::{
     HOLOGRAM_PLAYING_CARD_SCORE, best_pack, pack_content_base, pack_score,
 };
 #[cfg(test)]
-pub(crate) use self::shop::{best_joker, best_voucher, voucher_score};
+pub(crate) use self::shop::{affordable, best_joker, best_voucher, voucher_score};
 #[cfg(test)]
-pub(crate) use self::suits::primary_suit;
+pub(crate) use self::suits::{hand_contains, primary_suit};
 
 #[cfg(test)]
 mod tests;

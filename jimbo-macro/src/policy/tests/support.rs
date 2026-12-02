@@ -49,13 +49,6 @@ pub(super) fn open_pack(game: &mut Game, contents: Vec<PackContent>, picks_remai
     });
 }
 
-pub(super) fn shop_game(money: usize) -> Game {
-    let mut game = test_game();
-    game.money = money;
-    game.stage = Stage::Shop();
-    game
-}
-
 pub(super) fn pack(category: PackCategory, contents: Vec<PackContent>) -> Pack {
     Pack {
         category,

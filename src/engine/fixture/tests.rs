@@ -1,9 +1,4 @@
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::fs;
 
 use balatro_rs::{
     available::Available,
@@ -12,21 +7,7 @@ use balatro_rs::{
 };
 
 use super::*;
-use crate::engine::run::new_run;
-
-static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
-
-fn temp_dir() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let unique = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "jimbo-fixture-{}-{nanos}-{unique}",
-        std::process::id()
-    ))
-}
+use crate::{engine::run::new_run, test_support::temp_dir};
 
 fn blind_game(seed: u64) -> Game {
     let mut game = new_run(seed, 1);
@@ -43,7 +24,7 @@ fn blind_game(seed: u64) -> Game {
 
 #[test]
 fn fixture_round_trips_a_blind_state() {
-    let dir = temp_dir();
+    let dir = temp_dir("save");
     let path = dir.join("fixture.json");
     let game = blind_game(0x5EED);
     let fixture = RunFixture::from_game("round-trip", 0x5EED, 1, game, "unit test");
@@ -70,7 +51,7 @@ fn fixture_round_trips_a_blind_state() {
 
 #[test]
 fn missing_fixture_reports_the_path() {
-    let path = temp_dir().join("missing.json");
+    let path = temp_dir("missing").join("missing.json");
     let error = RunFixture::load(&path).expect_err("missing file");
     assert!(error.contains("read fixture"), "{error}");
     assert!(error.contains("missing.json"), "{error}");
@@ -78,7 +59,7 @@ fn missing_fixture_reports_the_path() {
 
 #[test]
 fn malformed_fixture_is_rejected() {
-    let dir = temp_dir();
+    let dir = temp_dir("save");
     fs::create_dir_all(&dir).expect("dir");
     let path = dir.join("bad.json");
     fs::write(&path, "{ not json").expect("write");

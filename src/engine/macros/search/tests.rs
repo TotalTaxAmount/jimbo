@@ -1,10 +1,4 @@
-use balatro_rs::{
-    config::Config as GameConfig,
-    game::Game,
-    joker::{Jokers, TheJoker},
-    shop::ShopOffer,
-    stage::Stage,
-};
+use balatro_rs::{config::Config as GameConfig, game::Game, stage::Stage};
 
 use super::*;
 use super::{
@@ -13,30 +7,9 @@ use super::{
 };
 use crate::{
     config::MicroConfig,
-    engine::{
-        Macro, MacroAction,
-        macros::legal_actions::legal_macro_actions,
-        micro::Micro,
-        run::{RunConfig, new_run},
-    },
+    engine::{Macro, MacroAction, macros::legal_actions::legal_macro_actions, run::RunConfig},
+    test_support::{seeded_shop_game, tiny_micro},
 };
-
-fn micro() -> Micro {
-    Micro::with_config(MicroConfig {
-        worlds: 1,
-        recursive_depth: 0,
-        search_budget_ms: None,
-        joint_budget_ms: None,
-        order_budget_ms: None,
-        top_plays: 1,
-        joint_candidates: 0,
-        rank_candidates: 0,
-        root_candidates: 1,
-        next_rank_actions: 0,
-        parallel: false,
-        ..MicroConfig::default()
-    })
-}
 
 fn tiny_config(rollouts: usize) -> SearchConfig {
     SearchConfig {
@@ -45,19 +18,6 @@ fn tiny_config(rollouts: usize) -> SearchConfig {
         max_steps: 2,
         ..SearchConfig::default()
     }
-}
-
-fn shop_game(seed: u64) -> Game {
-    let mut game = new_run(seed, 1);
-    game.stage = Stage::Shop();
-    game.money = 20;
-    game.reroll_cost = 3;
-    game.shop.jokers.push(ShopOffer::with_cost(
-        Jokers::TheJoker(TheJoker::default()),
-        4,
-        false,
-    ));
-    game
 }
 
 fn stats(action: MacroAction, lower: f64, mean_win: f64, mean_all: f64) -> ActionSearchStats {
@@ -274,8 +234,8 @@ fn cap_ten_promotion_prefers_the_game_win() {
 
 #[test]
 fn search_returns_a_legal_action_with_stats() {
-    let game = shop_game(0x5EED);
-    let micro = micro();
+    let game = seeded_shop_game(0x5EED);
+    let micro = tiny_micro();
     let macros = Macro::default();
     let search = MacroSearch::new(&micro, &macros, tiny_config(1));
     let decision = search.choose(&game).expect("shop has legal actions");
@@ -325,7 +285,7 @@ fn common_random_numbers_pair_trials_across_actions() {
 
 #[test]
 fn dead_actions_are_pruned_before_rollouts() {
-    let game = shop_game(0x5EED);
+    let game = seeded_shop_game(0x5EED);
     assert!(!can_execute(&game, &MacroAction::BuyJoker(9)));
     assert!(can_execute(&game, &MacroAction::LeaveShop));
 }
@@ -470,8 +430,8 @@ fn promotion_ranks_by_bound_then_depth_then_order() {
 
 #[test]
 fn halving_promotes_the_top_half_and_extends_only_them() {
-    let game = shop_game(0x5EED);
-    let micro = micro();
+    let game = seeded_shop_game(0x5EED);
+    let micro = tiny_micro();
     let macros = Macro::default();
     let config = SearchConfig {
         rollouts_per_action: 2,
@@ -528,8 +488,8 @@ fn promotion_count_for(decision: &SearchDecision, keep_fraction: f64) -> usize {
 
 #[test]
 fn halving_with_zero_extra_rollouts_keeps_stage_one_only() {
-    let game = shop_game(0x5EED);
-    let micro = micro();
+    let game = seeded_shop_game(0x5EED);
+    let micro = tiny_micro();
     let macros = Macro::default();
     let config = SearchConfig {
         rollouts_per_action: 2,
@@ -557,8 +517,8 @@ fn halving_with_zero_extra_rollouts_keeps_stage_one_only() {
 
 #[test]
 fn halving_disabled_keeps_every_action_eligible() {
-    let game = shop_game(0x5EED);
-    let micro = micro();
+    let game = seeded_shop_game(0x5EED);
+    let micro = tiny_micro();
     let macros = Macro::default();
     let config = SearchConfig {
         rollouts_per_action: 1,
@@ -593,8 +553,8 @@ fn selection_is_restricted_to_promoted_actions() {
 
 #[test]
 fn search_is_deterministic_with_unlimited_micro_budgets() {
-    let game = shop_game(0xCAFE);
-    let micro = micro();
+    let game = seeded_shop_game(0xCAFE);
+    let micro = tiny_micro();
     let macros = Macro::default();
     let search = MacroSearch::new(&micro, &macros, tiny_config(2));
     let first = search.choose(&game).expect("first decision");
@@ -616,8 +576,8 @@ fn search_is_deterministic_with_unlimited_micro_budgets() {
 fn parallel_and_serial_search_agree_on_deep_rollouts() {
     // Long enough to reach at least one later shop and exercise the
     // fork's global card/Joker id minting.
-    let game = shop_game(0x5EED);
-    let micro = micro();
+    let game = seeded_shop_game(0x5EED);
+    let micro = tiny_micro();
     let macros = Macro::default();
     let base = SearchConfig {
         rollouts_per_action: 2,
@@ -690,7 +650,7 @@ fn common_random_numbers_pair_stage_two_trials_across_survivors() {
 fn no_legal_actions_returns_none() {
     let mut game = Game::new(GameConfig::new());
     game.stage = Stage::End(balatro_rs::stage::End::Lose);
-    let micro = micro();
+    let micro = tiny_micro();
     let macros = Macro::default();
     let search = MacroSearch::new(&micro, &macros, tiny_config(1));
     assert!(search.choose(&game).is_none());
@@ -698,8 +658,8 @@ fn no_legal_actions_returns_none() {
 
 #[test]
 fn rollout_uses_micro_without_panicking() {
-    let game = shop_game(0x1234);
-    let micro = micro();
+    let game = seeded_shop_game(0x1234);
+    let micro = tiny_micro();
     let macros = Macro::default();
     let config = RunConfig {
         ante_cap: 1,

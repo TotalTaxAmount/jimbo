@@ -3,7 +3,7 @@ use balatro_rs::{
     stage::Blind,
 };
 
-use super::*;
+use crate::test_support::*;
 use crate::*;
 
 #[test]

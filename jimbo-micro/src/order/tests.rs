@@ -9,6 +9,7 @@ use itertools::Itertools;
 use super::*;
 use crate::candidates::{compare_money, compare_scores};
 use crate::search::roots::cash_if_clears;
+use crate::test_support::*;
 use crate::*;
 
 #[test]

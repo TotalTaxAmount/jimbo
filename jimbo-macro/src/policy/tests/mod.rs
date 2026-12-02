@@ -22,10 +22,12 @@ use balatro_rs::{
 };
 
 use crate::MacroAction;
+use crate::test_support::shop_game;
 
 use super::*;
 
 mod consumables;
+mod evaluation;
 mod jokers;
 mod packs;
 mod shop;

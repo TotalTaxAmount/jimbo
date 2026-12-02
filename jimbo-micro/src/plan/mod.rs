@@ -553,3 +553,6 @@ fn lowest_keep_indices(hand: &[Card], count: usize, essential: &[usize]) -> Vec<
     indices.sort_unstable();
     indices
 }
+
+#[cfg(test)]
+mod tests;

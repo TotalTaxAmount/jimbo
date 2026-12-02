@@ -211,3 +211,11 @@ fn known_neutral_joker_is_not_bought_for_its_tier() {
         "Throwback with zero skips is known to be neutral"
     );
 }
+
+#[test]
+fn floor_allows_spending_last_dollar_when_zero() {
+    assert!(affordable(5, 5, 0));
+    assert!(!affordable(5, 5, 1));
+    assert!(!affordable(6, 5, 0));
+    assert!(affordable(0, 0, 5));
+}

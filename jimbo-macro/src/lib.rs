@@ -13,20 +13,20 @@
 //! The root `jimbo` crate layers the transition logger and Monte Carlo search
 //! on top because both need the run loop.
 
-mod macro_action;
-pub mod legal_actions;
 pub mod exploration;
+pub mod legal_actions;
+mod macro_action;
 pub mod observation;
 pub mod policy;
 #[cfg(test)]
 mod test_support;
 mod util;
 
-pub use macro_action::{MacroAction, consumable_target_range, content_targets, validate_targets};
+pub use exploration::{Choice, Exploration};
 pub use legal_actions::{
     LegalActionRecord, legal_action_index, legal_action_records, legal_macro_actions, legal_mask,
 };
-pub use exploration::{Choice, Exploration};
+pub use macro_action::{MacroAction, consumable_target_range, content_targets, validate_targets};
 pub use observation::{
     CurrentBlindObs, LastBlindFeedback, LastBlindObs, MacroObservation, MicroContext,
     MicroContextObs, MicroEstimate, observation_schema_name, observation_schema_version,

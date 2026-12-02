@@ -419,3 +419,6 @@ impl Micro {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

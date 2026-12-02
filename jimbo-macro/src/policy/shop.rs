@@ -480,16 +480,3 @@ fn hologram_playing_card(game: &Game, floor: usize) -> Option<usize> {
         .max_by_key(|(index, value)| (*value, *index))
         .map(|(index, _)| index)
 }
-
-#[cfg(test)]
-mod heuristic_regression_tests {
-    use super::affordable;
-
-    #[test]
-    fn floor_allows_spending_last_dollar_when_zero() {
-        assert!(affordable(5, 5, 0));
-        assert!(!affordable(5, 5, 1));
-        assert!(!affordable(6, 5, 0));
-        assert!(affordable(0, 0, 5));
-    }
-}

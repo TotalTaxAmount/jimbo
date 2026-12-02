@@ -1,74 +1,17 @@
 use balatro_rs::{
-    available::Available,
-    card::{Card, Suit, Value},
-    config::Config,
-    consumable::Consumable,
-    deck::Deck,
     joker::{Jokers, TheJoker},
-    pack::{OpenPackState, PackContent},
-    planet::Planets,
-    shop::ShopOffer,
-    stage::{Blind, Stage},
+    pack::PackContent,
+    stage::Blind,
     tarot::Tarot,
 };
 
 use super::*;
 
-fn shop_game() -> Game {
-    let mut game = Game::new(Config::new());
-    game.stage = Stage::Shop();
-    game.money = 100;
-    game.reroll_cost = 5;
-    game.shop.jokers.push(ShopOffer::with_cost(
-        Jokers::TheJoker(TheJoker::default()),
-        4,
-        false,
-    ));
-    game.shop.consumables.push(ShopOffer::with_cost(
-        Consumable::Planet(Planets::Mercury),
-        3,
-        false,
-    ));
-    game.jokers.push(Jokers::TheJoker(TheJoker::default()));
-    game.consumables.push(Consumable::Planet(Planets::Mars));
-    game
-}
-
-fn open_pack_game() -> Game {
-    let mut game = Game::new(Config::new());
-    game.stage = Stage::PackOpen();
-    game.deck = Deck::new();
-    game.available = Available::from_cards(
-        [
-            Card::new(Value::Ace, Suit::Spade),
-            Card::new(Value::King, Suit::Heart),
-            Card::new(Value::Queen, Suit::Club),
-        ]
-        .into_iter()
-        .map(|card| (card, false))
-        .collect(),
-    );
-    game.open_pack = Some(OpenPackState {
-        contents: vec![
-            PackContent::Tarot(Tarot::Star),
-            PackContent::Joker(Jokers::TheJoker(TheJoker::default())),
-        ],
-        picks_remaining: 1,
-        description: "test pack".to_string(),
-    });
-    game
-}
-
-fn blind_game() -> Game {
-    let mut game = Game::new(Config::new());
-    game.stage = Stage::Blind(Blind::Small);
-    game.blind = Some(Blind::Small);
-    game
-}
+use crate::test_support::{blind_game, open_pack_game, stocked_shop_game};
 
 #[test]
 fn epsilon_one_only_samples_legal_actions_and_covers_exploration_paths() {
-    let game = shop_game();
+    let game = stocked_shop_game();
     let legal = legal_macro_actions(&game);
     assert!(legal.len() > 4);
     let mut saw_sell_joker = false;
@@ -98,7 +41,10 @@ fn epsilon_one_only_samples_legal_actions_and_covers_exploration_paths() {
     assert!(saw_use_consumable, "exploration never used a consumable");
     assert!(saw_reroll, "exploration never rerolled");
 
-    let game = open_pack_game();
+    let game = open_pack_game(vec![
+        PackContent::Tarot(Tarot::Star),
+        PackContent::Joker(Jokers::TheJoker(TheJoker::default())),
+    ]);
     let legal = legal_macro_actions(&game);
     let mut saw_target_pick = false;
     let mut saw_plain_pick = false;
@@ -124,7 +70,7 @@ fn epsilon_one_only_samples_legal_actions_and_covers_exploration_paths() {
 
 #[test]
 fn same_seed_and_run_id_reproduce_the_action_sequence() {
-    let game = shop_game();
+    let game = stocked_shop_game();
     let sequence = |run_id: &str| -> Vec<MacroAction> {
         (0..64)
             .map(|step| {
@@ -140,7 +86,7 @@ fn same_seed_and_run_id_reproduce_the_action_sequence() {
 
 #[test]
 fn labeled_choice_reports_sampler_provenance() {
-    let game = shop_game();
+    let game = stocked_shop_game();
     let policy = Some(MacroAction::LeaveShop);
 
     let mut rng = exploration_rng(0xABBA, "labeled-run", 0);
@@ -165,7 +111,7 @@ fn labeled_choice_reports_sampler_provenance() {
 
 #[test]
 fn disabled_exploration_returns_the_policy_action() {
-    let game = shop_game();
+    let game = stocked_shop_game();
     let exploration = Exploration::disabled();
     assert!(!exploration.is_active());
     assert_eq!(

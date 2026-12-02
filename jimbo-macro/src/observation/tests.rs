@@ -2,36 +2,15 @@ use balatro_rs::{
     available::Available,
     card::{Card, Suit, Value},
     config::Config,
-    consumable::Consumable,
     deck::Deck,
     game::Game,
-    joker::{Jokers, TheJoker},
     rank::HandRank,
-    shop::ShopOffer,
     stage::{Blind, Stage},
-    tarot::Tarot,
-    voucher::Voucher,
 };
 
 use super::*;
 
-fn blind_game() -> Game {
-    let mut game = Game::new(Config::new());
-    game.stage = Stage::Blind(Blind::Small);
-    game.blind = Some(Blind::Small);
-    game.deck = Deck::new();
-    game.available = Available::from_cards(
-        [
-            Card::new(Value::Ace, Suit::Heart),
-            Card::new(Value::King, Suit::Heart),
-            Card::new(Value::Queen, Suit::Club),
-        ]
-        .into_iter()
-        .map(|card| (card, false))
-        .collect(),
-    );
-    game
-}
+use crate::test_support::{blind_game, voucher_shop_game};
 
 fn sample_context() -> MicroContext {
     MicroContext {
@@ -50,29 +29,9 @@ fn sample_context() -> MicroContext {
     }
 }
 
-fn shop_game() -> Game {
-    let mut game = Game::new(Config::new());
-    game.stage = Stage::Shop();
-    game.money = 12;
-    game.shop.jokers.push(ShopOffer::with_cost(
-        Jokers::TheJoker(TheJoker::default()),
-        4,
-        false,
-    ));
-    game.shop
-        .vouchers
-        .push(ShopOffer::with_cost(Voucher::Grabber, 10, false));
-    game.shop.consumables.push(ShopOffer::with_cost(
-        Consumable::Tarot(Tarot::Hermit),
-        3,
-        false,
-    ));
-    game
-}
-
 #[test]
 fn observation_round_trips_through_json() {
-    let game = shop_game();
+    let game = voucher_shop_game();
     let observation = MacroObservation::from_game(&game);
     let line = observation.to_json_line().expect("serialize");
     let decoded: MacroObservation = serde_json::from_str(&line).expect("deserialize");
@@ -86,7 +45,7 @@ fn observation_round_trips_through_json() {
 
 #[test]
 fn observation_v3_round_trips_with_setup_and_micro_context() {
-    let mut game = shop_game();
+    let mut game = voucher_shop_game();
     game.config.deck = balatro_types::DeckVariant::Blue;
     game.config.stake = balatro_types::Stake::Red;
     game.deck_variant = balatro_types::DeckVariant::Blue;
@@ -121,7 +80,7 @@ fn observation_v3_round_trips_with_setup_and_micro_context() {
 
 #[test]
 fn version_two_observation_without_setup_defaults_to_red_white() {
-    let observation = MacroObservation::from_game(&shop_game());
+    let observation = MacroObservation::from_game(&voucher_shop_game());
     let mut value = serde_json::to_value(&observation).expect("json value");
     value["schema_version"] = serde_json::json!(2);
     value.as_object_mut().expect("object").remove("deck");
@@ -135,7 +94,7 @@ fn version_two_observation_without_setup_defaults_to_red_white() {
 
 #[test]
 fn version_one_observation_without_micro_context_is_empty() {
-    let game = shop_game();
+    let game = voucher_shop_game();
     let observation = MacroObservation::from_game_with_context(&game, Some(&sample_context()));
     let mut value = serde_json::to_value(&observation).expect("json value");
     value["schema_version"] = serde_json::json!(1);
@@ -157,7 +116,7 @@ fn version_one_observation_without_micro_context_is_empty() {
 fn micro_context_is_phase_gated() {
     let context = sample_context();
 
-    let shop = MacroObservation::from_game_with_context(&shop_game(), Some(&context));
+    let shop = MacroObservation::from_game_with_context(&voucher_shop_game(), Some(&context));
     assert!(shop.micro_context.last_blind.is_some());
     assert!(shop.micro_context.current_blind.is_none());
 
@@ -177,7 +136,7 @@ fn micro_context_is_phase_gated() {
     assert_eq!(current.p_clear, Some(0.5));
     assert_eq!(current.expected_cash, Some(2.0));
 
-    let mut end_game = shop_game();
+    let mut end_game = voucher_shop_game();
     end_game.stage = Stage::End(balatro_rs::stage::End::Lose);
     let end = MacroObservation::from_game_with_context(&end_game, Some(&context));
     assert!(end.micro_context.last_blind.is_none());
@@ -217,7 +176,7 @@ fn hidden_hand_card_identity_is_absent() {
 
 #[test]
 fn shop_observation_carries_key_fields() {
-    let observation = MacroObservation::from_game(&shop_game());
+    let observation = MacroObservation::from_game(&voucher_shop_game());
     assert_eq!(observation.stage, "shop");
     assert_eq!(observation.ante, 1);
     assert_eq!(observation.money, 12);

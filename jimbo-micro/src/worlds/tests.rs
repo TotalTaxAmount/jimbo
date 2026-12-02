@@ -8,6 +8,7 @@ use rand::{SeedableRng, seq::SliceRandom};
 
 use super::*;
 use crate::WORLD_DOMAIN;
+use crate::test_support::*;
 use crate::worlds::splitmix64;
 use crate::*;
 
