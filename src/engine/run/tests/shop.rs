@@ -7,7 +7,7 @@ use super::super::*;
 use super::*;
 
 #[test]
-fn buys_a_joker_and_leaves_the_shop() {
+fn buys_a_joker_and_keeps_shopping() {
     let mut game = shop_game(20);
     game.shop.jokers.push(joker_offer(4));
 
@@ -17,8 +17,8 @@ fn buys_a_joker_and_leaves_the_shop() {
 
     assert_eq!(game.money, 16);
     assert_eq!(game.jokers.len(), 1);
-    // Nothing left worth buying: the policy leaves.
-    assert_eq!(shop_action(&game), None);
+    // Teacher 3 keeps searching for upgrades while a slot is open.
+    assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
     MacroAction::LeaveShop
         .execute_sim(&mut game)
         .expect("leave shop");
@@ -29,7 +29,10 @@ fn respects_the_interest_floor_and_free_slots() {
     // $4 purchase from $7 would leave $3, below the $5 boundary.
     let mut game = shop_game(7);
     game.shop.jokers.push(joker_offer(4));
-    assert_eq!(shop_action(&game), None);
+    assert!(
+        !matches!(shop_action(&game), Some(MacroAction::BuyJoker(_))),
+        "the floor must block the purchase"
+    );
 
     // A free joker is always acceptable.
     game.shop.jokers.push(ShopOffer::with_cost(
@@ -45,7 +48,10 @@ fn respects_the_interest_floor_and_free_slots() {
         .map(|_| Jokers::TheJoker(TheJoker::default()))
         .collect();
     full.shop.jokers.push(joker_offer(0));
-    assert_eq!(shop_action(&full), None);
+    assert!(
+        !matches!(shop_action(&full), Some(MacroAction::BuyJoker(_))),
+        "a full lineup must not buy another Joker"
+    );
 }
 #[test]
 fn picks_a_qualifying_joker() {
@@ -53,7 +59,6 @@ fn picks_a_qualifying_joker() {
     game.shop.jokers.push(joker_offer(8));
     game.shop.jokers.push(joker_offer(3));
     game.shop.jokers.push(joker_offer(5));
-    // The policy scores the Joker, not the listed price; equal Jokers tie
-    // on the last shelf slot.
-    assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(2)));
+    // Equal Jokers tie on gain; Teacher 3 breaks the tie by effective cost.
+    assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(1)));
 }

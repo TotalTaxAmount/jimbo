@@ -130,7 +130,7 @@ fn blind_consumable_runs_before_micro_and_keeps_the_next_step() {
     let path = temp_log_path();
     let mut logger = TransitionLogger::create(&path).expect("create log");
     let mut game = blind_setup_game(Jokers::TheJoker(TheJoker::default()));
-    game.consumables = vec![Consumable::Tarot(Tarot::Star)];
+    game.consumables = vec![Consumable::Tarot(Tarot::Temperance)];
     let mut micro_calls = 0usize;
 
     let outcome = play_run_logged(
