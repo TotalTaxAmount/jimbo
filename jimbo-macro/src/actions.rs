@@ -26,6 +26,7 @@ use balatro_rs::{
     joker::Jokers,
     pack::{PackCategory, PackContent},
     stage::{Blind, Stage},
+    tarot::Tarot,
 };
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
@@ -157,11 +158,15 @@ fn blind_actions(game: &Game) -> Vec<MacroAction> {
     let hand_len = game.available.cards().len();
     let mut actions = Vec::new();
     for (index, consumable) in game.consumables.iter().enumerate() {
-        if !matches!(consumable, Consumable::Tarot(_) | Consumable::Spectral(_)) {
+        if !matches!(
+            consumable,
+            Consumable::Tarot(_) | Consumable::Spectral(_) | Consumable::Planet(_)
+        ) {
             continue;
         }
         let (min_targets, max_targets) = consumable_target_range(consumable);
-        for targets in target_combinations(hand_len, min_targets, max_targets) {
+        let ordered = matches!(consumable, Consumable::Tarot(Tarot::Death));
+        for targets in target_combinations(hand_len, min_targets, max_targets, ordered) {
             actions.push(MacroAction::UseConsumable { index, targets });
         }
     }
@@ -180,7 +185,8 @@ fn pack_actions(game: &Game) -> Vec<MacroAction> {
             continue;
         }
         let (min_targets, max_targets) = content_targets(content);
-        for targets in target_combinations(hand_len, min_targets, max_targets) {
+        let ordered = matches!(content, PackContent::Tarot(Tarot::Death));
+        for targets in target_combinations(hand_len, min_targets, max_targets, ordered) {
             actions.push(MacroAction::PickPackCard { index, targets });
         }
     }
@@ -189,7 +195,12 @@ fn pack_actions(game: &Game) -> Vec<MacroAction> {
 }
 
 /// Target combinations in ascending cardinality/lexicographic order.
-fn target_combinations(hand_len: usize, min_targets: usize, max_targets: usize) -> Vec<Vec<usize>> {
+fn target_combinations(
+    hand_len: usize,
+    min_targets: usize,
+    max_targets: usize,
+    ordered: bool,
+) -> Vec<Vec<usize>> {
     let max_targets = max_targets.min(hand_len);
     if max_targets == 0 {
         return if min_targets == 0 {
@@ -201,9 +212,15 @@ fn target_combinations(hand_len: usize, min_targets: usize, max_targets: usize) 
     if min_targets > max_targets {
         return Vec::new();
     }
-    (min_targets..=max_targets)
-        .flat_map(|count| (0..hand_len).combinations(count))
-        .collect()
+    if ordered {
+        (min_targets..=max_targets)
+            .flat_map(|count| (0..hand_len).permutations(count))
+            .collect()
+    } else {
+        (min_targets..=max_targets)
+            .flat_map(|count| (0..hand_len).combinations(count))
+            .collect()
+    }
 }
 
 fn usable_consumable(index: usize, consumable: &Consumable) -> Option<MacroAction> {

@@ -351,3 +351,68 @@ fn enumeration_is_deterministic_and_indices_are_in_range() {
     let position = legal_action_index(&first, &MacroAction::LeaveShop).expect("leave");
     assert_eq!(first[position], MacroAction::LeaveShop);
 }
+
+#[test]
+fn death_pack_lists_both_target_orders() {
+    let game = open_pack_game(vec![PackContent::Tarot(Tarot::Death)]);
+    let actions = legal_macro_actions(&game);
+
+    for targets in [vec![0, 1], vec![1, 0]] {
+        let action = MacroAction::PickPackCard { index: 0, targets };
+        assert!(
+            actions.contains(&action),
+            "missing Death target order {action:?}"
+        );
+        assert!(
+            legal_action_index(&actions, &action).is_some(),
+            "ordered Death action must have a legal index"
+        );
+    }
+}
+
+#[test]
+fn death_use_lists_both_target_orders() {
+    let mut game = blind_game();
+    game.consumables = vec![Consumable::Tarot(Tarot::Death)];
+    let actions = legal_macro_actions(&game);
+
+    for targets in [vec![0, 1], vec![1, 0]] {
+        let action = MacroAction::UseConsumable { index: 0, targets };
+        assert!(
+            actions.contains(&action),
+            "missing Death target order {action:?}"
+        );
+        assert!(
+            legal_action_index(&actions, &action).is_some(),
+            "ordered Death action must have a legal index"
+        );
+    }
+}
+
+#[test]
+fn unordered_tarots_keep_sorted_combinations_only() {
+    let game = open_pack_game(vec![PackContent::Tarot(Tarot::Star)]);
+    let actions = legal_macro_actions(&game);
+
+    let ordered = MacroAction::PickPackCard {
+        index: 0,
+        targets: vec![1, 0],
+    };
+    assert!(
+        !actions.contains(&ordered),
+        "Star targets are order-insensitive; do not enumerate permutations"
+    );
+}
+
+#[test]
+fn blind_actions_include_held_planets() {
+    let mut game = blind_game();
+    game.consumables = vec![Consumable::Planet(balatro_rs::planet::Planets::Mars)];
+    let actions = legal_macro_actions(&game);
+    let action = MacroAction::UseConsumable {
+        index: 0,
+        targets: Vec::new(),
+    };
+    assert!(actions.contains(&action));
+    assert!(legal_action_index(&actions, &action).is_some());
+}
