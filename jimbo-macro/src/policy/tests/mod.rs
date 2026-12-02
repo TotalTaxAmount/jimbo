@@ -2,14 +2,14 @@
 
 use balatro_rs::{
     available::Available,
-    card::{Card, Seal, Suit, Value},
+    card::{Card, Edition, Seal, Suit, Value},
     config::Config,
     consumable::Consumable,
     deck::Deck,
     game::Game,
     joker::{
-        AbstractJoker, Baron, Blueprint, Constellation, Dna, FortuneTeller, GreenJoker, HalfJoker,
-        Hologram, IceCream, Jokers, Popcorn, SpareTrousers, TheJoker, TradingCard,
+        AbstractJoker, Baron, Blueprint, Constellation, Dna, FortuneTeller, GreenJoker, GrosMichel,
+        HalfJoker, Hologram, IceCream, Jokers, Popcorn, SpareTrousers, TheJoker, TradingCard,
     },
     pack::{OpenPackState, Pack, PackCategory, PackContent, PackSize},
     planet::Planets,

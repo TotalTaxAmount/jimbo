@@ -38,7 +38,7 @@ fn sells_the_worst_joker_for_a_clearly_better_shop_joker() {
     let mut game = shop_game(40);
     full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
     game.shop.jokers.push(ShopOffer::with_cost(
-        Jokers::Blueprint(Blueprint::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
         10,
         false,
     ));
@@ -93,11 +93,11 @@ fn sells_an_unusable_joker_to_free_a_slot() {
 fn spent_ice_cream_is_sold_before_a_healthy_mult_joker() {
     let mut game = shop_game(40);
     game.jokers = vec![
-        ice_cream(30.0),
-        Jokers::HalfJoker(HalfJoker::default()),
+        ice_cream(1.0),
+        Jokers::GrosMichel(GrosMichel::default()),
         Jokers::AbstractJoker(AbstractJoker::default()),
-        Jokers::HalfJoker(HalfJoker::default()),
-        Jokers::HalfJoker(HalfJoker::default()),
+        Jokers::AbstractJoker(AbstractJoker::default()),
+        Jokers::AbstractJoker(AbstractJoker::default()),
     ];
 
     // The nearly dead Ice Cream is the worst Joker, below every healthy
@@ -106,7 +106,7 @@ fn spent_ice_cream_is_sold_before_a_healthy_mult_joker() {
     assert!(joker_score(&game, &game.jokers[0]) < joker_score(&game, &game.jokers[1]));
 
     game.shop.jokers.push(ShopOffer::with_cost(
-        Jokers::Blueprint(Blueprint::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
         10,
         false,
     ));
@@ -116,7 +116,7 @@ fn spent_ice_cream_is_sold_before_a_healthy_mult_joker() {
         .execute_sim(&mut game)
         .expect("sell the spent Ice Cream");
     assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(0)));
-    assert!(matches!(game.jokers[0], Jokers::HalfJoker(_)));
+    assert!(matches!(game.jokers[0], Jokers::GrosMichel(_)));
 }
 
 #[test]
@@ -175,4 +175,28 @@ fn scaling_joker_state_is_rewarded() {
         false,
     ));
     assert_ne!(shop_action(&lineup), Some(MacroAction::SellJoker(0)));
+}
+
+#[test]
+fn negative_jokers_are_not_sold_for_a_marginal_replacement() {
+    let mut game = shop_game(40);
+    let mut negative = Jokers::TheJoker(TheJoker::default());
+    negative.set_edition(Edition::Negative);
+    game.jokers = vec![
+        negative,
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+    ];
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::GrosMichel(GrosMichel::default()),
+        10,
+        false,
+    ));
+
+    assert!(
+        !matches!(shop_action(&game), Some(MacroAction::SellJoker(0))),
+        "a Negative Joker must not be sold for a marginal replacement"
+    );
 }

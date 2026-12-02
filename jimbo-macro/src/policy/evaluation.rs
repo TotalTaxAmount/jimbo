@@ -111,28 +111,31 @@ pub(crate) fn evaluate_lineup(game: &Game, lineup: &[Jokers], cash: usize) -> Bu
             .then_with(|| left.rank.cmp(&right.rank))
     });
 
-    let reliable = details
+    let best = details
         .iter()
-        .filter(|hand| hand.availability >= 0.5)
-        .max_by(|left, right| left.score.total_cmp(&right.score));
-    let fallback = details
-        .iter()
-        .find(|hand| hand.rank == HandRank::HighCard)
-        .or_else(|| details.last())
-        .copied();
-    let best = reliable.copied().or(fallback).unwrap_or(HandEstimate {
-        rank: HandRank::HighCard,
-        availability: 1.0,
-        score: 1.0,
-    });
+        .max_by(|left, right| left.score.total_cmp(&right.score))
+        .copied()
+        .unwrap_or(HandEstimate {
+            rank: HandRank::HighCard,
+            availability: 1.0,
+            score: 1.0,
+        });
 
-    // Do not assume every hand draws the best rank. The fallback carries the
-    // plays that miss; discards improve the odds but are not free.
-    let fallback_score = fallback.map(|hand| hand.score).unwrap_or(best.score);
-    let hit = best.availability.clamp(0.0, 1.0);
-    let per_play = best.score * hit + fallback_score * (1.0 - hit);
+    // Probability-weighted expected hand score. Rare high-scoring hands help,
+    // but only in proportion to how often the deck can actually make them.
+    // No hand type is multiplied by every available hand.
+    let total_probability: f64 = details.iter().map(|hand| hand.availability).sum();
+    let expected_score: f64 = details
+        .iter()
+        .map(|hand| hand.score * hand.availability)
+        .sum();
+    let per_play = if total_probability > 0.0 {
+        expected_score / total_probability
+    } else {
+        best.score
+    };
     let effective_hands = (hands_available + 0.5 * discards).max(1.0);
-    let capacity = per_play * effective_hands * 0.9;
+    let capacity = per_play * effective_hands * 0.85;
     let target = next_target(game).max(1.0);
 
     BuildEstimate {
@@ -227,83 +230,42 @@ fn deck_stats(game: &Game) -> DeckStats {
 }
 
 fn availability(rank: HandRank, stats: &DeckStats, hand_size: usize, discards: f64) -> f64 {
-    let pairs = stats.ranks.values().filter(|count| **count >= 2).count();
-    let trips = stats.ranks.values().filter(|count| **count >= 3).count();
-    let quads = stats.ranks.values().filter(|count| **count >= 4).count();
-    let flush_draw = stats.suits.values().any(|count| *count >= hand_size.max(3));
+    let density = (hand_size as f64 / 8.0).clamp(0.6, 1.4);
+    let pair_mod = if stats.ranks.values().any(|count| *count >= 2) {
+        1.2
+    } else {
+        0.8
+    };
+    let trip_mod = if stats.ranks.values().any(|count| *count >= 3) {
+        1.3
+    } else {
+        0.5
+    };
+    let best_suit = stats.suits.values().copied().max().unwrap_or(0);
+    let flush_mod = if best_suit >= hand_size + 2 {
+        1.6
+    } else if best_suit >= 9 {
+        1.2
+    } else {
+        0.65
+    };
+    let straight_mod = if stats.straight_window { 1.4 } else { 0.5 };
     let base = match rank.scoring_rank() {
         HandRank::HighCard => 1.0,
-        HandRank::OnePair => {
-            if pairs >= 1 {
-                1.0
-            } else {
-                0.45
-            }
-        }
-        HandRank::TwoPair => {
-            if pairs >= 2 {
-                1.0
-            } else {
-                0.15
-            }
-        }
-        HandRank::ThreeOfAKind => {
-            if trips >= 1 {
-                1.0
-            } else {
-                0.08
-            }
-        }
-        HandRank::Straight => {
-            if stats.straight_window {
-                0.65
-            } else {
-                0.05
-            }
-        }
-        HandRank::Flush => {
-            if flush_draw {
-                0.6
-            } else {
-                0.05
-            }
-        }
-        HandRank::FullHouse => {
-            if trips >= 1 && pairs >= 2 {
-                0.85
-            } else if pairs >= 2 {
-                0.25
-            } else {
-                0.03
-            }
-        }
-        HandRank::FourOfAKind => {
-            if quads >= 1 {
-                0.8
-            } else if trips >= 1 {
-                0.03
-            } else {
-                0.005
-            }
-        }
-        HandRank::StraightFlush => {
-            if stats.straight_window && flush_draw {
-                0.08
-            } else {
-                0.005
-            }
-        }
-        HandRank::FiveOfAKind => {
-            if stats.ranks.values().any(|count| *count >= 5) {
-                0.5
-            } else {
-                0.0
-            }
-        }
-        HandRank::FlushHouse | HandRank::FlushFive => 0.002,
-        HandRank::RoyalFlush => 0.002,
+        HandRank::OnePair => 0.65 * pair_mod,
+        HandRank::TwoPair => 0.32 * pair_mod,
+        HandRank::ThreeOfAKind => 0.12 * trip_mod,
+        HandRank::Straight => 0.22 * straight_mod,
+        HandRank::Flush => 0.07 * flush_mod,
+        HandRank::FullHouse => 0.05 * pair_mod * trip_mod,
+        HandRank::FourOfAKind => 0.008 * trip_mod,
+        HandRank::StraightFlush => 0.004 * straight_mod * flush_mod,
+        HandRank::FiveOfAKind => 0.0005 * trip_mod,
+        HandRank::FlushHouse => 0.0005,
+        HandRank::FlushFive => 0.0001,
+        HandRank::RoyalFlush => 0.0001,
     };
-    (base + 0.03 * discards).min(0.98)
+    (base * (0.8 + 0.2 * density) + 0.03 * discards).min(0.9)
 }
 
 /// Estimated effect of one Joker. Unsupported Jokers return a neutral effect.
@@ -372,11 +334,7 @@ fn joker_effect(game: &Game, joker: &Jokers, lineup: &[Jokers], cash: usize) -> 
             effect.mult += game.total_hands_played.min(40) as f64;
         }
         "j_fortune_teller" => effect.mult += 3.0 * state.counter.max(0.0).min(40.0) as f64,
-        "j_cavendish" => {
-            if !fresh {
-                effect.xmult *= 3.0;
-            }
-        }
+        "j_cavendish" => effect.xmult *= 3.0,
         "j_card_sharp" => {
             if game.total_hands_played >= 2 {
                 effect.xmult *= 3.0;
@@ -600,6 +558,55 @@ mod tests {
         let negative = evaluate_build(&game, 4);
         let plain = evaluate_lineup(&game, &[Jokers::GrosMichel(GrosMichel::default())], 4);
         assert_eq!(negative.best_score, plain.best_score);
+    }
+
+    #[test]
+    fn rare_hands_need_deck_support() {
+        let game = game();
+        let estimate = evaluate_build(&game, 4);
+        let flush = estimate
+            .hands_detail
+            .iter()
+            .find(|hand| hand.rank == HandRank::Flush)
+            .expect("flush estimate");
+        let full_house = estimate
+            .hands_detail
+            .iter()
+            .find(|hand| hand.rank == HandRank::FullHouse)
+            .expect("full house estimate");
+        assert!(flush.availability < 0.5);
+        assert!(full_house.availability < 0.3);
+    }
+
+    #[test]
+    fn hidden_contents_do_not_change_the_build_estimate() {
+        let mut visible = game();
+        let mut hidden = game();
+        hidden.open_pack = Some(balatro_rs::pack::OpenPackState {
+            contents: vec![balatro_rs::pack::PackContent::Joker(Jokers::TheJoker(
+                TheJoker::default(),
+            ))],
+            picks_remaining: 1,
+            description: "hidden".to_string(),
+        });
+        hidden
+            .shop
+            .jokers
+            .push(balatro_rs::shop::ShopOffer::with_cost(
+                Jokers::GrosMichel(GrosMichel::default()),
+                5,
+                false,
+            ));
+        assert_eq!(
+            evaluate_build(&visible, 4).capacity,
+            evaluate_build(&hidden, 4).capacity
+        );
+        visible.stage = Stage::Shop();
+        hidden.stage = Stage::Shop();
+        assert_eq!(
+            evaluate_build(&visible, 4).capacity,
+            evaluate_build(&hidden, 4).capacity
+        );
     }
 
     #[test]

@@ -22,40 +22,36 @@ fn blank_is_bought_but_does_not_outrank_a_joker() {
         .vouchers
         .push(ShopOffer::with_cost(Voucher::Blank, 10, false));
     assert_eq!(best_voucher(&game, INTEREST_FLOOR), Some(0));
-
-    // A real Joker purchase is still checked first in `shop_action`.
     game.shop.jokers.push(ShopOffer::with_cost(
-        Jokers::TheJoker(TheJoker::default()),
-        4,
+        Jokers::GrosMichel(GrosMichel::default()),
+        10,
         false,
     ));
+
+    // A real Joker purchase is still checked first in `shop_action`.
     assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(0)));
 }
 
 #[test]
 fn rerolls_a_weak_shop_with_surplus_cash() {
     let mut game = shop_game(30);
-    full_jokers(&mut game, Jokers::HalfJoker(HalfJoker::default()));
-    game.shop.jokers.push(ShopOffer::with_cost(
-        Jokers::TheJoker(TheJoker::default()),
-        4,
-        false,
-    ));
+    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
 
-    // The shop Joker is far worse than every Half Joker in the lineup, so
-    // the policy rerolls instead of buying or leaving.
+    // The full Blueprint lineup has no scoring target, so the policy rerolls
+    // instead of buying or leaving.
     assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
 }
 
 #[test]
 fn does_not_reroll_below_the_interest_reserve() {
     let mut game = shop_game(8);
-    full_jokers(&mut game, Jokers::HalfJoker(HalfJoker::default()));
-    game.shop.jokers.push(ShopOffer::with_cost(
+    game.jokers = vec![
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
         Jokers::TheJoker(TheJoker::default()),
-        4,
-        false,
-    ));
+    ];
 
     // $5 reroll from $8 leaves $3, below the $5 reserve.
     assert_eq!(shop_action(&game), None);
@@ -74,12 +70,13 @@ fn does_not_reroll_below_the_interest_reserve() {
 #[test]
 fn reroll_search_is_bounded_per_shop() {
     let mut game = shop_game(100);
-    full_jokers(&mut game, Jokers::HalfJoker(HalfJoker::default()));
-    game.shop.jokers.push(ShopOffer::with_cost(
+    game.jokers = vec![
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
         Jokers::TheJoker(TheJoker::default()),
-        4,
-        false,
-    ));
+    ];
 
     // Teacher 3 bounds the paid search: the first two rerolls are allowed...
     assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
@@ -95,12 +92,7 @@ fn reroll_search_is_bounded_per_shop() {
 fn free_rerolls_do_not_touch_the_reserve() {
     let mut game = shop_game(1);
     game.free_rerolls = 1;
-    full_jokers(&mut game, Jokers::HalfJoker(HalfJoker::default()));
-    game.shop.jokers.push(ShopOffer::with_cost(
-        Jokers::TheJoker(TheJoker::default()),
-        4,
-        false,
-    ));
+    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
 
     assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
 }

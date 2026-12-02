@@ -9,6 +9,7 @@ use super::consumables::{
     best_direct_consumable, best_primary_planet, best_shop_consumable_use, card_keep_value,
     consumable_keep_value, use_reason, worst_sellable_consumable,
 };
+use super::evaluation::evaluate_build;
 use super::jokers::{
     MIN_JOKER_SCORE, effective_xmult_count, has_joker, joker_fits, joker_purchase_gain,
     joker_score, joker_upgrade_sell, lineup_has_xmult, scoring_source_count, unusable_joker_index,
@@ -64,9 +65,15 @@ fn build_under_pressure(game: &Game) -> bool {
 }
 
 pub(crate) fn core_floor(game: &Game) -> usize {
-    if game.ante_current >= Ante::Eight || build_under_pressure(game) {
-        0
-    } else if game.ante_current < Ante::Two && game.jokers.len() < 2 {
+    if game.ante_current >= Ante::Eight {
+        return 0;
+    }
+    let estimate = evaluate_build(game, game.money);
+    if !estimate.finite() || estimate.coverage < 1.0 {
+        // Critically weak build: spend down to zero rather than bank interest.
+        return 0;
+    }
+    if game.ante_current < Ante::Two && game.jokers.len() < 2 {
         0
     } else {
         INTEREST_FLOOR
@@ -175,12 +182,13 @@ pub(crate) fn shop_action_with_floor(game: &Game, core: usize) -> Option<MacroAc
     // 3a. Buy fitting Jokers first, including Negative editions. This avoids
     // selling a slot for an offer that never required one.
     if let Some(index) = best_joker(game, core) {
-        let joker = &game.shop.jokers[index].item;
+        let offer = &game.shop.jokers[index];
+        let cost = offer.effective_cost(game.vouchers.discount_pct());
         info!(
-            "shop: buy joker #{} {} (marginal score {}); money {}",
+            "shop: buy joker #{} {} (coverage gain {:.4}); money {}",
             index,
-            joker.name(),
-            joker_purchase_gain(game, joker),
+            offer.item.name(),
+            joker_purchase_gain(game, &offer.item, game.money.saturating_sub(cost)),
             game.money
         );
         return Some(MacroAction::BuyJoker(index));
@@ -406,26 +414,32 @@ pub(crate) fn best_shop_joker_score(game: &Game, floor: usize) -> Option<(i32, u
 
 pub(crate) fn best_joker(game: &Game, floor: usize) -> Option<usize> {
     let discount = game.vouchers.discount_pct();
-    game.shop
-        .jokers
-        .iter()
-        .enumerate()
-        .filter_map(|(index, offer)| {
-            let cost = offer.effective_cost(discount);
-            let score = joker_score(game, &offer.item);
-            if score < MIN_JOKER_SCORE
-                || !affordable(cost, game.money, floor)
-                || !joker_fits(game, &offer.item)
-            {
-                return None;
-            }
-            let gain = joker_purchase_gain(game, &offer.item);
-            // Do not fill a slot with a Joker that harms the overall lineup.
-            // Cost is a light tiebreaker, not the main objective.
-            (gain >= MIN_JOKER_SCORE).then_some((gain - cost.min(20) as i32, index))
-        })
-        .max_by_key(|(score, index)| (*score, *index))
-        .map(|(_, index)| index)
+    let before = evaluate_build(game, game.money);
+    let threshold = if before.finite() && before.coverage < 1.0 {
+        0.0
+    } else {
+        0.02
+    };
+    let mut best: Option<(f64, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>)> = None;
+    for (index, offer) in game.shop.jokers.iter().enumerate() {
+        let cost = offer.effective_cost(discount);
+        if !affordable(cost, game.money, floor) || !joker_fits(game, &offer.item) {
+            continue;
+        }
+        let mut gain = joker_purchase_gain(game, &offer.item, game.money.saturating_sub(cost));
+        // Tier scores are a prior only for Jokers the estimator cannot score.
+        if gain <= 0.0 && joker_score(game, &offer.item) >= 140 {
+            gain = 0.01;
+        }
+        if gain <= threshold {
+            continue;
+        }
+        let candidate = (gain, std::cmp::Reverse(cost), std::cmp::Reverse(index));
+        if best.is_none_or(|current| candidate > current) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, std::cmp::Reverse(index))| index)
 }
 
 /// Search for improvement even with a nominally full lineup. Late antes

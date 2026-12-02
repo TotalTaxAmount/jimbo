@@ -8,6 +8,7 @@ use balatro_rs::{
 };
 use balatro_types::Ante;
 
+use super::evaluation::{evaluate_build, evaluate_lineup};
 use super::shop::affordable;
 use super::suits::{
     ALL_PLANETS, hand_contains, hand_share, hand_trigger_share, primary_hand, suit_share,
@@ -72,50 +73,72 @@ pub(crate) fn unusable_joker_index(game: &Game) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-/// Best improving shelf replacement, valued against the whole heuristic lineup.
-/// A Negative offer never needs a sale. Account for the sale proceeds.
+/// Best improving shelf replacement, valued against the whole build estimate.
+///
+/// Enumerates every affordable offer and every legal sale, so a replacement is
+/// only chosen when the projected lineup is meaningfully stronger. A Negative
+/// offer never needs a sale and is handled by `best_joker` instead.
 pub(crate) fn joker_upgrade_sell(game: &Game, floor: usize) -> Option<usize> {
     if game.jokers.len() < game.joker_slots() {
         return None;
     }
-    let before: Vec<&Jokers> = game.jokers.iter().collect();
-    let baseline = lineup_score(game, &before);
+    let before = evaluate_build(game, game.money);
+    if !before.finite() {
+        return None;
+    }
     let discount = game.vouchers.discount_pct();
-    let mut best: Option<(i32, usize, usize)> = None;
+    let mut best: Option<(f64, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>)> = None;
     for (old_index, old) in game.jokers.iter().enumerate() {
-        if old.edition() == Edition::Negative {
+        if old.edition() == Edition::Negative || old.stickers().eternal {
             continue;
         }
         let cash = game.money.saturating_add(old.sell_value());
-        let margin = upgrade_margin(joker_score(game, old));
-        let mut after: Vec<&Jokers> = before
-            .iter()
-            .copied()
-            .enumerate()
-            .filter_map(|(i, joker)| (i != old_index).then_some(joker))
-            .collect();
-        for (offer_index, offer) in game.shop.jokers.iter().enumerate() {
+        let mut base: Vec<Jokers> = game.jokers.clone();
+        base.remove(old_index);
+        for offer in game.shop.jokers.iter() {
             let new = &offer.item;
-            if joker_fits(game, new)
-                || joker_base_score(new.id()) < MIN_JOKER_SCORE
-                || !affordable(offer.effective_cost(discount), cash, floor)
-            {
+            if joker_fits(game, new) || joker_base_score(new.id()) < MIN_JOKER_SCORE {
                 continue;
             }
-            after.push(new);
-            let gain = lineup_score(game, &after) - baseline;
-            after.pop();
-            let net = gain - offer.effective_cost(discount).min(20) as i32;
-            if gain >= margin && best.is_none_or(|b| (net, old_index, offer_index) > b) {
-                best = Some((net, old_index, offer_index));
+            let cost = offer.effective_cost(discount);
+            if !affordable(cost, cash, floor) {
+                continue;
+            }
+            let mut lineup = base.clone();
+            lineup.push(new.clone());
+            let after = evaluate_lineup(game, &lineup, cash.saturating_sub(cost));
+            if !after.finite() {
+                continue;
+            }
+            let gain = after.coverage - before.coverage;
+            let margin = if before.coverage < 1.0 { 0.005 } else { 0.05 };
+            if gain < margin {
+                continue;
+            }
+            let candidate = (gain, std::cmp::Reverse(cost), std::cmp::Reverse(old_index));
+            if best.is_none_or(|current| candidate > current) {
+                best = Some(candidate);
             }
         }
     }
-    best.map(|(_, old_index, _)| old_index)
+    best.map(|(_, _, std::cmp::Reverse(old_index))| old_index)
 }
 
-/// Static marginal utility of filling a slot. No simulation or random draws.
-pub(crate) fn joker_purchase_gain(game: &Game, joker: &Jokers) -> i32 {
+/// Coverage improvement from adding `joker`, with projected post-purchase cash.
+pub(crate) fn joker_purchase_gain(game: &Game, joker: &Jokers, cash_after: usize) -> f64 {
+    let before = evaluate_build(game, game.money);
+    let mut lineup = game.jokers.clone();
+    lineup.push(joker.clone());
+    let after = evaluate_lineup(game, &lineup, cash_after);
+    if !before.finite() || !after.finite() {
+        return 0.0;
+    }
+    after.coverage - before.coverage
+}
+
+/// Tier-score marginal gain retained for pack contents, whose evaluation is
+/// deliberately unchanged in Teacher 4a.
+pub(crate) fn joker_tier_purchase_gain(game: &Game, joker: &Jokers) -> i32 {
     let mut lineup: Vec<&Jokers> = game.jokers.iter().collect();
     let before = lineup_score(game, &lineup);
     lineup.push(joker);
