@@ -52,7 +52,7 @@ use balatro_rs::{
 use log::debug;
 use serde::{Deserialize, Serialize};
 
-use crate::balatrobot::{BalatroBot, BotResult};
+use jimbo_client::{BalatroBot, BotResult};
 
 use super::observation::blind_key;
 

@@ -1,0 +1,13 @@
+[package]
+name = "jimbo-micro"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+balatro-rs.workspace = true
+balatro-types.workspace = true
+jimbo-types.workspace = true
+itertools.workspace = true
+log.workspace = true
+rand.workspace = true
+rayon.workspace = true

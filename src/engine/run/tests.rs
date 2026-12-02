@@ -22,6 +22,7 @@ use crate::{
         SearchConfig,
         data::{MicroConfigSummary, MicroOutcome, MicroSummary},
     },
+    engine::micro::Action as MicroAction,
 };
 
 fn tiny_micro() -> Micro {

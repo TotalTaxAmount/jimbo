@@ -26,7 +26,7 @@ fn game_with(hand: Vec<Card>, jokers: Vec<Jokers>) -> Game {
 /// Economy tests are wall-clock independent: unlimited budgets and a
 /// small world count keep the full test suite fast under load.
 fn economy_micro() -> Micro {
-    use crate::config::MicroConfig;
+    use jimbo_types::MicroConfig;
 
     Micro::with_config(MicroConfig {
         worlds: 8,
@@ -42,7 +42,7 @@ fn economy_micro() -> Micro {
 /// default wall-clock budgets can cut a search short when the full suite runs
 /// in parallel.
 fn deterministic_micro() -> Micro {
-    use crate::config::MicroConfig;
+    use jimbo_types::MicroConfig;
 
     Micro::with_config(MicroConfig {
         search_budget_ms: None,
@@ -556,7 +556,7 @@ fn visible_rollout_worlds_leave_the_hand_visible() {
 }
 
 fn belief_micro() -> Micro {
-    use crate::config::MicroConfig;
+    use jimbo_types::MicroConfig;
 
     Micro::with_config(MicroConfig {
         worlds: 4,
@@ -858,7 +858,7 @@ fn position_jokers() -> (Jokers, Jokers) {
 }
 
 fn joker_micro() -> Micro {
-    use crate::config::MicroConfig;
+    use jimbo_types::MicroConfig;
 
     Micro::with_config(MicroConfig {
         worlds: 8,
@@ -1192,7 +1192,7 @@ fn ambiguous_hidden_game() -> (Game, BeliefHand) {
 }
 
 fn ambiguous_micro() -> Micro {
-    use crate::config::MicroConfig;
+    use jimbo_types::MicroConfig;
 
     Micro::with_config(MicroConfig {
         worlds: 8,
@@ -1384,7 +1384,7 @@ fn decide_is_reproducible_for_a_fixed_seed() {
 
 #[test]
 fn clear_and_farm_intents_return_valid_plans() {
-    use crate::engine::run::apply_micro_plan;
+    use crate::apply_micro_plan;
 
     let micro = economy_micro();
     let mut game = deterministic_game();
@@ -1400,7 +1400,7 @@ fn clear_and_farm_intents_return_valid_plans() {
 
 #[test]
 fn setup_play_uses_exactly_one_card() {
-    use crate::engine::run::apply_micro_plan;
+    use crate::apply_micro_plan;
 
     let micro = economy_micro();
     let mut game = deterministic_game();
@@ -1426,7 +1426,7 @@ fn setup_play_uses_exactly_one_card() {
 
 #[test]
 fn setup_discard_uses_exactly_one_lowest_value_card() {
-    use crate::engine::run::apply_micro_plan;
+    use crate::apply_micro_plan;
 
     let micro = economy_micro();
     let hand = vec![
@@ -1499,7 +1499,7 @@ fn dig_game() -> Game {
 
 #[test]
 fn dig_never_discards_when_none_remain() {
-    use crate::engine::run::apply_micro_plan;
+    use crate::apply_micro_plan;
 
     let micro = economy_micro();
     let mut game = dig_game();
@@ -1522,7 +1522,7 @@ fn dig_never_discards_when_none_remain() {
 
 #[test]
 fn dig_respects_the_risk_floor() {
-    use crate::engine::run::apply_micro_plan;
+    use crate::apply_micro_plan;
 
     let micro = economy_micro();
     let game = dig_game();
@@ -2215,9 +2215,9 @@ fn approximate_joint_search_matches_brute_force_with_six_jokers() {
     // start when the full test suite runs in parallel, making the
     // `starts >= 2` assertion load-dependent. This test checks the search
     // shape, not its latency, so run it without a wall-clock cap.
-    let generator = CandidateGenerator::from_config(&crate::config::MicroConfig {
+    let generator = CandidateGenerator::from_config(&jimbo_types::MicroConfig {
         joint_budget_ms: None,
-        ..crate::config::MicroConfig::default()
+        ..jimbo_types::MicroConfig::default()
     });
 
     let joint = generator

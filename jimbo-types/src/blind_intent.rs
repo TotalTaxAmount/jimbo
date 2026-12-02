@@ -61,7 +61,7 @@ pub enum BlindIntent {
 impl BlindIntent {
     /// Clamp a probability from an intent into `[0, 1]`. `NaN` maps to `0.0`
     /// so a malformed intent cannot make every rollout comparison false.
-    pub(crate) fn clamp_probability(value: f64) -> f64 {
+    pub fn clamp_probability(value: f64) -> f64 {
         if value.is_nan() {
             0.0
         } else {

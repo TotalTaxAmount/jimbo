@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-pub mod balatrobot;
+pub use jimbo_client as balatrobot;
 pub mod config;
 pub mod engine;
 

@@ -1013,7 +1013,7 @@ fn stage_key(stage: &Stage) -> &'static str {
     }
 }
 
-pub(crate) fn blind_key(blind: Blind) -> &'static str {
+pub fn blind_key(blind: Blind) -> &'static str {
     match blind {
         Blind::Small => "small",
         Blind::Big => "big",

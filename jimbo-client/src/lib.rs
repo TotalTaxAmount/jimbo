@@ -2,7 +2,7 @@ use balatro_rs::game::Game;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::balatrobot::jsonrpc::RpcClient;
+use crate::jsonrpc::RpcClient;
 
 pub mod jsonrpc;
 pub mod model;

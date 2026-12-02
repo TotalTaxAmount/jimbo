@@ -14,13 +14,11 @@ use tokio::time::sleep;
 use crate::{
     balatrobot::BalatroBot,
     config::Config,
-    engine::micro::{
-        Action, BlindIntent, Micro, Plan,
-        belief::{self, BeliefHand},
-    },
+    engine::micro::{Action, BlindIntent, Micro, Plan, belief::BeliefHand},
 };
 
 pub mod fixture;
+pub mod live;
 pub mod macros;
 pub mod micro;
 pub mod run;
@@ -131,7 +129,7 @@ impl Engine {
             .any(|card| game.is_card_hidden(card.id));
         let mut fallback_game: Option<Game> = None;
         let observation = if hand_hidden {
-            match belief::observe_sort_patterns_from(self.bot.as_ref(), game).await {
+            match live::observe_sort_patterns_from(self.bot.as_ref(), game).await {
                 Ok(observation) => Some(observation),
                 Err(error) => {
                     warn!(

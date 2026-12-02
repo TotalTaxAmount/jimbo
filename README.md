@@ -52,11 +52,17 @@ search.
 ## Repository layout
 
 ```
-src/balatrobot/      JSON-RPC client and typed gamestate model
-src/engine/          orchestrator + micro policy
-third_party/         git submodules (forks)
-scripts/link-mod.sh  link the vendored mod into Balatro
+jimbo-types/          shared config and blind-intent types
+jimbo-client/         JSON-RPC client and typed gamestate model
+jimbo-micro/          blind planner
+jimbo-macro/          run, shop, pack, and consumable policy
+src/                  root `jimbo` app: live loop, run/search/data, binaries
+third_party/          git submodules (forks)
+scripts/link-mod.sh   link the vendored mod into Balatro
 ```
+
+The root crate re-exports the split crates so existing paths such as
+`jimbo::engine::micro::Micro` and `jimbo::balatrobot::BalatroBot` keep working.
 
 `third_party/balatro-rs` is wired in through a Cargo path dependency:
 
