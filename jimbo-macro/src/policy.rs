@@ -8,6 +8,7 @@ mod suits;
 
 pub(crate) use self::consumables::blind_consumable_action;
 pub(crate) use self::packs::pack_action;
+pub(crate) use self::shop::core_floor;
 pub(crate) use self::shop::shop_action_with_floor;
 pub use self::shop::{INTEREST_FLOOR, shop_action};
 
