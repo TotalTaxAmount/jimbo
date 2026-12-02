@@ -75,6 +75,8 @@ class FixtureTestCase(unittest.TestCase):
         self.assertEqual(v1.schema_version, 5)
         self.assertEqual(v1.observation.schema_version, 1)
         self.assertIsNone(v1.observation.micro_context)
+        self.assertIsNone(v1.observation.deck)
+        self.assertIsNone(v1.observation.stake)
 
         raw = copy.deepcopy(base)
         raw["observation"]["schema_version"] = 2
@@ -94,12 +96,50 @@ class FixtureTestCase(unittest.TestCase):
         }
         v2 = validate_transition(raw)
         self.assertEqual(v2.observation.schema_version, 2)
+        self.assertIsNone(v2.observation.deck)
+        self.assertIsNone(v2.observation.stake)
         last = v2.observation.micro_context["last_blind"]
         self.assertEqual(last["p_clear"], 0.75)
         self.assertEqual(last["margin"], 12.5)
         self.assertTrue(last["cleared"])
         current = v2.next_observation.micro_context["current_blind"]
         self.assertEqual(current["expected_cash"], 2.0)
+
+    def test_transition_v5_accepts_observation_v3_setup(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw)
+        raw["schema_version"] = 5
+        raw["observation"]["schema_version"] = 3
+        raw["observation"]["deck"] = "Erratic"
+        raw["observation"]["stake"] = "Gold"
+
+        record = validate_transition(raw)
+        self.assertEqual(record.observation.schema_version, 3)
+        self.assertEqual(record.observation.deck, "Erratic")
+        self.assertEqual(record.observation.stake, "Gold")
+
+    def test_observation_v3_requires_deck_and_stake(self) -> None:
+        base = copy.deepcopy(self.records[0].raw)
+        base["schema_version"] = 5
+        base["observation"]["schema_version"] = 3
+        base["observation"]["deck"] = "Red"
+        base["observation"]["stake"] = "White"
+
+        for field in ("deck", "stake"):
+            with self.subTest(field=field, case="missing"):
+                raw = copy.deepcopy(base)
+                del raw["observation"][field]
+                with self.assertRaisesRegex(SchemaError, field):
+                    validate_transition(raw)
+            with self.subTest(field=field, case="empty"):
+                raw = copy.deepcopy(base)
+                raw["observation"][field] = ""
+                with self.assertRaisesRegex(SchemaError, field):
+                    validate_transition(raw)
+            with self.subTest(field=field, case="not-a-string"):
+                raw = copy.deepcopy(base)
+                raw["observation"][field] = 3
+                with self.assertRaisesRegex(SchemaError, field):
+                    validate_transition(raw)
 
     def test_v2_micro_context_rejects_bad_fields(self) -> None:
         raw = copy.deepcopy(self.records[0].raw)

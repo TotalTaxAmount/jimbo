@@ -157,9 +157,9 @@ cap-1 smoke win has `win=true` but `won_game=null`.
 - `next_observation` is not a separate sample unless
   `--include-next-observation` is passed.
 
-## Feature schema (`FEATURE_VERSION = 2`)
+## Feature schema (`FEATURE_VERSION = 3`)
 
-`jimbo_rl/features.py` emits **`FEATURE_DIM = 2531`** finite floats clamped to
+`jimbo_rl/features.py` emits **`FEATURE_DIM = 2554`** finite floats clamped to
 `[-10, 10]`. The layout is data independent and built from stable vocabularies;
 unknown categorical values use an explicit `unknown` bucket. `FEATURE_NAMES`
 contains one name per dimension and `FEATURE_SLICES` maps each top-level block
@@ -167,6 +167,7 @@ to its `slice`.
 
 | Block | Dim | Contents |
 |---|---:|---|
+| `setup` | 23 | 15 deck one-hots + 8 stake one-hots (observation v3; v1/v2 default Red/White) |
 | `global` | 90 | stage/blind/next/blind boss one-hots; ante/round; log10 target/score/ratio; hands/discards; money/debt/interest/reroll; deck/hand/slot sizes; run stats and skips |
 | `hand_levels` | 48 | 12 scoring ranks × level, log chips, log mult, plays |
 | `vouchers` | 33 | 32 base-game voucher ids + unknown multi-hot |

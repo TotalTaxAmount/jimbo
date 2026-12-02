@@ -12,15 +12,19 @@ from typing import Any, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.features import (  # noqa: E402
+    DEFAULT_DECK,
+    DEFAULT_STAKE,
+    DECK_VARIANTS,
     FEATURE_CLAMP,
     FEATURE_DIM,
     FEATURE_MANIFEST,
     FEATURE_NAMES,
     FEATURE_SLICES,
     FEATURE_VERSION,
+    STAKE_VARIANTS,
     encode_observation,
 )
-from jimbo_rl.schema import load_jsonl  # noqa: E402
+from jimbo_rl.schema import load_jsonl, validate_observation  # noqa: E402
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v3_sample.jsonl"
@@ -71,6 +75,108 @@ class FeatureTestCase(unittest.TestCase):
             self.assertEqual(span.start, cursor)
             cursor = span.stop
         self.assertEqual(cursor, FEATURE_DIM)
+
+    def test_setup_vocabulary_is_appended_last(self) -> None:
+        expected_setup = tuple(
+            [f"setup/deck[{deck}]" for deck in DECK_VARIANTS]
+            + [f"setup/stake[{stake}]" for stake in STAKE_VARIANTS]
+        )
+        self.assertEqual(FEATURE_NAMES[-len(expected_setup) :], expected_setup)
+        self.assertEqual(FEATURE_DIM, 2531 + 15 + 8)
+        self.assertEqual(FEATURE_VERSION, 3)
+        self.assertEqual(FEATURE_MANIFEST["feature_version"], 3)
+        self.assertEqual(FEATURE_MANIFEST["decks"], list(DECK_VARIANTS))
+        self.assertEqual(FEATURE_MANIFEST["stakes"], list(STAKE_VARIANTS))
+        self.assertEqual(FEATURE_MANIFEST["default_deck"], "Red")
+        self.assertEqual(FEATURE_MANIFEST["default_stake"], "White")
+        self.assertEqual(FEATURE_SLICES["setup"].start, 2531)
+        self.assertEqual(FEATURE_SLICES["setup"].stop, FEATURE_DIM)
+
+    def test_v2_observation_defaults_setup_to_red_white(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw["observation"])
+        raw["schema_version"] = 2
+        features = encode_observation(raw)
+
+        self.assertEqual(len(features), FEATURE_DIM)
+        self.assertEqual(_value_for(features, "setup/deck[Red]"), 1.0)
+        self.assertEqual(_value_for(features, "setup/stake[White]"), 1.0)
+        self.assertEqual(
+            sum(_value_for(features, f"setup/deck[{deck}]") for deck in DECK_VARIANTS),
+            1.0,
+        )
+        self.assertEqual(
+            sum(_value_for(features, f"setup/stake[{stake}]") for stake in STAKE_VARIANTS),
+            1.0,
+        )
+        self.assertEqual(DEFAULT_DECK, "Red")
+        self.assertEqual(DEFAULT_STAKE, "White")
+
+    def test_v2_and_v3_encode_to_the_same_dimension(self) -> None:
+        v2 = copy.deepcopy(self.records[0].raw["observation"])
+        v2["schema_version"] = 2
+        v3 = copy.deepcopy(v2)
+        v3["schema_version"] = 3
+        v3["deck"] = "Plasma"
+        v3["stake"] = "Gold"
+
+        v2_features = encode_observation(v2)
+        v3_features = encode_observation(v3)
+        self.assertEqual(len(v2_features), FEATURE_DIM)
+        self.assertEqual(len(v3_features), FEATURE_DIM)
+        cut = FEATURE_SLICES["setup"].start
+        self.assertEqual(v2_features[:cut], v3_features[:cut])
+
+    def test_v3_setup_round_trips_and_one_hots(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw["observation"])
+        raw["schema_version"] = 3
+        raw["deck"] = "Plasma"
+        raw["stake"] = "Gold"
+
+        observation = validate_observation(raw)
+        self.assertEqual(observation.schema_version, 3)
+        self.assertEqual(observation.deck, "Plasma")
+        self.assertEqual(observation.stake, "Gold")
+
+        features = encode_observation(observation)
+        self.assertEqual(_value_for(features, "setup/deck[Plasma]"), 1.0)
+        self.assertEqual(_value_for(features, "setup/stake[Gold]"), 1.0)
+        self.assertEqual(
+            sum(_value_for(features, f"setup/deck[{deck}]") for deck in DECK_VARIANTS),
+            1.0,
+        )
+        self.assertEqual(
+            sum(_value_for(features, f"setup/stake[{stake}]") for stake in STAKE_VARIANTS),
+            1.0,
+        )
+
+    def test_setup_accepts_rust_display_and_save_id_spellings(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw["observation"])
+        raw["schema_version"] = 3
+        raw["deck"] = "Plasma"
+        raw["stake"] = "Gold"
+        expected = encode_observation(raw)
+
+        for deck, stake in (
+            ("plasma", "gold"),
+            ("Plasma Deck", "Gold Stake"),
+            ("b_plasma", "7"),
+            ("13", "Gold"),
+        ):
+            with self.subTest(deck=deck, stake=stake):
+                variant = copy.deepcopy(raw)
+                variant["deck"] = deck
+                variant["stake"] = stake
+                self.assertEqual(encode_observation(variant), expected)
+
+    def test_unknown_setup_defaults_to_red_white(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw["observation"])
+        raw["schema_version"] = 3
+        raw["deck"] = "FutureDeck"
+        raw["stake"] = "FutureStake"
+        features = encode_observation(raw)
+
+        self.assertEqual(_value_for(features, "setup/deck[Red]"), 1.0)
+        self.assertEqual(_value_for(features, "setup/stake[White]"), 1.0)
 
     def test_encoding_is_fixed_shape_and_finite(self) -> None:
         for record in self.records:

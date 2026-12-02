@@ -5,8 +5,8 @@ The Rust encoder emits one compact JSON object per line with
 Version 4 adds optional search-target metadata. Version 5 adds the terminal-only
 ``ante_cap`` and ``won_game`` fields, a game-relative win label that is
 independent of the configured ante cap; older records still omit them. Each
-record embeds a ``jimbo.macro.observation`` v1 or v2 object before the action
-and, for real steps, another one after it.
+record embeds a ``jimbo.macro.observation`` v1, v2, or v3 object before the
+action and, for real steps, another one after it.
 
 Version 5 also extends the ``blind`` stage semantics: a Micro-owned blind step
 may carry non-empty ``legal_actions``, but only ``UseConsumable`` entries. Macro
@@ -28,6 +28,12 @@ belief-aware Micro planner estimates (``p_clear``, ``expected_cash``, and the
 estimated clear ``margin``). These are survival estimates, not hidden-card
 identities or future draws; v1 records still load with ``micro_context=None``.
 
+Observation schema v3 adds the run setup as required non-empty strings:
+``deck`` (a ``balatro-types::DeckVariant`` Debug name such as ``"Red"``) and
+``stake`` (a ``balatro-types::Stake`` Debug name such as ``"White"``). Version
+1 and 2 records have no such fields and load with ``deck=None`` and
+``stake=None``; the feature encoder then treats them as Red/White.
+
 Rejecting leakage here keeps a malformed or future encoder from silently
 teaching the value model hidden card identities.
 """
@@ -47,12 +53,47 @@ TRANSITION_SCHEMA_VERSION = 5
 SUPPORTED_TRANSITION_SCHEMA_VERSIONS = (3, 4, 5)
 
 OBSERVATION_SCHEMA_NAME = "jimbo.macro.observation"
-OBSERVATION_SCHEMA_VERSION = 2
-SUPPORTED_OBSERVATION_SCHEMA_VERSIONS = (1, 2)
+OBSERVATION_SCHEMA_VERSION = 3
+SUPPORTED_OBSERVATION_SCHEMA_VERSIONS = (1, 2, 3)
 
 # Version of the deterministic observation feature layout in ``features.py``.
 # Bump this whenever FEATURE_NAMES changes meaning or order.
-FEATURE_VERSION = 2
+FEATURE_VERSION = 3
+
+# Observation v3 run setup vocabularies. The order matches
+# ``balatro-types::DeckVariant`` and ``balatro-types::Stake`` exactly, and the
+# canonical spelling is the Rust Debug variant name. The feature encoder also
+# accepts lowercase, display ("Red Deck"), save-id ("b_red"), and ordinal
+# spellings, but falls back to these defaults for missing or unknown values.
+DECK_VARIANTS: tuple[str, ...] = (
+    "Red",
+    "Blue",
+    "Yellow",
+    "Green",
+    "Black",
+    "Magic",
+    "Nebula",
+    "Ghost",
+    "Abandoned",
+    "Checkered",
+    "Zodiac",
+    "Painted",
+    "Anaglyph",
+    "Plasma",
+    "Erratic",
+)
+STAKE_VARIANTS: tuple[str, ...] = (
+    "White",
+    "Red",
+    "Green",
+    "Black",
+    "Blue",
+    "Purple",
+    "Orange",
+    "Gold",
+)
+DEFAULT_DECK = "Red"
+DEFAULT_STAKE = "White"
 
 # Run outcome reasons emitted by the Rust run controller.
 END_REASON_WIN = "win"
@@ -82,18 +123,20 @@ class SchemaError(ValueError):
 
 @dataclass(frozen=True)
 class Observation:
-    """Validated ``jimbo.macro.observation`` v1/v2 record.
+    """Validated ``jimbo.macro.observation`` v1/v2/v3 record.
 
     Scalar fields mirror the JSON. Nested entities stay as read-only mappings
     because the feature encoder only reads them; keeping them raw avoids a
     second, lossy model of the Rust structures. ``micro_context`` is ``None``
-    for v1 records.
+    for v1 records; ``deck`` and ``stake`` are ``None`` for v1 and v2 records.
     """
 
     schema_version: int
     schema_name: str
     stage: str
     micro_context: Mapping[str, Any] | None
+    deck: str | None
+    stake: str | None
     ante: int
     ante_end: int
     round: int
@@ -522,6 +565,15 @@ def validate_observation(data: Any, *, path: str = "observation") -> Observation
     stage = _require_str(_require(obj, "stage", path), f"{path}.stage")
     micro_context = _validate_micro_context(obj.get("micro_context"), f"{path}.micro_context")
 
+    # Run setup exists only from observation v3. Older records must keep
+    # loading, so v1/v2 deliberately ignore any stray deck/stake keys.
+    if version >= 3:
+        deck = _require_str(_require(obj, "deck", path), f"{path}.deck")
+        stake = _require_str(_require(obj, "stake", path), f"{path}.stake")
+    else:
+        deck = None
+        stake = None
+
     hand_levels = _require_sequence(_require(obj, "hand_levels", path), f"{path}.hand_levels")
     for index, level in enumerate(hand_levels):
         level_path = f"{path}.hand_levels[{index}]"
@@ -599,6 +651,8 @@ def validate_observation(data: Any, *, path: str = "observation") -> Observation
         schema_name=name,
         stage=stage,
         micro_context=micro_context,
+        deck=deck,
+        stake=stake,
         ante=_require_int(_require(obj, "ante", path), f"{path}.ante"),
         ante_end=_require_int(_require(obj, "ante_end", path), f"{path}.ante_end"),
         round=_require_int(_require(obj, "round", path), f"{path}.round"),
@@ -909,10 +963,13 @@ def load_jsonl(path: str | Path, *, validate: bool = True) -> list[TransitionRec
 
 
 __all__ = [
+    "DEFAULT_DECK",
+    "DEFAULT_STAKE",
     "DEPTH_BINS",
     "DEPTH_INDEX_OFFSET",
     "DEPTH_MAX_ANTE",
     "DEPTH_MIN_ANTE",
+    "DECK_VARIANTS",
     "END_REASON_LOSE",
     "END_REASON_STEP_CAP",
     "END_REASON_WIN",
@@ -920,6 +977,7 @@ __all__ = [
     "FEATURE_VERSION",
     "OBSERVATION_SCHEMA_NAME",
     "OBSERVATION_SCHEMA_VERSION",
+    "STAKE_VARIANTS",
     "SUPPORTED_OBSERVATION_SCHEMA_VERSIONS",
     "Observation",
     "SchemaError",

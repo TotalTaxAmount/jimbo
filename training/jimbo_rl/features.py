@@ -1,14 +1,18 @@
 """Deterministic, versioned observation encoder for the value model.
 
-``encode_observation`` turns one ``jimbo.macro.observation`` v1 or v2 object
-into a fixed-size ``list[float]``. The layout is data independent: the same
-block and slot names are emitted for every observation, so ``FEATURE_DIM``
+``encode_observation`` turns one ``jimbo.macro.observation`` v1, v2, or v3
+object into a fixed-size ``list[float]``. The layout is data independent: the
+same block and slot names are emitted for every observation, so ``FEATURE_DIM``
 never changes with the contents of a run.
 
 The v2 ``micro`` block appends eight phase-gated survival features:
 last-blind ``p_clear``/expected cash/clear margin/cleared at macro stages, and
 the current blind's ``p_clear``/expected cash while a blind is running. These
 are belief-aware planner estimates, not hidden card identities or future draws.
+
+The v3 ``setup`` block appends one-hot run identity at the very end of the
+vector: 15 deck variants followed by 8 stakes. v1/v2 observations have no
+setup fields and therefore encode the defaults Red deck / White stake.
 
 Hidden-information contract
 ---------------------------
@@ -29,7 +33,14 @@ import hashlib
 import math
 from typing import Any, Iterable, Mapping, Sequence
 
-from .schema import FEATURE_VERSION, Observation
+from .schema import (
+    DEFAULT_DECK,
+    DEFAULT_STAKE,
+    DECK_VARIANTS,
+    FEATURE_VERSION,
+    STAKE_VARIANTS,
+    Observation,
+)
 
 FEATURE_CLAMP = 10.0
 
@@ -302,6 +313,37 @@ def _stable_bucket(namespace: str, key: Any, buckets: int) -> int:
     return int.from_bytes(digest, "big") % buckets
 
 
+def _setup_aliases(vocab: Sequence[str], suffix: str) -> dict[str, str]:
+    """Map normalized spellings of a setup value to its canonical name."""
+
+    aliases: dict[str, str] = {}
+    for index, item in enumerate(vocab):
+        key = item.lower()
+        aliases[key] = item
+        aliases[f"{key} {suffix}"] = item
+        aliases[str(index)] = item
+    return aliases
+
+
+# The Rust side may emit the Debug variant name ("Red"), a lowercase name,
+# the display name ("Red Deck"), the save id ("b_red"), or an ordinal. Accept
+# all of them so a format change cannot silently collapse every run to Red.
+_DECK_ALIASES: dict[str, str] = {
+    **_setup_aliases(DECK_VARIANTS, "deck"),
+    **{f"b_{item.lower()}": item for item in DECK_VARIANTS},
+}
+_STAKE_ALIASES: dict[str, str] = _setup_aliases(STAKE_VARIANTS, "stake")
+
+
+def _resolve_setup(value: Any, aliases: Mapping[str, str], default: str) -> str:
+    """Return a canonical setup value, defaulting missing/unknown input."""
+
+    key = _key(value)
+    if not key:
+        return default
+    return aliases.get(key, default)
+
+
 class _Builder:
     """Appends values and names in lockstep so the manifest cannot drift."""
 
@@ -332,6 +374,12 @@ class _Builder:
     def zeros(self, prefix: str, width: int) -> None:
         for index in range(width):
             self._add(f"{prefix}[{index}]", 0.0)
+
+    def one_hot(self, prefix: str, value: str, vocab: Sequence[str]) -> None:
+        """One-hot an already-normalized vocab member; no unknown bucket."""
+
+        for item in vocab:
+            self._add(f"{prefix}[{item}]", 1.0 if item == value else 0.0)
 
     def categorical(
         self,
@@ -693,6 +741,20 @@ def _encode_micro_context(builder: _Builder, obs: Any) -> None:
     )
 
 
+def _encode_run_setup(builder: _Builder, obs: Any) -> None:
+    """Encode the v3 deck/stake one-hots.
+
+    v1/v2 observations have no setup fields, so missing values fall back to
+    Red/White. Unknown values use the same fallback instead of growing the
+    vocabulary, which keeps ``FEATURE_DIM`` fixed.
+    """
+
+    deck = _resolve_setup(_get(obs, "deck"), _DECK_ALIASES, DEFAULT_DECK)
+    stake = _resolve_setup(_get(obs, "stake"), _STAKE_ALIASES, DEFAULT_STAKE)
+    builder.one_hot("setup/deck", deck, DECK_VARIANTS)
+    builder.one_hot("setup/stake", stake, STAKE_VARIANTS)
+
+
 # --- main encoder -----------------------------------------------------------
 
 
@@ -865,16 +927,21 @@ def _encode(obs: Any) -> _Builder:
     # --- Micro survival context (v2) ------------------------------------
     _encode_micro_context(builder, obs)
 
+    # --- run setup (v3, appended last) ----------------------------------
+    _encode_run_setup(builder, obs)
+
     return builder
 
 
 # Build the manifest once from the encoder itself on an empty observation.
 # Every loop above is over fixed batches, so names are data independent.
 _EMPTY_OBSERVATION: dict[str, Any] = {
-    "schema_version": 2,
+    "schema_version": 3,
     "schema_name": "jimbo.macro.observation",
     "stage": "shop",
     "micro_context": {},
+    "deck": DEFAULT_DECK,
+    "stake": DEFAULT_STAKE,
     "ante": 1,
     "ante_end": 8,
     "round": 0,
@@ -952,6 +1019,10 @@ FEATURE_MANIFEST: dict[str, Any] = {
     "max_consumables": MAX_CONSUMABLES,
     "max_hand_cards": MAX_HAND_CARDS,
     "max_open_pack_contents": MAX_OPEN_PACK_CONTENTS,
+    "decks": list(DECK_VARIANTS),
+    "stakes": list(STAKE_VARIANTS),
+    "default_deck": DEFAULT_DECK,
+    "default_stake": DEFAULT_STAKE,
     "hash_buckets": {
         "joker": JOKER_HASH_BUCKETS,
         "consumable": CONSUMABLE_HASH_BUCKETS,
@@ -986,12 +1057,16 @@ def feature_slice(section: str) -> slice:
 
 
 __all__ = [
+    "DEFAULT_DECK",
+    "DEFAULT_STAKE",
+    "DECK_VARIANTS",
     "FEATURE_CLAMP",
     "FEATURE_DIM",
     "FEATURE_MANIFEST",
     "FEATURE_NAMES",
     "FEATURE_SLICES",
     "FEATURE_VERSION",
+    "STAKE_VARIANTS",
     "encode_observation",
     "feature_names",
     "feature_slice",
