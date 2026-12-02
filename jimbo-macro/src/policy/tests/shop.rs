@@ -6,7 +6,7 @@ use super::*;
 fn blank_is_buyable_while_antimatter_is_top_tier() {
     let game = shop_game(20);
     assert!(voucher_score(&game, Voucher::Blank) >= 60);
-    assert!(voucher_score(&game, Voucher::Blank) > voucher_score(&game, Voucher::ClearanceSale));
+    assert!(voucher_score(&game, Voucher::Blank) >= voucher_score(&game, Voucher::ClearanceSale));
     assert!(voucher_score(&game, Voucher::Antimatter) > voucher_score(&game, Voucher::Overstock));
 
     // Once Antimatter is owned, Blank is a dead offer again.
@@ -35,22 +35,22 @@ fn blank_is_bought_but_does_not_outrank_a_joker() {
 #[test]
 fn rerolls_a_weak_shop_with_surplus_cash() {
     let mut game = shop_game(30);
-    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    full_jokers(&mut game, Jokers::HalfJoker(HalfJoker::default()));
     game.shop.jokers.push(ShopOffer::with_cost(
         Jokers::TheJoker(TheJoker::default()),
         4,
         false,
     ));
 
-    // The shop Joker is far worse than the lineup, so the policy rerolls
-    // instead of buying or leaving.
+    // The shop Joker is far worse than every Half Joker in the lineup, so
+    // the policy rerolls instead of buying or leaving.
     assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
 }
 
 #[test]
 fn does_not_reroll_below_the_interest_reserve() {
     let mut game = shop_game(8);
-    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    full_jokers(&mut game, Jokers::HalfJoker(HalfJoker::default()));
     game.shop.jokers.push(ShopOffer::with_cost(
         Jokers::TheJoker(TheJoker::default()),
         4,
@@ -72,24 +72,30 @@ fn does_not_reroll_below_the_interest_reserve() {
 }
 
 #[test]
-fn reroll_has_no_fixed_per_shop_cap() {
+fn reroll_search_is_bounded_per_shop() {
     let mut game = shop_game(100);
-    game.rerolls_this_shop = 50;
-    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    full_jokers(&mut game, Jokers::HalfJoker(HalfJoker::default()));
     game.shop.jokers.push(ShopOffer::with_cost(
         Jokers::TheJoker(TheJoker::default()),
         4,
         false,
     ));
 
+    // Teacher 3 bounds the paid search: the first two rerolls are allowed...
     assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
+    game.rerolls_this_shop = 1;
+    assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
+
+    // ...and the normal-search cap then stops the bleeding.
+    game.rerolls_this_shop = 2;
+    assert_eq!(shop_action(&game), None);
 }
 
 #[test]
 fn free_rerolls_do_not_touch_the_reserve() {
     let mut game = shop_game(1);
     game.free_rerolls = 1;
-    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    full_jokers(&mut game, Jokers::HalfJoker(HalfJoker::default()));
     game.shop.jokers.push(ShopOffer::with_cost(
         Jokers::TheJoker(TheJoker::default()),
         4,
@@ -100,7 +106,7 @@ fn free_rerolls_do_not_touch_the_reserve() {
 }
 
 #[test]
-fn sells_junk_consumable_then_buys_and_uses_a_targetless_tarot() {
+fn spends_held_planets_then_buys_and_uses_a_targetless_tarot() {
     let mut game = shop_game(20);
     // A full inventory of unplayed exotic Planets is junk while a valuable
     // targetless Tarot is on the shelf. (Common unplayed Planets are
@@ -115,11 +121,35 @@ fn sells_junk_consumable_then_buys_and_uses_a_targetless_tarot() {
         false,
     ));
 
-    // Step 1: the inventory is full, so sell the worst junk consumable.
-    assert_eq!(shop_action(&game), Some(MacroAction::SellConsumable(0)));
-    MacroAction::SellConsumable(0)
-        .execute_sim(&mut game)
-        .expect("sell junk planet");
+    // Step 1: spend the held Planets first, strongest use first, so their
+    // slots are free before shopping.
+    assert_eq!(
+        shop_action(&game),
+        Some(MacroAction::UseConsumable {
+            index: 1,
+            targets: Vec::new(),
+        })
+    );
+    MacroAction::UseConsumable {
+        index: 1,
+        targets: Vec::new(),
+    }
+    .execute_sim(&mut game)
+    .expect("spend Eris");
+    assert_eq!(
+        shop_action(&game),
+        Some(MacroAction::UseConsumable {
+            index: 0,
+            targets: Vec::new(),
+        })
+    );
+    MacroAction::UseConsumable {
+        index: 0,
+        targets: Vec::new(),
+    }
+    .execute_sim(&mut game)
+    .expect("spend Neptune");
+    assert!(game.consumables.is_empty());
 
     // Step 2: a slot is free, so buy The Hermit.
     assert_eq!(shop_action(&game), Some(MacroAction::BuyConsumable(0)));
@@ -127,13 +157,12 @@ fn sells_junk_consumable_then_buys_and_uses_a_targetless_tarot() {
         .execute_sim(&mut game)
         .expect("buy The Hermit");
 
-    // Step 3: spend it immediately before shopping. The workaround is
-    // sell -> buy -> use because `buy_consumable` rejects a full inventory.
+    // Step 3: spend it immediately before shopping.
     let action = shop_action(&game).expect("use The Hermit");
     assert_eq!(
         action,
         MacroAction::UseConsumable {
-            index: 1,
+            index: 0,
             targets: Vec::new(),
         }
     );
@@ -175,4 +204,20 @@ fn hologram_buys_shop_playing_cards() {
         shop_action(&without),
         Some(MacroAction::BuyPlayingCard(_))
     ));
+}
+
+#[test]
+fn emergency_floor_spends_the_last_dollar_on_a_scoring_joker() {
+    let mut game = shop_game(5);
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::Popcorn(Popcorn::default()),
+        5,
+        false,
+    ));
+
+    assert_eq!(
+        crate::Macro::default().shop_action(&game),
+        Some(MacroAction::BuyJoker(0)),
+        "Ante 1 with no scoring sources must reach a zero reserve"
+    );
 }

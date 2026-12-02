@@ -42,13 +42,16 @@ fn spectral_packs_are_not_the_worst_category() {
 
 #[test]
 fn pack_action_picks_star_with_legal_targets() {
-    // Two extra Diamonds make Diamond the primary suit, so The Star is
-    // worth converting toward instead of undoing the deck's suit.
+    // Two extra Diamonds make Diamond the primary suit, and the Flush focus
+    // makes suit conversion worth a pack pick instead of undoing the deck.
     let mut game = game_with_hand(vec![
         (Value::Two, Suit::Diamond),
         (Value::King, Suit::Diamond),
         (Value::Three, Suit::Club),
     ]);
+    for _ in 0..4 {
+        game.planetarium.play(HandRank::Flush);
+    }
     open_pack(&mut game, vec![PackContent::Tarot(Tarot::Star)], 1);
 
     let action = pack_action(&game).expect("The Star is useful");
@@ -189,9 +192,10 @@ fn celestial_pack_can_still_pick_an_unplayed_pivot_planet() {
 
 #[test]
 fn standard_and_celestial_packs_are_not_slot_gated() {
-    // A Standard pack needs no inventory slot and its useful card beats a
+    // A Standard pack is core with Hologram; its visible category beats a
     // dead Arcana pack whose only Tarot cannot copy anything.
     let mut game = shop_game(30);
+    game.jokers.push(Jokers::Hologram(Hologram::default()));
     game.shop.packs.push(ShopOffer::with_cost(
         pack(
             PackCategory::Standard,
@@ -208,12 +212,16 @@ fn standard_and_celestial_packs_are_not_slot_gated() {
     assert_eq!(best_pack(&game, INTEREST_FLOOR), Some(0));
     assert_eq!(shop_action(&game), Some(MacroAction::BuyPack(0)));
 
-    // With a full inventory, a Celestial pack still wins: junk is sold
-    // first only to make room, never to "open" the pack.
+    // A full inventory of target-bearing Tarots cannot be spent in the shop,
+    // yet a Celestial pack still wins: Planets apply directly, so no slot is
+    // needed and nothing is sold to "open" the pack.
     let mut celestial = shop_game(30);
+    celestial
+        .jokers
+        .push(Jokers::Constellation(Constellation::default()));
     celestial.consumables = vec![
-        Consumable::Planet(Planets::Neptune),
-        Consumable::Planet(Planets::Eris),
+        Consumable::Tarot(Tarot::Star),
+        Consumable::Tarot(Tarot::Star),
     ];
     celestial.shop.packs.push(ShopOffer::with_cost(
         pack(
@@ -224,18 +232,12 @@ fn standard_and_celestial_packs_are_not_slot_gated() {
         false,
     ));
 
-    assert_eq!(
-        shop_action(&celestial),
-        Some(MacroAction::SellConsumable(0))
-    );
-    MacroAction::SellConsumable(0)
-        .execute_sim(&mut celestial)
-        .expect("sell junk planet");
     assert_eq!(shop_action(&celestial), Some(MacroAction::BuyPack(0)));
     MacroAction::BuyPack(0)
         .execute_sim(&mut celestial)
         .expect("open Celestial pack");
     assert_eq!(celestial.stage, Stage::PackOpen());
+    assert_eq!(celestial.consumables.len(), celestial.consumable_slots());
 }
 
 #[test]
@@ -257,7 +259,7 @@ fn buffoon_pack_with_full_slots_is_left_alone_without_an_upgrade() {
 }
 
 #[test]
-fn buffoon_pack_sells_a_joker_first_when_it_has_a_better_pack_joker() {
+fn buffoon_pack_does_not_sell_a_joker_for_hidden_contents() {
     let mut game = shop_game(30);
     full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
     game.shop.packs.push(ShopOffer::with_cost(
@@ -269,11 +271,11 @@ fn buffoon_pack_sells_a_joker_first_when_it_has_a_better_pack_joker() {
         false,
     ));
 
-    assert_eq!(shop_action(&game), Some(MacroAction::SellJoker(0)));
-    MacroAction::SellJoker(0)
-        .execute_sim(&mut game)
-        .expect("sell for Buffoon pack");
-    assert_eq!(shop_action(&game), Some(MacroAction::BuyPack(0)));
+    // Unopened pack contents are hidden, so a full lineup must not be sold
+    // speculatively. The weak lineup still makes the bounded reroll search
+    // worthwhile.
+    assert_eq!(best_pack(&game, INTEREST_FLOOR), None);
+    assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
 }
 
 #[test]
@@ -291,14 +293,16 @@ fn hologram_prioritizes_standard_packs_and_playing_cards() {
             &game,
             &PackContent::PlayingCard(Card::new(Value::Two, Suit::Spade))
         ),
-        Some(HOLOGRAM_PLAYING_CARD_SCORE)
+        // Category offset (300) plus the Hologram playing-card value.
+        Some(300 + HOLOGRAM_PLAYING_CARD_SCORE)
     );
     assert_eq!(
         pack_content_base(
             &vanilla,
             &PackContent::PlayingCard(Card::new(Value::Two, Suit::Spade))
         ),
-        Some(300)
+        None,
+        "without Hologram a plain card only dilutes the deck"
     );
 
     game.shop.packs.push(ShopOffer::with_cost(

@@ -31,7 +31,7 @@ fn primary_suit_counts_deck_and_joker_synergy() {
 }
 
 #[test]
-fn suit_tarots_commit_to_primary_suit() {
+fn suit_tarots_commit_to_primary_suit_when_building_flush() {
     let mut game = test_game();
     game.deck = deck_with_counts(&[
         (Suit::Spade, 8),
@@ -39,8 +39,11 @@ fn suit_tarots_commit_to_primary_suit() {
         (Suit::Club, 4),
         (Suit::Diamond, 4),
     ]);
+    for _ in 0..4 {
+        game.planetarium.play(HandRank::Flush);
+    }
 
-    assert_eq!(tarot_score(&game, Tarot::World), 460);
+    assert_eq!(tarot_score(&game, Tarot::World), 520);
     assert_eq!(tarot_score(&game, Tarot::Star), 0);
 
     game.jokers
@@ -87,6 +90,9 @@ fn pack_action_skips_off_suit_tarots() {
         (Suit::Club, 4),
         (Suit::Diamond, 4),
     ]);
+    for _ in 0..4 {
+        game.planetarium.play(HandRank::Flush);
+    }
     game.stage = Stage::PackOpen();
     game.available = Available::from_cards(
         [
@@ -107,7 +113,8 @@ fn pack_action_skips_off_suit_tarots() {
         1,
     );
 
-    // Star is off-suit, World is the primary suit: pick World.
+    // Star is off-suit, World is the primary suit of the Flush build: pick
+    // World.
     let action = pack_action(&game).expect("primary suit tarot is useful");
     let MacroAction::PickPackCard { index, .. } = action else {
         panic!("expected a pack pick, got {action:?}");
@@ -118,6 +125,7 @@ fn pack_action_skips_off_suit_tarots() {
     // the deck's suit.
     let mut off_suit = test_game();
     off_suit.deck = game.deck.clone();
+    off_suit.planetarium = game.planetarium.clone();
     off_suit.stage = Stage::PackOpen();
     off_suit.available = game.available.clone();
     open_pack(&mut off_suit, vec![PackContent::Tarot(Tarot::Star)], 1);

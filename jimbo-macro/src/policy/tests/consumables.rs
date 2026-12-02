@@ -28,7 +28,7 @@ fn planet_choice_prefers_played_hands_over_unplayed_ones() {
 }
 
 #[test]
-fn uses_a_played_planet_but_never_an_unplayed_straight_flush_planet() {
+fn uses_a_played_planet_and_still_spends_an_unplayed_one() {
     let mut game = shop_game(10);
     game.consumables = vec![
         Consumable::Planet(Planets::Neptune),
@@ -36,6 +36,7 @@ fn uses_a_played_planet_but_never_an_unplayed_straight_flush_planet() {
     ];
     game.planetarium.play(HandRank::OnePair);
 
+    // The played Pair Planet is the stronger use and goes first.
     assert_eq!(
         shop_action(&game),
         Some(MacroAction::UseConsumable {
@@ -44,11 +45,18 @@ fn uses_a_played_planet_but_never_an_unplayed_straight_flush_planet() {
         })
     );
 
-    // The Straight Flush Planet was never played or levelled: it is not
-    // worth an action on its own.
+    // The Straight Flush Planet was never played or levelled, but Teacher 3
+    // spends every held Planet: a level never hurts, it feeds Constellation,
+    // and a held Planet otherwise only blocks a slot.
     let mut unused = shop_game(8);
     unused.consumables = vec![Consumable::Planet(Planets::Neptune)];
-    assert_eq!(shop_action(&unused), None);
+    assert_eq!(
+        shop_action(&unused),
+        Some(MacroAction::UseConsumable {
+            index: 0,
+            targets: Vec::new(),
+        })
+    );
 }
 
 #[test]
@@ -76,7 +84,7 @@ fn direct_planet_purchase_excludes_unplayed_hands() {
 }
 
 #[test]
-fn fortune_teller_prioritizes_arcana_and_target_tarots() {
+fn fortune_teller_prioritizes_arcana_and_lowers_the_tarot_threshold() {
     let mut game = shop_game(30);
     game.jokers
         .push(Jokers::FortuneTeller(FortuneTeller::default()));
@@ -87,23 +95,60 @@ fn fortune_teller_prioritizes_arcana_and_target_tarots() {
             > pack_score(&vanilla, PackCategory::Arcana, PackSize::Normal)
     );
 
-    // Death needs targets, so it is invisible to the default direct-buy
-    // path. Fortune Teller gains Mult from any Tarot, so it is worth it.
+    // Targeted Tarots can be held until the next blind, so Death is a normal
+    // direct purchase; Fortune Teller only makes it more attractive.
     game.shop.consumables.push(ShopOffer::with_cost(
         Consumable::Tarot(Tarot::Death),
         3,
         false,
     ));
-    assert!(best_direct_consumable(&game, INTEREST_FLOOR).is_some());
+    assert_eq!(
+        best_direct_consumable(&game, INTEREST_FLOOR),
+        Some((0, tarot_score(&game, Tarot::Death)))
+    );
     assert_eq!(shop_action(&game), Some(MacroAction::BuyConsumable(0)));
 
+    // Even without Fortune Teller, Death clears the normal 300 threshold.
     let mut without = shop_game(30);
     without.shop.consumables.push(ShopOffer::with_cost(
         Consumable::Tarot(Tarot::Death),
         3,
         false,
     ));
-    assert_eq!(best_direct_consumable(&without, INTEREST_FLOOR), None);
+    assert_eq!(
+        best_direct_consumable(&without, INTEREST_FLOOR),
+        Some((0, tarot_score(&without, Tarot::Death)))
+    );
+
+    // Fortune Teller lowers the bar for marginal Tarots: Wheel of Fortune
+    // scores 260 with a plain Joker, below the normal 300 but above the
+    // Fortune Teller's 150 threshold.
+    let mut wheel = shop_game(30);
+    wheel
+        .jokers
+        .push(Jokers::FortuneTeller(FortuneTeller::default()));
+    wheel.shop.consumables.push(ShopOffer::with_cost(
+        Consumable::Tarot(Tarot::WheelOfFortune),
+        3,
+        false,
+    ));
+    assert_eq!(
+        best_direct_consumable(&wheel, INTEREST_FLOOR),
+        Some((0, tarot_score(&wheel, Tarot::WheelOfFortune)))
+    );
+
+    let mut no_feed = shop_game(30);
+    no_feed.jokers.push(Jokers::TheJoker(TheJoker::default()));
+    no_feed.shop.consumables.push(ShopOffer::with_cost(
+        Consumable::Tarot(Tarot::WheelOfFortune),
+        3,
+        false,
+    ));
+    assert_eq!(
+        best_direct_consumable(&no_feed, INTEREST_FLOOR),
+        None,
+        "without the Mult feed, the 260 score is below the normal threshold"
+    );
 
     // An off-suit suit Tarot only scores 80 with Fortune Teller, below the
     // lowered 150 threshold, so the policy still refuses to undo its deck.

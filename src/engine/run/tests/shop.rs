@@ -1,7 +1,8 @@
 use balatro_rs::{
-    joker::{Jokers, TheJoker},
+    joker::{Hologram, Jokers, TheJoker},
     shop::ShopOffer,
 };
+use balatro_types::Ante;
 
 use super::super::*;
 use super::*;
@@ -26,8 +27,15 @@ fn buys_a_joker_and_keeps_shopping() {
 }
 #[test]
 fn respects_the_interest_floor_and_free_slots() {
-    // $4 purchase from $7 would leave $3, below the $5 boundary.
+    // Ante 2 with scoring coverage uses the configured $5 reserve: a $4
+    // purchase from $7 would leave $3, below the boundary. (Ante 1 without
+    // scoring sources deliberately drops to a zero floor.)
     let mut game = shop_game(7);
+    game.ante_current = Ante::Two;
+    game.jokers = vec![
+        Jokers::Hologram(Hologram::default()),
+        Jokers::Hologram(Hologram::default()),
+    ];
     game.shop.jokers.push(joker_offer(4));
     assert!(
         !matches!(shop_action(&game), Some(MacroAction::BuyJoker(_))),

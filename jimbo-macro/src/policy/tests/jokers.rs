@@ -43,11 +43,15 @@ fn sells_the_worst_joker_for_a_clearly_better_shop_joker() {
         false,
     ));
 
-    // The lineup is full, so the policy sells the worst Joker first.
-    assert_eq!(shop_action(&game), Some(MacroAction::SellJoker(0)));
-    MacroAction::SellJoker(0)
-        .execute_sim(&mut game)
-        .expect("sell weak joker");
+    // The lineup is full of identical Jokers, so any of them is the worst;
+    // the exact index is an arbitrary tie-break.
+    let action = shop_action(&game).expect("sell a weak joker");
+    let MacroAction::SellJoker(sold) = action.clone() else {
+        panic!("expected to sell a weak joker, got {action:?}");
+    };
+    assert!(sold < game.joker_slots());
+    assert!(matches!(game.jokers[sold], Jokers::TheJoker(_)));
+    action.execute_sim(&mut game).expect("sell weak joker");
     assert_eq!(game.jokers.len(), game.joker_slots() - 1);
 
     // The next shop step fills the freed slot with the upgrade.
@@ -92,8 +96,8 @@ fn spent_ice_cream_is_sold_before_a_healthy_mult_joker() {
         ice_cream(30.0),
         Jokers::HalfJoker(HalfJoker::default()),
         Jokers::AbstractJoker(AbstractJoker::default()),
-        Jokers::TheJoker(TheJoker::default()),
-        Jokers::TheJoker(TheJoker::default()),
+        Jokers::HalfJoker(HalfJoker::default()),
+        Jokers::HalfJoker(HalfJoker::default()),
     ];
 
     // The nearly dead Ice Cream is the worst Joker, below every healthy

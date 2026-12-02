@@ -102,11 +102,24 @@ fn non_blind_stages_and_unrelated_jokers_request_no_intent() {
 #[test]
 fn blind_consumable_picks_a_target_tarot_with_legal_targets() {
     let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+    // Three Diamonds plus two off-suit cards: The Star completes the flush.
+    game.available = Available::from_cards(
+        [
+            Card::new(Value::Two, Suit::Diamond),
+            Card::new(Value::Three, Suit::Diamond),
+            Card::new(Value::Four, Suit::Diamond),
+            Card::new(Value::Five, Suit::Heart),
+            Card::new(Value::Six, Suit::Club),
+        ]
+        .into_iter()
+        .map(|card| (card, false))
+        .collect(),
+    );
     game.consumables = vec![Consumable::Tarot(Tarot::Star)];
 
     let action = Macro::default()
         .blind_consumable(&game)
-        .expect("The Star is useful");
+        .expect("The Star completes a flush");
     let MacroAction::UseConsumable { index, targets } = action else {
         panic!("expected a consumable use");
     };
@@ -159,6 +172,9 @@ fn blind_consumable_prefers_death_over_weaker_target_tarots() {
 #[test]
 fn blind_consumable_picks_hanged_man_when_it_is_the_best() {
     let mut game = blind_game(Vec::new(), Stage::Blind(Blind::Small));
+    // The Hanged Man only thins a deck with room to spare; a full deck makes
+    // it a real effect again instead of a self-destructive one.
+    game.deck = Deck::default();
     game.consumables = vec![Consumable::Tarot(Tarot::HangedMan)];
 
     let action = Macro::default()
@@ -168,7 +184,7 @@ fn blind_consumable_picks_hanged_man_when_it_is_the_best() {
         panic!("expected a consumable use");
     };
     assert_eq!(index, 0);
-    assert_eq!(targets.len(), 1);
+    assert_eq!(targets.len(), 2, "both plain hand cards are safe to thin");
 }
 
 #[test]
