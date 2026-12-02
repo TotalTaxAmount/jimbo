@@ -17,6 +17,11 @@
 
 use std::{
     fmt,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -55,7 +60,7 @@ pub use rollout_impl::rollout;
 use driver::play_run_inner;
 
 /// Hard limits for one simulated run.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RunConfig {
     /// Highest ante the run may play. Beating the Boss Blind of this ante
     /// wins the run.
@@ -64,6 +69,65 @@ pub struct RunConfig {
     pub max_steps: usize,
     /// Maximum number of decisions inside one blind.
     pub max_blind_steps: usize,
+    /// Optional one-shot debug capture of the full game before a macro action.
+    pub capture: Option<Arc<DecisionCapture>>,
+}
+
+/// One-shot full-state snapshot for reproducing a macro decision.
+///
+/// This is debug instrumentation only. The policy never reads it, so it cannot
+/// introduce hidden information into a decision.
+#[derive(Debug)]
+pub struct DecisionCapture {
+    step: usize,
+    run_id: Option<String>,
+    path: PathBuf,
+    name: String,
+    written: AtomicBool,
+}
+
+impl DecisionCapture {
+    pub fn new(
+        step: usize,
+        run_id: Option<String>,
+        path: PathBuf,
+        name: impl Into<String>,
+    ) -> Self {
+        Self {
+            step,
+            run_id,
+            path,
+            name: name.into(),
+            written: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn write_if_step(
+        &self,
+        game: &Game,
+        record_step: usize,
+        cap: usize,
+        run_id: Option<&str>,
+    ) -> Result<(), String> {
+        if record_step != self.step || self.written.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(expected) = &self.run_id
+            && run_id != Some(expected.as_str())
+        {
+            return Ok(());
+        }
+        let fixture = crate::engine::fixture::RunFixture::from_game(
+            self.name.clone(),
+            game.seed,
+            cap,
+            game.clone(),
+            format!("captured before transition step {record_step}"),
+        );
+        fixture.save(&self.path)?;
+        self.written.store(true, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl RunConfig {
@@ -78,6 +142,7 @@ impl RunConfig {
                 .saturating_add(2)
                 .saturating_mul(200),
             max_blind_steps: 200,
+            capture: None,
         }
     }
 }
@@ -215,6 +280,8 @@ pub enum RunError {
     UnsupportedStage(Stage),
     /// Writing a transition record failed.
     Logging(String),
+    /// Writing a decision fixture failed.
+    Fixture(String),
 }
 
 impl fmt::Display for RunError {
@@ -237,6 +304,7 @@ impl fmt::Display for RunError {
                 write!(formatter, "no run policy for stage {stage:?}")
             }
             Self::Logging(message) => write!(formatter, "transition logging failed: {message}"),
+            Self::Fixture(message) => write!(formatter, "decision fixture failed: {message}"),
         }
     }
 }

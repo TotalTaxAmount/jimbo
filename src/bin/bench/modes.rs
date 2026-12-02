@@ -4,6 +4,7 @@ use std::{
     error::Error,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
+    sync::Arc,
     time::Instant,
 };
 
@@ -22,8 +23,8 @@ use jimbo::engine::{
     },
     micro::{Action as MicroAction, BlindIntent, Micro},
     run::{
-        MacroCounts, RunConfig, RunEnd, RunError, RunLogging, new_run, play_run_logged,
-        play_run_searched,
+        DecisionCapture, MacroCounts, RunConfig, RunEnd, RunError, RunLogging, new_run,
+        play_run_logged, play_run_searched,
     },
 };
 
@@ -383,6 +384,7 @@ pub(super) fn run_runs(
     explore: f64,
     search_config: Option<SearchConfig>,
     transition_path: Option<&Path>,
+    capture: Option<Arc<DecisionCapture>>,
     fixture_run: FixtureRun<'_>,
 ) -> Result<Summary, Box<dyn Error + Send + Sync>> {
     let FixtureRun {
@@ -400,7 +402,8 @@ pub(super) fn run_runs(
     } else {
         config.cases
     };
-    let run_config = RunConfig::new(config.ante_cap);
+    let mut run_config = RunConfig::new(config.ante_cap);
+    run_config.capture = capture;
     let macros = Macro::default();
     let search = search_config.map(|config| MacroSearch::new(micro, &macros, config));
     let save_ante = save_fixture_ante.unwrap_or(config.ante_cap);

@@ -22,6 +22,9 @@ pub(super) struct Cli {
     pub(super) replay: Option<PathBuf>,
     pub(super) replay_mismatch: Option<Option<PathBuf>>,
     pub(super) log_transitions: Option<PathBuf>,
+    pub(super) save_decision_fixture: Option<PathBuf>,
+    pub(super) save_decision_step: Option<usize>,
+    pub(super) save_decision_run: Option<String>,
     pub(super) explore: Option<f64>,
     pub(super) search_rollouts: Option<usize>,
     pub(super) search_extra_rollouts: Option<usize>,
@@ -69,6 +72,12 @@ bench [options]
   --replay-mismatch [file]     replay a live shadow mismatch capture
   --log-transitions <path>     with --mode run: append macro/observation/
                                legal-action transition records as JSONL
+  --save-decision-fixture <path>
+                               with --mode run: write a full-state fixture
+                               before the action at --save-decision-step
+  --save-decision-step <n>     transition step to capture (1-based)
+  --save-decision-run <id>     only capture this run id (requires
+                               --log-transitions; campaign ids look like 7-43)
   --explore <epsilon>          with --mode run: sample a uniformly random
                                legal macro action with this probability
                                (default: 0.0, policy only)
@@ -186,6 +195,30 @@ where
                     Some(PathBuf::from(args.next().ok_or_else(|| {
                         "--log-transitions needs a file".to_string()
                     })?));
+            }
+            "--save-decision-fixture" => {
+                cli.save_decision_fixture =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        "--save-decision-fixture needs a file".to_string()
+                    })?));
+            }
+            "--save-decision-step" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--save-decision-step needs a value".to_string())?;
+                let step: usize = value
+                    .parse()
+                    .map_err(|_| format!("--save-decision-step must be a number, got {value}"))?;
+                if step == 0 {
+                    return Err("--save-decision-step must be at least 1".to_string());
+                }
+                cli.save_decision_step = Some(step);
+            }
+            "--save-decision-run" => {
+                cli.save_decision_run = Some(
+                    args.next()
+                        .ok_or_else(|| "--save-decision-run needs a run id".to_string())?,
+                );
             }
             "--explore" => {
                 let value = args

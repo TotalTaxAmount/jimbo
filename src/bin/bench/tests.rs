@@ -438,6 +438,7 @@ fn run_seed_plays_one_exact_logged_run() {
         0.0,
         None,
         Some(&path),
+        None,
         FixtureRun::default(),
     )
     .expect("exact run");
@@ -477,6 +478,7 @@ fn campaign_runs_keep_case_seed_ids() {
         0.0,
         None,
         Some(&path),
+        None,
         FixtureRun::default(),
     )
     .expect("campaign run");

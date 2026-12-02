@@ -705,6 +705,7 @@ fn rollout_uses_micro_without_panicking() {
         ante_cap: 1,
         max_steps: 4,
         max_blind_steps: 4,
+        capture: None,
     };
     let outcome = rollout(&game, &config, &micro, &macros).expect("rollout");
     assert!(outcome.final_ante >= 1);

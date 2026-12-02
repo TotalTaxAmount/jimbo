@@ -50,8 +50,7 @@ pub(super) fn play_run_inner(
             Some(search) => match search.choose(game) {
                 Some(decision) => {
                     let shadow = search.config().shadow;
-                    let summary =
-                        SearchSummary::from_decision(&decision, !shadow, search.config());
+                    let summary = SearchSummary::from_decision(&decision, !shadow, search.config());
                     let action = if shadow {
                         choice.action.clone().or(Some(decision.chosen))
                     } else {
@@ -127,6 +126,7 @@ pub(super) fn play_run_inner(
                 // before handing the blind to Micro. This uses no hand or
                 // discard, so Micro's last-blind context is untouched.
                 if let Some(action) = macros.blind_consumable(game) {
+                    capture_decision(config, &logging, game, steps + 1)?;
                     let pending = logging.is_some().then(|| {
                         PendingTransition::capture(game, Some(&action), Some(&micro_context))
                     });
@@ -222,6 +222,7 @@ pub(super) fn play_run_inner(
                     }
                     let choice = choose_macro(game, steps);
                     let action = choice.action.unwrap_or(MacroAction::LeaveShop);
+                    capture_decision(config, &logging, game, steps + 1)?;
                     let pending = logging.is_some().then(|| {
                         PendingTransition::capture(game, Some(&action), Some(&micro_context))
                     });
@@ -260,6 +261,7 @@ pub(super) fn play_run_inner(
                 let Some(action) = choice.action else {
                     return Err(RunError::UnsupportedStage(other));
                 };
+                capture_decision(config, &logging, game, steps + 1)?;
                 let pending = logging
                     .is_some()
                     .then(|| PendingTransition::capture(game, Some(&action), Some(&micro_context)));
@@ -331,6 +333,25 @@ pub(super) fn play_run_inner(
         macro_counts,
         elapsed: started.elapsed(),
     })
+}
+
+fn capture_decision(
+    config: &RunConfig,
+    logging: &Option<RunLogging<'_>>,
+    game: &Game,
+    record_step: usize,
+) -> Result<(), RunError> {
+    let Some(capture) = &config.capture else {
+        return Ok(());
+    };
+    capture
+        .write_if_step(
+            game,
+            record_step,
+            config.ante_cap,
+            logging.as_ref().map(|logging| logging.run_id.as_str()),
+        )
+        .map_err(RunError::Fixture)
 }
 
 fn perform(

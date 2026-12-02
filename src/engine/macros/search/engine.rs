@@ -250,6 +250,7 @@ impl<'a> MacroSearch<'a> {
             ante_cap,
             max_steps: self.config.max_steps.max(1),
             max_blind_steps: self.config.max_steps.clamp(1, 200),
+            capture: None,
         }
     }
 }

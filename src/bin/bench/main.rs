@@ -34,9 +34,12 @@ mod restore;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use jimbo::engine::{fixture::RunFixture, macros::SearchConfig, micro::Micro};
+use jimbo::engine::{
+    fixture::RunFixture, macros::SearchConfig, micro::Micro, run::DecisionCapture,
+};
 use log::LevelFilter;
 use rand::RngExt;
 
@@ -75,6 +78,31 @@ const SEED_SUITE: [u64; 8] = [
 fn main_error(error: impl std::fmt::Display) -> ! {
     eprintln!("bench: {error}");
     std::process::exit(1)
+}
+
+/// Stable FNV-1a hash used for the benchmark configuration fingerprint.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn config_fingerprint(path: &Path, cli_debug: &str, micro_debug: &str) -> u64 {
+    let mut hash = fnv1a(path.to_string_lossy().as_bytes());
+    if let Ok(body) = std::fs::read(path) {
+        for byte in body {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    for byte in cli_debug.as_bytes().iter().chain(micro_debug.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 #[tokio::main]
@@ -210,6 +238,25 @@ async fn main() {
     if cli.save_fixture.is_some() && cli.seed_suite {
         main_error("--save-fixture cannot be combined with --seed-suite");
     }
+    if cli.save_decision_fixture.is_some() && cli.save_decision_step.is_none() {
+        main_error("--save-decision-fixture requires --save-decision-step");
+    }
+    if cli.save_decision_step.is_some() && cli.save_decision_fixture.is_none() {
+        main_error("--save-decision-step requires --save-decision-fixture");
+    }
+    if cli.save_decision_run.is_some() && cli.save_decision_fixture.is_none() {
+        main_error("--save-decision-run requires --save-decision-fixture");
+    }
+    if (cli.save_decision_fixture.is_some()
+        || cli.save_decision_step.is_some()
+        || cli.save_decision_run.is_some())
+        && config.mode != BenchMode::Run
+    {
+        main_error("decision fixture capture requires --mode run");
+    }
+    if cli.save_decision_run.is_some() && cli.log_transitions.is_none() {
+        main_error("--save-decision-run requires --log-transitions");
+    }
     if (cli.search_rollouts.is_some()
         || cli.search_extra_rollouts.is_some()
         || cli.search_keep_fraction.is_some()
@@ -323,6 +370,17 @@ async fn main() {
         .or(config.seed)
         .unwrap_or_else(|| rand::rng().random::<u64>());
     let explore = cli.explore.unwrap_or(0.0);
+    let decision_capture = cli.save_decision_fixture.as_ref().map(|path| {
+        let step = cli
+            .save_decision_step
+            .expect("--save-decision-fixture validation guarantees a step");
+        Arc::new(DecisionCapture::new(
+            step,
+            cli.save_decision_run.clone(),
+            path.clone(),
+            format!("decision-step-{step}"),
+        ))
+    });
     let search_config = cli
         .search_rollouts
         .map(|rollouts| build_search_config(&cli, rollouts));
@@ -349,6 +407,21 @@ async fn main() {
             config.ante_cap
         );
     }
+    println!(
+        "build: rev={} dirty={} sim_rev={} sim_dirty={} threads={} config_hash=0x{:016x}",
+        env!("JIMBO_GIT_REV"),
+        env!("JIMBO_GIT_DIRTY"),
+        env!("JIMBO_SIM_REV"),
+        env!("JIMBO_SIM_DIRTY"),
+        std::thread::available_parallelism()
+            .map(|threads| threads.get())
+            .unwrap_or(0),
+        config_fingerprint(
+            &cli.config_path,
+            &format!("{cli:?}"),
+            &format!("{micro_config:?}")
+        )
+    );
     println!("micro: {:?}", micro_config);
     println!("deterministic budgets: {deterministic}");
     if explore > 0.0 {
@@ -391,6 +464,7 @@ async fn main() {
                 explore,
                 search_config.clone(),
                 cli.log_transitions.as_deref(),
+                decision_capture.clone(),
                 FixtureRun::default(),
             ) {
                 Ok(summary) => summary,
@@ -414,6 +488,7 @@ async fn main() {
                 explore,
                 search_config,
                 cli.log_transitions.as_deref(),
+                decision_capture,
                 FixtureRun {
                     fixture: fixture.as_ref(),
                     save: cli.save_fixture.as_deref(),
