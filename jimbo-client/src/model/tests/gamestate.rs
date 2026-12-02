@@ -2,6 +2,8 @@
 
 use super::*;
 
+use balatro_types::{DeckVariant, Stake};
+
 #[test]
 fn parses_mouth_only_hand_and_hands_played() {
     let mut state = sample_state();
@@ -458,4 +460,138 @@ fn parses_blind_tags_and_banked_tags_by_name_for_old_payloads() {
             TagInstance::new(Tag::Orbital),
         ]
     );
+}
+
+fn parse_variants(deck: serde_json::Value, stake: serde_json::Value) -> (DeckVariant, Stake) {
+    let mut state = sample_state();
+    state["deck"] = deck;
+    state["stake"] = stake;
+    let game = parse_gamestate(state).expect("deck/stake state should parse");
+    (game.deck_variant, game.stake)
+}
+
+#[test]
+fn parses_client_deck_and_stake_enums() {
+    assert_eq!(
+        parse_variants(json!("RED"), json!("WHITE")),
+        (DeckVariant::Red, Stake::White)
+    );
+}
+
+#[test]
+fn parses_save_ids_canonical_names_and_numeric_values() {
+    // Deck save id and stake canonical short name.
+    assert_eq!(
+        parse_variants(json!("b_blue"), json!("Blue")),
+        (DeckVariant::Blue, Stake::Blue)
+    );
+    // Deck canonical short name and stake client enum.
+    assert_eq!(
+        parse_variants(json!("Blue"), json!("GOLD")),
+        (DeckVariant::Blue, Stake::Gold)
+    );
+    assert_eq!(
+        parse_variants(json!("b_red"), json!("Gold Stake")),
+        (DeckVariant::Red, Stake::Gold)
+    );
+    // Canonical full deck name and save-file stake integer.
+    assert_eq!(
+        parse_variants(json!("Red Deck"), json!("8")),
+        (DeckVariant::Red, Stake::Gold)
+    );
+    // 1-based deck ordinals match the selection screen order.
+    assert_eq!(
+        parse_variants(json!("15"), json!("1")),
+        (DeckVariant::Erratic, Stake::White)
+    );
+}
+
+#[test]
+fn missing_deck_and_stake_default_to_red_and_white() {
+    let mut state = sample_state();
+    let object = state.as_object_mut().expect("sample state is an object");
+    assert!(object.remove("deck").is_some());
+    assert!(object.remove("stake").is_some());
+
+    let game = parse_gamestate(state).expect("legacy state should parse");
+    assert_eq!(game.deck_variant, DeckVariant::Red);
+    assert_eq!(game.config.deck, DeckVariant::Red);
+    assert_eq!(game.stake, Stake::White);
+    assert_eq!(game.config.stake, Stake::White);
+}
+
+#[test]
+fn unknown_deck_and_stake_values_fall_back_without_panicking() {
+    for deck in ["PURPLE_DECK", "not-a-deck", "999", ""] {
+        for stake in ["NOT_A_STAKE", "silver", "99", ""] {
+            let (parsed_deck, parsed_stake) = parse_variants(json!(deck), json!(stake));
+            assert_eq!(parsed_deck, DeckVariant::Red, "deck {deck:?}");
+            assert_eq!(parsed_stake, Stake::White, "stake {stake:?}");
+        }
+    }
+
+    assert_eq!(
+        parse_variants(json!(null), json!(null)),
+        (DeckVariant::Red, Stake::White)
+    );
+}
+
+#[test]
+fn imported_game_exposes_selected_deck_and_stake() {
+    let mut state = sample_state();
+    state["deck"] = json!("b_blue");
+    state["stake"] = json!("GOLD");
+
+    let game = parse_gamestate(state).expect("deck/stake state should parse");
+    assert_eq!(game.deck_variant, DeckVariant::Blue);
+    assert_eq!(game.config.deck, DeckVariant::Blue);
+    assert_eq!(game.stake, Stake::Gold);
+    assert_eq!(game.config.stake, Stake::Gold);
+}
+
+#[test]
+fn live_import_keeps_reported_cards_and_money() {
+    // Yellow Deck starts with an extra $10; a live import must not apply it
+    // or rebuild the deck from the variant.
+    let mut state = sample_state();
+    state["deck"] = json!("YELLOW");
+    state["stake"] = json!("WHITE");
+
+    let game = parse_gamestate(state).expect("deck/stake state should parse");
+    assert_eq!(game.deck_variant, DeckVariant::Yellow);
+    assert_eq!(game.money, 12);
+    assert_eq!(game.deck.cards().len(), 3);
+}
+
+#[test]
+fn derived_limits_keep_observed_totals_for_deck_and_stake() {
+    // Blue Deck: one extra hand (5 total) and the usual non-Red 3 discards.
+    let mut state = sample_state();
+    state["deck"] = json!("BLUE");
+    state["stake"] = json!("WHITE");
+    state["round"]["hands_left"] = json!(4);
+    state["round"]["hands_played"] = json!(1);
+    state["round"]["discards_left"] = json!(2);
+    state["round"]["discards_used"] = json!(1);
+    let game = parse_gamestate(state.clone()).expect("blue deck state should parse");
+    assert_eq!(game.plays_per_round(), 5);
+    assert_eq!(game.hand_size(), 8);
+    assert_eq!(game.discards_per_round(), 3);
+
+    // Painted Deck (+2 hand size, -1 Joker slot) on Blue Stake (-1 discard).
+    state["deck"] = json!("PAINTED");
+    state["stake"] = json!("BLUE");
+    state["hand"]["limit"] = json!(10);
+    state["round"]["discards_left"] = json!(1);
+    state["round"]["discards_used"] = json!(1);
+    let game = parse_gamestate(state.clone()).expect("painted/blue state should parse");
+    assert_eq!(game.hand_size(), 10);
+    assert_eq!(game.discards_per_round(), 2);
+
+    // Black Deck's +1 Joker slot must not be added twice.
+    state["deck"] = json!("BLACK");
+    state["stake"] = json!("WHITE");
+    state["jokers"]["limit"] = json!(6);
+    let game = parse_gamestate(state).expect("black deck state should parse");
+    assert_eq!(game.joker_slots(), 6);
 }

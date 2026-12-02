@@ -14,7 +14,7 @@ use balatro_rs::{
     rank::HandRank,
     stage::{Blind, Stage},
 };
-use balatro_types::BossBlind;
+use balatro_types::{BossBlind, DeckVariant};
 use log::{debug, warn};
 use strum::IntoEnumIterator;
 
@@ -36,7 +36,8 @@ use cards::{
 };
 use gamestate::{
     ante, blind_from_client, boss_from_key, boss_from_name, current_blind, current_target,
-    select_blind, stage_for, tag_from_client, tag_instance,
+    deck_variant_from_client, select_blind, stage_for, stake_from_client, tag_from_client,
+    tag_instance,
 };
 use jokers::{parse_joker, seed_global_joker_counters};
 use shop::{import_shop, parse_vouchers};
@@ -50,7 +51,9 @@ pub fn parse_gamestate(raw: serde_json::Value) -> Result<Game> {
 }
 
 fn build_game(obs: GameState) -> Game {
-    let is_green = obs.deck.as_deref() == Some("GREEN");
+    let deck_variant = deck_variant_from_client(obs.deck.as_deref());
+    let stake = stake_from_client(obs.stake.as_deref());
+    let is_green = deck_variant == DeckVariant::Green;
 
     let mut config = Config::new();
     config.seed_str = obs.seed.clone();
@@ -74,6 +77,15 @@ fn build_game(obs: GameState) -> Game {
     config.interest_max = 5;
 
     let mut game = Game::new(config);
+
+    // This is a live mid-run import: record the selected deck/stake after
+    // construction so `Game::new` does not apply its starting resources
+    // (money, vouchers, consumables, slots) or replace the starting deck with
+    // a fresh variant deck. The observed cards are imported below.
+    game.config.deck = deck_variant;
+    game.config.stake = stake;
+    game.deck_variant = deck_variant;
+    game.stake = stake;
 
     let active = obs.active_blind.as_ref();
     let blind = current_blind(&obs.blinds).or_else(|| {
@@ -183,7 +195,14 @@ fn build_game(obs: GameState) -> Game {
     }
 
     game.jokers = obs.jokers.cards.iter().filter_map(parse_joker).collect();
-    game.config.joker_slots = obs.jokers.limit.max(game.jokers.len()).max(5);
+    // `Game::joker_slots()` adds the deck delta on top of `config.joker_slots`.
+    // The client limit is already the effective total, so derive the baseline
+    // back out while keeping the Red-deck baseline floor.
+    let joker_slots_observed = obs.jokers.limit.max(game.jokers.len());
+    let joker_slots_baseline = (5isize + game.config.deck_joker_slot_delta()).max(1) as usize;
+    game.config.joker_slots = (joker_slots_observed.max(joker_slots_baseline) as isize
+        - game.config.deck_joker_slot_delta())
+    .max(0) as usize;
     // The client is authoritative on disabled Jokers (Crimson Heart's chosen
     // Joker, modded bosses). `parse_joker` uses `info.id + 1` as the engine
     // instance id; keep that convention here. Set this before the effect
@@ -228,9 +247,9 @@ fn build_game(obs: GameState) -> Game {
     // config base, so keep the base at 5 here.
     game.config.interest_max = 5;
 
-    // `Game::{hand_size, plays_per_round, discards_per_round}` add joker and
-    // voucher modifiers. The client reports effective totals, so derive the
-    // base values by subtracting the known modifiers.
+    // `Game::{hand_size, plays_per_round, discards_per_round}` add deck,
+    // stake, voucher, and joker modifiers. The client reports effective
+    // totals, so derive the base values by subtracting the known modifiers.
     let manacle =
         if game.blind == Some(Blind::Boss) && game.current_boss == Some(BossBlind::Manacle) {
             1
@@ -238,15 +257,22 @@ fn build_game(obs: GameState) -> Game {
             0
         };
     let hand_base = (obs.hand.limit as isize + manacle)
+        - game.config.deck_hand_size_delta()
         - game.vouchers.hand_size_bonus() as isize
         - game.joker_hand_delta();
     game.config.available = hand_base.max(0) as usize;
     let plays_observed = (obs.round.hands_left + obs.round.hands_played) as isize;
-    let plays_base = plays_observed - game.vouchers.hands_delta() - game.joker_play_delta();
+    let plays_base = plays_observed
+        - game.config.deck_play_delta()
+        - game.vouchers.hands_delta()
+        - game.joker_play_delta();
     game.config.plays = plays_base.max(1) as usize;
     let discards_observed = (obs.round.discards_left + obs.round.discards_used) as isize;
-    let discards_base =
-        discards_observed - game.vouchers.discards_delta() - game.joker_discard_delta();
+    let discards_base = discards_observed
+        - game.config.deck_discard_delta()
+        - game.config.stake_discard_delta()
+        - game.vouchers.discards_delta()
+        - game.joker_discard_delta();
     game.config.discards = discards_base.max(0) as usize;
     game.free_rerolls = if game
         .jokers

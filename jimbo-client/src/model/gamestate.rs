@@ -8,7 +8,7 @@ use balatro_rs::{
     stage::{Blind, End, Stage},
     tag::{Tag, TagInstance},
 };
-use balatro_types::BossBlind;
+use balatro_types::{BossBlind, DeckVariant, Stake};
 use log::warn;
 use serde::{Deserialize, Deserializer};
 use strum::IntoEnumIterator;
@@ -365,6 +365,77 @@ pub(super) fn blind_from_client(name: &str) -> Option<Blind> {
         "boss" => Some(Blind::Boss),
         _ => None,
     }
+}
+
+/// Normalize a client label for tolerant matching: case-insensitive and
+/// ignoring spaces, underscores, and hyphens, so `Red Deck`, `red_deck`, and
+/// `b_red` all collapse to a compact key.
+fn normalize_label(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Resolve the selected deck from the client's `G.GAME.selected_back`.
+///
+/// Accepts the client enum (`RED`), the canonical/localized name (`Red Deck`,
+/// `Red`), the save-file id (`b_red`), and a 1-based ordinal (`1`..=`15`).
+/// Missing or unknown values fall back to the simulator baseline, Red Deck.
+pub(super) fn deck_variant_from_client(value: Option<&str>) -> DeckVariant {
+    let Some(raw) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return DeckVariant::default();
+    };
+    if let Some(deck) = DeckVariant::from_id(&raw.to_ascii_lowercase()) {
+        return deck;
+    }
+    let label = normalize_label(raw);
+    if let Some(deck) = DeckVariant::iter().find(|deck| {
+        let name = deck.name();
+        let short = name.strip_suffix(" Deck").unwrap_or(name);
+        normalize_label(name) == label
+            || normalize_label(short) == label
+            || normalize_label(deck.id()) == label
+    }) {
+        return deck;
+    }
+    if let Some(deck) = raw
+        .parse::<usize>()
+        .ok()
+        .and_then(|ordinal| ordinal.checked_sub(1))
+        .and_then(|index| DeckVariant::iter().nth(index))
+    {
+        return deck;
+    }
+    warn!("unknown deck {raw}; defaulting to Red Deck");
+    DeckVariant::default()
+}
+
+/// Resolve the selected stake from the client's `G.GAME.stake`.
+///
+/// Accepts the client enum (`WHITE`), the canonical name (`White Stake`,
+/// `White`), and the save-file integer (`1`..=`8`). Missing or unknown values
+/// fall back to the simulator baseline, White Stake.
+pub(super) fn stake_from_client(value: Option<&str>) -> Stake {
+    let Some(raw) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Stake::default();
+    };
+    if let Ok(id) = raw.parse::<u8>()
+        && let Some(stake) = Stake::from_id(id)
+    {
+        return stake;
+    }
+    let label = normalize_label(raw);
+    if let Some(stake) = Stake::iter().find(|stake| {
+        let name = stake.name();
+        let short = name.strip_suffix(" Stake").unwrap_or(name);
+        normalize_label(name) == label || normalize_label(short) == label
+    }) {
+        return stake;
+    }
+    warn!("unknown stake {raw}; defaulting to White Stake");
+    Stake::default()
 }
 
 pub(super) fn current_target(blinds: &Blinds) -> Option<f64> {
