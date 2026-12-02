@@ -487,4 +487,471 @@ fn local_order_search_matches_brute_force_with_eight_jokers() {
     assert_eq!(choice.evaluation.score, best);
 }
 
+/// Reference card ordering: the pre-template implementation, which
+/// reclassifies every permutation.
+fn reference_best_card_order(
+    game: &Game,
+    hand: &[Card],
+    indices: &[usize],
+    current: ScoreEvaluation,
+    worlds: Option<&ScoringWorlds>,
+) -> (Vec<usize>, ScoreEvaluation) {
+    if indices.len() <= 1 {
+        return (indices.to_vec(), current);
+    }
+
+    let mut best_indices = indices.to_vec();
+    let mut best = current;
+    if worlds.is_some() {
+        let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+        if let Some(evaluation) = game.calc_score_pure_summary(&cards) {
+            best = evaluation;
+        }
+    }
+    for permutation in indices.iter().permutations(indices.len()) {
+        let ordered: Vec<usize> = permutation.iter().map(|index| **index).collect();
+        if ordered == indices {
+            continue;
+        }
+        let cards: Vec<Card> = ordered.iter().map(|index| hand[*index]).collect();
+        if let Some(evaluation) = game.calc_score_pure_summary(&cards)
+            && compare_scores(&evaluation, &best).is_lt()
+        {
+            best = evaluation;
+            best_indices = ordered;
+        }
+    }
+    if let Some(worlds) = worlds
+        && let Some((evaluation, _)) = worlds.aggregate_play(&best_indices, None, true)
+    {
+        best = evaluation;
+    }
+    (best_indices, best)
+}
+
+/// Reference sample: reclassify the played cards on every call.
+fn reference_sample_order(
+    game: &Game,
+    hand: &[Card],
+    indices: &[usize],
+    order: Option<&[usize]>,
+    goal: OrderGoal,
+) -> Option<OrderSample> {
+    let identity = order.is_some_and(|order| {
+        order
+            .iter()
+            .enumerate()
+            .all(|(index, value)| index == *value)
+    });
+    let order = order.filter(|_| !identity);
+    let mut variant = reordered_game(game, order);
+    reference_sample_cards(&mut variant, hand, indices, goal)
+}
+
+fn reference_sample_cards(
+    game: &mut Game,
+    hand: &[Card],
+    indices: &[usize],
+    goal: OrderGoal,
+) -> Option<OrderSample> {
+    let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+    let evaluation = game.calc_score_pure_summary(&cards)?;
+    let cash = if goal == OrderGoal::Cash {
+        let guaranteed = game.score + evaluation.min_score >= game.required_score();
+        if guaranteed {
+            let played_ids: Vec<usize> = indices.iter().map(|index| hand[*index].id).collect();
+            let gold = game.held_gold_money(&played_ids);
+            Some(evaluation.money_delta.max(0.0) as usize + gold)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some(OrderSample {
+        score: evaluation.score,
+        money: evaluation.money_delta,
+        cash,
+        evaluation,
+    })
+}
+
+/// Reference exact joint search: fresh clone per Joker order and fresh hand
+/// classification per card permutation.
+fn reference_exact_joint(
+    game: &Game,
+    hand: &[Card],
+    indices: &[usize],
+    goal: OrderGoal,
+) -> Option<JointChoice> {
+    let count = game.jokers.len();
+    let cards_len = indices.len();
+    let baseline = reference_sample_order(game, hand, indices, None, goal);
+    let mut best: Option<(Vec<usize>, Option<Vec<usize>>, OrderSample)> =
+        baseline.map(|sample| (indices.to_vec(), None, sample));
+    let mut evals = usize::from(best.is_some());
+
+    let orders: Vec<Vec<usize>> = (0..count)
+        .permutations(count)
+        .filter(|order| {
+            !order
+                .iter()
+                .enumerate()
+                .all(|(index, value)| index == *value)
+        })
+        .collect();
+    for order in orders {
+        let mut variant = reordered_game(game, Some(&order));
+        let mut local_best: Option<(Vec<usize>, OrderSample)> = None;
+        for permutation in indices.iter().permutations(cards_len) {
+            let card_order: Vec<usize> = permutation.into_iter().copied().collect();
+            let Some(sample) = reference_sample_cards(&mut variant, hand, &card_order, goal) else {
+                continue;
+            };
+            evals += 1;
+            if local_best
+                .as_ref()
+                .is_none_or(|(_, current)| sample_better(goal, &sample, current))
+            {
+                local_best = Some((card_order, sample));
+            }
+        }
+        let Some((card_order, sample)) = local_best else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(_, _, current)| sample_better(goal, &sample, current))
+        {
+            best = Some((card_order, Some(order), sample));
+        }
+    }
+
+    best.map(|(indices, order, sample)| JointChoice {
+        indices,
+        order,
+        evaluation: sample.evaluation,
+        cash: sample.cash,
+        stats: JointStats {
+            jokers: count,
+            cards: cards_len,
+            approximate: false,
+            starts: 1,
+            polish_passes: 0,
+            evaluations: evals,
+            budget_hit: false,
+        },
+    })
+}
+
+fn assert_same_joint(optimized: &JointChoice, reference: &JointChoice, label: &str) {
+    assert_eq!(optimized.indices, reference.indices, "{label}: card order");
+    assert_eq!(optimized.order, reference.order, "{label}: joker order");
+    assert_eq!(
+        optimized.evaluation.score.to_bits(),
+        reference.evaluation.score.to_bits(),
+        "{label}: score"
+    );
+    assert_eq!(
+        optimized.evaluation.money_delta.to_bits(),
+        reference.evaluation.money_delta.to_bits(),
+        "{label}: money"
+    );
+    assert_eq!(optimized.cash, reference.cash, "{label}: cash");
+    assert_eq!(
+        optimized.stats.evaluations, reference.stats.evaluations,
+        "{label}: evaluation count"
+    );
+}
+
+fn template_game(cards: Vec<Card>) -> Game {
+    use balatro_rs::joker::{Blueprint, Photograph, SmileyFace, TheDuo, TheJoker};
+
+    let mut jokers = vec![
+        Jokers::Photograph(Photograph::default()),
+        Jokers::SmileyFace(SmileyFace::default()),
+        Jokers::Blueprint(Blueprint::default()),
+        Jokers::TheDuo(TheDuo::default()),
+        Jokers::TheJoker(TheJoker::default()),
+    ];
+    for (index, joker) in jokers.iter_mut().enumerate() {
+        joker.set_instance_id(index + 1);
+    }
+    let mut game = game_with(cards, jokers);
+    game.blind = Some(Blind::Small);
+    game
+}
+
+#[test]
+fn made_hand_template_matches_reclassification_for_every_permutation() {
+    let mut glass = Card::new(Value::King, Suit::Heart);
+    glass.enhancement = Some(Enhancement::Glass);
+    let mut mult = Card::new(Value::King, Suit::Diamond);
+    mult.enhancement = Some(Enhancement::Mult);
+    let cards = vec![
+        glass,
+        mult,
+        Card::new(Value::Two, Suit::Club),
+        Card::new(Value::Three, Suit::Spade),
+        Card::new(Value::Four, Suit::Heart),
+    ];
+    let game = template_game(cards.clone());
+    let template = MadeHandTemplate::new(&game, &cards).expect("template");
+    let indices: Vec<usize> = (0..cards.len()).collect();
+    let mut scores = Vec::new();
+    for permutation in indices.iter().permutations(indices.len()) {
+        let played: Vec<Card> = permutation.iter().map(|index| cards[**index]).collect();
+        let expected = game.calc_score_pure_summary(&played).expect("reference");
+        let actual = game
+            .calc_score_pure_made_summary(&played, template.reordered(&played))
+            .expect("template score");
+        assert_eq!(actual.score.to_bits(), expected.score.to_bits());
+        assert_eq!(actual.money_delta.to_bits(), expected.money_delta.to_bits());
+        scores.push(actual.score.to_bits());
+    }
+    assert!(scores.windows(2).any(|pair| pair[0] != pair[1]));
+}
+
+#[test]
+fn four_fingers_falls_back_for_order_sensitive_straights() {
+    use balatro_rs::joker::{FourFingers, TheJoker};
+
+    let mut mult_five = Card::new(Value::Five, Suit::Heart);
+    mult_five.enhancement = Some(Enhancement::Mult);
+    let cards = vec![
+        mult_five,
+        Card::new(Value::Five, Suit::Diamond),
+        Card::new(Value::Six, Suit::Club),
+        Card::new(Value::Seven, Suit::Spade),
+        Card::new(Value::Eight, Suit::Heart),
+    ];
+    let mut jokers = vec![
+        Jokers::FourFingers(FourFingers::default()),
+        Jokers::TheJoker(TheJoker::default()),
+    ];
+    for (index, joker) in jokers.iter_mut().enumerate() {
+        joker.set_instance_id(index + 1);
+    }
+    let mut game = game_with(cards.clone(), jokers);
+    game.blind = Some(Blind::Small);
+
+    assert!(
+        MadeHandTemplate::new(&game, &cards).is_none(),
+        "Four Fingers must use per-permutation classification"
+    );
+
+    let indices: Vec<usize> = (0..cards.len()).collect();
+    let generator = CandidateGenerator::new();
+    let optimized = generator
+        .best_play_configuration(&game, &cards, &indices, OrderGoal::Score, None)
+        .expect("optimized");
+    let reference =
+        reference_exact_joint(&game, &cards, &indices, OrderGoal::Score).expect("reference");
+    assert_same_joint(&optimized, &reference, "four fingers");
+}
+
+#[test]
+fn best_card_order_matches_reference_on_sensitive_and_flat_hands() {
+    let mut glass = Card::new(Value::King, Suit::Heart);
+    glass.enhancement = Some(Enhancement::Glass);
+    let mut mult = Card::new(Value::King, Suit::Diamond);
+    mult.enhancement = Some(Enhancement::Mult);
+    let sensitive = vec![
+        glass,
+        mult,
+        Card::new(Value::Queen, Suit::Club),
+        Card::new(Value::Jack, Suit::Spade),
+        Card::new(Value::Nine, Suit::Heart),
+    ];
+    let flat = vec![
+        Card::new(Value::King, Suit::Heart),
+        Card::new(Value::Queen, Suit::Club),
+        Card::new(Value::Jack, Suit::Spade),
+        Card::new(Value::Nine, Suit::Heart),
+        Card::new(Value::Three, Suit::Diamond),
+    ];
+    let generator = CandidateGenerator::new();
+
+    for (label, cards) in [("sensitive", sensitive), ("flat", flat)] {
+        let game = template_game(cards.clone());
+        let indices: Vec<usize> = (0..cards.len()).collect();
+        let current = game
+            .calc_score_pure_summary(&cards)
+            .expect("unordered baseline");
+        let optimized = generator.best_card_order(&game, &cards, &indices, current.clone(), None);
+        let reference = reference_best_card_order(&game, &cards, &indices, current, None);
+        assert_eq!(optimized.0, reference.0, "{label}: card order");
+        assert_eq!(
+            optimized.1.score.to_bits(),
+            reference.1.score.to_bits(),
+            "{label}: score"
+        );
+        assert_eq!(
+            optimized.1.money_delta.to_bits(),
+            reference.1.money_delta.to_bits(),
+            "{label}: money"
+        );
+        if label == "sensitive" {
+            assert_ne!(optimized.0, indices, "sensitive hand must reorder");
+        } else {
+            assert_eq!(optimized.0, indices, "flat hand must keep its order");
+        }
+    }
+}
+
+#[test]
+fn exact_joint_matches_reference_with_five_jokers() {
+    let mut glass = Card::new(Value::King, Suit::Heart);
+    glass.enhancement = Some(Enhancement::Glass);
+    let mut mult = Card::new(Value::King, Suit::Diamond);
+    mult.enhancement = Some(Enhancement::Mult);
+    let cards = vec![glass, mult, Card::new(Value::Two, Suit::Club)];
+    let game = template_game(cards.clone());
+
+    let indices: Vec<usize> = (0..cards.len()).collect();
+    let generator = CandidateGenerator::from_config(&jimbo_types::MicroConfig {
+        joint_budget_ms: None,
+        joint_max_evals: None,
+        ..jimbo_types::MicroConfig::default()
+    });
+    let optimized = generator
+        .best_play_configuration(&game, &cards, &indices, OrderGoal::Score, None)
+        .expect("optimized");
+    let reference =
+        reference_exact_joint(&game, &cards, &indices, OrderGoal::Score).expect("reference");
+    assert_same_joint(&optimized, &reference, "score");
+    assert!(
+        optimized.order.is_some(),
+        "fixture must choose a Joker order"
+    );
+}
+
+#[test]
+fn exact_joint_cash_matches_reference_with_five_jokers() {
+    use balatro_rs::joker::{Baron, Blueprint, Mime, TheJoker};
+
+    let mut gold1 = Card::new(Value::King, Suit::Spade);
+    gold1.enhancement = Some(Enhancement::Gold);
+    let mut gold2 = Card::new(Value::King, Suit::Heart);
+    gold2.enhancement = Some(Enhancement::Gold);
+    let cards = vec![
+        Card::new(Value::Ace, Suit::Club),
+        Card::new(Value::Ace, Suit::Diamond),
+        gold1,
+        gold2,
+        Card::new(Value::Two, Suit::Club),
+    ];
+    let mut jokers = vec![
+        Jokers::Blueprint(Blueprint::default()),
+        Jokers::Baron(Baron::default()),
+        Jokers::Mime(Mime::default()),
+        Jokers::TheJoker(TheJoker::default()),
+    ];
+    for (index, joker) in jokers.iter_mut().enumerate() {
+        joker.set_instance_id(index + 1);
+    }
+    let mut game = game_with(cards.clone(), jokers);
+    game.blind = Some(Blind::Small);
+    game.required_score_override = Some(10.0);
+    game.plays = 4;
+
+    let indices = [0usize, 1];
+    let generator = CandidateGenerator::from_config(&jimbo_types::MicroConfig {
+        joint_budget_ms: None,
+        joint_max_evals: None,
+        ..jimbo_types::MicroConfig::default()
+    });
+    let optimized = generator
+        .best_play_configuration(&game, &cards, &indices, OrderGoal::Cash, None)
+        .expect("optimized");
+    let reference =
+        reference_exact_joint(&game, &cards, &indices, OrderGoal::Cash).expect("reference");
+    assert_same_joint(&optimized, &reference, "cash");
+    assert!(optimized.cash.is_some());
+    assert!(
+        optimized.order.is_some(),
+        "cash fixture must choose an order"
+    );
+}
+
+#[test]
+fn belief_world_card_order_matches_reference() {
+    let mut glass = Card::new(Value::King, Suit::Heart);
+    glass.enhancement = Some(Enhancement::Glass);
+    let mut mult = Card::new(Value::King, Suit::Diamond);
+    mult.enhancement = Some(Enhancement::Mult);
+    let cards = vec![glass, mult, Card::new(Value::Two, Suit::Club)];
+    let game = template_game(cards.clone());
+    let other = vec![
+        Card::new(Value::King, Suit::Heart),
+        Card::new(Value::Queen, Suit::Diamond),
+        Card::new(Value::Two, Suit::Club),
+    ];
+    let worlds = ScoringWorlds::from_hands(&game, vec![cards.clone(), other]);
+
+    let indices: Vec<usize> = (0..cards.len()).collect();
+    let current = game
+        .calc_score_pure_summary(&cards)
+        .expect("unordered baseline");
+    let generator = CandidateGenerator::new();
+    let optimized =
+        generator.best_card_order(&game, &cards, &indices, current.clone(), Some(&worlds));
+    let reference = reference_best_card_order(&game, &cards, &indices, current, Some(&worlds));
+    assert_eq!(optimized.0, reference.0);
+    assert_eq!(optimized.1.score.to_bits(), reference.1.score.to_bits());
+    assert_eq!(
+        optimized.1.money_delta.to_bits(),
+        reference.1.money_delta.to_bits()
+    );
+}
+
+#[test]
+fn hidden_joker_order_matches_reference_card_search() {
+    use balatro_rs::joker::{Blueprint, Photograph, SmileyFace, TheDuo, TheJoker};
+
+    let mut glass = Card::new(Value::King, Suit::Heart);
+    glass.enhancement = Some(Enhancement::Glass);
+    let mut mult = Card::new(Value::King, Suit::Diamond);
+    mult.enhancement = Some(Enhancement::Mult);
+    let cards = vec![
+        glass,
+        mult,
+        Card::new(Value::Queen, Suit::Club),
+        Card::new(Value::Jack, Suit::Spade),
+    ];
+    let mut jokers = vec![
+        Jokers::Photograph(Photograph::default()),
+        Jokers::SmileyFace(SmileyFace::default()),
+        Jokers::Blueprint(Blueprint::default()),
+        Jokers::TheDuo(TheDuo::default()),
+        Jokers::TheJoker(TheJoker::default()),
+    ];
+    for (index, joker) in jokers.iter_mut().enumerate() {
+        joker.set_instance_id(index + 1);
+    }
+    let game = crate::test_support::amber_acorn_game(cards.clone(), jokers);
+    let indices: Vec<usize> = (0..cards.len()).collect();
+
+    let generator = CandidateGenerator::new();
+    let optimized = generator
+        .best_play_configuration(&game, &cards, &indices, OrderGoal::Score, None)
+        .expect("hidden joint");
+    assert_eq!(optimized.order, None);
+
+    let current = game
+        .calc_score_pure_summary(&cards)
+        .expect("unordered baseline");
+    let (reference_indices, reference) =
+        reference_best_card_order(&game, &cards, &indices, current, None);
+    assert_eq!(optimized.indices, reference_indices);
+    assert_eq!(
+        optimized.evaluation.score.to_bits(),
+        reference.score.to_bits()
+    );
+    assert_eq!(
+        optimized.evaluation.money_delta.to_bits(),
+        reference.money_delta.to_bits()
+    );
+}
+
 // --- Hidden-boss reveal / re-sort lifecycle -------------------------
