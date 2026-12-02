@@ -1,0 +1,432 @@
+//! Seeded fuzzing bench for the micro planner.
+//!
+//! Generates reproducible random Balatro states, asks `Micro` for a plan,
+//! validates the plan and its application against the simulator, and writes a
+//! replayable artifact on failure.
+//!
+//! Modes:
+//! - `states` (default): one decision per generated state.
+//! - `blind`: play a whole blind from a generated state.
+//! - `run`: play full simulated runs from ante 1 through `--ante-cap`,
+//!   with a minimal Joker-buying shop policy, and report wins, final ante,
+//!   money, time, and macro action counts.
+//!
+//! Extras:
+//! - `--replay <file>`: rerun a saved failure.
+//! - `--replay-mismatch [file]`: replay a live shadow mismatch captured in
+//!   `target/fidelity_mismatch_latest.json`.
+//! - `--live` with either replay flag: restore the decision into the running
+//!   Balatro game and play it back visibly.
+//!
+//! A campaign is reproducible from `bench.yaml` plus `--seed`.
+
+mod cases;
+mod cli;
+mod config;
+mod fixtures;
+mod live;
+mod modes;
+mod plan;
+mod replay;
+mod report;
+mod restore;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+
+use jimbo::engine::{fixture::RunFixture, macros::SearchConfig, micro::Micro};
+use log::LevelFilter;
+use rand::RngExt;
+
+use crate::{
+    cli::{apply_run_seed_options, parse_cli},
+    config::{
+        BenchConfig, BenchMode, apply_micro_flags, budgets_unlimited, live_micro_config,
+        micro_config,
+    },
+    fixtures::{DEFAULT_MISMATCH_PATH, FixtureRun, load_bench_replay, load_mismatch_replay},
+    live::live_replay,
+    modes::{
+        SearchFixtureResult, build_search_config, halving_label, run_blind, run_runs,
+        run_search_fixture, run_states,
+    },
+    plan::plan_signature,
+    replay::{replay_failure, replay_mismatch},
+    report::Summary,
+};
+
+/// Fixed campaign seeds used by `--seed-suite`.
+///
+/// Documented in `docs/dataset-manifest-2.4c1.md`. Keep this list stable:
+/// changing it invalidates comparisons between suite runs.
+const SEED_SUITE: [u64; 8] = [
+    0x5EED,
+    0xC0FFEE,
+    0xBADF00D,
+    0xFEEDFACE,
+    0xDEADBEEF,
+    0x1234_5678,
+    0x0BAD_CAFE,
+    0x5EED_2024,
+];
+
+fn main_error(error: impl std::fmt::Display) -> ! {
+    eprintln!("bench: {error}");
+    std::process::exit(1)
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = match parse_cli() {
+        Ok(cli) => cli,
+        Err(error) => main_error(error),
+    };
+    let mut config = match BenchConfig::load(&cli.config_path) {
+        Ok(config) => config,
+        Err(error) => main_error(error),
+    };
+    if let Some(seed) = cli.seed {
+        config.seed = Some(seed);
+    }
+    if let Some(cases) = cli.cases {
+        config.cases = cases;
+    }
+    if let Some(mode) = cli.mode {
+        config.mode = mode;
+    }
+    if let Some(ante_cap) = cli.ante_cap {
+        config.ante_cap = ante_cap;
+    }
+    if let Err(error) = apply_micro_flags(&cli, &mut config) {
+        main_error(error);
+    }
+    if let Err(error) = config.validate() {
+        main_error(error);
+    }
+    let configured_cases = config.cases;
+    if let Err(error) = apply_run_seed_options(&cli, &mut config, cli.fixture.is_some()) {
+        main_error(error);
+    }
+    if let Some(run_seed) = cli.run_seed {
+        if cli.cases.is_none() && configured_cases != 1 {
+            println!("run-seed: ignoring config cases={configured_cases}; playing one exact run");
+        }
+        if let Some(seed) = cli.seed {
+            println!("run-seed: ignoring --seed {seed}; exact run seed is {run_seed}");
+        }
+    }
+
+    pretty_env_logger::formatted_builder()
+        .filter_level(LevelFilter::Warn)
+        .parse_default_env()
+        .init();
+
+    let micro_config = match micro_config(&config) {
+        Ok(config) => config,
+        Err(error) => main_error(error),
+    };
+    let deterministic = budgets_unlimited(&micro_config);
+    let micro = Micro::with_config(micro_config.clone());
+
+    if let Some(path) = &cli.search_fixture {
+        let fixture = match RunFixture::load(path) {
+            Ok(fixture) => fixture,
+            Err(error) => main_error(error),
+        };
+        let rollouts = cli
+            .search_rollouts
+            .unwrap_or(SearchConfig::default().rollouts_per_action);
+        let search_config = build_search_config(&cli, rollouts);
+        match run_search_fixture(&fixture, &micro, search_config) {
+            Ok(SearchFixtureResult::Searched(decision)) => {
+                println!(
+                    "search-fixture: chosen {:?} after evaluating {} action(s)",
+                    decision.chosen,
+                    decision.stats.len()
+                );
+            }
+            Ok(SearchFixtureResult::NoMacroActions { blind }) => {
+                if blind {
+                    println!("search-fixture: no search performed at a Blind start");
+                }
+            }
+            Err(error) => main_error(error),
+        }
+        return;
+    }
+
+    let fixture = cli
+        .fixture
+        .as_ref()
+        .map(|path| match RunFixture::load(path) {
+            Ok(fixture) => fixture,
+            Err(error) => main_error(error),
+        });
+    if fixture.is_some() && (cli.replay.is_some() || cli.replay_mismatch.is_some()) {
+        main_error("--fixture cannot be combined with --replay or --replay-mismatch");
+    }
+    if fixture.is_some() && config.mode != BenchMode::Run {
+        main_error("--fixture requires --mode run");
+    }
+    if fixture.is_some() && cli.seed.is_some() {
+        main_error("--fixture cannot be combined with --seed; the fixture carries its seed");
+    }
+    if let Some(fixture) = &fixture {
+        if let Some(cap) = cli.ante_cap
+            && cap != fixture.cap
+        {
+            main_error(format!(
+                "--ante-cap {cap} does not match fixture cap {}",
+                fixture.cap
+            ));
+        }
+        config.ante_cap = fixture.cap;
+        // A fixture run is one run; repeating the same deterministic state
+        // across cases only inflates counts.
+        config.cases = 1;
+    }
+    if cli.seed_suite {
+        if cli.seed.is_some() {
+            main_error("--seed-suite cannot be combined with --seed");
+        }
+        if fixture.is_some() {
+            main_error("--seed-suite cannot be combined with --fixture");
+        }
+        if config.mode != BenchMode::Run {
+            main_error("--seed-suite requires --mode run");
+        }
+    }
+    if cli.save_fixture.is_some() && config.mode != BenchMode::Run {
+        main_error("--save-fixture requires --mode run");
+    }
+    if cli.save_fixture_ante.is_some() && cli.save_fixture.is_none() {
+        main_error("--save-fixture-ante requires --save-fixture");
+    }
+    if cli.save_fixture_ante == Some(0) {
+        main_error("--save-fixture-ante must be at least 1");
+    }
+    if cli.save_fixture.is_some() && cli.seed_suite {
+        main_error("--save-fixture cannot be combined with --seed-suite");
+    }
+    if (cli.search_rollouts.is_some()
+        || cli.search_extra_rollouts.is_some()
+        || cli.search_keep_fraction.is_some()
+        || cli.no_search_halving)
+        && config.mode != BenchMode::Run
+        && cli.search_fixture.is_none()
+    {
+        main_error("search rollout flags require --mode run or --search-fixture");
+    }
+    if cli.search_fixture.is_some() {
+        if cli.fixture.is_some() {
+            main_error("--search-fixture cannot be combined with --fixture");
+        }
+        if cli.replay.is_some() || cli.replay_mismatch.is_some() {
+            main_error("--search-fixture cannot be combined with --replay or --replay-mismatch");
+        }
+        if cli.live {
+            main_error("--search-fixture does not use the live client");
+        }
+        if cli.seed_suite {
+            main_error("--search-fixture cannot be combined with --seed-suite");
+        }
+        if cli.log_transitions.is_some() {
+            main_error("--search-fixture does not write transition records; use --mode run");
+        }
+        if cli.save_fixture.is_some() || cli.save_fixture_ante.is_some() {
+            main_error("--search-fixture cannot be combined with --save-fixture");
+        }
+    }
+
+    if let Some(path) = &cli.replay {
+        if cli.live {
+            let (game, stored_plan, _) = match load_bench_replay(path) {
+                Ok(replay) => replay,
+                Err(error) => main_error(error),
+            };
+            let fresh_plan = micro.decide(&game);
+            if let Some(stored) = &stored_plan
+                && plan_signature(stored) != plan_signature(&fresh_plan)
+            {
+                println!("stored plan differs from the current planner; replaying the fresh plan");
+            }
+            let matched = match live_replay(
+                &config,
+                &micro,
+                &game,
+                Some(fresh_plan),
+                &path.display().to_string(),
+            )
+            .await
+            {
+                Ok(matched) => matched,
+                Err(error) => main_error(error),
+            };
+            if !matched {
+                std::process::exit(1);
+            }
+            return;
+        }
+        match replay_failure(path, &micro) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(error) => main_error(error),
+        }
+    }
+    if let Some(path) = &cli.replay_mismatch {
+        let path = path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_MISMATCH_PATH));
+        if cli.live {
+            let (game, plan, _) = match load_mismatch_replay(&path) {
+                Ok(replay) => replay,
+                Err(error) => main_error(error),
+            };
+            let matched = match live_replay(
+                &config,
+                &micro,
+                &game,
+                plan,
+                &path.display().to_string(),
+            )
+            .await
+            {
+                Ok(matched) => matched,
+                Err(error) => main_error(error),
+            };
+            if !matched {
+                std::process::exit(1);
+            }
+            return;
+        }
+        let live_config = match live_micro_config(&config) {
+            Ok(config) => config,
+            Err(error) => main_error(error),
+        };
+        let live_micro = Micro::with_config(live_config);
+        if let Err(error) = replay_mismatch(&path, &live_micro) {
+            main_error(error);
+        }
+        return;
+    }
+    if cli.live {
+        main_error("--live requires --replay <file> or --replay-mismatch [file]");
+    }
+
+    let exact_run_seed = cli.run_seed;
+    let campaign_seed = exact_run_seed
+        .or_else(|| fixture.as_ref().map(|fixture| fixture.seed))
+        .or(config.seed)
+        .unwrap_or_else(|| rand::rng().random::<u64>());
+    let explore = cli.explore.unwrap_or(0.0);
+    let search_config = cli
+        .search_rollouts
+        .map(|rollouts| build_search_config(&cli, rollouts));
+    if cli.seed_suite {
+        println!(
+            "bench: mode={} seed-suite ({} seeds) cases={} config={}",
+            config.mode.as_str(),
+            SEED_SUITE.len(),
+            config.cases,
+            cli.config_path.display()
+        );
+    } else {
+        println!(
+            "bench: mode={} seed={} (0x{campaign_seed:x}) cases={} config={}",
+            config.mode.as_str(),
+            campaign_seed,
+            config.cases,
+            cli.config_path.display()
+        );
+    }
+    if let Some(run_seed) = exact_run_seed {
+        println!(
+            "run-seed: exact new_run({run_seed}, ante cap {})",
+            config.ante_cap
+        );
+    }
+    println!("micro: {:?}", micro_config);
+    println!("deterministic budgets: {deterministic}");
+    if explore > 0.0 {
+        println!("explore: epsilon={explore}");
+    }
+    if let Some(search) = &search_config {
+        println!(
+            "search: rollouts_per_action={} max_actions={} parallel={} crn={} fast_micro={} halving={}",
+            search.rollouts_per_action,
+            search.max_actions,
+            search.parallel,
+            search.common_random_numbers,
+            search.fast_micro.is_some(),
+            halving_label(search)
+        );
+    }
+    if !deterministic {
+        println!(
+            "note: wall-clock Micro budgets are enabled; action sequences are not guaranteed bit-identical across runs"
+        );
+    }
+
+    let mut failed = false;
+
+    if cli.seed_suite {
+        let mut aggregate = Summary {
+            mode: "run",
+            ante_cap: config.ante_cap,
+            ..Summary::default()
+        };
+        for seed in SEED_SUITE {
+            println!("seed suite: seed={seed} (0x{seed:x})");
+            let summary = match run_runs(
+                &config,
+                &micro,
+                seed,
+                None,
+                explore,
+                search_config.clone(),
+                cli.log_transitions.as_deref(),
+                FixtureRun::default(),
+            ) {
+                Ok(summary) => summary,
+                Err(error) => main_error(error),
+            };
+            summary.print();
+            aggregate.merge(&summary);
+        }
+        println!("seed suite aggregate ({} seeds):", SEED_SUITE.len());
+        aggregate.print();
+        failed |= aggregate.fail_count() > 0;
+    } else if config.cases > 0 {
+        let summary = match config.mode {
+            BenchMode::States => run_states(&config, &micro, campaign_seed, deterministic),
+            BenchMode::Blind => run_blind(&config, &micro, campaign_seed),
+            BenchMode::Run => run_runs(
+                &config,
+                &micro,
+                campaign_seed,
+                exact_run_seed,
+                explore,
+                search_config,
+                cli.log_transitions.as_deref(),
+                FixtureRun {
+                    fixture: fixture.as_ref(),
+                    save: cli.save_fixture.as_deref(),
+                    save_ante: cli.save_fixture_ante,
+                },
+            ),
+        };
+        match summary {
+            Ok(summary) => {
+                failed |= summary.fail_count() > 0;
+                summary.print();
+            }
+            Err(error) => main_error(error),
+        }
+    }
+
+    if failed {
+        std::process::exit(1);
+    }
+}

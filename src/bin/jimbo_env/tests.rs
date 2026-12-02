@@ -1,0 +1,76 @@
+use std::path::PathBuf;
+
+use balatro_rs::stage::Blind;
+use jimbo::engine::MacroAction;
+use serde_json::json;
+
+use super::*;
+use crate::blind::blind_name;
+use crate::cli::{DatasetConfig, parse_cli_from, parse_u64};
+
+#[test]
+fn parses_hex_and_decimal_seeds() {
+    assert_eq!(parse_u64("123").unwrap(), 123);
+    assert_eq!(parse_u64("0x5EED").unwrap(), 0x5EED);
+    assert!(parse_u64("nope").is_err());
+}
+
+#[test]
+fn parses_the_documented_cli() {
+    let cli = parse_cli_from(
+        [
+            "--seed",
+            "1",
+            "--ante-cap",
+            "3",
+            "--config",
+            "custom.yaml",
+            "--policy",
+            "external",
+            "--max-steps",
+            "9",
+            "--fixture",
+            "fixture.json",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    )
+    .expect("cli");
+    assert_eq!(cli.seed, Some(1));
+    assert_eq!(cli.ante_cap, Some(3));
+    assert_eq!(cli.config, Some(PathBuf::from("custom.yaml")));
+    assert_eq!(cli.policy, Some(Policy::External));
+    assert_eq!(cli.max_steps, Some(9));
+    assert_eq!(cli.fixture, Some(PathBuf::from("fixture.json")));
+}
+
+#[test]
+fn unknown_top_level_yaml_keys_are_ignored() {
+    let config: DatasetConfig = serde_yaml_ng::from_str(
+        "cases: 10\nmode: run\nmicro:\n  worlds: 1\n  search_budget_ms: 0\n",
+    )
+    .expect("config");
+    assert_eq!(config.micro.expect("micro").worlds, 1);
+}
+
+#[test]
+fn end_reasons_are_stable() {
+    assert_eq!(end_reason(RunEnd::Win), "win");
+    assert_eq!(end_reason(RunEnd::Lose), "lose");
+    assert_eq!(end_reason(RunEnd::StepCap), "step_cap");
+}
+
+#[test]
+fn blind_names_match_the_observation_vocabulary() {
+    assert_eq!(blind_name(Blind::Small), "small");
+    assert_eq!(blind_name(Blind::Big), "big");
+    assert_eq!(blind_name(Blind::Boss), "boss");
+}
+
+#[test]
+fn serialized_action_records_use_the_macro_serde_shape() {
+    let action = MacroAction::BuyJoker(2);
+    let value = serde_json::to_value(&action).expect("serialize");
+    assert_eq!(value, json!({"BuyJoker": 2}));
+    assert_eq!(action.key(), "buy_joker:2");
+}

@@ -1,0 +1,319 @@
+//! Line-oriented stepping environment for closed-loop macro-policy evaluation.
+//!
+//! The binary is intentionally small: it owns the simulated run loop, emits
+//! one compact JSON object per line on stdout, and logs on stderr. At every
+//! non-blind macro decision an external policy is asked for one legal-action
+//! index. Blind stages stay with Micro, exactly like the heuristic run loop in
+//! `engine::run`.
+//!
+//! Protocol:
+//!
+//! ```text
+//! {"type":"start","seed":123,"ante_cap":8,"policy":"external","fixture":null}
+//! {"type":"decision","step":12,"stage":"shop",...,"legal_actions":[...]}
+//! {"probe":[0,1]}
+//! {"type":"probes","probes":[{"action_index":0,"done":false,...},...]}
+//! {"action_index":3}
+//! {"type":"done","win":true,"final_ante":8,"end_reason":"win","steps":42}
+//! ```
+//!
+//! `--policy heuristic` runs the existing `Macro`/`Micro` policies to
+//! termination without reading stdin. `--policy external` blocks for one
+//! response per non-blind decision.
+//!
+//! A response may instead be a probe request: a list of legal-action indices
+//! from the current decision. For each index the env clones the game and Micro
+//! context, applies the action to the clone, and (when the clone enters a
+//! blind) advances the clone through the same Macro consumable/Micro loop the
+//! main env uses until it reaches another macro decision stage or a terminal.
+//! Probing never mutates the main game or advances the main run's step count;
+//! after the `probes` response the client still sends the normal
+//! `{"action_index":N}` for the main run.
+//!
+//! A malformed, out-of-range, or otherwise invalid response emits a final
+//! `{"type":"error"}` line and exits nonzero.
+
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+
+use balatro_rs::{
+    game::Game,
+    stage::{End, Stage},
+};
+use jimbo::engine::{
+    Macro,
+    fixture::RunFixture,
+    macros::{
+        MacroObservation, MicroContext, legal_action_records, legal_macro_actions, legal_mask,
+    },
+    micro::Micro,
+    run::{RunConfig, RunEnd, new_run},
+};
+use serde_json::json;
+
+mod blind;
+mod cli;
+mod probe;
+mod protocol;
+
+pub(crate) use blind::{advance_blind_until_macro, end_reason, terminal_end};
+pub(crate) use cli::{DEFAULT_ANTE_CAP, Policy, load_micro_config, parse_cli, resolve_config_path};
+pub(crate) use probe::probe_action;
+pub(crate) use protocol::{Request, read_request, write_json};
+
+fn main() {
+    let _ = pretty_env_logger::try_init();
+
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+
+    if let Err(message) = run_env(&mut reader, &mut writer) {
+        eprintln!("jimbo-env: {message}");
+        let _ = write_json(&mut writer, &json!({"type": "error", "message": message}));
+        let _ = writer.flush();
+        std::process::exit(1);
+    }
+}
+
+fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), String> {
+    let cli = parse_cli()?;
+    let config_path = resolve_config_path(&cli)?;
+    let micro_config = load_micro_config(&config_path)?;
+    let policy = cli.policy.unwrap_or(Policy::Heuristic);
+
+    let (mut game, seed, ante_cap, fixture) = match &cli.fixture {
+        Some(path) => {
+            let fixture = RunFixture::load(path)?;
+            (fixture.game, fixture.seed, fixture.cap, Some(path.clone()))
+        }
+        None => {
+            let seed = cli
+                .seed
+                .ok_or_else(|| "--seed is required unless --fixture is given".to_string())?;
+            let ante_cap = cli.ante_cap.unwrap_or(DEFAULT_ANTE_CAP);
+            if ante_cap == 0 {
+                return Err("--ante-cap must be at least 1".to_string());
+            }
+            (new_run(seed, ante_cap), seed, ante_cap, None)
+        }
+    };
+    if ante_cap == 0 {
+        return Err("ante cap must be at least 1".to_string());
+    }
+
+    write_json(
+        writer,
+        &json!({
+            "type": "start",
+            "seed": seed,
+            "ante_cap": ante_cap,
+            "policy": policy.as_str(),
+            "fixture": fixture.as_ref().map(|path| path.display().to_string()),
+        }),
+    )?;
+
+    let mut run_config = RunConfig::new(ante_cap);
+    if let Some(max_steps) = cli.max_steps {
+        run_config.max_steps = max_steps;
+    }
+    let micro = Micro::with_config(micro_config);
+    let macros = Macro::default();
+
+    let (end, final_ante, steps) = {
+        let mut env = Env {
+            game: &mut game,
+            policy,
+            run_config: &run_config,
+            ante_cap,
+            micro: &micro,
+            macros: &macros,
+            reader,
+            writer,
+            steps: 0,
+            micro_context: MicroContext::default(),
+        };
+        let end = env.run()?;
+        (end, env.game.ante_current.as_usize(), env.steps)
+    };
+
+    write_json(
+        writer,
+        &json!({
+            "type": "done",
+            "win": end == RunEnd::Win,
+            "final_ante": final_ante,
+            "end_reason": end_reason(end),
+            "steps": steps,
+        }),
+    )?;
+    Ok(())
+}
+
+/// State for one stepped run.
+struct Env<'a, R: BufRead, W: Write> {
+    game: &'a mut Game,
+    policy: Policy,
+    run_config: &'a RunConfig,
+    ante_cap: usize,
+    micro: &'a Micro,
+    macros: &'a Macro,
+    reader: &'a mut R,
+    writer: &'a mut W,
+    /// Completed macro decisions plus blind Micro plans. Probes never
+    /// increment it.
+    steps: usize,
+    micro_context: MicroContext,
+}
+
+impl<R: BufRead, W: Write> Env<'_, R, W> {
+    fn run(&mut self) -> Result<RunEnd, String> {
+        loop {
+            // The current-blind estimate is only meaningful while a blind is
+            // in progress. Any other stage clears it; last-blind feedback
+            // persists.
+            if !matches!(self.game.stage, Stage::Blind(_)) {
+                self.micro_context.current_blind = None;
+            }
+
+            // A terminal game wins over a step cap that happened to land on
+            // the same action.
+            if let Some(end) = terminal_end(self.game) {
+                return Ok(end);
+            }
+            if self.steps >= self.run_config.max_steps {
+                return Ok(RunEnd::StepCap);
+            }
+
+            match self.game.stage {
+                Stage::Blind(_) => {
+                    // Micro owns every step of a blind; the helper also
+                    // enforces the blind and harness step caps.
+                    if let Some(end) = advance_blind_until_macro(
+                        self.game,
+                        &mut self.micro_context,
+                        self.micro,
+                        self.macros,
+                        self.run_config,
+                        self.ante_cap,
+                        &mut self.steps,
+                    )? {
+                        return Ok(end);
+                    }
+                }
+                Stage::End(End::Win) => return Ok(RunEnd::Win),
+                Stage::End(End::Lose) => return Ok(RunEnd::Lose),
+                Stage::PreBlind() | Stage::PostBlind() | Stage::Shop() | Stage::PackOpen() => {
+                    self.macro_step()?;
+                }
+                Stage::TarotHand(_) | Stage::SpectralHand(_) => {
+                    return Err(format!(
+                        "no macro policy for stage {:?}; the simulator should apply \
+                         pack Tarots/Spectrals immediately",
+                        self.game.stage
+                    ));
+                }
+            }
+
+            if self.game.ante_current.as_usize() > self.ante_cap {
+                // Defensive: a cap mismatch must not walk into endless antes.
+                return Ok(if matches!(self.game.stage, Stage::End(End::Win)) {
+                    RunEnd::Win
+                } else {
+                    RunEnd::Lose
+                });
+            }
+        }
+    }
+
+    /// Macro owns every non-blind stage.
+    fn macro_step(&mut self) -> Result<(), String> {
+        let legal = legal_macro_actions(self.game);
+        let action = match self.policy {
+            Policy::Heuristic => self
+                .macros
+                .run_action(self.game)
+                .ok_or_else(|| format!("no heuristic macro action for {:?}", self.game.stage))?,
+            Policy::External => {
+                let observation =
+                    MacroObservation::from_game_with_context(self.game, Some(&self.micro_context));
+                let records = legal_action_records(&legal);
+                let mask = legal_mask(&legal);
+                let step = self.steps;
+                let stage = observation.stage.clone();
+                let ante = observation.ante;
+                let micro_context = serde_json::to_value(&observation.micro_context)
+                    .map_err(|error| format!("encode micro_context: {error}"))?;
+                write_json(
+                    self.writer,
+                    &json!({
+                        "type": "decision",
+                        "step": step,
+                        "stage": stage,
+                        "ante": ante,
+                        "observation": observation,
+                        "legal_actions": records,
+                        "legal_mask": mask,
+                        "micro_context": micro_context,
+                    }),
+                )?;
+
+                loop {
+                    match read_request(self.reader)? {
+                        Request::Action(index) => {
+                            break legal.get(index).cloned().ok_or_else(|| {
+                                format!(
+                                    "action_index {index} is out of range: {} legal action(s) \
+                                     at step {step}",
+                                    legal.len()
+                                )
+                            })?;
+                        }
+                        Request::Probe(indices) => {
+                            if indices.len() > legal.len() {
+                                return Err(format!(
+                                    "probe requests {} actions but only {} are legal at step \
+                                     {step}",
+                                    indices.len(),
+                                    legal.len()
+                                ));
+                            }
+                            let mut probes = Vec::with_capacity(indices.len());
+                            for index in indices {
+                                let action = legal.get(index).ok_or_else(|| {
+                                    format!(
+                                        "probe action index {index} is out of range: {} legal \
+                                         action(s) at step {step}",
+                                        legal.len()
+                                    )
+                                })?;
+                                probes.push(probe_action(
+                                    self.game,
+                                    &self.micro_context,
+                                    index,
+                                    action,
+                                    self.micro,
+                                    self.macros,
+                                    self.run_config,
+                                    self.ante_cap,
+                                    self.steps,
+                                )?);
+                            }
+                            write_json(self.writer, &json!({"type": "probes", "probes": probes}))?;
+                        }
+                    }
+                }
+            }
+        };
+
+        let step = self.steps;
+        action
+            .execute_sim(self.game)
+            .map_err(|error| format!("macro action {action:?} failed at step {step}: {error}"))?;
+        self.steps += 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

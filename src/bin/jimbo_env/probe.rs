@@ -1,0 +1,109 @@
+//! Speculative legal-action probes for `jimbo-env`.
+
+use balatro_rs::{
+    game::Game,
+    stage::{End, Stage},
+};
+use jimbo::engine::{
+    Macro, MacroAction,
+    macros::{MacroObservation, MicroContext},
+    micro::Micro,
+    run::{RunConfig, RunEnd},
+};
+use serde_json::{Value as JsonValue, json};
+
+use super::blind::{advance_blind_until_macro, end_reason, terminal_end};
+
+/// Speculatively apply one legal action on a clone and encode the next macro
+/// decision or terminal state.
+///
+/// The clone uses the main run's current `steps` as its step-counter baseline,
+/// so a probe that reaches the harness cap reports the same `step_cap` end the
+/// main loop would. The main game and context are never mutated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_action(
+    game: &Game,
+    micro_context: &MicroContext,
+    action_index: usize,
+    action: &MacroAction,
+    micro: &Micro,
+    macros: &Macro,
+    run_config: &RunConfig,
+    ante_cap: usize,
+    steps: usize,
+) -> Result<JsonValue, String> {
+    let mut simulated = game.clone();
+    let mut context = micro_context.clone();
+    action.execute_sim(&mut simulated).map_err(|error| {
+        format!("probe action {action_index} ({action:?}) failed at step {steps}: {error}")
+    })?;
+
+    let mut probe_steps = steps.saturating_add(1);
+    let mut end = terminal_end(&simulated);
+    if end.is_none() && matches!(simulated.stage, Stage::Blind(_)) {
+        end = advance_blind_until_macro(
+            &mut simulated,
+            &mut context,
+            micro,
+            macros,
+            run_config,
+            ante_cap,
+            &mut probe_steps,
+        )?;
+    }
+
+    // Match the main loop's end-of-iteration ante guard before its step-cap
+    // check.
+    if end.is_none() && simulated.ante_current.as_usize() > ante_cap {
+        end = Some(if matches!(simulated.stage, Stage::End(End::Win)) {
+            RunEnd::Win
+        } else {
+            RunEnd::Lose
+        });
+    }
+    if end.is_none() && probe_steps >= run_config.max_steps {
+        end = Some(RunEnd::StepCap);
+    }
+    if end.is_none()
+        && matches!(
+            simulated.stage,
+            Stage::TarotHand(_) | Stage::SpectralHand(_)
+        )
+    {
+        return Err(format!(
+            "probe action {action_index} reached unsupported stage {:?}",
+            simulated.stage
+        ));
+    }
+
+    let observation = MacroObservation::from_game_with_context(&simulated, Some(&context));
+    let stage = observation.stage.clone();
+    let ante = observation.ante;
+    let micro_context = serde_json::to_value(&observation.micro_context)
+        .map_err(|error| format!("encode probe micro_context: {error}"))?;
+
+    Ok(match end {
+        Some(end) => json!({
+            "action_index": action_index,
+            "done": true,
+            "stage": stage,
+            "ante": ante,
+            "observation": JsonValue::Null,
+            "micro_context": JsonValue::Null,
+            "win": end == RunEnd::Win,
+            "final_ante": simulated.ante_current.as_usize(),
+            "end_reason": end_reason(end),
+        }),
+        None => json!({
+            "action_index": action_index,
+            "done": false,
+            "stage": stage,
+            "ante": ante,
+            "observation": observation,
+            "micro_context": micro_context,
+            "win": JsonValue::Null,
+            "final_ante": JsonValue::Null,
+            "end_reason": JsonValue::Null,
+        }),
+    })
+}

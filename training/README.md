@@ -72,7 +72,7 @@ cargo run --release --bin bench -- \
 
 # A deterministic fixture run that starts at ante 8.
 cargo run --release --bin bench -- \
-  --mode run --fixture src/engine/macros/fixtures/ante8_flush_five_win.json \
+  --mode run --fixture tests/fixtures/ante8_flush_five_win.json \
   --micro-fast --log-transitions datasets/transitions/jimbo_fixture_win.jsonl
 
 # A batch of runs; pass the same glob to the trainer.
@@ -95,7 +95,7 @@ does not depend on machine speed or load. `--quick` instead sets wall-clock
 search budgets, so its results vary across processes and machines; use it for
 throwaway campaigns, not training data. Search rollouts already use the same
 fixed profile under `--search-fast`. The committed sample at
-`src/engine/macros/fixtures/transitions_v3_sample.jsonl` is small (4 records,
+`tests/fixtures/transitions_v3_sample.jsonl` is small (4 records,
 one run) and is used by the stdlib tests.
 
 ## Labeling rules

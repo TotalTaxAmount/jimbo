@@ -6,7 +6,7 @@ default-run = "jimbo"
 
 [[bin]]
 name = "jimbo-env"
-path = "src/bin/jimbo_env.rs"
+path = "src/bin/jimbo_env/main.rs"
 
 [dependencies]
 balatro-rs = { path = "third_party/balatro-rs/core" }

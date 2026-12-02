@@ -49,12 +49,12 @@ The fixtures are validated by:
 ```sh
 # Start from a fixture and log positive transitions.
 cargo run --release --bin bench -- \
-  --mode run --fixture src/engine/macros/fixtures/ante8_flush_five_win.json \
+  --mode run --fixture tests/fixtures/ante8_flush_five_win.json \
   --quick --log-transitions target/fixture_flush_five.jsonl
 
 # Ante-8..10 endless fixture; P(reach ante 10) = 100% for this run.
 cargo run --release --bin bench -- \
-  --mode run --fixture src/engine/macros/fixtures/ante8_flush_five_endless10.json \
+  --mode run --fixture tests/fixtures/ante8_flush_five_endless10.json \
   --quick --log-transitions target/fixture_endless10.jsonl
 
 # Save a high-ante state from a normal run (on a win or at a chosen ante).
