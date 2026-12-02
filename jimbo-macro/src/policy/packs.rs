@@ -1,18 +1,21 @@
 //! Booster pack scoring and picks.
 
 use balatro_rs::{
+    card::{Card, Edition},
     game::Game,
     pack::{PackCategory, PackContent, PackSize},
+    spectral::Spectral,
 };
+use balatro_types::Ante;
 
 use super::consumables::{
-    planet_score, spectral_score, spectral_targets, tarot_score, tarot_targets,
+    card_keep_value, planet_score, spectral_score, spectral_targets, tarot_score, tarot_targets,
 };
-use super::jokers::{
-    MIN_JOKER_SCORE, has_joker, joker_fits, joker_score, upgrade_margin, worst_non_negative_joker,
-};
-use super::shop::{affordable, best_shop_joker_score};
+use super::jokers::{MIN_JOKER_SCORE, has_joker, joker_fits, joker_purchase_gain, joker_score};
+use super::shop::affordable;
+use super::suits::{is_flush_run, primary_suit};
 use crate::MacroAction;
+use crate::util::deck_has_room;
 
 /// Boosts that make a scaling Joker's favourite pack worth opening.
 const HOLOGRAM_STANDARD_PACK_BONUS: i32 = 50;
@@ -22,38 +25,48 @@ const CONSTELLATION_CELESTIAL_PACK_BONUS: i32 = 25;
 /// A Standard pack's playing card is worth much more when it feeds Hologram.
 pub(crate) const HOLOGRAM_PLAYING_CARD_SCORE: i32 = 750;
 
-/// A pack must be at least this good before the policy clears junk consumables
-/// out of a full inventory for it.
-pub(crate) const GOOD_PACK_SCORE: i32 = 95;
+/// Minimum prior for a speculative pack to be worth its price.
+const MIN_PACK_PRIOR: i32 = 55;
+
+/// Category offsets used when picking inside an open pack.
+const JOKER_OFFSET: i32 = 1000;
+const SPECTRAL_OFFSET: i32 = 700;
+const PLANET_OFFSET: i32 = 650;
+const TAROT_OFFSET: i32 = 500;
+const CARD_OFFSET: i32 = 300;
 
 /// A booster pack worth buying.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PackCandidate {
     pub(crate) index: usize,
     pub(crate) score: i32,
-    /// When Joker slots are full, the current Joker to sell first so the pack's
-    /// Joker can be picked. Only set for a Buffoon pack with a clearly better
-    /// Joker and no affordable shop Joker competing for the same slot.
+    /// Reserved for compatibility. Never pre-sell for hidden pack contents.
     pub(crate) replace_joker: Option<usize>,
+    /// The visible category is core to the current build.
+    pub(crate) core: bool,
 }
 
-/// Pick the best pack by category prior plus the best content it can offer.
-///
-/// Opening a pack never needs an inventory slot. Buffoon packs are the only
-/// exception: the simulator rejects a Joker pick when slots are full, so a
-/// Buffoon pack is only worth buying when a current Joker can be sold first.
-/// (In the real game a Buffoon pack can be opened with full slots; this is a
-/// known simulator gap, handled here by selling first.)
+/// Best pack worth buying at `floor`.
 pub(crate) fn best_pack_candidate(game: &Game, floor: usize) -> Option<PackCandidate> {
-    let discount = game.vouchers.discount_pct();
-    let jokers_full = game.jokers.len() >= game.joker_slots();
-    // Do not churn the lineup for a pack when the shop itself already offers a
-    // Joker that can be bought on the next step.
-    let replace_allowed = jokers_full && best_shop_joker_score(game, floor).is_none();
-    let worst_joker = replace_allowed
-        .then(|| worst_non_negative_joker(game))
-        .flatten();
+    pack_candidate(game, floor, false)
+}
 
+/// Best *core* pack worth buying at `floor`.
+pub(crate) fn best_core_pack_candidate(game: &Game, floor: usize) -> Option<PackCandidate> {
+    pack_candidate(game, floor, true)
+}
+
+#[cfg(test)]
+pub(crate) fn best_pack(game: &Game, floor: usize) -> Option<usize> {
+    best_pack_candidate(game, floor).map(|candidate| candidate.index)
+}
+
+/// Value unopened packs using public category, size, cost and current build.
+/// Do not inspect offer.item.contents: that is hidden until the pack opens.
+fn pack_candidate(game: &Game, floor: usize, core_only: bool) -> Option<PackCandidate> {
+    let discount = game.vouchers.discount_pct();
+    let empty_slot = game.jokers.len() < game.joker_slots();
+    let focused = super::suits::primary_hand(game).is_some();
     game.shop
         .packs
         .iter()
@@ -63,53 +76,63 @@ pub(crate) fn best_pack_candidate(game: &Game, floor: usize) -> Option<PackCandi
             if !affordable(cost, game.money, floor) {
                 return None;
             }
-            let mut replace_joker = None;
-            let contents = offer
-                .item
-                .contents
-                .iter()
-                .filter_map(|content| match content {
-                    PackContent::Joker(joker) if jokers_full && !joker_fits(game, joker) => {
-                        let (worst_index, worst_score) = worst_joker?;
-                        let score = joker_score(&game, joker);
-                        if score < MIN_JOKER_SCORE
-                            || score < worst_score + upgrade_margin(worst_score)
-                        {
-                            return None;
-                        }
-                        replace_joker.get_or_insert(worst_index);
-                        Some(1000 + score)
-                    }
-                    _ => pack_content_base(game, content),
-                })
-                .max();
-            let contents = contents?;
-            let bonus = (contents / 50).clamp(0, 20);
+            let category = offer.item.category;
+            // Without a verified sell-while-pack-open action, full Buffoon packs
+            // are unsafe: never destroy a Joker speculatively to open one.
+            if matches!(category, PackCategory::Buffoon) && !empty_slot {
+                return None;
+            }
+            if matches!(category, PackCategory::Standard) && !deck_has_room(game) {
+                return None;
+            }
+            let core = match category {
+                PackCategory::Buffoon => empty_slot,
+                PackCategory::Celestial => {
+                    has_joker(game, "j_constellation")
+                        || (focused && game.ante_current >= Ante::Two)
+                }
+                PackCategory::Standard => has_joker(game, "j_hologram"),
+                PackCategory::Arcana => has_joker(game, "j_fortune_teller"),
+                PackCategory::Spectral => false,
+            };
+            if core_only && !core {
+                return None;
+            }
+            let mut score = pack_score(game, category, offer.item.size);
+            match category {
+                PackCategory::Buffoon => score += 35,
+                PackCategory::Celestial if focused => score += 15,
+                PackCategory::Celestial
+                    if !has_joker(game, "j_constellation")
+                        && super::suits::total_plays(game) == 0 =>
+                {
+                    score -= 20
+                }
+                PackCategory::Standard if !has_joker(game, "j_hologram") => score -= 35,
+                PackCategory::Spectral if !empty_slot => score -= 10,
+                _ => {}
+            }
+            // Prefer inexpensive packs, with a modest extra value for more picks.
+            score -= (cost.min(30) as i32) * 4;
+            if score < MIN_PACK_PRIOR {
+                return None;
+            }
             Some(PackCandidate {
-                score: pack_score(game, offer.item.category, offer.item.size) + bonus,
                 index,
-                replace_joker,
+                score,
+                replace_joker: None,
+                core,
             })
         })
-        .max_by_key(|candidate| candidate.score)
-}
-
-#[cfg(test)]
-pub(crate) fn best_pack(game: &Game, floor: usize) -> Option<usize> {
-    best_pack_candidate(game, floor).map(|candidate| candidate.index)
+        .max_by_key(|candidate| (candidate.score, candidate.index))
 }
 
 /// Category prior for a booster pack, boosted when the pack feeds an owned
-/// scaling Joker: Standard into Hologram, Arcana into Fortune Teller, and
-/// Celestial into Constellation.
+/// scaling Joker.
 pub(crate) fn pack_score(game: &Game, category: PackCategory, size: PackSize) -> i32 {
     let base = match category {
         PackCategory::Buffoon => 100,
-        // Spectral cards are run-defining; keep them at least on par with
-        // Arcana instead of the old worst-category score.
         PackCategory::Spectral => 88,
-        // Celestial packs are pure scaling and Standard packs supply the
-        // cards the run needs. Neither is slot-gated; only the contents decide.
         PackCategory::Celestial => 85,
         PackCategory::Arcana => 80,
         PackCategory::Standard => 55,
@@ -126,9 +149,9 @@ pub(crate) fn pack_score(game: &Game, category: PackCategory, size: PackSize) ->
     };
     base + feed
         + match size {
-            PackSize::Mega => 3,
-            PackSize::Jumbo => 2,
-            PackSize::Normal => 1,
+            PackSize::Mega => 25,
+            PackSize::Jumbo => 10,
+            PackSize::Normal => 0,
         }
 }
 
@@ -138,30 +161,69 @@ struct PackChoice {
     targets: Vec<usize>,
 }
 
-/// Context-free content value, used when comparing whole packs in the shop.
-///
-/// Target-bearing Tarots/Spectrals are included here because their targets
-/// only exist once the pack is open (Arcana/Spectral packs draw a hand).
-pub(crate) fn pack_content_base(game: &Game, content: &PackContent) -> Option<i32> {
+/// Value of a single pack item on its own scale (no category offset).
+/// `None` means "do not take this": harmful, dead, or deck-diluting.
+pub(crate) fn pack_content_raw(game: &Game, content: &PackContent) -> Option<i32> {
     match content {
-        PackContent::Joker(joker) => (joker_score(game, joker) >= MIN_JOKER_SCORE
-            && joker_fits(game, joker))
-        .then_some(1000 + joker_score(game, joker)),
-        PackContent::Planet(planet) => Some(650 + planet_score(game, *planet)),
+        PackContent::Joker(joker) => {
+            let score = joker_score(game, joker);
+            if score < MIN_JOKER_SCORE || !joker_fits(game, joker) {
+                return None;
+            }
+            let gain = joker_purchase_gain(game, joker);
+            (gain >= MIN_JOKER_SCORE).then_some(gain)
+        }
+        PackContent::Planet(planet) => Some(planet_score(game, *planet)),
         PackContent::Tarot(tarot) => {
             let score = tarot_score(game, *tarot);
-            (score > 0).then_some(500 + score)
+            (score > 0).then_some(score)
         }
         PackContent::Spectral(spectral) => {
             let score = spectral_score(game, *spectral);
-            (score > 0).then_some(700 + score)
+            (score > 0).then_some(score)
         }
-        PackContent::PlayingCard(_) => Some(if has_joker(game, "j_hologram") {
-            HOLOGRAM_PLAYING_CARD_SCORE
-        } else {
-            300
-        }),
+        PackContent::PlayingCard(card) => playing_card_value(game, card),
     }
+}
+
+/// Open-pack content value with category offset, used to rank visible picks.
+pub(crate) fn pack_content_base(game: &Game, content: &PackContent) -> Option<i32> {
+    let offset = match content {
+        PackContent::Joker(_) => JOKER_OFFSET,
+        PackContent::Spectral(_) => SPECTRAL_OFFSET,
+        PackContent::Planet(_) => PLANET_OFFSET,
+        PackContent::Tarot(_) => TAROT_OFFSET,
+        PackContent::PlayingCard(_) => CARD_OFFSET,
+    };
+    pack_content_raw(game, content).map(|raw| offset + raw)
+}
+
+/// A playing card is only worth adding when it brings an enhancement, edition
+/// or seal (or feeds Hologram). Plain cards dilute the deck.
+fn playing_card_value(game: &Game, card: &Card) -> Option<i32> {
+    if !deck_has_room(game) {
+        return None;
+    }
+    if has_joker(game, "j_hologram") {
+        return Some(HOLOGRAM_PLAYING_CARD_SCORE);
+    }
+    let mut value = 0;
+    if card.enhancement.is_some() {
+        value += 160;
+    }
+    if card.edition != Edition::Base {
+        value += 200;
+    }
+    if card.seal.is_some() {
+        value += 140;
+    }
+    if value == 0 {
+        return None;
+    }
+    if is_flush_run(game) && card.suit == primary_suit(game) {
+        value += 80;
+    }
+    Some(value + card_keep_value(card))
 }
 
 /// Content value plus a concrete, legal target set for the open pack.

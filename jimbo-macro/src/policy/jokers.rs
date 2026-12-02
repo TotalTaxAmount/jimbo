@@ -1,26 +1,30 @@
 //! Joker scoring, roles, and lineup upgrade decisions.
 
 use balatro_rs::{
-    card::Edition,
+    card::{Edition, Suit},
     game::Game,
     joker::{Jokers, Rarity},
+    rank::HandRank,
+};
+use balatro_types::Ante;
+
+use super::shop::affordable;
+use super::suits::{
+    ALL_PLANETS, hand_contains, hand_share, hand_trigger_share, primary_hand, suit_share,
+    total_plays,
 };
 
-use super::shop::best_shop_joker_score;
-
-/// Jokers below this score are not worth a shelf slot. This is only used to
-/// keep deliberately downweighted Jokers out of the lineup; every ordinary
-/// Joker scores well above it.
+/// Jokers below this score are not worth a shelf slot.
 pub(crate) const MIN_JOKER_SCORE: i32 = 1;
 
-/// How much better a shop Joker must be before a full lineup swaps its worst
-/// Joker for it. The required margin grows with the current Joker's value so a
-/// strong, synergistic Joker is not churned for a marginal upgrade.
-const JOKER_UPGRADE_MARGIN: i32 = 30;
+/// Required heuristic lineup gain for a replacement; protects strong Jokers.
+const JOKER_UPGRADE_MARGIN: i32 = 15;
 
-/// Above this score a current Joker counts as strong and needs a large upgrade
-/// before it is worth selling.
+/// Above this score a current Joker counts as strong.
 const STRONG_JOKER_SCORE: i32 = 200;
+
+/// Plays needed before an off-focus hand-type Joker is treated as dead weight.
+const FOCUS_EVIDENCE_PLAYS: i32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JokerRole {
@@ -36,10 +40,9 @@ enum JokerRole {
 
 pub(crate) fn upgrade_margin(worst_score: i32) -> i32 {
     if worst_score >= STRONG_JOKER_SCORE {
-        // A top-tier Joker is only sold for an unmistakable upgrade.
-        JOKER_UPGRADE_MARGIN * 2 + 20
+        JOKER_UPGRADE_MARGIN * 2 + 10
     } else if worst_score >= 140 {
-        JOKER_UPGRADE_MARGIN + 30
+        JOKER_UPGRADE_MARGIN + 10
     } else {
         JOKER_UPGRADE_MARGIN
     }
@@ -50,77 +53,184 @@ pub(crate) fn worst_non_negative_joker(game: &Game) -> Option<(usize, i32)> {
         .iter()
         .enumerate()
         .filter(|(_, joker)| joker.edition() != Edition::Negative)
-        .map(|(index, joker)| (index, joker_score(&game, joker)))
+        .map(|(index, joker)| (index, joker_score(game, joker)))
         .min_by_key(|(index, score)| (*score, *index))
 }
 
-/// Unusable Jokers (DNA/Trading Card until Setup intents exist) are worth
-/// selling even without a shop replacement: an empty slot can be filled by a
-/// future shop, a pack, or Judgement.
+/// Trap Jokers (DNA/Trading Card/... until micro support exists) are sold even
+/// without a shop replacement. Decided on the *base* score so that a normal
+/// Joker that is merely off-focus is only replaced by an upgrade, never sold
+/// into an empty slot.
 pub(crate) fn unusable_joker_index(game: &Game) -> Option<usize> {
     game.jokers
         .iter()
         .enumerate()
         .filter(|(_, joker)| {
-            joker.edition() != Edition::Negative && joker_score(&game, joker) < MIN_JOKER_SCORE
+            joker.edition() != Edition::Negative && joker_base_score(joker.id()) < MIN_JOKER_SCORE
         })
-        .min_by_key(|(index, joker)| (joker_score(&game, joker), *index))
+        .min_by_key(|(index, joker)| (joker_score(game, joker), *index))
         .map(|(index, _)| index)
 }
 
-/// When Joker slots are full, return the worst Joker to sell for a clearly
-/// better affordable shop Joker. The next shop step buys the replacement.
+/// Best improving shelf replacement, valued against the whole heuristic lineup.
+/// A Negative offer never needs a sale. Account for the sale proceeds.
 pub(crate) fn joker_upgrade_sell(game: &Game, floor: usize) -> Option<usize> {
     if game.jokers.len() < game.joker_slots() {
         return None;
     }
-    let (shop_score, _) = best_shop_joker_score(game, floor)?;
-    let (worst_index, worst_score) = worst_non_negative_joker(game)?;
-    (shop_score >= worst_score + upgrade_margin(worst_score)).then_some(worst_index)
+    let before: Vec<&Jokers> = game.jokers.iter().collect();
+    let baseline = lineup_score(game, &before);
+    let discount = game.vouchers.discount_pct();
+    let mut best: Option<(i32, usize, usize)> = None;
+    for (old_index, old) in game.jokers.iter().enumerate() {
+        if old.edition() == Edition::Negative {
+            continue;
+        }
+        let cash = game.money.saturating_add(old.sell_value());
+        let margin = upgrade_margin(joker_score(game, old));
+        let mut after: Vec<&Jokers> = before
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(i, joker)| (i != old_index).then_some(joker))
+            .collect();
+        for (offer_index, offer) in game.shop.jokers.iter().enumerate() {
+            let new = &offer.item;
+            if joker_fits(game, new)
+                || joker_base_score(new.id()) < MIN_JOKER_SCORE
+                || !affordable(offer.effective_cost(discount), cash, floor)
+            {
+                continue;
+            }
+            after.push(new);
+            let gain = lineup_score(game, &after) - baseline;
+            after.pop();
+            let net = gain - offer.effective_cost(discount).min(20) as i32;
+            if gain >= margin && best.is_none_or(|b| (net, old_index, offer_index) > b) {
+                best = Some((net, old_index, offer_index));
+            }
+        }
+    }
+    best.map(|(_, old_index, _)| old_index)
+}
+
+/// Static marginal utility of filling a slot. No simulation or random draws.
+pub(crate) fn joker_purchase_gain(game: &Game, joker: &Jokers) -> i32 {
+    let mut lineup: Vec<&Jokers> = game.jokers.iter().collect();
+    let before = lineup_score(game, &lineup);
+    lineup.push(joker);
+    lineup_score(game, &lineup) - before
+}
+
+fn lineup_score(game: &Game, lineup: &[&Jokers]) -> i32 {
+    lineup
+        .iter()
+        .map(|&joker| joker_score_in_lineup(game, joker, lineup))
+        .sum()
 }
 
 pub(crate) fn has_joker(game: &Game, id: &str) -> bool {
     game.jokers.iter().any(|joker| joker.id() == id)
 }
 
+/// Number of plausible multiplicative scoring sources, not merely role labels.
+pub(crate) fn lineup_has_xmult(game: &Game) -> bool {
+    effective_xmult_count(game) > 0
+}
+
+pub(crate) fn effective_xmult_count(game: &Game) -> usize {
+    let count = game
+        .jokers
+        .iter()
+        .filter(|j| {
+            credible_xmult(game, j)
+                && match *j {
+                    Jokers::Hologram(v) => v.state.counter > 1.0,
+                    Jokers::Constellation(v) => v.state.counter > 1.0,
+                    Jokers::LuckyCat(v) => v.state.counter > 1.0,
+                    Jokers::Campfire(v) => v.state.counter > 1.0,
+                    Jokers::GlassJoker(v) => v.state.counter > 1.0,
+                    Jokers::Vampire(v) => v.state.counter > 1.0,
+                    _ => true,
+                }
+        })
+        .count();
+    // A copier only counts if there is a plausible source to copy.
+    count
+        + if count > 0 {
+            game.jokers
+                .iter()
+                .filter(|j| joker_role(j.id()) == JokerRole::Copy)
+                .count()
+        } else {
+            0
+        }
+}
+
+fn credible_xmult(game: &Game, joker: &Jokers) -> bool {
+    if joker_role(joker.id()) != JokerRole::XMult {
+        return false;
+    }
+    if let Some(required) = hand_requirement(joker.id()) {
+        if total_plays(game) >= FOCUS_EVIDENCE_PLAYS
+            && hand_trigger_share(game, required) < 0.25
+            && !primary_hand(game).is_some_and(|p| hand_contains(p, required))
+        {
+            return false;
+        }
+    }
+    activation_adj(game, joker.id()) > -65
+}
+
+/// Coarse scoring coverage proxy for spending decisions, not a win probability.
+pub(crate) fn scoring_source_count(game: &Game) -> usize {
+    game.jokers
+        .iter()
+        .filter(|joker| {
+            let role = joker_role(joker.id());
+            (matches!(
+                role,
+                JokerRole::FlatMult | JokerRole::ScalingMult | JokerRole::Chips
+            ) && joker_score(game, joker) >= 90)
+                || credible_xmult(game, joker)
+                || (role == JokerRole::Copy && lineup_has_xmult(game))
+        })
+        .count()
+}
+
 fn joker_role(id: &str) -> JokerRole {
     match id {
         "j_blueprint" | "j_brainstorm" => JokerRole::Copy,
 
-        // Reliable xMult & scaling xMult
         "j_cavendish" | "j_card_sharp" | "j_blackboard" | "j_hologram" | "j_constellation"
-        | "j_triboulet" | "j_yorick" | "j_photograph" | "j_ramen" | "j_acrobat"
+        | "j_triboulet" | "j_yorick" | "j_caino" | "j_photograph" | "j_ramen" | "j_acrobat"
         | "j_drivers_license" | "j_duo" | "j_trio" | "j_family" | "j_order" | "j_tribe"
         | "j_throwback" | "j_baseball" | "j_stencil" | "j_campfire" | "j_lucky_cat"
-        | "j_steel_joker" | "j_glass" | "j_ancient" | "j_hit_the_road" | "j_loyalty_card" => {
-            JokerRole::XMult
-        }
+        | "j_steel_joker" | "j_glass" | "j_ancient" | "j_hit_the_road" | "j_loyalty_card"
+        | "j_bloodstone" | "j_vampire" | "j_baron" => JokerRole::XMult,
 
-        // Scaling +Mult
         "j_green_joker" | "j_spare_trousers" | "j_ride_the_bus" | "j_red_card" | "j_supernova"
         | "j_flash" | "j_fortune_teller" | "j_bootstraps" | "j_swashbuckler" => {
             JokerRole::ScalingMult
         }
 
-        // Flat +Mult
-        "j_gros_michel" | "j_abstract" | "j_half" | "j_mystic_summit" | "j_fibonacci"
+        "j_joker" | "j_jolly" | "j_zany" | "j_mad" | "j_crazy" | "j_droll" | "j_greedy_joker"
+        | "j_lusty_joker" | "j_wrathful_joker" | "j_gluttenous_joker" | "j_walkie_talkie"
+        | "j_gros_michel" | "j_abstract" | "j_half" | "j_mystic_summit" | "j_fibonacci"
         | "j_even_steven" | "j_scholar" | "j_popcorn" | "j_smiley" | "j_misprint"
-        | "j_raised_fist" | "j_onyx_agate" | "j_bloodstone" | "j_shoot_the_moon" => {
-            JokerRole::FlatMult
+        | "j_raised_fist" | "j_onyx_agate" | "j_shoot_the_moon" => JokerRole::FlatMult,
+
+        "j_sly" | "j_wily" | "j_clever" | "j_devious" | "j_crafty" | "j_hiker" | "j_stuntman"
+        | "j_bull" | "j_wee" | "j_runner" | "j_square" | "j_castle" | "j_blue_joker"
+        | "j_banner" | "j_scary_face" | "j_odd_todd" | "j_ice_cream" | "j_arrowhead" => {
+            JokerRole::Chips
         }
 
-        // +Chips
-        "j_stuntman" | "j_bull" | "j_wee" | "j_runner" | "j_square" | "j_castle"
-        | "j_blue_joker" | "j_banner" | "j_scary_face" | "j_odd_todd" | "j_ice_cream"
-        | "j_arrowhead" => JokerRole::Chips,
-
-        // Economy
         "j_rocket" | "j_golden" | "j_to_the_moon" | "j_cloud_9" | "j_mail" | "j_business"
         | "j_egg" | "j_midas_mask" | "j_reserved_parking" | "j_delayed_grat" | "j_rough_gem" => {
             JokerRole::Econ
         }
 
-        // Traps / unsupported by current micro planner
         "j_dna" | "j_trading" | "j_ceremonial" | "j_madness" | "j_obelisk" => JokerRole::Unusable,
 
         _ => JokerRole::Utility,
@@ -129,35 +239,134 @@ fn joker_role(id: &str) -> JokerRole {
 
 fn joker_base_score(id: &str) -> i32 {
     match id {
-        // S-tier: run-winning engines and unconditional xMult
+        // S-tier: run-winning engines, unconditional xMult, boss insurance.
         "j_blueprint" | "j_brainstorm" | "j_cavendish" | "j_triboulet" | "j_yorick"
-        | "j_hologram" | "j_constellation" => 220,
+        | "j_hologram" | "j_constellation" | "j_caino" | "j_chicot" => 220,
 
-        // A-tier: strong xMult, top scaling, and elite retriggers
+        // A-tier.
         "j_card_sharp" | "j_blackboard" | "j_photograph" | "j_hanging_chad" | "j_duo"
         | "j_trio" | "j_family" | "j_drivers_license" | "j_green_joker" | "j_spare_trousers"
         | "j_ride_the_bus" | "j_supernova" | "j_bull" | "j_stuntman" => 175,
 
-        // B-tier: solid scaling, reliable econ, and strong early carries
-        "j_ramen" | "j_acrobat" | "j_order" | "j_tribe" | "j_throwback" | "j_baseball"
-        | "j_flash" | "j_fortune_teller" | "j_bootstraps" | "j_red_card" | "j_rocket"
-        | "j_golden" | "j_to_the_moon" | "j_mail" | "j_cloud_9" | "j_gros_michel"
-        | "j_abstract" | "j_fibonacci" | "j_half" | "j_wee" | "j_runner" | "j_riff_raff" => 140,
+        // B-tier.
+        "j_ramen" | "j_acrobat" | "j_order" | "j_tribe" | "j_baseball" | "j_flash"
+        | "j_fortune_teller" | "j_bootstraps" | "j_red_card" | "j_rocket" | "j_golden"
+        | "j_to_the_moon" | "j_mail" | "j_cloud_9" | "j_gros_michel" | "j_abstract"
+        | "j_fibonacci" | "j_half" | "j_wee" | "j_runner" | "j_riff_raff" | "j_baron"
+        | "j_vampire" | "j_perkeo" => 140,
 
-        // C-tier: decent early/mid-game or conditional/deck-dependent xMult
+        // Retriggers, extra hands/hand size.
+        "j_sock_and_buskin" | "j_dusk" | "j_hack" | "j_mime" | "j_seltzer" => 115,
+        "j_burglar" => 110,
+        "j_juggler" | "j_drunkard" | "j_hiker" => 100,
+
+        // C-tier.
         "j_business" | "j_egg" | "j_midas_mask" | "j_scary_face" | "j_odd_todd"
         | "j_even_steven" | "j_scholar" | "j_banner" | "j_mystic_summit" | "j_blue_joker"
         | "j_square" | "j_popcorn" | "j_ice_cream" | "j_swashbuckler" | "j_campfire"
         | "j_ancient" | "j_steel_joker" | "j_lucky_cat" | "j_glass" | "j_loyalty_card"
-        | "j_hit_the_road" | "j_stencil" => 105,
+        | "j_hit_the_road" | "j_stencil" | "j_bloodstone" => 105,
 
-        // not harmful but not that useful
+        // Hand-type and suit +Mult/+Chips: decent when they match the focus
+        // (see `focus_adj`), dead weight otherwise.
+        "j_jolly" | "j_zany" | "j_mad" | "j_crazy" | "j_droll" => 85,
+        "j_greedy_joker" | "j_lusty_joker" | "j_wrathful_joker" | "j_gluttenous_joker" => 80,
+        "j_joker" | "j_walkie_talkie" | "j_sly" | "j_wily" | "j_clever" | "j_devious"
+        | "j_crafty" => 75,
+        "j_four_fingers" | "j_shortcut" | "j_smeared" => 70,
+
+        // No skipping is supported by the observed policy. Do not pay a premium
+        // for a multiplier that is normally x1; revisit when skip logic exists.
+        "j_throwback" => 45,
         "j_credit_card" => 0,
 
-        // Unusable / actively harmful without dedicated micro support
         "j_dna" | "j_trading" | "j_ceremonial" | "j_madness" | "j_obelisk" => -125,
 
-        _ => 65,
+        _ => 45,
+    }
+}
+
+/// Hand type a Joker needs to trigger.
+fn hand_requirement(id: &str) -> Option<HandRank> {
+    Some(match id {
+        "j_jolly" | "j_sly" | "j_duo" => HandRank::OnePair,
+        "j_mad" | "j_clever" | "j_spare_trousers" => HandRank::TwoPair,
+        "j_zany" | "j_wily" | "j_trio" => HandRank::ThreeOfAKind,
+        "j_crazy" | "j_devious" | "j_order" | "j_runner" => HandRank::Straight,
+        "j_droll" | "j_crafty" | "j_tribe" => HandRank::Flush,
+        "j_family" => HandRank::FourOfAKind,
+        "j_seance" => HandRank::StraightFlush,
+        _ => return None,
+    })
+}
+
+/// Suit a Joker pays out on.
+fn suit_requirement(id: &str) -> Option<Suit> {
+    Some(match id {
+        "j_greedy_joker" | "j_rough_gem" => Suit::Diamond,
+        "j_lusty_joker" | "j_bloodstone" => Suit::Heart,
+        "j_wrathful_joker" | "j_arrowhead" => Suit::Spade,
+        "j_gluttenous_joker" | "j_onyx_agate" => Suit::Club,
+        _ => return None,
+    })
+}
+
+/// Reward Jokers that fit the hand/suit the run is building; penalise ones
+/// that will rarely trigger.
+fn focus_adj(game: &Game, id: &str) -> i32 {
+    let primary = primary_hand(game);
+    let evidence = total_plays(game) >= FOCUS_EVIDENCE_PLAYS;
+    let fits = |required: HandRank| matches!(primary, Some(p) if hand_contains(p, required));
+    let mut adj = 0;
+
+    if let Some(required) = hand_requirement(id) {
+        if fits(required) {
+            adj += 50;
+        } else if evidence {
+            let share = hand_trigger_share(game, required);
+            if share >= 0.35 {
+                adj += 25;
+            } else if share < 0.15 {
+                adj -= 85;
+            } else {
+                adj -= 30;
+            }
+        }
+    }
+    if id == "j_four_fingers" && (fits(HandRank::Flush) || fits(HandRank::Straight)) {
+        adj += 60;
+    }
+    if id == "j_shortcut" && fits(HandRank::Straight) {
+        adj += 60;
+    }
+    if id == "j_smeared" && fits(HandRank::Flush) {
+        adj += 60;
+    }
+    if let Some(suit) = suit_requirement(id) {
+        let share = suit_share(game, suit);
+        if share >= 0.32 {
+            adj += 35;
+        } else if share <= 0.18 {
+            adj -= 40;
+        }
+    }
+    adj
+}
+
+/// Ante-dependent preference. Late antes need multiplicative Mult; economy
+/// and slow scaling stop paying off once there are few rounds left.
+fn stage_adj(game: &Game, role: JokerRole) -> i32 {
+    let mid = game.ante_current >= Ante::Three;
+    let late = game.ante_current >= Ante::Five;
+    match role {
+        JokerRole::Econ if game.ante_current >= Ante::Eight => -140,
+        JokerRole::Econ if late => -85,
+        JokerRole::Econ if mid => -15,
+        JokerRole::ScalingMult if late => -15,
+        JokerRole::FlatMult | JokerRole::Chips if late => -20,
+        JokerRole::XMult | JokerRole::Copy if late => 40,
+        JokerRole::XMult | JokerRole::Copy if mid => 20,
+        _ => 0,
     }
 }
 
@@ -165,13 +374,10 @@ fn joker_base_score(id: &str) -> i32 {
 ///
 /// Shop offers are not initialized until purchase (`counter == 0`), so a zero
 /// counter means "fresh offer" and must not be read as a spent decaying Joker.
-/// Owned decaying Jokers drop sharply as they run out; scaling Jokers gain
-/// value as they accumulate.
 pub(crate) fn joker_state_adj(joker: &Jokers) -> i32 {
     match joker {
-        // Decaying Jokers: tank their score once they are mostly spent.
         Jokers::IceCream(ice_cream) => match ice_cream.state.counter {
-            chips if chips <= 0.0 => 0, // fresh shop offer
+            chips if chips <= 0.0 => 0,
             chips if chips <= 35.0 => -90,
             chips if chips <= 60.0 => -40,
             _ => 0,
@@ -200,7 +406,6 @@ pub(crate) fn joker_state_adj(joker: &Jokers) -> i32 {
             hands if hands <= 2.0 => -15,
             _ => 0,
         },
-        // Scaling Jokers: protect accumulated value from a fresh replacement.
         Jokers::Hologram(hologram) => ((hologram.state.counter - 1.0).max(0.0) * 80.0) as i32,
         Jokers::Constellation(constellation) => {
             ((constellation.state.counter - 1.0).max(0.0) * 100.0) as i32
@@ -221,16 +426,89 @@ pub(crate) fn joker_state_adj(joker: &Jokers) -> i32 {
 
 fn edition_bonus(edition: Edition) -> i32 {
     match edition {
-        Edition::Negative => 120,   // Free slot: almost always worth taking
-        Edition::Polychrome => 85,  // Unconditional x1.5 Mult
-        Edition::Holographic => 45, // +10 Mult
-        Edition::Foil => 25,        // +50 Chips
+        Edition::Negative => 120,
+        Edition::Polychrome => 85,
+        Edition::Holographic => 45,
+        Edition::Foil => 25,
         _ => 0,
     }
 }
 
-#[rustfmt::skip]
+/// Context-sensitive activation estimates using only visible run statistics.
+fn activation_adj(game: &Game, id: &str) -> i32 {
+    match id {
+        "j_throwback" => -110, // no skip counter is exposed by these modules
+        "j_drivers_license" => {
+            let enhanced = game
+                .deck
+                .cards()
+                .iter()
+                .filter(|c| c.enhancement.is_some())
+                .count()
+                + game
+                    .available
+                    .cards()
+                    .iter()
+                    .filter(|c| c.enhancement.is_some())
+                    .count()
+                + game
+                    .discarded
+                    .iter()
+                    .filter(|c| c.enhancement.is_some())
+                    .count();
+            match enhanced {
+                0..=5 => -125,
+                6..=11 => -80,
+                12..=15 => -20,
+                _ => 50,
+            }
+        }
+        "j_card_sharp" => {
+            if primary_hand(game).is_some_and(|p| hand_share(game, p) >= 0.45) {
+                25
+            } else if total_plays(game) >= FOCUS_EVIDENCE_PLAYS {
+                -45
+            } else {
+                0
+            }
+        }
+        "j_supernova" => {
+            let max_plays = ALL_PLANETS
+                .iter()
+                .map(|p| game.planetarium.level(p.hand_rank()).plays as i32)
+                .max()
+                .unwrap_or(0);
+            (max_plays * 3).min(100)
+        }
+        "j_bull" => (game.money.min(60) as i32 - 20) * 2,
+        "j_bootstraps" => (game.money.min(60) as i32 - 20) * 2,
+        "j_ancient" => {
+            if primary_hand(game).is_some_and(|p| hand_contains(p, HandRank::Flush)) {
+                -45
+            } else {
+                -20
+            }
+        }
+        "j_baron" => {
+            if primary_hand(game)
+                .is_some_and(|p| matches!(p, HandRank::HighCard | HandRank::OnePair))
+            {
+                0
+            } else {
+                -65
+            }
+        }
+        "j_hit_the_road" => -65, // no discard-target support established here
+        _ => 0,
+    }
+}
+
 pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
+    let lineup: Vec<&Jokers> = game.jokers.iter().collect();
+    joker_score_in_lineup(game, joker, &lineup)
+}
+
+fn joker_score_in_lineup(game: &Game, joker: &Jokers, lineup: &[&Jokers]) -> i32 {
     let id = joker.id();
     let base = joker_base_score(id);
     if base < MIN_JOKER_SCORE {
@@ -239,8 +517,8 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
 
     let role = joker_role(id);
 
-    // Count roles among *other* owned Jokers (pointer check avoids double-counting
-    // when scoring a Joker that is already in `game.jokers`).
+    // Count roles among *other* owned Jokers (pointer check avoids counting
+    // the Joker being scored when it is already owned).
     let mut flat_mults = 0;
     let mut scaling_mults = 0;
     let mut chips = 0;
@@ -249,7 +527,7 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
     let mut has_photo = false;
     let mut has_chad = false;
 
-    for owned in &game.jokers {
+    for &owned in lineup {
         if std::ptr::eq(owned, joker) {
             continue;
         }
@@ -257,7 +535,7 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
             JokerRole::FlatMult => flat_mults += 1,
             JokerRole::ScalingMult => scaling_mults += 1,
             JokerRole::Chips => chips += 1,
-            JokerRole::XMult => x_mults += 1,
+            JokerRole::XMult if credible_xmult(game, owned) => x_mults += 1,
             JokerRole::Econ => econs += 1,
             _ => {}
         }
@@ -271,7 +549,6 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
 
     let total_mult_sources = flat_mults + scaling_mults;
 
-    // Balance the lineup: reward missing core roles, penalize stacking redundant ones.
     let role_adj = match role {
         JokerRole::FlatMult => match total_mult_sources {
             0 => 45,
@@ -290,9 +567,9 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
         },
         JokerRole::XMult => {
             if total_mult_sources > 0 {
-                35 // xMult shines once you have +Mult to multiply
+                35
             } else {
-                -15 // Don't starve early blinds of base +Mult
+                -15
             }
         }
         JokerRole::Econ => match econs {
@@ -301,42 +578,33 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
             _ => -45,
         },
         JokerRole::Copy => {
-            // Blueprint/Brainstorm are best when there's already a strong target.
             if x_mults > 0 || total_mult_sources > 0 {
                 40
             } else {
-                0
+                -95
             }
         }
         JokerRole::Utility | JokerRole::Unusable => 0,
     };
 
-    // Specific synergies and anti-synergies.
     let mut synergy_adj = 0;
     if id == "j_gros_michel" && !game.gros_michel_extinct {
-        // Destroying Gros Michel is the only way to unlock Cavendish (x3
-        // Mult), so the teacher should buy it and keep it in the lineup.
-        synergy_adj += 80;
+        // Small nudge only: Cavendish needs Gros Michel to die first, but
+        // Gros Michel itself is just +15 Mult with a 1-in-6 death roll.
+        synergy_adj += 30;
     }
     if (id == "j_photograph" && has_chad) || (id == "j_hanging_chad" && has_photo) {
-        synergy_adj += 80; // Photochad is an instant run-winner
+        synergy_adj += 80;
     }
     if id == "j_stencil" {
-        let other_slots_used = game
-            .jokers
+        let other_slots_used = lineup
             .iter()
+            .copied()
             .filter(|o| !std::ptr::eq(*o, joker) && o.edition() != Edition::Negative)
             .count() as i32;
         let empty = (game.joker_slots() as i32 - other_slots_used - 1).max(0);
         synergy_adj += empty * 35 - other_slots_used * 25;
     }
-
-    if id == "j_credit_card" {
-      let money = game.money as f32;
-      synergy_adj -= (-6.25 * money + 50.0) as i32;
-    }
-
-    // Ride the Bus keeps its streak in game-level state rather than JokerState.
     if id == "j_ride_the_bus" {
         synergy_adj += (game.consecutive_hands_without_face_card().min(40) as i32) * 3;
     }
@@ -350,12 +618,26 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
 
     base + role_adj
         + synergy_adj
+        + focus_adj(game, id)
+        + stage_adj(game, role)
         + edition_bonus(joker.edition())
         + rarity
         + joker_state_adj(joker)
+        + activation_adj(game, id)
 }
 
 pub(crate) fn joker_fits(game: &Game, joker: &Jokers) -> bool {
-    // Negative Jokers raise the slot cap before the capacity check.
     joker.edition() == Edition::Negative || game.jokers.len() < game.joker_slots()
+}
+
+#[cfg(test)]
+mod heuristic_regression_tests {
+    use super::upgrade_margin;
+
+    #[test]
+    fn replacement_margin_increases_with_incumbent_quality() {
+        assert_eq!(upgrade_margin(100), 15);
+        assert_eq!(upgrade_margin(140), 25);
+        assert_eq!(upgrade_margin(200), 40);
+    }
 }

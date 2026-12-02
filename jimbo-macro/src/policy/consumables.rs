@@ -15,37 +15,42 @@ use balatro_rs::{
 
 use super::jokers::has_joker;
 use super::shop::affordable;
-use super::suits::suit_tarot_score;
+use super::suits::{hand_contains, hand_share, is_flush_run, primary_hand, suit_tarot_score};
 use crate::MacroAction;
 
 pub(crate) use jimbo_types::cards::card_keep_value;
 
-/// A direct targetless Tarot/Spectral must be at least this valuable before the
-/// policy spends an action (and possibly an inventory slot) on it.
+/// A direct Tarot/Spectral must be at least this valuable before the policy
+/// spends money and an inventory slot on it.
 const DIRECT_CONSUMABLE_MIN: i32 = 300;
 
 /// Fortune Teller gains Mult from *any* Tarot, so a target-bearing Tarot is
 /// worth buying at a lower score than the usual direct-consumable threshold.
 const FORTUNE_TELLER_TAROT_MIN: i32 = 150;
 
-/// Extra direct-consumable value for a Planet that feeds Constellation, even
-/// when the run has not played that hand yet.
+/// Extra direct-consumable value for a Planet that feeds Constellation.
 pub(crate) const CONSTELLATION_PLANET_BONUS: i32 = 60;
 
 /// Consumables at or below this keep-value are disposable when the inventory
-/// is full and a better shop/pack option needs room. Played/levelled Planets
-/// score far above it, so they are protected.
+/// is full and a better shop/pack option needs room.
 const MAX_SELL_CONSUMABLE_VALUE: i32 = 120;
+
+/// Planet bonuses for the run's focus hand and for a regularly played hand.
+const PRIMARY_PLANET_BONUS: i32 = 220;
+const SECONDARY_PLANET_BONUS: i32 = 90;
+/// Share of all plays a hand needs to count as a secondary hand.
+const SECONDARY_HAND_SHARE: f32 = 0.25;
 
 pub(crate) fn use_reason(game: &Game, consumable: &Consumable) -> String {
     match consumable {
         Consumable::Planet(planet) => {
             let level = game.planetarium.level(planet.hand_rank());
             format!(
-                "hand {:?} played {}x at level {}",
+                "hand {:?} played {}x at level {} (primary {:?})",
                 planet.hand_rank(),
                 level.plays,
-                level.level
+                level.level,
+                primary_hand(game)
             )
         }
         Consumable::Tarot(tarot) => format!("targetless tarot score {}", tarot_score(game, *tarot)),
@@ -58,11 +63,10 @@ pub(crate) fn use_reason(game: &Game, consumable: &Consumable) -> String {
     }
 }
 
-/// Choose an in-hand Tarot/Spectral to use during a blind.
+/// Choose a useful held consumable to use during a blind.
 ///
 /// Only positive-value effects are considered. A target-bearing card must have
-/// a legal target set (the same helper the pack picker uses); a dead effect
-/// such as the Fool with nothing to copy or the Hermit at $0 stays unused.
+/// a legal target set; a dead effect stays unused.
 pub(crate) fn blind_consumable_action(game: &Game) -> Option<MacroAction> {
     if !matches!(game.stage, Stage::Blind(_)) {
         return None;
@@ -71,19 +75,30 @@ pub(crate) fn blind_consumable_action(game: &Game) -> Option<MacroAction> {
     let mut best: Option<(i32, MacroAction)> = None;
     for (index, consumable) in game.consumables.iter().enumerate() {
         let choice = match consumable {
+            // The Hermit doubles money (cap $20): worth more in the shop after
+            // the round's cash-out than mid-blind.
+            Consumable::Tarot(Tarot::Hermit) => continue,
             Consumable::Tarot(tarot) => {
                 let Some((targets, bonus)) = tarot_targets(game, *tarot) else {
                     continue;
                 };
-                (tarot_score(game, *tarot) + bonus, targets)
+                let base = tarot_score(game, *tarot);
+                if base <= 0 {
+                    continue;
+                }
+                (base + bonus, targets)
             }
             Consumable::Spectral(spectral) => {
                 let Some((targets, bonus)) = spectral_targets(game, *spectral) else {
                     continue;
                 };
-                (spectral_score(game, *spectral) + bonus, targets)
+                let base = spectral_score(game, *spectral);
+                if base <= 0 {
+                    continue;
+                }
+                (base + bonus, targets)
             }
-            Consumable::Planet(_) => continue,
+            Consumable::Planet(planet) => (planet_score(game, *planet), Vec::new()),
         };
         let (score, targets) = choice;
         if score <= 0 {
@@ -99,12 +114,26 @@ pub(crate) fn blind_consumable_action(game: &Game) -> Option<MacroAction> {
     best.map(|(_, action)| action)
 }
 
+fn planet_rank(planet: Planets) -> HandRank {
+    planet.hand_rank().scoring_rank()
+}
+
+/// A Planet for the run's focus hand.
+pub(crate) fn is_primary_planet(game: &Game, planet: Planets) -> bool {
+    primary_hand(game).is_some_and(|primary| primary == planet_rank(planet))
+}
+
+/// A Planet worth spending money on. Before the run has a focus hand, any hand
+/// it has played qualifies; afterwards only the focus hand and hands that make
+/// up a real share of plays.
+fn planet_is_wanted(game: &Game, planet: Planets) -> bool {
+    if primary_hand(game).is_none() {
+        return planet_is_active(game, planet);
+    }
+    is_primary_planet(game, planet) || hand_share(game, planet_rank(planet)) >= SECONDARY_HAND_SHARE
+}
+
 /// Best affordable direct consumable as `(shop index, value)`.
-///
-/// Planets are only considered for hands the run actually plays/levels, unless
-/// the run owns Constellation (any Planet feeds it). Targetless Tarots are
-/// considered for immediate use from hand; owning Fortune Teller also makes
-/// target-bearing Tarots worth buying because the blind step will use them.
 pub(crate) fn best_direct_consumable(game: &Game, floor: usize) -> Option<(usize, i32)> {
     let discount = game.vouchers.discount_pct();
     let feed_constellation = has_joker(game, "j_constellation");
@@ -120,7 +149,7 @@ pub(crate) fn best_direct_consumable(game: &Game, floor: usize) -> Option<(usize
             }
             let value = match offer.item {
                 Consumable::Planet(planet) => {
-                    if !feed_constellation && !planet_is_active(game, planet) {
+                    if !feed_constellation && !planet_is_wanted(game, planet) {
                         return None;
                     }
                     let score = planet_score(game, planet);
@@ -131,9 +160,7 @@ pub(crate) fn best_direct_consumable(game: &Game, floor: usize) -> Option<(usize
                     }
                 }
                 Consumable::Tarot(tarot) => {
-                    if tarot.requires_hand() && !feed_fortune_teller {
-                        return None;
-                    }
+                    // Targeted Tarots can be held until the next blind.
                     let score = tarot_score(game, tarot);
                     let min = if feed_fortune_teller {
                         FORTUNE_TELLER_TAROT_MIN
@@ -146,17 +173,41 @@ pub(crate) fn best_direct_consumable(game: &Game, floor: usize) -> Option<(usize
                     score
                 }
                 Consumable::Spectral(spectral) => {
-                    if spectral.requires_hand() {
-                        return None;
-                    }
                     let score = spectral_score(game, spectral);
-                    if score < DIRECT_CONSUMABLE_MIN {
+                    let min = if spectral.requires_hand() {
+                        420
+                    } else {
+                        DIRECT_CONSUMABLE_MIN
+                    };
+                    if score < min {
                         return None;
                     }
                     score
                 }
             };
             Some((index, value))
+        })
+        .max_by_key(|(index, value)| (*value, *index))
+}
+
+/// Best affordable Planet for the run's focus hand (or any Planet when it
+/// feeds Constellation). These are core purchases: cheap, permanent scaling.
+pub(crate) fn best_primary_planet(game: &Game, floor: usize) -> Option<(usize, i32)> {
+    let discount = game.vouchers.discount_pct();
+    let feed_constellation = has_joker(game, "j_constellation");
+    game.shop
+        .consumables
+        .iter()
+        .enumerate()
+        .filter_map(|(index, offer)| {
+            let Consumable::Planet(planet) = &offer.item else {
+                return None;
+            };
+            if !feed_constellation && !is_primary_planet(game, *planet) {
+                return None;
+            }
+            let cost = offer.effective_cost(discount);
+            affordable(cost, game.money, floor).then(|| (index, planet_score(game, *planet)))
         })
         .max_by_key(|(index, value)| (*value, *index))
 }
@@ -169,24 +220,21 @@ pub(crate) fn best_consumable(game: &Game, floor: usize) -> Option<usize> {
     })
 }
 
-/// A Planet is worth using when its hand is part of the run: it has been
-/// played at least once or already levelled by a previous Planet.
+/// The hand has been played at least once or already levelled.
 fn planet_is_active(game: &Game, planet: Planets) -> bool {
     let level = game.planetarium.level(planet.hand_rank());
     level.plays > 0 || level.level > 1
 }
 
 /// Best held consumable to spend before shopping.
+///
+/// Every held Planet is used: a level never hurts, it feeds Constellation, and
+/// a Planet sitting in inventory blocks a slot for nothing.
 pub(crate) fn best_shop_consumable_use(game: &Game) -> Option<usize> {
     let mut best: Option<(i32, usize)> = None;
     for (index, consumable) in game.consumables.iter().enumerate() {
         let score = match consumable {
-            Consumable::Planet(planet) => {
-                if !planet_is_active(game, *planet) {
-                    continue;
-                }
-                planet_score(game, *planet)
-            }
+            Consumable::Planet(planet) => planet_score(game, *planet),
             Consumable::Tarot(tarot) => {
                 if tarot.requires_hand() {
                     continue;
@@ -213,12 +261,11 @@ pub(crate) fn best_shop_consumable_use(game: &Game) -> Option<usize> {
     best.map(|(_, index)| index)
 }
 
-/// Rough value of keeping a consumable. Played/levelled Planets are protected
-/// by a large constant; unplayed Planets and dead Tarots/Spectrals are cheap.
+/// Rough value of keeping a consumable.
 pub(crate) fn consumable_keep_value(game: &Game, consumable: &Consumable) -> i32 {
     match consumable {
         Consumable::Planet(planet) => {
-            if planet_is_active(game, *planet) {
+            if planet_is_wanted(game, *planet) {
                 1000 + planet_score(game, *planet)
             } else {
                 planet_score(game, *planet)
@@ -230,8 +277,7 @@ pub(crate) fn consumable_keep_value(game: &Game, consumable: &Consumable) -> i32
 }
 
 /// Worst junk consumable to sell when a full inventory is blocking a better
-/// option worth `wanted_value`. Returns `None` when the inventory has room or
-/// every consumable is valuable enough to keep.
+/// option worth `wanted_value`.
 pub(crate) fn worst_sellable_consumable(game: &Game, wanted_value: i32) -> Option<usize> {
     if game.consumables.len() < game.consumable_slots() {
         return None;
@@ -247,22 +293,30 @@ pub(crate) fn worst_sellable_consumable(game: &Game, wanted_value: i32) -> Optio
 
 /// Score a Planet for the current run.
 ///
-/// A hand that has actually been played (or levelled) should beat an unplayed
-/// hand even when the latter has a stronger base rank. The active bonus keeps
-/// Celestial pack picks focused on the run's real hands; unplayed hands only
-/// win when the pack has no active Planet at all (a deliberate pivot).
+/// The focus hand dominates: levelling one hand repeatedly is how runs reach
+/// late-ante score targets. Secondary hands get a smaller bonus; everything
+/// else only wins a Celestial pick when nothing better is offered.
 pub(crate) fn planet_score(game: &Game, planet: Planets) -> i32 {
     let rank = planet.hand_rank();
     let level = game.planetarium.level(rank);
     let active = level.plays > 0 || level.level > 1;
     let base = 20;
-    let plays = (level.plays.min(10) as i32) * 20;
-    let levels = (level.level.saturating_sub(1).min(10) as i32) * 15;
+    let plays = (level.plays.min(10) as i32) * 15;
+    let levels = (level.level.saturating_sub(1).min(10) as i32) * 10;
     let active_bonus = if active { 80 } else { 0 };
-    base + hand_strength_prior(rank.scoring_rank()) + plays + levels + active_bonus
+    let focus = if is_primary_planet(game, planet) {
+        PRIMARY_PLANET_BONUS
+    } else if hand_share(game, planet_rank(planet)) >= SECONDARY_HAND_SHARE {
+        SECONDARY_PLANET_BONUS
+    } else {
+        0
+    };
+    // Poker rarity is not scoring reliability. Keep the old rank prior as a
+    // small tiebreaker only; usage and specialization dominate.
+    base + hand_strength_prior(rank.scoring_rank()) / 3 + plays + levels + active_bonus + focus
 }
 
-fn hand_strength_prior(rank: HandRank) -> i32 {
+pub(crate) fn hand_strength_prior(rank: HandRank) -> i32 {
     match rank {
         HandRank::HighCard => 0,
         HandRank::OnePair => 3,
@@ -280,11 +334,17 @@ fn hand_strength_prior(rank: HandRank) -> i32 {
 }
 
 pub(crate) fn tarot_score(game: &Game, tarot: Tarot) -> i32 {
-    let slots_free = game.consumables.len() < game.consumable_slots();
+    // Using a held Tarot releases its own inventory slot. A shop purchase is
+    // still subject to the independent inventory capacity checks.
+    let slots_free = game.consumables.len() < game.consumable_slots()
+        || game.consumables.iter().any(|c| match c {
+            Consumable::Tarot(held) => {
+                std::mem::discriminant(held) == std::mem::discriminant(&tarot)
+            }
+            _ => false,
+        });
     match tarot {
         Tarot::Fool => {
-            // The Fool only copies the last Tarot/Planet used. With no prior
-            // consumable (or no free slot) it is a no-op.
             if slots_free && fool_has_copy_target(game) {
                 380
             } else {
@@ -304,11 +364,16 @@ pub(crate) fn tarot_score(game: &Game, tarot: Tarot) -> i32 {
                 .min(50);
             if gain == 0 { 0 } else { 340 + gain as i32 * 4 }
         }
+        // 1 in 4 to add an edition, and only to a Joker without one.
         Tarot::WheelOfFortune => {
-            if game.jokers.is_empty() {
-                0
+            if game
+                .jokers
+                .iter()
+                .any(|joker| joker.edition() == Edition::Base)
+            {
+                260
             } else {
-                360
+                0
             }
         }
         Tarot::HighPriestess | Tarot::Emperor => {
@@ -341,46 +406,100 @@ fn fool_has_copy_target(game: &Game) -> bool {
     game.last_consumable_used.is_some() || game.tarots_used > 0 || !game.planets_used.is_empty()
 }
 
+/// Score a Spectral. Several Spectrals carry run-destroying downsides, so their
+/// value depends on the board:
+/// - Hex / Ankh destroy every *other* Joker: only safe with exactly one Joker.
+/// - Wraith sets money to $0: only when already broke.
+/// - Ectoplasm and Ouija cost a hand-size point permanently.
 pub(crate) fn spectral_score(game: &Game, spectral: Spectral) -> i32 {
     let joker_slot = game.jokers.len() < game.joker_slots();
+    let joker_count = game.jokers.len();
+    let plain_jokers = game
+        .jokers
+        .iter()
+        .filter(|joker| joker.edition() == Edition::Base)
+        .count();
+    let primary = primary_hand(game);
+    let rank_run = primary.is_some_and(|p| hand_contains(p, HandRank::OnePair));
+    let kind_run = primary.is_some_and(|p| hand_contains(p, HandRank::ThreeOfAKind));
+
     match spectral {
         Spectral::Soul => {
             if joker_slot {
-                620
+                650
             } else {
                 0
             }
         }
-        Spectral::BlackHole => 640,
+        Spectral::BlackHole => 700,
         Spectral::Wraith => {
-            if joker_slot {
-                470
+            if joker_slot && game.money <= 4 {
+                470 - game.money as i32 * 30
             } else {
                 0
             }
         }
-        Spectral::Ankh | Spectral::Hex => {
-            if game.jokers.is_empty() {
-                0
+        Spectral::Ankh => {
+            if joker_count == 1 && joker_slot {
+                450
             } else {
-                480
+                0
+            }
+        }
+        Spectral::Hex => {
+            if joker_count == 1 && plain_jokers == 1 {
+                430
+            } else {
+                0
             }
         }
         Spectral::Ectoplasm => {
-            if game.jokers.is_empty() {
-                0
+            if plain_jokers > 0 && !joker_slot {
+                380
             } else {
-                430
+                0
             }
         }
         Spectral::Aura => 500,
-        Spectral::Cryptid => 490,
-        Spectral::Talisman => 460,
-        Spectral::DejaVu | Spectral::Trance | Spectral::Medium => 430,
-        Spectral::Familiar | Spectral::Grim | Spectral::Incantation => 470,
-        Spectral::Sigil => 400,
-        Spectral::Ouija => 380,
-        Spectral::Immolate => 300,
+        Spectral::Cryptid => {
+            if rank_run {
+                500
+            } else {
+                380
+            }
+        }
+        Spectral::Talisman => 440,
+        Spectral::DejaVu => 470,
+        Spectral::Trance => 400,
+        Spectral::Medium => 380,
+        Spectral::Familiar | Spectral::Grim | Spectral::Incantation => 330,
+        Spectral::Sigil => {
+            if is_flush_run(game) {
+                480
+            } else {
+                150
+            }
+        }
+        Spectral::Ouija => {
+            if kind_run {
+                350
+            } else {
+                0
+            }
+        }
+        // Cash plus deck thinning are valuable, especially before late antes.
+        // The destruction is random; avoid it in an already thin deck.
+        Spectral::Immolate => {
+            let total =
+                game.deck.cards().len() + game.available.cards().len() + game.discarded.len();
+            if total <= 25 {
+                0
+            } else if game.money < 25 {
+                540
+            } else {
+                440
+            }
+        }
     }
 }
 
@@ -392,6 +511,21 @@ fn top_indices(cards: &[Card], count: usize, prefer_unenhanced: bool) -> Vec<usi
         let card = &cards[index];
         let enhanced = i32::from(prefer_unenhanced && card.enhancement.is_some());
         (enhanced, Reverse(card_keep_value(card)))
+    });
+    indices.truncate(count);
+    indices.sort_unstable();
+    indices
+}
+
+/// Select `count` lowest-value cards. Used for effects that belong on cards
+/// the run does not want to play: Stone (loses rank/suit), Gold and Steel
+/// (pay off while *held* in hand).
+fn bottom_indices(cards: &[Card], count: usize, prefer_unenhanced: bool) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..cards.len()).collect();
+    indices.sort_by_key(|&index| {
+        let card = &cards[index];
+        let enhanced = i32::from(prefer_unenhanced && card.enhancement.is_some());
+        (enhanced, card_keep_value(card))
     });
     indices.truncate(count);
     indices.sort_unstable();
@@ -420,8 +554,33 @@ pub(crate) fn tarot_targets(game: &Game, tarot: Tarot) -> Option<(Vec<usize>, i3
                     if destination == source {
                         continue;
                     }
-                    let gain =
-                        card_keep_value(&cards[source]) - card_keep_value(&cards[destination]);
+                    let src = &cards[source];
+                    let dst = &cards[destination];
+                    if src.value == dst.value
+                        && src.suit == dst.suit
+                        && src.enhancement.is_none()
+                        && dst.enhancement.is_none()
+                        && src.edition == dst.edition
+                        && src.seal.is_none()
+                        && dst.seal.is_none()
+                    {
+                        continue;
+                    }
+                    let mut gain = card_keep_value(src) - card_keep_value(dst);
+                    if is_flush_run(game) {
+                        let suit = super::suits::primary_suit(game);
+                        gain += 12 * (i32::from(src.suit == suit) - i32::from(dst.suit == suit));
+                    }
+                    if primary_hand(game).is_some_and(|p| hand_contains(p, HandRank::OnePair)) {
+                        let src_count =
+                            cards.iter().filter(|c| c.value == src.value).count() as i32;
+                        let dst_count =
+                            cards.iter().filter(|c| c.value == dst.value).count() as i32;
+                        gain += 4 * (src_count - dst_count);
+                    }
+                    if gain <= 0 {
+                        continue;
+                    }
                     if best.as_ref().is_none_or(|(_, best_gain)| gain > *best_gain) {
                         best = Some((vec![destination, source], gain));
                     }
@@ -430,34 +589,73 @@ pub(crate) fn tarot_targets(game: &Game, tarot: Tarot) -> Option<(Vec<usize>, i3
             let (targets, gain) = best?;
             Some((targets, (gain * 5).clamp(0, 60) + 10))
         }
-        // Destroy the least valuable card. One target is enough to thin the
-        // deck without also losing a second useful card.
         Tarot::HangedMan => {
-            let target = (0..cards.len()).min_by_key(|&index| card_keep_value(&cards[index]))?;
-            let bonus = (20 - card_keep_value(&cards[target])).max(0) * 2;
-            Some((vec![target], bonus))
+            let total = game.deck.cards().len() + cards.len() + game.discarded.len();
+            if total <= 25 {
+                return None;
+            }
+            let mut plain: Vec<usize> = (0..cards.len())
+                .filter(|&i| {
+                    cards[i].enhancement.is_none()
+                        && cards[i].edition == Edition::Base
+                        && cards[i].seal.is_none()
+                })
+                .collect();
+            // Avoid thinning away cards already supporting the build.
+            plain.sort_by_key(|&i| (card_keep_value(&cards[i]), i));
+            let count = max.min(plain.len()).min(total - 25);
+            if count == 0 || count < min {
+                return None;
+            }
+            plain.truncate(count);
+            let bonus: i32 = plain
+                .iter()
+                .map(|&i| (20 - card_keep_value(&cards[i])).max(0) * 2)
+                .sum();
+            plain.sort_unstable();
+            Some((plain, bonus))
         }
         Tarot::Star => suit_targets(&cards, Suit::Diamond),
         Tarot::Moon => suit_targets(&cards, Suit::Club),
         Tarot::Sun => suit_targets(&cards, Suit::Heart),
         Tarot::World => suit_targets(&cards, Suit::Spade),
-        // Strength should raise the highest card that is not already an Ace.
+        // Prefer upgrading a same-rank group together so that existing
+        // pairs/triples survive. Avoid Ace wraparound.
         Tarot::Strength => {
-            let target = (0..cards.len())
-                .filter(|&index| cards[index].value != balatro_rs::card::Value::Ace)
-                .max_by_key(|&index| cards[index].value)
-                .unwrap_or(0);
-            Some((vec![target], 5))
+            let mut eligible: Vec<usize> = (0..cards.len())
+                .filter(|&i| cards[i].value != balatro_rs::card::Value::Ace)
+                .collect();
+            eligible.sort_by_key(|&i| {
+                let same = cards.iter().filter(|c| c.value == cards[i].value).count();
+                (Reverse(same), Reverse(cards[i].value), i)
+            });
+            let first = *eligible.first()?;
+            let mut targets = vec![first];
+            if max >= 2 {
+                if let Some(&second) = eligible
+                    .iter()
+                    .skip(1)
+                    .find(|&&i| cards[i].value == cards[first].value)
+                {
+                    targets.push(second);
+                } else if min >= 2 {
+                    targets.push(*eligible.get(1)?);
+                }
+            }
+            if targets.len() < min {
+                return None;
+            }
+            targets.sort_unstable();
+            Some((targets, 5))
         }
-        // Single-card enhancement/conversion Tarots.
-        Tarot::Lovers | Tarot::Chariot | Tarot::Justice | Tarot::Devil | Tarot::Tower => {
-            Some((top_indices(&cards, 1, true), 10))
-        }
-        // Two-card enhancement Tarots.
+        // Stone / Gold / Steel go on the cards the run will not play.
+        Tarot::Tower | Tarot::Devil | Tarot::Chariot => Some((bottom_indices(&cards, 1, true), 10)),
+        // Wild / Glass go on the cards the run does play.
+        Tarot::Lovers | Tarot::Justice => Some((top_indices(&cards, 1, true), 10)),
+        // Two-card scoring enhancements.
         Tarot::Magician | Tarot::Empress | Tarot::Hierophant => {
             Some((top_indices(&cards, max.min(cards.len()), true), 8))
         }
-        // Legal, sane default for anything else.
         _ => {
             let count = min.clamp(1, max.min(cards.len()));
             Some((top_indices(&cards, count, true), 0))
@@ -473,9 +671,7 @@ fn suit_targets(cards: &[Card], suit: Suit) -> Option<(Vec<usize>, i32)> {
         .collect();
     let suit_count = cards.iter().filter(|card| card.suit == suit).count() as i32;
     if candidates.is_empty() {
-        // Every card is already the target suit. A target is still legal;
-        // just do not pretend it improved anything.
-        return Some((vec![0], 0));
+        return None;
     }
     candidates.sort_by_key(|&index| {
         let color_count = cards
@@ -500,9 +696,7 @@ pub(crate) fn spectral_targets(game: &Game, spectral: Spectral) -> Option<(Vec<u
         return None;
     }
     let target = match spectral {
-        // Copying a card is best on the strongest card in hand.
         Spectral::Cryptid => (0..cards.len()).max_by_key(|&index| card_keep_value(&cards[index])),
-        // Seals/editions are wasted on a card that already has one.
         Spectral::Talisman | Spectral::DejaVu | Spectral::Trance | Spectral::Medium => {
             let mut indices: Vec<usize> = (0..cards.len()).collect();
             indices.sort_by_key(|&index| {
