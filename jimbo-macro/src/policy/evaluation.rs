@@ -5,6 +5,7 @@
 //! answer "can this build clear the next blind?" and "is this purchase a real
 //! improvement?". It never simulates a game, samples a draw, or reads hidden
 //! information.
+#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 

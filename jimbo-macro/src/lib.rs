@@ -80,11 +80,7 @@ impl Macro {
 
     /// One shop purchase decision, or `None` to leave the shop.
     pub fn shop_action(&self, game: &Game) -> Option<MacroAction> {
-        // `interest_floor` is a configured ceiling. The state-aware floor can
-        // only lower it, so an emergency (Ante 1, no scoring sources) reaches
-        // zero reserve instead of the raw configured value.
-        let floor = policy::core_floor(game).min(self.config.interest_floor);
-        policy::shop_action_with_floor(game, floor)
+        policy::shop_action_with_floor(game, self.config.interest_floor)
     }
 
     /// An in-hand Tarot/Spectral Macro wants to use before Micro takes a blind

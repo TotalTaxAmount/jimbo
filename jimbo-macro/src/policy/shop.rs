@@ -9,7 +9,6 @@ use super::consumables::{
     best_direct_consumable, best_primary_planet, best_shop_consumable_use, card_keep_value,
     consumable_keep_value, use_reason, worst_sellable_consumable,
 };
-use super::evaluation::evaluate_build;
 use super::jokers::{
     MIN_JOKER_SCORE, effective_xmult_count, has_joker, joker_fits, joker_purchase_gain,
     joker_score, joker_upgrade_sell, lineup_has_xmult, scoring_source_count, unusable_joker_index,
@@ -65,15 +64,9 @@ fn build_under_pressure(game: &Game) -> bool {
 }
 
 pub(crate) fn core_floor(game: &Game) -> usize {
-    if game.ante_current >= Ante::Eight {
-        return 0;
-    }
-    let estimate = evaluate_build(game, game.money);
-    if !estimate.finite() || estimate.coverage < 1.0 {
-        // Critically weak build: spend down to zero rather than bank interest.
-        return 0;
-    }
-    if game.ante_current < Ante::Two && game.jokers.len() < 2 {
+    if game.ante_current >= Ante::Eight || build_under_pressure(game) {
+        0
+    } else if game.ante_current < Ante::Two && game.jokers.len() < 2 {
         0
     } else {
         INTEREST_FLOOR

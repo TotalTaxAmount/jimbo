@@ -199,22 +199,6 @@ fn hologram_buys_shop_playing_cards() {
 }
 
 #[test]
-fn emergency_floor_spends_the_last_dollar_on_a_scoring_joker() {
-    let mut game = shop_game(5);
-    game.shop.jokers.push(ShopOffer::with_cost(
-        Jokers::Popcorn(Popcorn::default()),
-        5,
-        false,
-    ));
-
-    assert_eq!(
-        crate::Macro::default().shop_action(&game),
-        Some(MacroAction::BuyJoker(0)),
-        "Ante 1 with no scoring sources must reach a zero reserve"
-    );
-}
-
-#[test]
 fn known_neutral_joker_is_not_bought_for_its_tier() {
     let mut game = shop_game(20);
     game.shop.jokers.push(ShopOffer::with_cost(
