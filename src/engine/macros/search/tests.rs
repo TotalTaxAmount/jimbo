@@ -1,12 +1,25 @@
 use balatro_rs::{
     config::Config as GameConfig,
+    game::Game,
     joker::{Jokers, TheJoker},
     shop::ShopOffer,
     stage::Stage,
 };
 
 use super::*;
-use crate::{config::MicroConfig, engine::run::new_run};
+use super::{
+    engine::{can_execute, trial_seed},
+    stats::{game_win, promotion_order, select_best_index, select_best_index_among},
+};
+use crate::{
+    config::MicroConfig,
+    engine::{
+        Macro, MacroAction,
+        macros::actions::legal_macro_actions,
+        micro::Micro,
+        run::{RunConfig, new_run, rollout},
+    },
+};
 
 fn micro() -> Micro {
     Micro::with_config(MicroConfig {

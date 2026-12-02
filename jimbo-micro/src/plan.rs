@@ -4,9 +4,10 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use balatro_rs::{
-    card::{Card, Edition, card_display},
+    card::{Card, card_display},
     game::Game,
 };
+use jimbo_types::cards::card_keep_value;
 use log::{debug, info};
 use rayon::prelude::*;
 
@@ -532,26 +533,6 @@ impl Micro {
         plan.expected_cash = None;
         plan
     }
-}
-
-/// A rough "how much would I lose if this card disappeared" value used by
-/// intent-driven discards. This is a generic card heuristic (rank chips plus
-/// enhancement/seal/edition), deliberately not a Joker-specific target search.
-fn card_keep_value(card: &Card) -> i32 {
-    let mut value = card.chips() as i32;
-    if card.enhancement.is_some() {
-        value += 4;
-    }
-    if card.seal.is_some() {
-        value += 3;
-    }
-    value
-        + match card.edition {
-            Edition::Base => 0,
-            Edition::Foil => 6,
-            Edition::Holographic => 8,
-            Edition::Polychrome | Edition::Negative => 10,
-        }
 }
 
 /// Lowest keep-value indices, preferring cards that are not part of

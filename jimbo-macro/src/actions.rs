@@ -34,6 +34,7 @@ use super::{
     MacroAction,
     action::{consumable_target_range, content_targets},
 };
+use crate::util::deck_has_room;
 
 /// One legal action plus its index in the enumerated list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,11 +240,6 @@ fn joker_slots_after(game: &Game, joker: &Jokers) -> usize {
     }
     let base = (game.config.joker_slots + 1).min(game.config.joker_slots_max);
     (base + game.vouchers.joker_slot_bonus()).min(game.config.joker_slots_max)
-}
-
-fn deck_has_room(game: &Game) -> bool {
-    game.deck.cards().len() + game.available.cards().len() + game.discarded.len()
-        < game.config.deck_max
 }
 
 fn can_afford(game: &Game, cost: usize) -> bool {

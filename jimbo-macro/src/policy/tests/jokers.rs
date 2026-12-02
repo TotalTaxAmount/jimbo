@@ -1,0 +1,160 @@
+//! Joker scoring, selling, and state scaling decisions.
+
+use super::*;
+
+#[test]
+fn dna_and_trading_card_are_not_top_tier() {
+    let dna = Jokers::Dna(Dna::default());
+    let trading = Jokers::TradingCard(TradingCard::default());
+    let baseline = Jokers::TheJoker(TheJoker::default());
+    let game = Game::default();
+
+    assert!(joker_score(&game, &dna) < joker_score(&game, &baseline));
+    assert!(joker_score(&game, &trading) < joker_score(&game, &baseline));
+    assert!(joker_score(&game, &dna) < MIN_JOKER_SCORE);
+    assert!(joker_score(&game, &trading) < MIN_JOKER_SCORE);
+
+    let mut game = shop_game(20);
+    game.shop.jokers.push(ShopOffer::with_cost(dna, 8, false));
+    assert_eq!(best_joker(&game, INTEREST_FLOOR), None);
+}
+
+#[test]
+fn sells_the_worst_joker_for_a_clearly_better_shop_joker() {
+    let mut game = shop_game(40);
+    full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::Blueprint(Blueprint::default()),
+        10,
+        false,
+    ));
+
+    // The lineup is full, so the policy sells the worst Joker first.
+    assert_eq!(shop_action(&game), Some(MacroAction::SellJoker(0)));
+    MacroAction::SellJoker(0)
+        .execute_sim(&mut game)
+        .expect("sell weak joker");
+    assert_eq!(game.jokers.len(), game.joker_slots() - 1);
+
+    // The next shop step fills the freed slot with the upgrade.
+    assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(0)));
+}
+
+#[test]
+fn does_not_sell_a_strong_joker_for_a_marginal_upgrade() {
+    let mut game = shop_game(8);
+    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    // Baron is a top-tier Joker too, but not an unmistakable upgrade over
+    // a full Blueprint lineup.
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::Baron(Baron::default()),
+        8,
+        false,
+    ));
+
+    assert!(
+        !matches!(shop_action(&game), Some(MacroAction::SellJoker(_))),
+        "a strong lineup must not be churned for a marginal Joker"
+    );
+}
+
+#[test]
+fn sells_an_unusable_joker_to_free_a_slot() {
+    let mut game = shop_game(10);
+    game.jokers = vec![Jokers::Dna(Dna::default())];
+    assert!(joker_score(&game, &game.jokers[0]) < MIN_JOKER_SCORE);
+
+    assert_eq!(shop_action(&game), Some(MacroAction::SellJoker(0)));
+    MacroAction::SellJoker(0)
+        .execute_sim(&mut game)
+        .expect("sell unusable joker");
+    assert!(game.jokers.is_empty());
+}
+
+#[test]
+fn spent_ice_cream_is_sold_before_a_healthy_mult_joker() {
+    let mut game = shop_game(40);
+    game.jokers = vec![
+        ice_cream(30.0),
+        Jokers::HalfJoker(HalfJoker::default()),
+        Jokers::AbstractJoker(AbstractJoker::default()),
+        Jokers::TheJoker(TheJoker::default()),
+        Jokers::TheJoker(TheJoker::default()),
+    ];
+
+    // The nearly dead Ice Cream is the worst Joker, below every healthy
+    // +Mult source, so an upgrade must sell it rather than a real Joker.
+    assert!(joker_score(&game, &game.jokers[0]) < 60);
+    assert!(joker_score(&game, &game.jokers[0]) < joker_score(&game, &game.jokers[1]));
+
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::Blueprint(Blueprint::default()),
+        10,
+        false,
+    ));
+    assert_eq!(shop_action(&game), Some(MacroAction::SellJoker(0)));
+
+    MacroAction::SellJoker(0)
+        .execute_sim(&mut game)
+        .expect("sell the spent Ice Cream");
+    assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(0)));
+    assert!(matches!(game.jokers[0], Jokers::HalfJoker(_)));
+}
+
+#[test]
+fn uninitialized_shop_decayers_are_not_penalized() {
+    // Shop offers have counter == 0 until purchase; they must look fresh,
+    // not like a spent decaying Joker.
+    assert_eq!(joker_state_adj(&ice_cream(0.0)), 0);
+    assert_eq!(joker_state_adj(&ice_cream(100.0)), 0);
+    assert_eq!(joker_state_adj(&ice_cream(80.0)), 0);
+    assert!(joker_state_adj(&ice_cream(50.0)) < 0);
+    assert!(joker_state_adj(&ice_cream(30.0)) <= -80);
+
+    let fresh_popcorn = Jokers::Popcorn(Popcorn::default());
+    assert_eq!(joker_state_adj(&fresh_popcorn), 0);
+    let spent_popcorn = joker_with_state(Jokers::Popcorn(Popcorn::default()), 4.0, 4.0);
+    assert!(joker_state_adj(&spent_popcorn) <= -80);
+
+    // A valid fresh Ice Cream must still be buyable.
+    let mut game = shop_game(20);
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::IceCream(IceCream::default()),
+        5,
+        false,
+    ));
+    assert_eq!(best_joker(&game, INTEREST_FLOOR), Some(0));
+}
+
+#[test]
+fn scaling_joker_state_is_rewarded() {
+    let green = joker_with_state(Jokers::GreenJoker(GreenJoker::default()), 10.0, 1.0);
+    let trousers = joker_with_state(Jokers::SpareTrousers(SpareTrousers::default()), 12.0, 2.0);
+    // Green Joker's Mult is in `counter`; the old stub read `aux` (1.0).
+    assert_eq!(joker_state_adj(&green), 30);
+    assert_eq!(joker_state_adj(&trousers), 36);
+
+    let game = test_game();
+    let scaled = joker_with_state(Jokers::Hologram(Hologram::default()), 5.0, 0.25);
+    let fresh = Jokers::Hologram(Hologram::default());
+    assert!(joker_score(&game, &scaled) > joker_score(&game, &fresh) + 250);
+
+    // Ride the Bus keeps its streak outside JokerState; the game-level
+    // getter feeds the same protection.
+    let mut bus_game = test_game();
+    let bus = Jokers::RideTheBus(balatro_rs::joker::RideTheBus::default());
+    let base = joker_score(&bus_game, &bus);
+    bus_game.set_consecutive_hands_without_face_card(10);
+    assert_eq!(joker_score(&bus_game, &bus), base + 30);
+
+    // A full lineup must not sell the scaled Hologram for a fresh one.
+    let mut lineup = shop_game(40);
+    full_jokers(&mut lineup, Jokers::TheJoker(TheJoker::default()));
+    lineup.jokers[0] = scaled;
+    lineup.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::Hologram(Hologram::default()),
+        8,
+        false,
+    ));
+    assert_ne!(shop_action(&lineup), Some(MacroAction::SellJoker(0)));
+}

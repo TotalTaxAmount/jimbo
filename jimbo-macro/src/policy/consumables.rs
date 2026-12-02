@@ -18,6 +18,8 @@ use super::shop::affordable;
 use super::suits::suit_tarot_score;
 use crate::MacroAction;
 
+pub(crate) use jimbo_types::cards::card_keep_value;
+
 /// A direct targetless Tarot/Spectral must be at least this valuable before the
 /// policy spends an action (and possibly an inventory slot) on it.
 const DIRECT_CONSUMABLE_MIN: i32 = 300;
@@ -380,24 +382,6 @@ pub(crate) fn spectral_score(game: &Game, spectral: Spectral) -> i32 {
         Spectral::Ouija => 380,
         Spectral::Immolate => 300,
     }
-}
-
-/// A rough "how much would I lose if this card disappeared" value.
-pub(crate) fn card_keep_value(card: &Card) -> i32 {
-    let mut value = card.chips() as i32;
-    if card.enhancement.is_some() {
-        value += 4;
-    }
-    if card.seal.is_some() {
-        value += 3;
-    }
-    value
-        + match card.edition {
-            Edition::Base => 0,
-            Edition::Foil => 6,
-            Edition::Holographic => 8,
-            Edition::Polychrome | Edition::Negative => 10,
-        }
 }
 
 /// Select `count` highest-value cards, optionally avoiding already-enhanced

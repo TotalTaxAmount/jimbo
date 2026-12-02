@@ -41,20 +41,6 @@ use gamestate::{
 use jokers::{parse_joker, seed_global_joker_counters};
 use shop::{import_shop, parse_vouchers};
 
-#[cfg(test)]
-use balatro_rs::{
-    card::{Edition, Suit, Value},
-    pack::{PackCategory, PackContent, PackSize},
-    tag::{Tag, TagInstance},
-    voucher::Voucher,
-};
-#[cfg(test)]
-use balatro_types::joker::SelectorValue;
-#[cfg(test)]
-use jokers::yorick_discard_total;
-#[cfg(test)]
-use serde_json::json;
-
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Parse a raw gamestate response into a simulator `Game`.

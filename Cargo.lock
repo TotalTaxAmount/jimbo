@@ -742,6 +742,7 @@ dependencies = [
 name = "jimbo-types"
 version = "0.1.0"
 dependencies = [
+ "balatro-rs",
  "serde",
 ]
 

@@ -14,6 +14,7 @@ use balatro_rs::{
 
 use super::*;
 use crate::engine::macros::actions::legal_macro_actions;
+use crate::test_support::shop_game;
 
 static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
@@ -27,13 +28,6 @@ fn temp_path(label: &str) -> PathBuf {
         "jimbo-transition-{label}-{}-{nanos}-{unique}.jsonl",
         std::process::id()
     ))
-}
-
-fn shop_game() -> Game {
-    let mut game = Game::new(Config::new());
-    game.stage = Stage::Shop();
-    game.money = 10;
-    game
 }
 
 fn hidden_hand_game() -> Game {
@@ -59,7 +53,7 @@ fn read_lines(path: &Path) -> Vec<String> {
 #[test]
 fn logger_writes_one_valid_json_object_per_line() {
     let path = temp_path("basic");
-    let game = shop_game();
+    let game = shop_game(10);
     let observation = MacroObservation::from_game(&game);
     let legal = legal_macro_actions(&game);
     let chosen_index = legal
@@ -95,7 +89,7 @@ fn logger_writes_one_valid_json_object_per_line() {
 #[test]
 fn terminal_record_carries_outcome_and_final_ante() {
     let path = temp_path("terminal");
-    let game = shop_game();
+    let game = shop_game(10);
     let mut record = TransitionRecord::new(
         "run-0",
         42,
@@ -132,7 +126,7 @@ fn terminal_record_carries_outcome_and_final_ante() {
 #[test]
 fn terminal_v5_labels_round_trip_through_jsonl() {
     let path = temp_path("v5-terminal");
-    let game = shop_game();
+    let game = shop_game(10);
     let mut record = TransitionRecord::new(
         "run-endless",
         42,
@@ -170,7 +164,7 @@ fn terminal_v5_labels_round_trip_through_jsonl() {
 #[test]
 fn cap_one_win_keeps_cap_relative_win_and_omits_won_game() {
     let path = temp_path("v5-cap-one");
-    let game = shop_game();
+    let game = shop_game(10);
     let mut record = TransitionRecord::new(
         "run-smoke",
         1,
@@ -205,7 +199,7 @@ fn cap_one_win_keeps_cap_relative_win_and_omits_won_game() {
 
 #[test]
 fn version_four_records_deserialize_without_terminal_labels() {
-    let game = shop_game();
+    let game = shop_game(10);
     let mut record = TransitionRecord::new(
         "run-v4",
         7,
@@ -236,7 +230,7 @@ fn version_four_records_deserialize_without_terminal_labels() {
 
 #[test]
 fn transition_round_trips_with_next_observation() {
-    let before = shop_game();
+    let before = shop_game(10);
     let after = hidden_hand_game();
     let mut record = TransitionRecord::new(
         "run-round-trip",
@@ -262,7 +256,7 @@ fn transition_round_trips_with_next_observation() {
 
 #[test]
 fn exploratory_round_trips_and_legacy_records_default_false() {
-    let game = shop_game();
+    let game = shop_game(10);
     let mut record = TransitionRecord::new(
         "run-exploratory",
         11,
@@ -335,7 +329,7 @@ fn sample_search_summary(legal: &[MacroAction], chosen: &MacroAction) -> SearchS
 #[test]
 fn search_summary_round_trips_through_jsonl() {
     let path = temp_path("search");
-    let game = shop_game();
+    let game = shop_game(10);
     let legal = legal_macro_actions(&game);
     let mut record = TransitionRecord::new(
         "run-search",
@@ -396,7 +390,7 @@ fn search_summary_round_trips_through_jsonl() {
 
 #[test]
 fn version_three_records_still_deserialize_without_search() {
-    let game = shop_game();
+    let game = shop_game(10);
     let record = TransitionRecord::new(
         "run-v3",
         3,
@@ -501,7 +495,7 @@ fn hidden_hand_identity_is_absent_from_both_observations() {
 #[test]
 fn step_cap_is_terminal_without_a_win_flag() {
     let path = temp_path("cap");
-    let game = shop_game();
+    let game = shop_game(10);
     let mut record = TransitionRecord::new(
         "run-cap",
         1,

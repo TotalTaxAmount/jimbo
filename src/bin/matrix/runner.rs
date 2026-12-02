@@ -9,7 +9,6 @@ use balatro_rs::{
     game::{Game, LiveAction, ScoreEvaluation},
     hand::SelectHand,
     joker::{JokerEffects, Jokers, SelectorValue},
-    pack::PackContent,
     stage::{Blind, Stage},
 };
 use balatro_types::BossBlind;
@@ -17,7 +16,7 @@ use jimbo::{
     balatrobot::BalatroBot,
     config::Config,
     engine::{
-        macros::{MacroAction, consumable_target_range, shop_action},
+        macros::{MacroAction, consumable_target_range, content_targets, shop_action},
         micro::{Action as MicroAction, Micro},
         score_delta_in_range, score_delta_matches,
     },
@@ -994,21 +993,12 @@ pub(crate) fn first_target_pack_pick(game: &Game) -> Option<(usize, Vec<usize>)>
         .iter()
         .enumerate()
         .find_map(|(index, content)| {
-            let (min, _) = pack_content_targets(content);
+            let (min, _) = content_targets(content);
             if min == 0 || min > hand_len {
                 return None;
             }
             Some((index, (0..min).collect()))
         })
-}
-
-/// Target range of an open pack's content, mirroring `MacroAction`'s rules.
-fn pack_content_targets(content: &PackContent) -> (usize, usize) {
-    match content {
-        PackContent::Tarot(tarot) => (tarot.min_targets(), tarot.max_targets()),
-        PackContent::Spectral(spectral) => (spectral.min_targets(), spectral.max_targets()),
-        _ => (0, 0),
-    }
 }
 
 /// First open-pack card that needs no targets.
@@ -1017,7 +1007,7 @@ fn first_pickable_pack_content(game: &Game) -> Option<usize> {
         .as_ref()?
         .contents
         .iter()
-        .position(|content| pack_content_targets(content) == (0, 0))
+        .position(|content| content_targets(content) == (0, 0))
 }
 
 /// Cards a play-like step will play, for pre-step score prediction.

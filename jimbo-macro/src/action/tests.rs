@@ -1,52 +1,16 @@
 use balatro_rs::{
-    available::Available,
     card::{Card, Suit, Value},
     config::Config,
     deck::Deck,
     joker::{Jokers, TheJoker},
-    pack::{OpenPackState, Pack, PackCategory, PackSize},
+    pack::{Pack, PackCategory, PackSize},
     shop::ShopOffer,
     tarot::Tarot,
     voucher::Voucher,
 };
 
 use super::*;
-
-fn shop_game(money: usize) -> Game {
-    let mut game = Game::new(Config::new());
-    game.money = money;
-    game.stage = Stage::Shop();
-    game
-}
-
-fn blind_game() -> Game {
-    let mut game = Game::new(Config::new());
-    game.stage = Stage::Blind(Blind::Small);
-    game.blind = Some(Blind::Small);
-    game.deck = Deck::new();
-    game.available = Available::from_cards(
-        [
-            Card::new(Value::Ace, Suit::Spade),
-            Card::new(Value::King, Suit::Heart),
-            Card::new(Value::Queen, Suit::Club),
-        ]
-        .into_iter()
-        .map(|card| (card, false))
-        .collect(),
-    );
-    game
-}
-
-fn open_pack_game(contents: Vec<PackContent>) -> Game {
-    let mut game = blind_game();
-    game.stage = Stage::PackOpen();
-    game.open_pack = Some(OpenPackState {
-        contents,
-        picks_remaining: 1,
-        description: "test pack".to_string(),
-    });
-    game
-}
+use crate::test_support::{blind_game, open_pack_game, shop_game};
 
 #[test]
 fn buys_the_offered_joker_by_shelf_index() {

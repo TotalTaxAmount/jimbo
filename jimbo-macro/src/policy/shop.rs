@@ -15,6 +15,7 @@ use super::jokers::{
 use super::packs::{GOOD_PACK_SCORE, best_pack_candidate};
 use super::suits::primary_suit;
 use crate::MacroAction;
+use crate::util::deck_has_room;
 
 /// Money the policy tries to keep before discretionary purchases.
 pub const INTEREST_FLOOR: usize = 5;
@@ -366,13 +367,6 @@ fn can_reroll(game: &Game, floor: usize) -> bool {
     game.free_rerolls > 0
         || (game.reroll_cost <= game.money
             && game.money - game.reroll_cost >= floor.saturating_add(REROLL_SURPLUS))
-}
-
-/// Whether `Game::buy_playing_card` can add another card without rejecting the
-/// purchase for `NoAvailableSlot`.
-fn deck_has_room(game: &Game) -> bool {
-    game.deck.cards().len() + game.available.cards().len() + game.discarded.len()
-        < game.config.deck_max
 }
 
 /// Best affordable shop playing card to feed Hologram, if any.

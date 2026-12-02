@@ -18,6 +18,9 @@ pub mod actions;
 pub mod exploration;
 pub mod observation;
 pub mod policy;
+#[cfg(test)]
+mod test_support;
+mod util;
 
 pub use action::{MacroAction, consumable_target_range, content_targets, validate_targets};
 pub use actions::{

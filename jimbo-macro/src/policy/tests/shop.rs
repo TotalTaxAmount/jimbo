@@ -1,0 +1,178 @@
+//! Shop purchases, rerolls, and shop action ordering.
+
+use super::*;
+
+#[test]
+fn blank_is_buyable_while_antimatter_is_top_tier() {
+    let game = shop_game(20);
+    assert!(voucher_score(&game, Voucher::Blank) >= 60);
+    assert!(voucher_score(&game, Voucher::Blank) > voucher_score(&game, Voucher::ClearanceSale));
+    assert!(voucher_score(&game, Voucher::Antimatter) > voucher_score(&game, Voucher::Overstock));
+
+    // Once Antimatter is owned, Blank is a dead offer again.
+    let mut redeemed = shop_game(20);
+    redeemed.vouchers = Vouchers::from_owned(vec![Voucher::Blank, Voucher::Antimatter]);
+    assert_eq!(voucher_score(&redeemed, Voucher::Blank), 0);
+}
+
+#[test]
+fn blank_is_bought_but_does_not_outrank_a_joker() {
+    let mut game = shop_game(20);
+    game.shop
+        .vouchers
+        .push(ShopOffer::with_cost(Voucher::Blank, 10, false));
+    assert_eq!(best_voucher(&game, INTEREST_FLOOR), Some(0));
+
+    // A real Joker purchase is still checked first in `shop_action`.
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::TheJoker(TheJoker::default()),
+        4,
+        false,
+    ));
+    assert_eq!(shop_action(&game), Some(MacroAction::BuyJoker(0)));
+}
+
+#[test]
+fn rerolls_a_weak_shop_with_surplus_cash() {
+    let mut game = shop_game(30);
+    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::TheJoker(TheJoker::default()),
+        4,
+        false,
+    ));
+
+    // The shop Joker is far worse than the lineup, so the policy rerolls
+    // instead of buying or leaving.
+    assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
+}
+
+#[test]
+fn does_not_reroll_below_the_interest_reserve() {
+    let mut game = shop_game(8);
+    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::TheJoker(TheJoker::default()),
+        4,
+        false,
+    ));
+
+    // $5 reroll from $8 leaves $3, below the $5 reserve.
+    assert_eq!(shop_action(&game), None);
+
+    // A paid reroll must also leave a surplus above the floor, not just
+    // reach it: $10 - $5 = $5 is still too tight to burn cash on a weak
+    // shelf.
+    game.money = 10;
+    assert_eq!(shop_action(&game), None);
+
+    // With a real surplus the same weak shop is worth rerolling.
+    game.money = 20;
+    assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
+}
+
+#[test]
+fn reroll_has_no_fixed_per_shop_cap() {
+    let mut game = shop_game(100);
+    game.rerolls_this_shop = 50;
+    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::TheJoker(TheJoker::default()),
+        4,
+        false,
+    ));
+
+    assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
+}
+
+#[test]
+fn free_rerolls_do_not_touch_the_reserve() {
+    let mut game = shop_game(1);
+    game.free_rerolls = 1;
+    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::TheJoker(TheJoker::default()),
+        4,
+        false,
+    ));
+
+    assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
+}
+
+#[test]
+fn sells_junk_consumable_then_buys_and_uses_a_targetless_tarot() {
+    let mut game = shop_game(20);
+    // A full inventory of unplayed exotic Planets is junk while a valuable
+    // targetless Tarot is on the shelf. (Common unplayed Planets are
+    // planned pivots and would be used instead.)
+    game.consumables = vec![
+        Consumable::Planet(Planets::Neptune),
+        Consumable::Planet(Planets::Eris),
+    ];
+    game.shop.consumables.push(ShopOffer::with_cost(
+        Consumable::Tarot(Tarot::Hermit),
+        3,
+        false,
+    ));
+
+    // Step 1: the inventory is full, so sell the worst junk consumable.
+    assert_eq!(shop_action(&game), Some(MacroAction::SellConsumable(0)));
+    MacroAction::SellConsumable(0)
+        .execute_sim(&mut game)
+        .expect("sell junk planet");
+
+    // Step 2: a slot is free, so buy The Hermit.
+    assert_eq!(shop_action(&game), Some(MacroAction::BuyConsumable(0)));
+    MacroAction::BuyConsumable(0)
+        .execute_sim(&mut game)
+        .expect("buy The Hermit");
+
+    // Step 3: spend it immediately before shopping. The workaround is
+    // sell -> buy -> use because `buy_consumable` rejects a full inventory.
+    let action = shop_action(&game).expect("use The Hermit");
+    assert_eq!(
+        action,
+        MacroAction::UseConsumable {
+            index: 1,
+            targets: Vec::new(),
+        }
+    );
+    action.execute_sim(&mut game).expect("use The Hermit");
+    assert!(game.money > 18, "The Hermit should increase cash");
+}
+
+#[test]
+fn hologram_buys_shop_playing_cards() {
+    let mut game = shop_game(20);
+    game.jokers.push(joker_with_state(
+        Jokers::Hologram(Hologram::default()),
+        1.0,
+        0.25,
+    ));
+    game.register_jokers();
+    game.shop.cards.push(ShopOffer::with_cost(
+        Card::new(Value::Ace, Suit::Spade),
+        4,
+        false,
+    ));
+    let deck_before = game.deck.cards().len();
+
+    assert_eq!(shop_action(&game), Some(MacroAction::BuyPlayingCard(0)));
+    MacroAction::BuyPlayingCard(0)
+        .execute_sim(&mut game)
+        .expect("buy a playing card for Hologram");
+    assert_eq!(game.deck.cards().len(), deck_before + 1);
+    assert!(game.jokers[0].state().counter > 1.0);
+
+    // Without Hologram the card is not a policy purchase.
+    let mut without = shop_game(20);
+    without.shop.cards.push(ShopOffer::with_cost(
+        Card::new(Value::Ace, Suit::Spade),
+        4,
+        false,
+    ));
+    assert!(!matches!(
+        shop_action(&without),
+        Some(MacroAction::BuyPlayingCard(_))
+    ));
+}
