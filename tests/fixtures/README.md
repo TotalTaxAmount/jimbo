@@ -18,7 +18,7 @@ state instead of ante 1. They are deterministic JSON documents.
 }
 ```
 
-- `schema_version` / `schema_name`: guarded by `src/engine/fixture.rs`.
+- `schema_version` / `schema_name`: guarded by `src/engine/fixture/mod.rs`.
 - `seed`: the seed passed to `new_run` for this state (kept for logging and
   provenance).
 - `ante` / `cap`: the starting ante and the highest ante whose Boss Blind ends
@@ -39,7 +39,7 @@ wins so replay is fast.
 | `ante8_flush_five_endless10.json` | 10 | Starts at ante 8 and wins through ante 10. King-heavy deck sustains Flush Five across blinds. |
 
 The fixtures are validated by:
-- `src/engine/fixture.rs` unit tests (schema, malformed/missing files,
+- `src/engine/fixture/mod.rs` unit tests (schema, malformed/missing files,
   round-trip).
 - `bench` unit test `committed_winning_fixtures_win` (both cap-8 fixtures
   produce `RunEnd::Win` with deterministic Micro budgets).
