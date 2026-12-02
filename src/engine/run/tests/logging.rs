@@ -225,3 +225,63 @@ fn cleared_blind_feedback_reaches_the_next_shop_observation() {
 
     fs::remove_file(path).ok();
 }
+
+#[test]
+fn terminal_win_is_not_flipped_by_micro_loss_telemetry() {
+    let path = temp_log_path();
+    let mut logger = TransitionLogger::create(&path).expect("create log");
+    let mut game = new_run(0x5EED, 1);
+    game.stage = Stage::Blind(Blind::Small);
+    game.blind = Some(Blind::Small);
+
+    let outcome = play_run_logged(
+        &mut game,
+        &RunConfig::new(1),
+        &Macro::default(),
+        Exploration::disabled(),
+        Some(RunLogging {
+            logger: &mut logger,
+            run_id: "telemetry-win".to_string(),
+            seed: 0x5EED,
+        }),
+        |game, _intent| {
+            // The simulator says the run won, but nested Micro telemetry
+            // reports a loss. The terminal record must follow the game state.
+            game.stage = Stage::End(End::Win);
+            Ok(Some(MicroSummary {
+                action: "play".to_string(),
+                intent: None,
+                predicted: Some(1.0),
+                p_clear: Some(1.0),
+                expected_cash: Some(0.0),
+                config: MicroConfigSummary {
+                    worlds: 1,
+                    risk_epsilon: 0.0,
+                    recursive_depth: 0,
+                    search_budget_ms: None,
+                    fast_scoring: true,
+                },
+                outcome: MicroOutcome {
+                    cleared_blind: false,
+                    lost_run: true,
+                    score_delta: None,
+                    money_delta: 0,
+                    margin: None,
+                },
+            }))
+        },
+    )
+    .expect("logged run");
+
+    assert_eq!(outcome.end, RunEnd::Win);
+    logger.flush().expect("flush");
+    drop(logger);
+
+    let records = logged_records(&path);
+    let terminal = records.last().expect("terminal record");
+    assert_eq!(terminal["done"], true);
+    assert_eq!(terminal["win"], true);
+    assert_eq!(terminal["reward"], 1.0);
+    assert_eq!(terminal["end_reason"], "win");
+    fs::remove_file(&path).ok();
+}

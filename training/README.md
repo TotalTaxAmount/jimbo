@@ -98,6 +98,26 @@ fixed profile under `--search-fast`. The committed sample at
 `tests/fixtures/transitions_v3_sample.jsonl` is small (4 records,
 one run) and is used by the stdlib tests.
 
+## Dataset validation and manifests
+
+Before training on a corpus, validate it and write a provenance manifest:
+
+```sh
+nix-shell --run 'cd training && python3 -m jimbo_rl.validate \
+  --data "../datasets/m3/win_t3/*.jsonl" \
+  --manifest "../datasets/m3/win_t3/manifest.json" \
+  --log-dir "../datasets/m3/win_t3" \
+  --policy teacher3 \
+  --role winning-corpus'
+```
+
+The validator checks terminal reward/win/`won_game` agreement, non-terminal
+zeros, legal action indices and chosen-action identity, successor-observation
+alignment, step ordering, and Joker offer/purchase coverage. It exits non-zero
+on errors and records warnings (for example coverage below the requested
+threshold). The manifest records run/record/win counts, schemas, seeds,
+coverage, and the build/runtime/simulator revisions parsed from bench logs.
+
 ## Labeling rules
 
 Each run is one `run_id`. Labels are attached at the run level; every record in
