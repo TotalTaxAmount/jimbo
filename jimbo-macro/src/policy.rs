@@ -1,6 +1,7 @@
 //! Minimal run policy used by the CLI and the simulator.
 
 mod consumables;
+mod evaluation;
 mod jokers;
 mod packs;
 mod shop;
