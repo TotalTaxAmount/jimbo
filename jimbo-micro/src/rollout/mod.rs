@@ -222,6 +222,7 @@ fn policy_loop(
     strategy: &Strategy,
     deadline: Option<Instant>,
 ) -> Option<Trial> {
+    let _timer = crate::profile::Timer::new(crate::profile::Metric::PolicyLoop);
     let empty: &[usize] = &[];
     let (mut remaining, reserve, finisher_rank) = match strategy {
         Strategy::Rush => (0, empty, None),
@@ -368,6 +369,7 @@ pub(crate) fn select_cards(game: &mut Game, selected: &[Card]) {
 
 /// Greedy rollout policy: play the subset with the highest expected score.
 fn best_play(game: &Game, hand: &[Card]) -> Option<(Vec<Card>, f64)> {
+    let _timer = crate::profile::Timer::new(crate::profile::Metric::BestPlay);
     crate::profile::best_play_calls();
     let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
     let mut best: Option<(f64, Vec<Card>)> = None;

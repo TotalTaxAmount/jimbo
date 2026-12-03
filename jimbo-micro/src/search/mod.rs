@@ -31,6 +31,7 @@ pub(crate) fn evaluate_root(
     deadline: Option<Instant>,
     seed: u64,
 ) -> Option<Trial> {
+    let _timer = crate::profile::Timer::new(crate::profile::Metric::EvaluateRoot);
     let mut sim = game.clone();
     crate::profile::clone_root_setup();
     sim.deck = Deck::from_cards(world.deck.clone());
@@ -79,6 +80,7 @@ fn search(
     deadline: Option<Instant>,
     seed: u64,
 ) -> Option<Trial> {
+    let _timer = crate::profile::Timer::new(crate::profile::Metric::Search);
     if let Some(trial) = terminal(game) {
         return Some(trial);
     }

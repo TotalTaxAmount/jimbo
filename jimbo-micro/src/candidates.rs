@@ -155,6 +155,7 @@ impl CandidateGenerator {
         hand: &[Card],
         worlds: Option<&ScoringWorlds>,
     ) -> CandidateSet {
+        let _timer = crate::profile::Timer::new(crate::profile::Metric::Enumerate);
         let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
         let mut selections: Vec<Vec<usize>> = Vec::new();
         for count in 1..=max_cards {

@@ -140,6 +140,7 @@ impl CandidateGenerator {
         current: ScoreEvaluation,
         worlds: Option<&ScoringWorlds>,
     ) -> (Vec<usize>, ScoreEvaluation) {
+        let _timer = crate::profile::Timer::new(crate::profile::Metric::Order);
         if indices.len() <= 1 {
             return (indices.to_vec(), current);
         }
@@ -437,6 +438,7 @@ impl CandidateGenerator {
         outer_deadline: Option<Instant>,
         max_evals: Option<usize>,
     ) -> Option<JointChoice> {
+        let _timer = crate::profile::Timer::new(crate::profile::Metric::Joint);
         if joker_order_is_hidden(game) {
             // Amber Acorn: every Joker position is equally likely, so there is
             // no order to maximise. Keep the card order optimisation (cards

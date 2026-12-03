@@ -178,6 +178,16 @@ mod profile_report {
             score.score_passes
         );
         eprintln!(
+            "micro-profile: phases best_play={:.2}s enumerate={:.2}s order={:.2}s joint={:.2}s policy_loop={:.2}s evaluate_root={:.2}s search={:.2}s",
+            micro.best_play_ns as f64 / 1e9,
+            micro.enumerate_ns as f64 / 1e9,
+            micro.order_ns as f64 / 1e9,
+            micro.joint_ns as f64 / 1e9,
+            micro.policy_loop_ns as f64 / 1e9,
+            micro.evaluate_root_ns as f64 / 1e9,
+            micro.search_ns as f64 / 1e9
+        );
+        eprintln!(
             "micro-profile: alloc allocs={} alloc_bytes={} deallocs={} free_bytes={} live_bytes={}",
             allocs,
             alloc_bytes,

@@ -52,10 +52,45 @@ pub struct Snapshot {
     pub decision_p95_ms: f64,
     pub decision_p99_ms: f64,
     pub decision_max_ms: f64,
+    /// Inclusive cumulative time in each profiled phase.
+    pub best_play_ns: u64,
+    pub enumerate_ns: u64,
+    pub order_ns: u64,
+    pub joint_ns: u64,
+    pub policy_loop_ns: u64,
+    pub evaluate_root_ns: u64,
+    pub search_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Metric {
+    BestPlay,
+    Enumerate,
+    Order,
+    Joint,
+    PolicyLoop,
+    EvaluateRoot,
+    Search,
+}
+
+impl Metric {
+    const COUNT: usize = 7;
+    fn index(self) -> usize {
+        match self {
+            Self::BestPlay => 0,
+            Self::Enumerate => 1,
+            Self::Order => 2,
+            Self::Joint => 3,
+            Self::PolicyLoop => 4,
+            Self::EvaluateRoot => 5,
+            Self::Search => 6,
+        }
+    }
 }
 
 #[cfg(feature = "profile")]
 mod counters {
+    use super::Metric;
     use std::sync::atomic::AtomicU64;
 
     pub(super) static CLONE_ROOT_SETUP: AtomicU64 = AtomicU64::new(0);
@@ -71,6 +106,8 @@ mod counters {
     pub(super) static HORIZON_TRIALS: AtomicU64 = AtomicU64::new(0);
     pub(super) static DEADLINE_TRIALS: AtomicU64 = AtomicU64::new(0);
     pub(super) static INVALID_TRIALS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static METRIC_NS: [AtomicU64; Metric::COUNT] =
+        [const { AtomicU64::new(0) }; Metric::COUNT];
 }
 
 #[cfg(feature = "profile")]
@@ -115,6 +152,13 @@ pub fn snapshot() -> Snapshot {
         decision_p95_ms: percentile(0.95),
         decision_p99_ms: percentile(0.99),
         decision_max_ms: times.last().copied().unwrap_or(0.0),
+        best_play_ns: counters::METRIC_NS[Metric::BestPlay.index()].load(Relaxed),
+        enumerate_ns: counters::METRIC_NS[Metric::Enumerate.index()].load(Relaxed),
+        order_ns: counters::METRIC_NS[Metric::Order.index()].load(Relaxed),
+        joint_ns: counters::METRIC_NS[Metric::Joint.index()].load(Relaxed),
+        policy_loop_ns: counters::METRIC_NS[Metric::PolicyLoop.index()].load(Relaxed),
+        evaluate_root_ns: counters::METRIC_NS[Metric::EvaluateRoot.index()].load(Relaxed),
+        search_ns: counters::METRIC_NS[Metric::Search.index()].load(Relaxed),
     }
 }
 
@@ -225,6 +269,45 @@ pub fn evaluate_outcomes(incomplete: u64, horizon: u64, deadline: u64, invalid: 
 #[cfg(not(feature = "profile"))]
 #[inline]
 pub fn evaluate_outcomes(_incomplete: u64, _horizon: u64, _deadline: u64, _invalid: u64) {}
+
+/// Records an inclusive phase duration when dropped.
+#[cfg(feature = "profile")]
+pub struct Timer {
+    start: Instant,
+    metric: Metric,
+}
+
+#[cfg(feature = "profile")]
+impl Timer {
+    #[inline]
+    pub fn new(metric: Metric) -> Self {
+        Self {
+            start: Instant::now(),
+            metric,
+        }
+    }
+}
+
+#[cfg(feature = "profile")]
+impl Drop for Timer {
+    fn drop(&mut self) {
+        let ns = self.start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        counters::METRIC_NS[self.metric.index()]
+            .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// No-op timer when profiling is disabled.
+#[cfg(not(feature = "profile"))]
+pub struct Timer;
+
+#[cfg(not(feature = "profile"))]
+impl Timer {
+    #[inline]
+    pub fn new(_metric: Metric) -> Self {
+        Self
+    }
+}
 
 /// Records one `decide_inner` duration when dropped.
 #[cfg(feature = "profile")]
