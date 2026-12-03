@@ -99,7 +99,7 @@ fn hand_weight(game: &Game, planet: Planets) -> i32 {
     let level = game.planetarium.level(planet.hand_rank());
     // Do not let one early Planet establish a permanent focus. Played hands
     // carry more evidence, while purchased levels still represent real power.
-    level.plays as i32 * 2 + (level.level as i32 - 1).max(0).min(12)
+    level.plays as i32 * 2 + (level.level as i32 - 1).clamp(0, 12)
 }
 
 /// Total hands played this run.

@@ -9,8 +9,7 @@ mod suits;
 
 pub(crate) use self::consumables::blind_consumable_action;
 pub(crate) use self::packs::pack_action;
-pub(crate) use self::shop::shop_action_with_floor;
-pub use self::shop::{INTEREST_FLOOR, shop_action};
+pub use self::shop::{INTEREST_FLOOR, POLICY_ID, policy_config_hash, shop_action};
 
 // Re-exported for the policy tests, which use `super::*`.
 #[cfg(test)]
@@ -18,7 +17,9 @@ pub(crate) use self::consumables::{
     CONSTELLATION_PLANET_BONUS, best_consumable, best_direct_consumable, planet_score, tarot_score,
 };
 #[cfg(test)]
-pub(crate) use self::evaluation::{evaluate_build, evaluate_lineup};
+pub(crate) use self::evaluation::{
+    evaluate_build, evaluate_lineup, evaluate_lineup_with_fresh, next_target,
+};
 #[cfg(test)]
 pub(crate) use self::jokers::{MIN_JOKER_SCORE, joker_score, joker_state_adj};
 #[cfg(test)]
@@ -26,7 +27,10 @@ pub(crate) use self::packs::{
     HOLOGRAM_PLAYING_CARD_SCORE, best_pack, pack_content_base, pack_score,
 };
 #[cfg(test)]
-pub(crate) use self::shop::{affordable, best_joker, best_voucher, voucher_score};
+pub(crate) use self::shop::{
+    affordable, best_joker, best_voucher, coverage_floor_for, coverage_pressure_for,
+    interest_target, voucher_score,
+};
 #[cfg(test)]
 pub(crate) use self::suits::{hand_contains, primary_suit};
 

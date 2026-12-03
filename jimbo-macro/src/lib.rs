@@ -32,37 +32,20 @@ pub use observation::{
     MicroContextObs, MicroEstimate, observation_schema_name, observation_schema_version,
 };
 pub use policy::shop_action;
+pub use policy::{POLICY_ID, policy_config_hash};
 
 use balatro_rs::{game::Game, stage::Stage};
 
 use jimbo_types::BlindIntent;
 
-/// Tunables for the run-level policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MacroConfig {
-    /// Keep at least this much money before buying a Joker, unless it is free.
-    pub interest_floor: usize,
-}
-
-impl Default for MacroConfig {
-    fn default() -> Self {
-        Self {
-            interest_floor: policy::INTEREST_FLOOR,
-        }
-    }
-}
-
 /// Run-level controller. The blind controller will live here as it grows.
 #[derive(Debug, Clone, Default)]
 pub struct Macro {
-    config: MacroConfig,
+    /// No persistent policy state yet; retire stateful assumptions first.
+    _private: (),
 }
 
 impl Macro {
-    pub fn new(config: MacroConfig) -> Self {
-        Self { config }
-    }
-
     /// The next non-blind action, if the run policy owns this stage.
     ///
     /// `Blind` and `End` intentionally return `None`: the engine and the
@@ -80,7 +63,7 @@ impl Macro {
 
     /// One shop purchase decision, or `None` to leave the shop.
     pub fn shop_action(&self, game: &Game) -> Option<MacroAction> {
-        policy::shop_action_with_floor(game, self.config.interest_floor)
+        policy::shop_action(game)
     }
 
     /// An in-hand Tarot/Spectral Macro wants to use before Micro takes a blind

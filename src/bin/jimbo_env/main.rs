@@ -44,7 +44,8 @@ use jimbo::engine::{
     Macro,
     fixture::RunFixture,
     macros::{
-        MacroObservation, MicroContext, legal_action_records, legal_macro_actions, legal_mask,
+        MacroObservation, MicroContext, POLICY_ID, legal_action_records, legal_macro_actions,
+        legal_mask, policy_config_hash,
     },
     micro::Micro,
     run::{RunConfig, RunEnd, new_run_with_setup},
@@ -122,6 +123,8 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
             "seed": seed,
             "ante_cap": ante_cap,
             "policy": policy.as_str(),
+            "teacher": POLICY_ID,
+            "teacher_config_hash": format!("0x{:016x}", policy_config_hash()),
             "fixture": fixture.as_ref().map(|path| path.display().to_string()),
             "deck": format!("{deck:?}"),
             "stake": format!("{stake:?}"),

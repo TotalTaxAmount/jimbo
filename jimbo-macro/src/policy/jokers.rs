@@ -133,69 +133,18 @@ pub(crate) fn has_joker(game: &Game, id: &str) -> bool {
     game.jokers.iter().any(|joker| joker.id() == id)
 }
 
-/// Number of plausible multiplicative scoring sources, not merely role labels.
-pub(crate) fn lineup_has_xmult(game: &Game) -> bool {
-    effective_xmult_count(game) > 0
-}
-
-pub(crate) fn effective_xmult_count(game: &Game) -> usize {
-    let count = game
-        .jokers
-        .iter()
-        .filter(|j| {
-            credible_xmult(game, j)
-                && match *j {
-                    Jokers::Hologram(v) => v.state.counter > 1.0,
-                    Jokers::Constellation(v) => v.state.counter > 1.0,
-                    Jokers::LuckyCat(v) => v.state.counter > 1.0,
-                    Jokers::Campfire(v) => v.state.counter > 1.0,
-                    Jokers::GlassJoker(v) => v.state.counter > 1.0,
-                    Jokers::Vampire(v) => v.state.counter > 1.0,
-                    _ => true,
-                }
-        })
-        .count();
-    // A copier only counts if there is a plausible source to copy.
-    count
-        + if count > 0 {
-            game.jokers
-                .iter()
-                .filter(|j| joker_role(j.id()) == JokerRole::Copy)
-                .count()
-        } else {
-            0
-        }
-}
-
 fn credible_xmult(game: &Game, joker: &Jokers) -> bool {
     if joker_role(joker.id()) != JokerRole::XMult {
         return false;
     }
-    if let Some(required) = hand_requirement(joker.id()) {
-        if total_plays(game) >= FOCUS_EVIDENCE_PLAYS
-            && hand_trigger_share(game, required) < 0.25
-            && !primary_hand(game).is_some_and(|p| hand_contains(p, required))
-        {
-            return false;
-        }
+    if let Some(required) = hand_requirement(joker.id())
+        && total_plays(game) >= FOCUS_EVIDENCE_PLAYS
+        && hand_trigger_share(game, required) < 0.25
+        && !primary_hand(game).is_some_and(|p| hand_contains(p, required))
+    {
+        return false;
     }
     activation_adj(game, joker.id()) > -65
-}
-
-/// Coarse scoring coverage proxy for spending decisions, not a win probability.
-pub(crate) fn scoring_source_count(game: &Game) -> usize {
-    game.jokers
-        .iter()
-        .filter(|joker| {
-            let role = joker_role(joker.id());
-            (matches!(
-                role,
-                JokerRole::FlatMult | JokerRole::ScalingMult | JokerRole::Chips
-            ) && joker_score(game, joker) >= 90)
-                || credible_xmult(game, joker)
-                || (role == JokerRole::Copy && lineup_has_xmult(game))
-        })
-        .count()
 }
 
 fn joker_role(id: &str) -> JokerRole {

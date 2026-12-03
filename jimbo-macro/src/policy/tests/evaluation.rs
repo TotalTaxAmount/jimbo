@@ -2,6 +2,14 @@
 
 use super::*;
 
+use balatro_rs::{
+    card::{Card, Suit, Value},
+    game::Game,
+    joker::Jokers,
+    stage::{Blind, Stage},
+};
+use balatro_types::{Ante, BossBlind};
+
 use balatro_rs::joker::HalfJoker;
 
 fn game() -> Game {
@@ -39,6 +47,67 @@ fn useful_flat_mult_increases_the_build_score() {
 }
 
 #[test]
+fn next_target_uses_the_next_blind_not_the_last() {
+    let mut game = game();
+    game.ante_current = Ante::Two;
+    game.blind = Some(Blind::Small);
+    let small_done = game.required_score();
+    let next = next_target(&game);
+    assert!(next > small_done);
+    assert!((next - game.ante_current.base() * 1.5).abs() < 1e-9);
+
+    game.blind = Some(Blind::Big);
+    game.current_boss = Some(BossBlind::Wall);
+    let boss = next_target(&game);
+    assert!(boss > game.ante_current.base() * 1.5);
+}
+
+#[test]
+fn hidden_hand_identities_do_not_change_capacity() {
+    let mut first = game();
+    first.available = balatro_rs::available::Available::from_cards(vec![
+        (Card::new(Value::Ace, Suit::Spade), false),
+        (Card::new(Value::King, Suit::Heart), false),
+    ]);
+    let first_hidden = first.available.cards()[0].id;
+    first.set_hidden_cards(std::collections::HashSet::from([first_hidden]));
+
+    let mut second = game();
+    second.available = balatro_rs::available::Available::from_cards(vec![
+        (Card::new(Value::Queen, Suit::Club), false),
+        (Card::new(Value::King, Suit::Heart), false),
+    ]);
+    let second_hidden = second.available.cards()[0].id;
+    second.set_hidden_cards(std::collections::HashSet::from([second_hidden]));
+
+    assert_eq!(
+        evaluate_build(&first, 4).capacity,
+        evaluate_build(&second, 4).capacity
+    );
+}
+
+#[test]
+fn fresh_shop_offer_is_not_an_owned_zero_counter() {
+    let game = game();
+    let zero = ice_cream(0.0);
+    let owned = evaluate_lineup(&game, std::slice::from_ref(&zero), 4);
+    let fresh = evaluate_lineup_with_fresh(&game, std::slice::from_ref(&zero), 4, &[true]);
+    assert!(fresh.best_score > owned.best_score);
+}
+
+#[test]
+fn discards_do_not_multiply_effective_hands() {
+    let mut none = game();
+    none.config.discards = 0;
+    let mut many = game();
+    many.config.discards = 10;
+    let none_estimate = evaluate_build(&none, 4);
+    let many_estimate = evaluate_build(&many, 4);
+    assert_eq!(none_estimate.hands, many_estimate.hands);
+    assert!(many_estimate.coverage > none_estimate.coverage);
+}
+
+#[test]
 fn fresh_scaling_engine_is_not_a_large_xmult() {
     let game = game();
     let fresh = evaluate_lineup(&game, &[Jokers::Hologram(Hologram::default())], 4);
@@ -50,7 +119,7 @@ fn fresh_scaling_engine_is_not_a_large_xmult() {
 fn cash_dependent_jokers_see_projected_cash() {
     let game = game();
     let bull = Jokers::Bull(balatro_rs::joker::Bull::default());
-    let poor = evaluate_lineup(&game, &[bull.clone()], 0);
+    let poor = evaluate_lineup(&game, std::slice::from_ref(&bull), 0);
     let rich = evaluate_lineup(&game, &[bull], 40);
     assert!(rich.best_score > poor.best_score);
 }

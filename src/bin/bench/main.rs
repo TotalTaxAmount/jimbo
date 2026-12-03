@@ -207,7 +207,10 @@ use std::process::Command;
 use std::sync::Arc;
 
 use jimbo::engine::{
-    fixture::RunFixture, macros::SearchConfig, micro::Micro, run::DecisionCapture,
+    fixture::RunFixture,
+    macros::{POLICY_ID, SearchConfig, policy_config_hash},
+    micro::Micro,
+    run::DecisionCapture,
 };
 use jimbo_types::rng::fnv1a;
 use log::LevelFilter;
@@ -622,7 +625,7 @@ async fn main() {
         );
     }
     println!(
-        "build: rev={} dirty={} sim_rev={} sim_dirty={} threads={} config_hash=0x{:016x}",
+        "build: rev={} dirty={} sim_rev={} sim_dirty={} threads={} policy={} policy_hash=0x{:016x} config_hash=0x{:016x}",
         env!("JIMBO_GIT_REV"),
         env!("JIMBO_GIT_DIRTY"),
         env!("JIMBO_SIM_REV"),
@@ -630,9 +633,14 @@ async fn main() {
         std::thread::available_parallelism()
             .map(|threads| threads.get())
             .unwrap_or(0),
+        POLICY_ID,
+        policy_config_hash(),
         config_fingerprint(
             &cli.config_path,
-            &format!("{config:?}|{search_config:?}"),
+            &format!(
+                "{config:?}|{search_config:?}|{POLICY_ID}:0x{:016x}",
+                policy_config_hash()
+            ),
             &format!("{micro_config:?}")
         )
     );

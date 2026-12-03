@@ -272,8 +272,27 @@ fn buffoon_pack_does_not_sell_a_joker_for_hidden_contents() {
     ));
 
     // Unopened pack contents are hidden, so a full lineup must not be sold
-    // speculatively. The weak lineup still makes the bounded reroll search
-    // worthwhile.
+    // speculatively. Teacher 5's strong coverage keeps the interest reserve
+    // instead of spending $5 on a reroll.
+    assert_eq!(best_pack(&game, INTEREST_FLOOR), None);
+    assert_eq!(shop_action(&game), None);
+}
+
+#[test]
+fn buffoon_pack_with_a_weak_lineup_rerolls() {
+    let mut game = shop_game(30);
+    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    game.shop.packs.push(ShopOffer::with_cost(
+        pack(
+            PackCategory::Buffoon,
+            vec![PackContent::Joker(Jokers::Blueprint(Blueprint::default()))],
+        ),
+        4,
+        false,
+    ));
+
+    // A full Blueprint lineup with no copy target has no scoring coverage,
+    // so the weak coverage band spends on a reroll instead of hoarding.
     assert_eq!(best_pack(&game, INTEREST_FLOOR), None);
     assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
 }

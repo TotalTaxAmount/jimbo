@@ -1,5 +1,5 @@
 use balatro_rs::{
-    joker::{Hologram, Jokers, TheJoker},
+    joker::{GrosMichel, Jokers, TheJoker},
     shop::ShopOffer,
 };
 use balatro_types::Ante;
@@ -9,16 +9,17 @@ use super::*;
 
 #[test]
 fn buys_a_joker_and_keeps_shopping() {
-    let mut game = shop_game(20);
+    let mut game = shop_game(35);
     game.shop.jokers.push(joker_offer(4));
 
     let action = shop_action(&game).expect("affordable joker");
     assert_eq!(action, MacroAction::BuyJoker(0));
     action.execute_sim(&mut game).expect("buy joker");
 
-    assert_eq!(game.money, 16);
+    assert_eq!(game.money, 31);
     assert_eq!(game.jokers.len(), 1);
-    // Teacher 3 keeps searching for upgrades while a slot is open.
+    // One +4 Mult Joker is adequate coverage, so Teacher 5 keeps a $10
+    // reserve and only rerolls with surplus cash above it.
     assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
     MacroAction::LeaveShop
         .execute_sim(&mut game)
@@ -27,14 +28,15 @@ fn buys_a_joker_and_keeps_shopping() {
 }
 #[test]
 fn respects_the_interest_floor_and_free_slots() {
-    // Ante 2 with scoring coverage uses the configured $5 reserve: a $4
-    // purchase from $7 would leave $3, below the boundary. (Ante 1 without
-    // scoring sources deliberately drops to a zero floor.)
+    // Ante 2 with strong scoring coverage uses the $25 interest reserve: a
+    // $4 purchase from $7 would leave $3, far below the boundary.
     let mut game = shop_game(7);
     game.ante_current = Ante::Two;
     game.jokers = vec![
-        Jokers::Hologram(Hologram::default()),
-        Jokers::Hologram(Hologram::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
+        Jokers::GrosMichel(GrosMichel::default()),
     ];
     game.shop.jokers.push(joker_offer(4));
     assert!(

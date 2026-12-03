@@ -3,6 +3,35 @@
 use super::*;
 
 #[test]
+fn coverage_bands_set_the_reserve() {
+    assert_eq!(coverage_floor_for(0.5, 25), 0);
+    assert_eq!(coverage_floor_for(0.9, 25), 5);
+    assert_eq!(coverage_floor_for(1.3, 25), 10);
+    assert_eq!(coverage_floor_for(2.5, 25), 25);
+    assert_eq!(coverage_floor_for(f64::NAN, 25), INTEREST_FLOOR);
+    assert!(coverage_pressure_for(0.9));
+    assert!(!coverage_pressure_for(1.3));
+}
+
+#[test]
+fn interest_target_accounts_for_cap_vouchers() {
+    let mut game = shop_game(0);
+    assert_eq!(interest_target(&game), 25);
+
+    game.vouchers = Vouchers::from_owned(vec![Voucher::SeedMoney]);
+    assert_eq!(interest_target(&game), 50);
+
+    game.vouchers = Vouchers::from_owned(vec![Voucher::MoneyTree]);
+    assert_eq!(interest_target(&game), 75);
+
+    game.vouchers = Vouchers::from_owned(vec![Voucher::SeedMoney, Voucher::MoneyTree]);
+    assert_eq!(interest_target(&game), 100);
+
+    game.config.interest_rate = 0.0;
+    assert_eq!(interest_target(&game), 0);
+}
+
+#[test]
 fn blank_is_buyable_while_antimatter_is_top_tier() {
     let game = shop_game(20);
     assert!(voucher_score(&game, Voucher::Blank) >= 60);
@@ -53,17 +82,17 @@ fn does_not_reroll_below_the_interest_reserve() {
         Jokers::TheJoker(TheJoker::default()),
     ];
 
-    // $5 reroll from $8 leaves $3, below the $5 reserve.
+    // $5 reroll from $8 leaves $3, below the $5 fragile reserve.
     assert_eq!(shop_action(&game), None);
 
-    // A paid reroll must also leave a surplus above the floor, not just
-    // reach it: $10 - $5 = $5 is still too tight to burn cash on a weak
-    // shelf.
+    // Teacher 5's strong coverage target is the full $25 interest reserve.
+    // Both $8 and $10 are below it, so neither reroll is affordable.
     game.money = 10;
     assert_eq!(shop_action(&game), None);
 
-    // With a real surplus the same weak shop is worth rerolling.
-    game.money = 20;
+    // With a real surplus above the reserve, the same lineup is worth
+    // rerolling: $35 - $5 = $30, above the $25 floor plus the $5 surplus.
+    game.money = 35;
     assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
 }
 

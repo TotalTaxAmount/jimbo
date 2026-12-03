@@ -9,17 +9,31 @@ use super::consumables::{
     best_direct_consumable, best_primary_planet, best_shop_consumable_use, card_keep_value,
     consumable_keep_value, use_reason, worst_sellable_consumable,
 };
+use super::evaluation::evaluate_build;
 use super::jokers::{
-    MIN_JOKER_SCORE, effective_xmult_count, has_joker, joker_fits, joker_purchase_gain,
-    joker_score, joker_upgrade_sell, lineup_has_xmult, scoring_source_count, unusable_joker_index,
-    worst_non_negative_joker,
+    MIN_JOKER_SCORE, has_joker, joker_fits, joker_purchase_gain, joker_score, joker_upgrade_sell,
+    unusable_joker_index, worst_non_negative_joker,
 };
 use super::packs::{PackCandidate, best_core_pack_candidate, best_pack_candidate};
 use super::suits::primary_suit;
 use crate::MacroAction;
 use crate::util::deck_has_room;
+use jimbo_types::rng::fnv1a;
 
-/// Base cash reserve for core purchases from ante 2 onward.
+/// Identifier for the hand-written macro policy that owns shop decisions.
+pub const POLICY_ID: &str = "teacher5";
+
+/// Stable hash of the shop-policy tuning, for corpus provenance.
+pub fn policy_config_hash() -> u64 {
+    fnv1a(
+        format!(
+            "{POLICY_ID}:bands={CRITICAL_COVERAGE}/{FRAGILE_COVERAGE}/{ADEQUATE_COVERAGE}:floors={CRITICAL_FLOOR}/{FRAGILE_FLOOR}/{ADEQUATE_FLOOR}:interest"
+        )
+        .as_bytes(),
+    )
+}
+
+/// Fallback reserve when the coverage estimate is not finite.
 pub const INTEREST_FLOOR: usize = 5;
 
 /// Small surplus only for healthy early/mid-game builds.
@@ -27,8 +41,14 @@ const REROLL_SURPLUS: usize = 5;
 const NORMAL_REROLL_LIMIT: usize = 2;
 const URGENT_REROLL_LIMIT: usize = 5;
 
-/// $25 earns the maximum $5 interest in the base game.
-const BASE_INTEREST_TARGET: usize = 25;
+/// Coverage bands for the Teacher 5 reserve. Development defaults, not
+/// calibrated survival probabilities.
+const CRITICAL_COVERAGE: f64 = 0.8;
+const FRAGILE_COVERAGE: f64 = 1.2;
+const ADEQUATE_COVERAGE: f64 = 2.0;
+const CRITICAL_FLOOR: usize = 0;
+const FRAGILE_FLOOR: usize = INTEREST_FLOOR;
+const ADEQUATE_FLOOR: usize = 10;
 
 /// Vouchers at or above this score are core purchases (+hand, +discard,
 /// +hand size, +Joker slot).
@@ -37,71 +57,69 @@ const CORE_VOUCHER_SCORE: u8 = 90;
 /// A full lineup whose worst Joker is below this is still worth rerolling for.
 const WEAK_JOKER_SCORE: i32 = 130;
 
-/// Shop entry point. Two cash reserves:
-///
-/// * **core** – Jokers, focus Planets, top vouchers, Hologram food. Low, so
-///   the scoring engine is never starved.
-/// * **luxury** – packs, other vouchers/consumables, rerolls. Healthy builds
-///   preserve interest; structurally weak builds spend more aggressively.
+#[derive(Debug, Clone, Copy)]
+struct ShopReserve {
+    floor: usize,
+    pressure: bool,
+}
+
+/// Shop entry point. The reserve is derived from the visible-state coverage
+/// estimate, then the existing shop core spends against it.
 pub fn shop_action(game: &Game) -> Option<MacroAction> {
-    shop_action_with_floor(game, core_floor(game))
+    shop_action_with_reserve(game, coverage_reserve(game))
 }
 
-/// Structural pressure estimate. This intentionally does not predict scores or
-/// clear probabilities: the macro policy is heuristic-only.
-fn build_under_pressure(game: &Game) -> bool {
-    let sources = scoring_source_count(game);
-    if game.ante_current < Ante::Two {
-        return sources == 0;
-    }
-    if game.ante_current < Ante::Three {
-        return sources < 2;
-    }
-    if game.ante_current >= Ante::Five {
-        return sources < 4 || effective_xmult_count(game) < 2;
-    }
-    sources < 3 || !lineup_has_xmult(game)
-}
-
-pub(crate) fn core_floor(game: &Game) -> usize {
-    if game.ante_current >= Ante::Eight || build_under_pressure(game) {
-        0
-    } else if game.ante_current < Ante::Two && game.jokers.len() < 2 {
-        0
-    } else {
-        INTEREST_FLOOR
-    }
-}
-
-fn interest_target(game: &Game) -> usize {
-    if game.vouchers.has(Voucher::MoneyTree) {
-        50
-    } else if game.vouchers.has(Voucher::SeedMoney) {
-        35
-    } else {
-        BASE_INTEREST_TARGET
-    }
-}
-
-/// Reserve for discretionary spending. Healthy builds bank interest; builds
-/// missing scoring coverage may spend down to the caller's core floor.
-pub(crate) fn luxury_floor(game: &Game, core: usize) -> usize {
-    let target = if game.ante_current >= Ante::Eight {
-        0
-    } else if build_under_pressure(game) {
-        if game.ante_current >= Ante::Five {
-            0
-        } else {
-            INTEREST_FLOOR
+/// Coverage-based reserve for the current game.
+fn coverage_reserve(game: &Game) -> ShopReserve {
+    let estimate = evaluate_build(game, game.money);
+    let target = interest_target(game);
+    if estimate.finite() {
+        ShopReserve {
+            floor: coverage_floor_for(estimate.coverage, target),
+            pressure: coverage_pressure_for(estimate.coverage),
         }
-    } else if game.ante_current < Ante::Two {
-        4
-    } else if game.ante_current < Ante::Three {
-        10
     } else {
-        interest_target(game)
-    };
-    core.max(target)
+        // Unknown is not zero value. Keep the historical fallback reserve
+        // instead of proving an emergency or proving safety.
+        ShopReserve {
+            floor: INTEREST_FLOOR,
+            pressure: false,
+        }
+    }
+}
+
+/// Reserve floor for a coverage value. Pure and deterministic for tests.
+pub(crate) fn coverage_floor_for(coverage: f64, target: usize) -> usize {
+    if !coverage.is_finite() {
+        return INTEREST_FLOOR;
+    }
+    if coverage < CRITICAL_COVERAGE {
+        CRITICAL_FLOOR
+    } else if coverage < FRAGILE_COVERAGE {
+        FRAGILE_FLOOR
+    } else if coverage < ADEQUATE_COVERAGE {
+        ADEQUATE_FLOOR
+    } else {
+        target
+    }
+}
+
+/// Whether the build is in the emergency/fragile band. This replaces the old
+/// structural pressure counter and only changes reroll limits.
+pub(crate) fn coverage_pressure_for(coverage: f64) -> bool {
+    coverage.is_finite() && coverage < FRAGILE_COVERAGE
+}
+
+/// Cash needed to earn the maximum interest at the config's actual rate.
+///
+/// Base rules are $5 interest at 20%, so $25. Seed Money (+$5 cap) needs $50,
+/// Money Tree (+$10) needs $75, and both need $100.
+pub(crate) fn interest_target(game: &Game) -> usize {
+    let rate = game.config.interest_rate as f64;
+    if !rate.is_finite() || rate <= 0.0 {
+        return 0;
+    }
+    ((game.interest_max() as f64) / rate).ceil() as usize
 }
 
 /// Shop policy. Decision order:
@@ -109,28 +127,28 @@ pub(crate) fn luxury_floor(game: &Game, core: usize) -> usize {
 /// 1. Spend useful held consumables (all Planets, valuable targetless
 ///    Tarot/Spectral).
 /// 2. Sell a trap Joker.
-/// 3. Buy a fitting Joker, or sell for a positive lineup upgrade (core reserve).
-/// 4. Buy a Planet for the focus hand (core reserve).
-/// 5. Buy a voucher (luxury reserve; top vouchers at core reserve).
-/// 6. Buy a booster pack (luxury reserve; core packs at core reserve).
-/// 7. Buy a playing card for Hologram (core reserve).
-/// 8. Buy other direct consumables (luxury reserve).
+/// 3. Buy a fitting Joker, or sell for a positive lineup upgrade.
+/// 4. Buy a Planet for the focus hand.
+/// 5. Buy a voucher.
+/// 6. Buy a booster pack.
+/// 7. Buy a playing card for Hologram.
+/// 8. Buy other direct consumables.
 /// 9. Reroll when a bounded search for scoring upgrades is worthwhile.
 ///
-/// `core` is the core reserve; the luxury reserve is derived from it.
-/// Returning `None` means "leave the shop".
-pub(crate) fn shop_action_with_floor(game: &Game, core: usize) -> Option<MacroAction> {
+/// `reserve.floor` is the coverage-based cash reserve. Returning `None` means
+/// "leave the shop".
+fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAction> {
     if !matches!(game.stage, Stage::Shop()) {
         return None;
     }
-    let luxury = luxury_floor(game, core);
-    let pressure = build_under_pressure(game);
+    let core = reserve.floor;
+    let luxury = reserve.floor;
+    let pressure = reserve.pressure;
 
     debug!(
-        "shop candidates: money={} core={} luxury={} reroll_cost={} free_rerolls={} rerolls={} jokers={}/{} consumables={}/{} best_joker={:?} best_pack={:?} best_consumable={:?}",
+        "shop candidates: money={} reserve={} reroll_cost={} free_rerolls={} rerolls={} jokers={}/{} consumables={}/{} best_joker={:?} best_pack={:?} best_consumable={:?}",
         game.money,
         core,
-        luxury,
         game.reroll_cost,
         game.free_rerolls,
         game.rerolls_this_shop,
@@ -435,7 +453,7 @@ fn reroll_needed(game: &Game, pressure: bool, luxury: usize) -> bool {
     } else {
         NORMAL_REROLL_LIMIT
     };
-    if game.rerolls_this_shop as usize >= limit {
+    if game.rerolls_this_shop >= limit {
         return false;
     }
     if game.free_rerolls > 0 || pressure || game.jokers.len() < game.joker_slots() {

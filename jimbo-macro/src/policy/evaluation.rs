@@ -14,7 +14,7 @@ use balatro_rs::{
     game::Game,
     joker::Jokers,
     rank::HandRank,
-    stage::Stage,
+    stage::{Blind, Stage},
 };
 
 /// One estimated scoring hand.
@@ -59,6 +59,10 @@ struct JokerEffect {
     xmult: f64,
 }
 
+/// Minimum availability for a hand to count as the representative reliable
+/// hand. A fresh deck should not be valued at a theoretical Flush Five.
+const RELIABLE_AVAILABILITY: f64 = 0.6;
+
 /// Evaluate the current build (owned Jokers only) against the next target.
 pub(crate) fn evaluate_build(game: &Game, cash: usize) -> BuildEstimate {
     evaluate_lineup(game, &game.jokers, cash)
@@ -69,9 +73,32 @@ pub(crate) fn evaluate_build(game: &Game, cash: usize) -> BuildEstimate {
 /// `cash` is the cash *after* the transaction being considered, so cash-based
 /// Jokers such as Bull and Bootstraps see the projected balance.
 pub(crate) fn evaluate_lineup(game: &Game, lineup: &[Jokers], cash: usize) -> BuildEstimate {
+    evaluate_lineup_with_fresh(game, lineup, cash, &[])
+}
+
+/// Evaluate a lineup where selected entries are uninitialized shop offers.
+///
+/// `fresh_offers` is aligned with `lineup`; a missing entry means the Joker is
+/// owned. Owned zero counters are real zeroes (a melted Ice Cream), while a
+/// fresh offer uses its starting effect.
+pub(crate) fn evaluate_lineup_with_fresh(
+    game: &Game,
+    lineup: &[Jokers],
+    cash: usize,
+    fresh_offers: &[bool],
+) -> BuildEstimate {
     let effects: Vec<JokerEffect> = lineup
         .iter()
-        .map(|joker| joker_effect(game, joker, lineup, cash))
+        .enumerate()
+        .map(|(index, joker)| {
+            joker_effect(
+                game,
+                joker,
+                lineup,
+                cash,
+                fresh_offers.get(index).copied().unwrap_or(false),
+            )
+        })
         .collect();
     let chips: f64 = effects.iter().map(|effect| effect.chips).sum();
     let mult: f64 = effects.iter().map(|effect| effect.mult).sum();
@@ -116,7 +143,9 @@ pub(crate) fn evaluate_lineup(game: &Game, lineup: &[Jokers], cash: usize) -> Bu
 
     let best = details
         .iter()
+        .filter(|hand| hand.availability >= RELIABLE_AVAILABILITY)
         .max_by(|left, right| left.score.total_cmp(&right.score))
+        .or_else(|| details.first())
         .copied()
         .unwrap_or(HandEstimate {
             rank: HandRank::HighCard,
@@ -124,20 +153,12 @@ pub(crate) fn evaluate_lineup(game: &Game, lineup: &[Jokers], cash: usize) -> Bu
             score: 1.0,
         });
 
-    // Probability-weighted expected hand score. Rare high-scoring hands help,
-    // but only in proportion to how often the deck can actually make them.
-    // No hand type is multiplied by every available hand.
-    let total_probability: f64 = details.iter().map(|hand| hand.availability).sum();
-    let expected_score: f64 = details
-        .iter()
-        .map(|hand| hand.score * hand.availability)
-        .sum();
-    let per_play = if total_probability > 0.0 {
-        expected_score / total_probability
-    } else {
-        best.score
-    };
-    let effective_hands = (hands_available + 0.5 * discards).max(1.0);
+    // Use the best reliable hand rather than a probability-weighted average
+    // over every hand type. Rare high-scoring hands are not available every
+    // hand, and an unnormalized average over overlapping availabilities
+    // systematically overstates a fresh deck's capacity.
+    let per_play = best.score;
+    let effective_hands = hands_available.max(1.0);
     let capacity = per_play * effective_hands * 0.85;
     let target = next_target(game).max(1.0);
 
@@ -152,14 +173,20 @@ pub(crate) fn evaluate_lineup(game: &Game, lineup: &[Jokers], cash: usize) -> Bu
 
 /// The next blind target visible from the current stage.
 pub(crate) fn next_target(game: &Game) -> f64 {
-    if matches!(game.stage, Stage::Shop()) {
-        // In a shop the next blind is the Small Blind of the current ante.
-        // `required_score()` already returns the base target when `blind` is
-        // unset, which is exactly that value.
-        game.required_score().max(1.0)
-    } else {
-        game.required_score().max(1.0)
+    if matches!(game.stage, Stage::Blind(_)) {
+        // The active blind's own target is the relevant one.
+        return game.required_score().max(1.0);
     }
+    // In a shop or pre-blind state, `required_score()` describes the last
+    // blind (or the current blind when one is selected). The next blind may
+    // be Big (1.5x) or Boss (boss multiplier), so compute it from the public
+    // schedule instead.
+    let target = match game.next_blind() {
+        Blind::Small => game.ante_current.base(),
+        Blind::Big => game.ante_current.base() * 1.5,
+        Blind::Boss => game.boss_required_score(),
+    };
+    target.max(1.0)
 }
 
 fn scoring_ranks() -> [HandRank; 12] {
@@ -201,10 +228,20 @@ struct DeckStats {
     straight_window: bool,
 }
 
+fn known_cards(game: &Game) -> Vec<Card> {
+    // A face-down card is identity-bearing: the player knows the count but not
+    // the rank/suit/enhancement. Use the engine's fixed placeholder masking so
+    // two hidden-card twins with different true identities produce the same
+    // estimate without reading the hidden values.
+    let masked = game.masked_for_planner();
+    let mut cards: Vec<Card> = masked.deck.cards();
+    cards.extend(masked.discarded.iter().cloned());
+    cards.extend(masked.available.cards());
+    cards
+}
+
 fn deck_stats(game: &Game) -> DeckStats {
-    let mut cards: Vec<Card> = game.deck.cards();
-    cards.extend(game.discarded.iter().cloned());
-    cards.extend(game.available.cards());
+    let cards = known_cards(game);
     let total = cards.len();
     let chip_sum: usize = cards.iter().map(Card::chips).sum();
     let average_chip = if total == 0 {
@@ -269,67 +306,16 @@ fn availability(rank: HandRank, stats: &DeckStats, hand_size: usize, discards: f
     (base * (0.8 + 0.2 * density) + 0.03 * discards).min(0.9)
 }
 
-/// Jokers with an explicit effect estimate in this module.
-///
-/// Unknown Jokers may still be bought from a small tier-score prior, but a
-/// known-neutral Joker (for example Throwback with zero skips) must not be.
-#[allow(dead_code)]
-pub(crate) fn joker_supported(id: &str) -> bool {
-    matches!(
-        id,
-        "j_joker"
-            | "j_gros_michel"
-            | "j_abstract"
-            | "j_half"
-            | "j_mystic_summit"
-            | "j_misprint"
-            | "j_smiley"
-            | "j_fibonacci"
-            | "j_even_steven"
-            | "j_odd_todd"
-            | "j_scholar"
-            | "j_scary_face"
-            | "j_banner"
-            | "j_blue_joker"
-            | "j_stuntman"
-            | "j_bull"
-            | "j_bootstraps"
-            | "j_ice_cream"
-            | "j_popcorn"
-            | "j_runner"
-            | "j_square"
-            | "j_green_joker"
-            | "j_ride_the_bus"
-            | "j_spare_trousers"
-            | "j_flash"
-            | "j_red_card"
-            | "j_supernova"
-            | "j_fortune_teller"
-            | "j_cavendish"
-            | "j_card_sharp"
-            | "j_photograph"
-            | "j_blackboard"
-            | "j_hologram"
-            | "j_constellation"
-            | "j_lucky_cat"
-            | "j_campfire"
-            | "j_throwback"
-            | "j_drivers_license"
-            | "j_duo"
-            | "j_trio"
-            | "j_family"
-            | "j_order"
-            | "j_tribe"
-            | "j_blueprint"
-            | "j_brainstorm"
-    )
-}
-
 /// Estimated effect of one Joker. Unsupported Jokers return a neutral effect.
-fn joker_effect(game: &Game, joker: &Jokers, lineup: &[Jokers], cash: usize) -> JokerEffect {
+fn joker_effect(
+    game: &Game,
+    joker: &Jokers,
+    lineup: &[Jokers],
+    cash: usize,
+    fresh_offer: bool,
+) -> JokerEffect {
     let id = joker.id();
     let state = joker.state();
-    let fresh = state.counter == 0.0;
     let mut effect = JokerEffect {
         chips: 0.0,
         mult: 0.0,
@@ -363,14 +349,14 @@ fn joker_effect(game: &Game, joker: &Jokers, lineup: &[Jokers], cash: usize) -> 
         "j_bull" => effect.chips += 2.0 * cash as f64,
         "j_bootstraps" => effect.mult += 2.0 * (cash / 5) as f64,
         "j_ice_cream" => {
-            effect.chips += if fresh {
+            effect.chips += if fresh_offer {
                 100.0
             } else {
                 state.counter.max(0.0) as f64
             }
         }
         "j_popcorn" => {
-            effect.mult += if fresh {
+            effect.mult += if fresh_offer {
                 20.0
             } else {
                 state.counter.max(0.0) as f64
@@ -390,7 +376,7 @@ fn joker_effect(game: &Game, joker: &Jokers, lineup: &[Jokers], cash: usize) -> 
             // use total hands played as a conservative lower bound.
             effect.mult += game.total_hands_played.min(40) as f64;
         }
-        "j_fortune_teller" => effect.mult += 3.0 * state.counter.max(0.0).min(40.0) as f64,
+        "j_fortune_teller" => effect.mult += 3.0 * state.counter.clamp(0.0, 40.0) as f64,
         "j_cavendish" => effect.xmult *= 3.0,
         "j_card_sharp" => {
             if game.total_hands_played >= 2 {
@@ -436,7 +422,7 @@ fn joker_effect(game: &Game, joker: &Jokers, lineup: &[Jokers], cash: usize) -> 
                 .iter()
                 .filter(|other| other.id() != id)
                 .filter(|other| !matches!(other.id(), "j_blueprint" | "j_brainstorm"))
-                .map(|other| joker_effect(game, other, lineup, cash).xmult)
+                .map(|other| joker_effect(game, other, lineup, cash, false).xmult)
                 .fold(1.0, f64::max);
             effect.xmult *= best;
         }
@@ -448,6 +434,8 @@ fn joker_effect(game: &Game, joker: &Jokers, lineup: &[Jokers], cash: usize) -> 
 
     // Small, bounded growth prior for scaling engines. It only applies while
     // antes remain and never turns a fresh x1 engine into a large multiplier.
+    // Do not add flat Mult here: that would double-count xmult-only engines
+    // such as Hologram and made a fresh engine look 30x stronger.
     if matches!(
         id,
         "j_hologram"
@@ -461,16 +449,15 @@ fn joker_effect(game: &Game, joker: &Jokers, lineup: &[Jokers], cash: usize) -> 
             | "j_red_card"
             | "j_fortune_teller"
             | "j_supernova"
-    ) && !fresh
+    ) && !fresh_offer
     {
         let remaining_blinds = game
             .ante_end
             .as_usize()
             .saturating_sub(game.ante_current.as_usize())
             .saturating_mul(3);
-        let growth = 0.02 * remaining_blinds as f64;
+        let growth = (0.02 * remaining_blinds as f64).min(0.25);
         effect.xmult *= 1.0 + growth;
-        effect.mult += 2.0 * remaining_blinds as f64;
     }
 
     if joker.edition() == Edition::Negative {
@@ -482,15 +469,12 @@ fn joker_effect(game: &Game, joker: &Jokers, lineup: &[Jokers], cash: usize) -> 
 }
 
 fn stats_total_cards(game: &Game) -> usize {
-    game.deck.cards().len() + game.discarded.len() + game.available.cards().len()
+    known_cards(game).len()
 }
 
 fn stats_black_cards(game: &Game) -> usize {
-    game.deck
-        .cards()
+    known_cards(game)
         .iter()
-        .chain(game.discarded.iter())
-        .chain(game.available.cards().iter())
         .filter(|card| {
             matches!(
                 card.suit,
@@ -501,11 +485,8 @@ fn stats_black_cards(game: &Game) -> usize {
 }
 
 fn stats_enhanced_cards(game: &Game) -> usize {
-    game.deck
-        .cards()
+    known_cards(game)
         .iter()
-        .chain(game.discarded.iter())
-        .chain(game.available.cards().iter())
         .filter(|card| card.enhancement.is_some())
         .count()
 }
