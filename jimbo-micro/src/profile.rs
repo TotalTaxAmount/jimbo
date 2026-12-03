@@ -73,6 +73,7 @@ pub enum Metric {
     Search,
 }
 
+#[cfg(feature = "profile")]
 impl Metric {
     const COUNT: usize = 7;
     fn index(self) -> usize {
