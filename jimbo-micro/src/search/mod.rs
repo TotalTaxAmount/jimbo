@@ -1,10 +1,16 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use balatro_rs::{action::Action, card::Card, deck::Deck, game::Game, stage::Stage};
+use balatro_rs::{
+    action::Action,
+    card::Card,
+    deck::Deck,
+    game::Game,
+    stage::{End, Stage},
+};
 
 use super::candidates::{Candidate, CandidateGenerator};
-use super::rollout::{self, RootAction, Strategy, Trial, World};
+use super::rollout::{self, RootAction, Strategy, Trial, TrialStatus, World};
 
 pub(crate) mod evaluate;
 pub(crate) mod roots;
@@ -244,18 +250,24 @@ fn apply_action(game: &mut Game, action: &RootAction, hand: Option<&[Card]>) -> 
 
 fn terminal(game: &Game) -> Option<Trial> {
     match game.stage {
-        Stage::PostBlind() => Some(Trial {
-            cleared: true,
-            cash: game.money + game.reward,
-            margin: (game.last_score - game.required_score()).max(0.0),
-            progress: game.last_score,
-        }),
-        Stage::End(_) => Some(Trial {
-            cleared: false,
-            cash: 0,
-            margin: 0.0,
-            progress: game.last_score.max(game.score),
-        }),
+        Stage::PostBlind() => Some(Trial::terminal(
+            TrialStatus::Cleared,
+            game.money + game.reward,
+            rollout::clear_margin(game),
+            game.last_score,
+        )),
+        Stage::End(End::Win) => Some(Trial::terminal(
+            TrialStatus::Won,
+            game.money + game.reward,
+            rollout::clear_margin(game),
+            game.last_score,
+        )),
+        Stage::End(End::Lose) => Some(Trial::terminal(
+            TrialStatus::Lost,
+            0,
+            0.0,
+            rollout::progress(game),
+        )),
         _ => None,
     }
 }
@@ -264,10 +276,16 @@ fn better(trial: &Trial, best: Option<&Trial>) -> bool {
     let Some(best) = best else {
         return true;
     };
-    if trial.cleared != best.cleared {
-        return trial.cleared;
+    if !trial.status.is_complete() {
+        return false;
     }
-    if trial.cleared {
+    if !best.status.is_complete() {
+        return true;
+    }
+    if trial.status.is_success() != best.status.is_success() {
+        return trial.status.is_success();
+    }
+    if trial.status.is_success() {
         trial.cash > best.cash || (trial.cash == best.cash && trial.margin > best.margin)
     } else {
         trial.progress > best.progress

@@ -9,7 +9,7 @@ use balatro_rs::{
     game::Game,
     joker::Jokers,
     rank::HandRank,
-    stage::Stage,
+    stage::{End, Stage},
 };
 use itertools::Itertools;
 
@@ -103,13 +103,56 @@ pub(crate) enum Strategy {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrialStatus {
+    /// Ordinary blind clear, stage moved to `PostBlind`.
+    Cleared,
+    /// Final-Boss win, stage moved to `End(Win)`.
+    Won,
+    /// Genuine loss, no legal continuation.
+    Lost,
+    /// The policy-step cap was reached without a terminal state.
+    Horizon,
+    /// The wall-clock deadline expired before a terminal state.
+    Deadline,
+    /// The simulator rejected a policy action or could not resolve it.
+    Invalid,
+}
+
+impl TrialStatus {
+    pub fn is_success(self) -> bool {
+        matches!(self, Self::Cleared | Self::Won)
+    }
+
+    pub fn is_complete(self) -> bool {
+        !matches!(self, Self::Horizon | Self::Deadline | Self::Invalid)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Trial {
-    pub cleared: bool,
+    pub status: TrialStatus,
     pub cash: usize,
     /// Score above the blind target on a clear (0 otherwise).
     pub margin: f64,
     /// Score reached by the rollout.
     pub progress: f64,
+}
+
+impl Trial {
+    pub fn terminal(status: TrialStatus, cash: usize, margin: f64, progress: f64) -> Self {
+        Self {
+            status,
+            cash,
+            margin,
+            progress,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cleared(&self) -> bool {
+        self.status.is_success()
+    }
 }
 
 /// Simulate one root action in one sampled belief hand / draw-pile order, then
@@ -189,49 +232,50 @@ fn policy_loop(
 
     for _ in 0..MAX_POLICY_STEPS {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return None;
+            return Some(Trial::terminal(
+                TrialStatus::Deadline,
+                0,
+                0.0,
+                progress(sim),
+            ));
         }
         match sim.stage {
             Stage::PostBlind() => {
-                let cash = sim.money + sim.reward;
-                let margin = (sim.last_score - sim.required_score()).max(0.0);
-                return Some(Trial {
-                    cleared: true,
-                    cash,
-                    margin,
-                    progress: sim.last_score,
-                });
+                return Some(Trial::terminal(
+                    TrialStatus::Cleared,
+                    sim.money + sim.reward,
+                    clear_margin(sim),
+                    sim.last_score,
+                ));
             }
-            Stage::End(_) => {
-                return Some(Trial {
-                    cleared: false,
-                    cash: 0,
-                    margin: 0.0,
-                    progress: sim.last_score.max(sim.score),
-                });
+            Stage::End(End::Win) => {
+                return Some(Trial::terminal(
+                    TrialStatus::Won,
+                    sim.money + sim.reward,
+                    clear_margin(sim),
+                    sim.last_score,
+                ));
+            }
+            Stage::End(End::Lose) => {
+                return Some(Trial::terminal(TrialStatus::Lost, 0, 0.0, progress(sim)));
             }
             Stage::Blind(_) => {
                 if sim.plays == 0 {
-                    return Some(Trial {
-                        cleared: false,
-                        cash: 0,
-                        margin: 0.0,
-                        progress: sim.last_score.max(sim.score),
-                    });
+                    return Some(Trial::terminal(TrialStatus::Lost, 0, 0.0, progress(sim)));
                 }
 
                 let hand = sim.available.cards();
                 if hand.is_empty() {
-                    return Some(Trial {
-                        cleared: false,
-                        cash: 0,
-                        margin: 0.0,
-                        progress: sim.last_score.max(sim.score),
-                    });
+                    return Some(Trial::terminal(TrialStatus::Lost, 0, 0.0, progress(sim)));
                 }
 
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    return None;
+                    return Some(Trial::terminal(
+                        TrialStatus::Deadline,
+                        0,
+                        0.0,
+                        progress(sim),
+                    ));
                 }
 
                 // Farm only while a later hand is available to clear with.
@@ -242,19 +286,14 @@ fn policy_loop(
                 {
                     select_cards(sim, &cards);
                     if sim.handle_action(Action::Play()).is_err() {
-                        return None;
+                        return Some(Trial::terminal(TrialStatus::Invalid, 0, 0.0, progress(sim)));
                     }
                     remaining -= 1;
                     continue;
                 }
 
                 let Some((best, best_score)) = best_play(sim, &hand) else {
-                    return Some(Trial {
-                        cleared: false,
-                        cash: 0,
-                        margin: 0.0,
-                        progress: sim.last_score.max(sim.score),
-                    });
+                    return Some(Trial::terminal(TrialStatus::Lost, 0, 0.0, progress(sim)));
                 };
 
                 // If the current hand cannot clear, preserve the made-hand
@@ -276,32 +315,40 @@ fn policy_loop(
                         let cards: Vec<Card> = kickers.iter().map(|index| hand[*index]).collect();
                         select_cards(sim, &cards);
                         if sim.handle_action(Action::Discard()).is_err() {
-                            return None;
+                            return Some(Trial::terminal(
+                                TrialStatus::Invalid,
+                                0,
+                                0.0,
+                                progress(sim),
+                            ));
                         }
                         continue;
                     }
                 }
 
                 select_cards(sim, &best);
-                sim.handle_action(Action::Play()).ok()?;
+                if sim.handle_action(Action::Play()).is_err() {
+                    return Some(Trial::terminal(TrialStatus::Invalid, 0, 0.0, progress(sim)));
+                }
             }
             _ => {
-                return Some(Trial {
-                    cleared: false,
-                    cash: 0,
-                    margin: 0.0,
-                    progress: sim.last_score.max(sim.score),
-                });
+                return Some(Trial::terminal(TrialStatus::Invalid, 0, 0.0, progress(sim)));
             }
         }
     }
 
-    Some(Trial {
-        cleared: false,
-        cash: 0,
-        margin: 0.0,
-        progress: sim.last_score.max(sim.score),
-    })
+    Some(Trial::terminal(TrialStatus::Horizon, 0, 0.0, progress(sim)))
+}
+
+pub(crate) fn progress(game: &Game) -> f64 {
+    game.last_score.max(game.score)
+}
+
+pub(crate) fn clear_margin(game: &Game) -> f64 {
+    let target = game
+        .last_clear_target
+        .unwrap_or_else(|| game.required_score());
+    (game.last_score - target).max(0.0)
 }
 
 pub(crate) fn select_cards(game: &mut Game, selected: &[Card]) {

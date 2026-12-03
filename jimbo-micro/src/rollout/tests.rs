@@ -1,5 +1,6 @@
 use super::*;
 use balatro_rs::{
+    ante::Ante,
     card::{Suit, Value},
     config::Config,
     joker::{GoldenTicket, Jokers},
@@ -38,11 +39,96 @@ fn simulate_clearing_play_pays_cash_out() {
     )
     .expect("simulation");
 
-    assert!(trial.cleared);
+    assert!(trial.cleared());
     // $3 small-blind base + 3 unused hands * $1.
     assert_eq!(trial.cash, 6);
     assert_eq!(trial.progress, 16.0);
     assert_eq!(trial.margin, 6.0);
+}
+
+#[test]
+fn final_boss_win_is_a_won_trial() {
+    let card = Card::new(Value::Ace, Suit::Heart);
+    let mut config = Config::new();
+    config.seed = Some(0x5EED);
+    let mut game = Game::new(config);
+    game.ante_current = Ante::Eight;
+    game.ante_end = Ante::Eight;
+    game.blind = Some(Blind::Boss);
+    game.stage = Stage::Blind(Blind::Boss);
+    game.available = Available::from_cards(vec![(card, false)]);
+    game.deck = Deck::new();
+    game.plays = 1;
+    let target = game.required_score();
+    game.score = target - 1.0;
+
+    let action = RootAction {
+        play: Some(vec![card]),
+        discard: None,
+        play_indices: Some(vec![0]),
+        discard_indices: None,
+        joker_order: None,
+    };
+    let trial = simulate(
+        &game,
+        &action,
+        &World {
+            hand: None,
+            jokers: None,
+            deck: Vec::new(),
+        },
+        &CandidateGenerator::new(),
+        &Strategy::Rush,
+        0,
+        None,
+    )
+    .expect("simulation");
+
+    assert_eq!(trial.status, TrialStatus::Won);
+    assert!(trial.cleared());
+    assert_eq!(trial.margin, (trial.progress - target).max(0.0));
+}
+
+#[test]
+fn ordinary_boss_margin_uses_the_cleared_blinds_target() {
+    let card = Card::new(Value::Ace, Suit::Heart);
+    let mut config = Config::new();
+    config.seed = Some(0x5EED);
+    let mut game = Game::new(config);
+    game.ante_current = Ante::One;
+    game.ante_end = Ante::Eight;
+    game.blind = Some(Blind::Boss);
+    game.stage = Stage::Blind(Blind::Boss);
+    game.available = Available::from_cards(vec![(card, false)]);
+    game.deck = Deck::new();
+    game.plays = 1;
+    let target = game.required_score();
+    game.score = target - 1.0;
+
+    let action = RootAction {
+        play: Some(vec![card]),
+        discard: None,
+        play_indices: Some(vec![0]),
+        discard_indices: None,
+        joker_order: None,
+    };
+    let trial = simulate(
+        &game,
+        &action,
+        &World {
+            hand: None,
+            jokers: None,
+            deck: Vec::new(),
+        },
+        &CandidateGenerator::new(),
+        &Strategy::Rush,
+        0,
+        None,
+    )
+    .expect("simulation");
+
+    assert_eq!(trial.status, TrialStatus::Cleared);
+    assert_eq!(trial.margin, (trial.progress - target).max(0.0));
 }
 
 #[test]
@@ -59,7 +145,7 @@ fn endless_rollout_progress_never_nans() {
 
     let trial = policy_value(&game, &CandidateGenerator::new(), &Strategy::Rush, 0, None)
         .expect("simulation");
-    assert!(!trial.cleared);
+    assert!(!trial.cleared());
     assert_eq!(trial.progress, 16.0);
     assert_eq!(trial.margin, 0.0);
 }
@@ -136,7 +222,7 @@ fn paired_world_hand_drives_the_root_outcome() {
         None,
     )
     .expect("king world");
-    assert!(king_trial.cleared);
+    assert!(king_trial.cleared());
 
     let mut three = Card::new(Value::Three, Suit::Club);
     three.id = hidden_id;
@@ -154,7 +240,7 @@ fn paired_world_hand_drives_the_root_outcome() {
         None,
     )
     .expect("three world");
-    assert!(!three_trial.cleared);
+    assert!(!three_trial.cleared());
 }
 
 fn farm_game() -> Game {
@@ -205,7 +291,7 @@ fn rush_strategy_clears_immediately() {
     let trial = policy_value(&game, &CandidateGenerator::new(), &Strategy::Rush, 0, None)
         .expect("simulation");
 
-    assert!(trial.cleared);
+    assert!(trial.cleared());
     // $3 small blind + four unused hands + three held Gold cards ($9).
     assert_eq!(trial.cash, 16);
 }
@@ -223,7 +309,7 @@ fn farm_strategy_plays_a_money_hand_then_clears() {
     let trial =
         policy_value(&game, &CandidateGenerator::new(), &strategy, 0, None).expect("simulation");
 
-    assert!(trial.cleared);
+    assert!(trial.cleared());
     // $3 small blind + three unused hands + $12 from three Golden Ticket
     // procs + $2 interest on the $12. The Gold cards are played, so they
     // are not held at round end.
@@ -246,7 +332,7 @@ fn farm_strategy_never_spends_the_last_hand() {
     let trial =
         policy_value(&game, &CandidateGenerator::new(), &strategy, 0, None).expect("simulation");
 
-    assert!(trial.cleared);
+    assert!(trial.cleared());
     // $3 small blind + $12 from three Golden Ticket procs + $2 interest.
     // One farm hand, then the finisher: no unused-hand bonus.
     assert_eq!(trial.cash, 17);

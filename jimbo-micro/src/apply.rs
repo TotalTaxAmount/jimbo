@@ -2,7 +2,12 @@
 
 use std::{collections::HashSet, fmt};
 
-use balatro_rs::{action::Action, available::Available, game::Game, stage::Stage};
+use balatro_rs::{
+    action::Action,
+    available::Available,
+    game::Game,
+    stage::{End, Stage},
+};
 
 use crate::{Action as MicroAction, Plan};
 
@@ -10,9 +15,12 @@ use crate::{Action as MicroAction, Plan};
 #[derive(Debug, Clone)]
 pub struct AppliedMicroPlan {
     pub game: Game,
-    /// The plan cleared the blind and moved to `PostBlind`.
+    /// The plan cleared the blind and moved to `PostBlind`, or won the run on
+    /// the final Boss.
     pub cleared: bool,
-    /// The plan ended the run.
+    /// The plan won the run on the final Boss (`End(Win)`).
+    pub won: bool,
+    /// The plan lost the run (`End(Lose)`).
     pub lost: bool,
     /// Score change caused by the action.
     pub score_delta: f64,
@@ -170,13 +178,15 @@ pub fn apply_micro_plan(game: &Game, plan: &Plan) -> Result<AppliedMicroPlan, Mi
         }
     }
 
-    let cleared = matches!(sim.stage, Stage::PostBlind());
-    let lost = matches!(sim.stage, Stage::End(_));
+    let won = matches!(sim.stage, Stage::End(End::Win));
+    let lost = matches!(sim.stage, Stage::End(End::Lose));
+    let cleared = matches!(sim.stage, Stage::PostBlind()) || won;
     let score_delta = sim.score - game.score;
     let money_delta = sim.money as i64 - game.money as i64;
     Ok(AppliedMicroPlan {
         game: sim,
         cleared,
+        won,
         lost,
         score_delta,
         money_delta,

@@ -7,7 +7,7 @@ use balatro_rs::{
 };
 
 use super::*;
-use crate::rollout::{RootAction, Trial};
+use crate::rollout::{RootAction, Trial, TrialStatus};
 use crate::test_support::*;
 use crate::worlds::aggregate_evaluations;
 use crate::*;
@@ -55,23 +55,44 @@ fn high_ante_targets_compare_in_endless_scale() {
 #[test]
 fn stats_accumulate_endless_scores_without_truncation() {
     let mut stats = Stats::default();
-    stats.add(Trial {
-        cleared: true,
-        cash: 5,
-        margin: 1e40 - 1e38,
-        progress: 1e40,
-    });
-    stats.add(Trial {
-        cleared: false,
-        cash: 0,
-        margin: 0.0,
-        progress: 1e17,
-    });
+    stats.add(Trial::terminal(TrialStatus::Cleared, 5, 1e40 - 1e38, 1e40));
+    stats.add(Trial::terminal(TrialStatus::Lost, 0, 0.0, 1e17));
 
     assert_eq!(stats.trials, 2);
     assert_eq!(stats.clears, 1);
     assert_eq!(stats.mean_progress(), (1e40 + 1e17) / 2.0);
     assert_eq!(stats.mean_margin(), 1e40 - 1e38);
+}
+
+#[test]
+fn incomplete_world_is_excluded_from_every_root() {
+    let complete = vec![
+        Some(Trial::terminal(TrialStatus::Cleared, 5, 1.0, 10.0)),
+        Some(Trial::terminal(TrialStatus::Lost, 0, 0.0, 3.0)),
+    ];
+    let incomplete = vec![
+        Some(Trial::terminal(TrialStatus::Cleared, 5, 1.0, 10.0)),
+        Some(Trial::terminal(TrialStatus::Horizon, 0, 0.0, 4.0)),
+    ];
+    let (stats, report) = aggregate_world_trials(&[complete, incomplete], &[true, true]);
+
+    assert_eq!(stats[0].trials, 1);
+    assert_eq!(stats[0].clears, 1);
+    assert_eq!(stats[1].trials, 1);
+    assert_eq!(stats[1].losses, 1);
+    assert_eq!(report.complete, 1);
+    assert_eq!(report.incomplete, 1);
+    assert_eq!(report.horizon_trials, 1);
+}
+
+#[test]
+fn rejected_world_is_not_counted_as_incomplete() {
+    let empty = vec![None, None];
+    let (stats, report) = aggregate_world_trials(&[empty], &[false]);
+
+    assert!(stats.iter().all(|stats| stats.trials == 0));
+    assert_eq!(report.rejected(), 1);
+    assert_eq!(report.incomplete, 0);
 }
 
 fn evaluation(score: f64) -> ScoreEvaluation {

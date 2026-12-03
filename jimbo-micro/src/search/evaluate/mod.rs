@@ -7,14 +7,22 @@ use balatro_rs::{card::card_display, game::Game};
 use log::debug;
 use rayon::prelude::*;
 
-use crate::rollout::{self, Strategy, Trial, World};
+use crate::rollout::{self, Strategy, Trial, TrialStatus, World};
 use crate::search::roots::{RootCandidate, RootKind};
 use crate::{Micro, TOP_LINE_LOG_LIMIT, search};
 
 #[derive(Default, Clone)]
 pub(crate) struct Stats {
+    /// Terminal trials that are safe to compare: cleared, won, or lost.
     pub(crate) trials: usize,
+    /// Successful terminal trials: ordinary clears plus final wins.
     pub(crate) clears: usize,
+    pub(crate) wins: usize,
+    pub(crate) losses: usize,
+    pub(crate) incomplete: usize,
+    pub(crate) horizon: usize,
+    pub(crate) deadline: usize,
+    pub(crate) invalid: usize,
     pub(crate) cash_sum: f64,
     pub(crate) margin_sum: f64,
     pub(crate) progress_sum: f64,
@@ -22,12 +30,34 @@ pub(crate) struct Stats {
 
 impl Stats {
     pub(crate) fn add(&mut self, trial: Trial) {
-        self.trials += 1;
-        self.progress_sum += trial.progress;
-        if trial.cleared {
-            self.clears += 1;
-            self.cash_sum += trial.cash as f64;
-            self.margin_sum += trial.margin;
+        match trial.status {
+            TrialStatus::Cleared | TrialStatus::Won => {
+                self.trials += 1;
+                self.clears += 1;
+                if trial.status == TrialStatus::Won {
+                    self.wins += 1;
+                }
+                self.progress_sum += trial.progress;
+                self.cash_sum += trial.cash as f64;
+                self.margin_sum += trial.margin;
+            }
+            TrialStatus::Lost => {
+                self.trials += 1;
+                self.losses += 1;
+                self.progress_sum += trial.progress;
+            }
+            TrialStatus::Horizon => {
+                self.incomplete += 1;
+                self.horizon += 1;
+            }
+            TrialStatus::Deadline => {
+                self.incomplete += 1;
+                self.deadline += 1;
+            }
+            TrialStatus::Invalid => {
+                self.incomplete += 1;
+                self.invalid += 1;
+            }
         }
     }
 
@@ -108,11 +138,13 @@ impl Micro {
                         deadline,
                     )
                 })
-                .unwrap_or(Trial {
-                    cleared: false,
-                    cash: 0,
-                    margin: 0.0,
-                    progress: game.score,
+                .unwrap_or_else(|| {
+                    let status = if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        TrialStatus::Deadline
+                    } else {
+                        TrialStatus::Invalid
+                    };
+                    Trial::terminal(status, 0, 0.0, game.score)
                 }),
         )
     }
@@ -132,7 +164,7 @@ impl Micro {
             .flat_map(|world| (0..roots.len()).map(move |root| (root, world)))
             .collect();
         let admitted: Vec<AtomicU8> = (0..worlds.len()).map(|_| AtomicU8::new(0)).collect();
-        let run_job = |job: &(usize, usize)| -> Option<(usize, Trial)> {
+        let run_job = |job: &(usize, usize)| -> Option<(usize, usize, Trial)> {
             let (root, world) = *job;
             if !admit_world(&admitted[world], deadline) {
                 return None;
@@ -141,28 +173,111 @@ impl Micro {
             // only gates new worlds, so every root keeps the same paired
             // sample count; cutting mid-world would bias the comparison.
             self.evaluate_root_task(game, &roots[root], &worlds[world], world, None)
-                .map(|trial| (root, trial))
+                .map(|trial| (world, root, trial))
         };
 
-        let outcomes: Vec<Option<(usize, Trial)>> = if self.parallel {
+        let outcomes: Vec<Option<(usize, usize, Trial)>> = if self.parallel {
             jobs.par_iter().map(run_job).collect()
         } else {
             jobs.iter().map(run_job).collect()
         };
 
-        let mut stats = vec![Stats::default(); roots.len()];
-        for (root, trial) in outcomes.into_iter().flatten() {
-            stats[root].add(trial);
+        // A world is usable only when every root produced a terminal Trial.
+        // Horizon/deadline/invalid outcomes remove the whole world, preserving
+        // paired samples and a common denominator across roots.
+        let mut world_trials: Vec<Vec<Option<Trial>>> = vec![vec![None; roots.len()]; worlds.len()];
+        for (world, root, trial) in outcomes.into_iter().flatten() {
+            world_trials[world][root] = Some(trial);
         }
+
+        let admitted_flags: Vec<bool> = (0..worlds.len())
+            .map(|world| deadline.is_none() || admitted[world].load(Ordering::Acquire) == 1)
+            .collect();
+        let (stats, report) = aggregate_world_trials(&world_trials, &admitted_flags);
         debug!(
-            "evaluate: worlds={} roots={} trials={} took {:.2}s",
-            worlds.len(),
+            "evaluate: worlds={} admitted={} complete={} incomplete={} rejected={} horizon_trials={} deadline_trials={} invalid_count={} roots={} trials={} took {:.2}s",
+            report.requested,
+            report.admitted,
+            report.complete,
+            report.incomplete,
+            report.rejected(),
+            report.horizon_trials,
+            report.deadline_trials,
+            report.invalid_count,
             roots.len(),
             stats.first().map_or(0, |stats| stats.trials),
             start.elapsed().as_secs_f64()
         );
         stats
     }
+}
+
+#[derive(Default, Debug)]
+struct WorldReport {
+    requested: usize,
+    admitted: usize,
+    complete: usize,
+    incomplete: usize,
+    horizon_trials: usize,
+    deadline_trials: usize,
+    invalid_count: usize,
+}
+
+impl WorldReport {
+    fn rejected(&self) -> usize {
+        self.requested.saturating_sub(self.admitted)
+    }
+}
+
+/// Aggregate only complete worlds. A world is complete only when every root
+/// produced a terminal `Cleared`/`Won`/`Lost` trial; any horizon, deadline,
+/// invalid, or missing trial removes the whole world from every root's Stats.
+fn aggregate_world_trials(
+    world_trials: &[Vec<Option<Trial>>],
+    admitted: &[bool],
+) -> (Vec<Stats>, WorldReport) {
+    let roots = world_trials.first().map_or(0, Vec::len);
+    let mut stats = vec![Stats::default(); roots];
+    let mut report = WorldReport {
+        requested: world_trials.len(),
+        admitted: admitted.iter().filter(|admitted| **admitted).count(),
+        ..WorldReport::default()
+    };
+
+    for (world, trials) in world_trials.iter().enumerate() {
+        if !admitted.get(world).copied().unwrap_or(false) {
+            continue;
+        }
+        if trials.iter().any(Option::is_none) {
+            report.incomplete += 1;
+            report.invalid_count += 1;
+            continue;
+        }
+        if !trials
+            .iter()
+            .flatten()
+            .all(|trial| trial.status.is_complete())
+        {
+            report.incomplete += 1;
+            for trial in trials.iter().flatten() {
+                match trial.status {
+                    TrialStatus::Horizon => report.horizon_trials += 1,
+                    TrialStatus::Deadline => report.deadline_trials += 1,
+                    TrialStatus::Invalid => report.invalid_count += 1,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        report.complete += 1;
+        for (root, trial) in trials.iter().enumerate() {
+            if let Some(trial) = trial {
+                stats[root].add(trial.clone());
+            }
+        }
+    }
+
+    (stats, report)
 }
 
 /// Admit a world exactly once. Unlimited budgets admit every world. With a

@@ -51,7 +51,7 @@ fn exact_last_hand_pays_its_cash_out() {
     )
     .expect("simulation");
 
-    assert!(trial.cleared);
+    assert!(trial.cleared());
     // $3 small-blind base, zero unused hands.
     assert_eq!(trial.cash, 3);
 }
@@ -85,7 +85,7 @@ fn one_unused_hand_adds_a_dollar() {
     )
     .expect("simulation");
 
-    assert!(trial.cleared);
+    assert!(trial.cleared());
     // $3 small-blind base + one unused hand.
     assert_eq!(trial.cash, 4);
 }
