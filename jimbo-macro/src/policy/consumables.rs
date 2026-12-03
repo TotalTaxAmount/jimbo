@@ -13,6 +13,7 @@ use balatro_rs::{
     tarot::Tarot,
 };
 
+use super::evaluation::projected_coverage_adj;
 use super::jokers::has_joker;
 use super::shop::affordable;
 use super::suits::{hand_contains, hand_share, is_flush_run, primary_hand, suit_tarot_score};
@@ -134,7 +135,17 @@ fn planet_is_wanted(game: &Game, planet: Planets) -> bool {
 }
 
 /// Best affordable direct consumable as `(shop index, value)`.
+#[cfg(test)]
 pub(crate) fn best_direct_consumable(game: &Game, floor: usize) -> Option<(usize, i32)> {
+    direct_consumable(game, floor, false)
+}
+
+/// Best direct consumable with the visible-state coverage blend.
+pub(crate) fn best_direct_consumable_t5(game: &Game, floor: usize) -> Option<(usize, i32)> {
+    direct_consumable(game, floor, true)
+}
+
+fn direct_consumable(game: &Game, floor: usize, coverage: bool) -> Option<(usize, i32)> {
     let discount = game.vouchers.discount_pct();
     let feed_constellation = has_joker(game, "j_constellation");
     let feed_fortune_teller = has_joker(game, "j_fortune_teller");
@@ -152,7 +163,11 @@ pub(crate) fn best_direct_consumable(game: &Game, floor: usize) -> Option<(usize
                     if !feed_constellation && !planet_is_wanted(game, planet) {
                         return None;
                     }
-                    let score = planet_score(game, planet);
+                    let score = if coverage {
+                        planet_utility(game, planet, game.money.saturating_sub(cost))
+                    } else {
+                        planet_score(game, planet)
+                    };
                     if feed_constellation {
                         score + CONSTELLATION_PLANET_BONUS
                     } else {
@@ -190,9 +205,12 @@ pub(crate) fn best_direct_consumable(game: &Game, floor: usize) -> Option<(usize
         .max_by_key(|(index, value)| (*value, *index))
 }
 
-/// Best affordable Planet for the run's focus hand (or any Planet when it
-/// feeds Constellation). These are core purchases: cheap, permanent scaling.
-pub(crate) fn best_primary_planet(game: &Game, floor: usize) -> Option<(usize, i32)> {
+/// Best focus-hand Planet with the visible-state coverage blend.
+pub(crate) fn best_primary_planet_t5(game: &Game, floor: usize) -> Option<(usize, i32)> {
+    primary_planet(game, floor, true)
+}
+
+fn primary_planet(game: &Game, floor: usize, coverage: bool) -> Option<(usize, i32)> {
     let discount = game.vouchers.discount_pct();
     let feed_constellation = has_joker(game, "j_constellation");
     game.shop
@@ -207,9 +225,23 @@ pub(crate) fn best_primary_planet(game: &Game, floor: usize) -> Option<(usize, i
                 return None;
             }
             let cost = offer.effective_cost(discount);
-            affordable(cost, game.money, floor).then(|| (index, planet_score(game, *planet)))
+            affordable(cost, game.money, floor).then(|| {
+                let value = if coverage {
+                    planet_utility(game, *planet, game.money.saturating_sub(cost))
+                } else {
+                    planet_score(game, *planet)
+                };
+                (index, value)
+            })
         })
         .max_by_key(|(index, value)| (*value, *index))
+}
+
+/// Planet value with a bounded coverage contribution.
+fn planet_utility(game: &Game, planet: Planets, cash_after: usize) -> i32 {
+    let mut projected = game.clone();
+    projected.planetarium.level_up(planet.hand_rank());
+    planet_score(game, planet) + projected_coverage_adj(game, &projected, cash_after).round() as i32
 }
 
 /// Kept for callers/tests that only need the best direct Planet.
@@ -226,15 +258,23 @@ fn planet_is_active(game: &Game, planet: Planets) -> bool {
     level.plays > 0 || level.level > 1
 }
 
-/// Best held consumable to spend before shopping.
-///
-/// Every held Planet is used: a level never hurts, it feeds Constellation, and
-/// a Planet sitting in inventory blocks a slot for nothing.
-pub(crate) fn best_shop_consumable_use(game: &Game) -> Option<usize> {
+/// Best held consumable to spend before shopping, with the visible-state
+/// coverage blend for Planets.
+pub(crate) fn best_shop_consumable_use_t5(game: &Game) -> Option<usize> {
+    shop_consumable_use(game, true)
+}
+
+fn shop_consumable_use(game: &Game, coverage: bool) -> Option<usize> {
     let mut best: Option<(i32, usize)> = None;
     for (index, consumable) in game.consumables.iter().enumerate() {
         let score = match consumable {
-            Consumable::Planet(planet) => planet_score(game, *planet),
+            Consumable::Planet(planet) => {
+                if coverage {
+                    planet_utility(game, *planet, game.money)
+                } else {
+                    planet_score(game, *planet)
+                }
+            }
             Consumable::Tarot(tarot) => {
                 if tarot.requires_hand() {
                     continue;

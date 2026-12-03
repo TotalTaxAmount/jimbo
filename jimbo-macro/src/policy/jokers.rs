@@ -8,7 +8,10 @@ use balatro_rs::{
 };
 use balatro_types::Ante;
 
-use super::evaluation::{evaluate_build, evaluate_lineup_with_fresh};
+use super::evaluation::{
+    COVERAGE_UPGRADE_MARGIN, COVERAGE_WEIGHT, MAX_COVERAGE_ADJ, evaluate_build,
+    evaluate_lineup_with_fresh,
+};
 use super::shop::affordable;
 use super::suits::{
     ALL_PLANETS, hand_contains, hand_share, hand_trigger_share, primary_hand, suit_share,
@@ -23,18 +26,6 @@ const JOKER_UPGRADE_MARGIN: i32 = 15;
 
 /// Above this score a current Joker counts as strong.
 const STRONG_JOKER_SCORE: i32 = 200;
-
-/// Weight of one full coverage unit relative to Teacher 3 tier points.
-/// Coverage is a bounded tie-break/filter, not the sole ranker.
-const COVERAGE_WEIGHT: f64 = 40.0;
-
-/// Clamp a coverage delta before weighting so one rare high hand cannot
-/// dominate the tier prior.
-const MAX_COVERAGE_ADJ: f64 = 1.5;
-
-/// Minimum improvement a coverage-only case must clear before it can replace
-/// a Joker that the tier prior considers marginal.
-pub(crate) const COVERAGE_UPGRADE_MARGIN: f64 = 20.0;
 
 pub(crate) fn upgrade_margin(worst_score: i32) -> i32 {
     if worst_score >= STRONG_JOKER_SCORE {

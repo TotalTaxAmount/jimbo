@@ -3,17 +3,21 @@
 use balatro_types::Ante;
 use log::{debug, info};
 
-use balatro_rs::{game::Game, joker::Jokers, stage::Stage, voucher::Voucher};
+use balatro_rs::{
+    game::Game,
+    joker::Jokers,
+    stage::Stage,
+    voucher::{Voucher, Vouchers},
+};
 
 use super::consumables::{
-    best_direct_consumable, best_primary_planet, best_shop_consumable_use, card_keep_value,
-    consumable_keep_value, use_reason, worst_sellable_consumable,
+    best_direct_consumable_t5, best_primary_planet_t5, best_shop_consumable_use_t5,
+    card_keep_value, consumable_keep_value, use_reason, worst_sellable_consumable,
 };
-use super::evaluation::evaluate_build;
+use super::evaluation::{COVERAGE_UPGRADE_MARGIN, evaluate_build, projected_coverage_adj};
 use super::jokers::{
-    COVERAGE_UPGRADE_MARGIN, MIN_JOKER_SCORE, coverage_adj, has_joker, joker_base_score,
-    joker_fits, joker_purchase_gain, joker_score, joker_upgrade_sell, unusable_joker_index,
-    worst_non_negative_joker,
+    MIN_JOKER_SCORE, coverage_adj, has_joker, joker_base_score, joker_fits, joker_purchase_gain,
+    joker_score, joker_upgrade_sell, unusable_joker_index, worst_non_negative_joker,
 };
 use super::packs::{PackCandidate, best_core_pack_candidate, best_pack_candidate};
 use super::suits::primary_suit;
@@ -169,11 +173,11 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
             game.shop.packs[candidate.index].effective_cost(game.vouchers.discount_pct()),
             candidate.score
         )),
-        best_direct_consumable(game, luxury),
+        best_direct_consumable_t5(game, luxury),
     );
 
     // 1. Spend held consumables so their slots can be refilled.
-    if let Some(index) = best_shop_consumable_use(game) {
+    if let Some(index) = best_shop_consumable_use_t5(game) {
         let consumable = &game.consumables[index];
         info!(
             "shop: use {} #{} ({}); money {}",
@@ -227,7 +231,7 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
     }
 
     // 4. Focus-hand Planets: cheap, permanent scaling of the hand we play.
-    if let Some((index, value)) = best_primary_planet(game, core)
+    if let Some((index, value)) = best_primary_planet_t5(game, core)
         && let Some(action) = buy_consumable_or_make_room(game, index, value)
     {
         return Some(action);
@@ -267,7 +271,7 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
     }
 
     // 8. Other direct consumables.
-    if let Some((index, value)) = best_direct_consumable(game, luxury)
+    if let Some((index, value)) = best_direct_consumable_t5(game, luxury)
         && let Some(action) = buy_consumable_or_make_room(game, index, value)
     {
         return Some(action);
@@ -353,12 +357,36 @@ pub(crate) fn best_voucher(game: &Game, floor: usize) -> Option<usize> {
         .enumerate()
         .filter(|(_, offer)| !offer.owned && !game.vouchers.has(offer.item))
         .filter_map(|(index, offer)| {
-            let cost = offer.effective_cost(game.vouchers.discount_pct());
-            affordable(cost, game.money, floor).then_some((voucher_score(game, offer.item), index))
+            // Vouchers are never discounted, and cannot be bought into debt.
+            let cost = offer.effective_cost(0);
+            if !affordable(cost, game.money, floor) {
+                return None;
+            }
+            let base = voucher_score(game, offer.item);
+            if base < 60 {
+                return None;
+            }
+            let utility = voucher_utility(game, offer.item, game.money.saturating_sub(cost));
+            (utility >= 60.0).then_some((utility, index))
         })
-        .filter(|(score, _)| *score >= 60)
-        .max_by_key(|(score, _)| *score)
+        .max_by(|(left_utility, left_index), (right_utility, right_index)| {
+            left_utility
+                .total_cmp(right_utility)
+                .then_with(|| right_index.cmp(left_index))
+        })
         .map(|(_, index)| index)
+}
+
+/// Utility of a voucher: the T3 score plus a bounded coverage contribution
+/// from the projected voucher state.
+fn voucher_utility(game: &Game, voucher: Voucher, cash_after: usize) -> f64 {
+    let mut projected = game.clone();
+    let mut owned = game.vouchers.owned().to_vec();
+    if !owned.contains(&voucher) {
+        owned.push(voucher);
+    }
+    projected.vouchers = Vouchers::from_owned(owned);
+    voucher_score(game, voucher) as f64 + projected_coverage_adj(game, &projected, cash_after)
 }
 
 pub(crate) fn voucher_score(game: &Game, voucher: Voucher) -> u8 {
@@ -517,7 +545,14 @@ fn hologram_playing_card(game: &Game, floor: usize) -> Option<usize> {
                 return None;
             }
             let suit_bonus = if offer.item.suit == primary { 20 } else { 0 };
-            Some((index, card_keep_value(&offer.item) + suit_bonus))
+            let mut projected = game.clone();
+            projected.deck.push(offer.item);
+            let coverage =
+                projected_coverage_adj(game, &projected, game.money.saturating_sub(cost));
+            Some((
+                index,
+                card_keep_value(&offer.item) + suit_bonus + coverage.round() as i32,
+            ))
         })
         .max_by_key(|(index, value)| (*value, *index))
         .map(|(index, _)| index)

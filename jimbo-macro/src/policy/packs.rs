@@ -3,6 +3,7 @@
 use balatro_rs::{
     card::{Card, Edition},
     game::Game,
+    joker::Jokers,
     pack::{PackCategory, PackContent, PackSize},
 };
 use balatro_types::Ante;
@@ -10,7 +11,10 @@ use balatro_types::Ante;
 use super::consumables::{
     card_keep_value, planet_score, spectral_score, spectral_targets, tarot_score, tarot_targets,
 };
-use super::jokers::{MIN_JOKER_SCORE, has_joker, joker_fits, joker_purchase_gain, joker_score};
+use super::evaluation::projected_coverage_adj;
+use super::jokers::{
+    MIN_JOKER_SCORE, coverage_adj, has_joker, joker_fits, joker_purchase_gain, joker_score,
+};
 use super::shop::affordable;
 use super::suits::{is_flush_run, primary_suit};
 use crate::MacroAction;
@@ -156,7 +160,7 @@ pub(crate) fn pack_score(game: &Game, category: PackCategory, size: PackSize) ->
 
 /// One pack pick: the score and the legal target positions it needs.
 struct PackChoice {
-    score: i32,
+    score: f64,
     targets: Vec<usize>,
 }
 
@@ -227,14 +231,40 @@ fn playing_card_value(game: &Game, card: &Card) -> Option<i32> {
 
 /// Content value plus a concrete, legal target set for the open pack.
 fn pack_content_choice(game: &Game, content: &PackContent) -> Option<PackChoice> {
-    let base = pack_content_base(game, content)?;
+    let base = pack_content_base(game, content)? as f64;
+    let coverage = match content {
+        PackContent::Joker(joker) => {
+            let mut lineup: Vec<&Jokers> = game.jokers.iter().collect();
+            lineup.push(joker);
+            let mut fresh = vec![false; lineup.len()];
+            if let Some(last) = fresh.last_mut() {
+                *last = true;
+            }
+            coverage_adj(game, &lineup, game.money, &fresh)
+        }
+        PackContent::Planet(planet) => {
+            let mut projected = game.clone();
+            projected.planetarium.level_up(planet.hand_rank());
+            projected_coverage_adj(game, &projected, game.money)
+        }
+        PackContent::PlayingCard(card) => {
+            if !deck_has_room(game) {
+                0.0
+            } else {
+                let mut projected = game.clone();
+                projected.deck.push(*card);
+                projected_coverage_adj(game, &projected, game.money)
+            }
+        }
+        PackContent::Tarot(_) | PackContent::Spectral(_) => 0.0,
+    };
     let (targets, bonus) = match content {
         PackContent::Tarot(tarot) => tarot_targets(game, *tarot)?,
         PackContent::Spectral(spectral) => spectral_targets(game, *spectral)?,
         _ => (Vec::new(), 0),
     };
     Some(PackChoice {
-        score: base + bonus,
+        score: base + coverage + bonus as f64,
         targets,
     })
 }
@@ -245,7 +275,7 @@ pub(crate) fn pack_action(game: &Game) -> Option<MacroAction> {
     if open.picks_remaining == 0 {
         return Some(MacroAction::SkipPack);
     }
-    let mut best: Option<(i32, usize, Vec<usize>)> = None;
+    let mut best: Option<(f64, usize, Vec<usize>)> = None;
     for (index, content) in open.contents.iter().enumerate() {
         let Some(choice) = pack_content_choice(game, content) else {
             continue;
@@ -256,7 +286,7 @@ pub(crate) fn pack_action(game: &Game) -> Option<MacroAction> {
         }
     }
     match best {
-        Some((score, index, targets)) if score > 0 => {
+        Some((score, index, targets)) if score > 0.0 => {
             Some(MacroAction::PickPackCard { index, targets })
         }
         _ => Some(MacroAction::SkipPack),

@@ -63,6 +63,33 @@ struct JokerEffect {
 /// hand. A fresh deck should not be valued at a theoretical Flush Five.
 const RELIABLE_AVAILABILITY: f64 = 0.6;
 
+/// Weight of one full coverage unit relative to Teacher 3 tier points.
+/// Coverage is a bounded tie-break/filter, not the sole ranker.
+pub(crate) const COVERAGE_WEIGHT: f64 = 40.0;
+
+/// Clamp a coverage delta before weighting so one rare high hand cannot
+/// dominate the tier prior.
+pub(crate) const MAX_COVERAGE_ADJ: f64 = 1.5;
+
+/// Minimum weighted coverage improvement a coverage-only case must clear
+/// before it can replace something the tier prior considers marginal.
+pub(crate) const COVERAGE_UPGRADE_MARGIN: f64 = 20.0;
+
+/// Bounded difference between two coverage estimates, in coverage units.
+pub(crate) fn coverage_delta_between(before: &BuildEstimate, after: &BuildEstimate) -> f64 {
+    if !before.finite() || !after.finite() {
+        return 0.0;
+    }
+    (after.coverage - before.coverage).clamp(-MAX_COVERAGE_ADJ, MAX_COVERAGE_ADJ)
+}
+
+/// Coverage contribution of a projected visible state, in tier-point units.
+pub(crate) fn projected_coverage_adj(game: &Game, projected: &Game, cash_after: usize) -> f64 {
+    let before = evaluate_build(game, game.money);
+    let after = evaluate_build(projected, cash_after);
+    coverage_delta_between(&before, &after) * COVERAGE_WEIGHT
+}
+
 /// Evaluate the current build (owned Jokers only) against the next target.
 pub(crate) fn evaluate_build(game: &Game, cash: usize) -> BuildEstimate {
     evaluate_lineup(game, &game.jokers, cash)
