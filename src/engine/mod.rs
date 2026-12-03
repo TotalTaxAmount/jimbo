@@ -325,7 +325,16 @@ impl Engine {
         let jokers: Vec<String> = before
             .jokers
             .iter()
-            .map(|joker| format!("{}#{} {:?}", joker.id(), joker.instance_id(), joker.state()))
+            .map(|joker| {
+                format!(
+                    "{}#{} edition={:?} stickers={:?} {:?}",
+                    joker.id(),
+                    joker.instance_id(),
+                    joker.edition(),
+                    joker.stickers(),
+                    joker.state()
+                )
+            })
             .collect();
         warn!(
             "shadow mismatch: predicted {:.2} ({}..{}) / {:+.2}$, actual {actual_score} / {actual_money:+}$; blind={:?}; boss={:?}; target={}; score={}; ante={:?}; round={}; jokers={jokers:?}; order={:?}; fallback={:?}; hand_order={:?}",

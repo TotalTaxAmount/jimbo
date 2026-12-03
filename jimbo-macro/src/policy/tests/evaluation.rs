@@ -10,7 +10,7 @@ use balatro_rs::{
 };
 use balatro_types::{Ante, BossBlind};
 
-use balatro_rs::joker::HalfJoker;
+use balatro_rs::joker::{BaseballCard, CardSharp, HalfJoker};
 
 fn game() -> Game {
     let mut game = Game::new(Config::new());
@@ -199,4 +199,48 @@ fn half_joker_only_scores_with_a_small_hand() {
     game.config.available = 8;
     let large = evaluate_lineup(&game, &[Jokers::HalfJoker(HalfJoker::default())], 4);
     assert!(small.best_score > large.best_score);
+}
+
+#[test]
+fn baseball_multiplies_uncommon_joker_at_its_position() {
+    let mut game = game();
+    game.total_hands_played = 2;
+    let sharp = Jokers::CardSharp(CardSharp::default());
+    let baseball = Jokers::BaseballCard(BaseballCard::default());
+
+    let without = evaluate_lineup(&game, std::slice::from_ref(&sharp), 4);
+    let with = evaluate_lineup(&game, &[sharp, baseball], 4);
+    assert!(with.best_score > without.best_score);
+    assert!((with.best_score / without.best_score - 1.5).abs() < 1e-9);
+}
+
+#[test]
+fn baseball_stacks_per_owned_card() {
+    let mut game = game();
+    game.total_hands_played = 2;
+    let sharp = Jokers::CardSharp(CardSharp::default());
+    let baseball = Jokers::BaseballCard(BaseballCard::default());
+
+    let without = evaluate_lineup(&game, std::slice::from_ref(&sharp), 4);
+    let with_two = evaluate_lineup(&game, &[sharp, baseball.clone(), baseball], 4);
+    assert!((with_two.best_score / without.best_score - 2.25).abs() < 1e-9);
+}
+
+#[test]
+fn baseball_does_not_multiply_common_jokers() {
+    let game = game();
+    let common = Jokers::TheJoker(TheJoker::default());
+    let baseball = Jokers::BaseballCard(BaseballCard::default());
+
+    let without = evaluate_lineup(&game, std::slice::from_ref(&common), 4);
+    let with = evaluate_lineup(&game, &[common, baseball], 4);
+    assert_eq!(with.best_score, without.best_score);
+}
+
+#[test]
+fn baseball_is_neutral_on_its_own() {
+    let game = game();
+    let plain = evaluate_lineup(&game, &[], 4);
+    let only = evaluate_lineup(&game, &[Jokers::BaseballCard(BaseballCard::default())], 4);
+    assert_eq!(only.best_score, plain.best_score);
 }

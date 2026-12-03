@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use balatro_rs::{
     card::{Card, Edition},
     game::Game,
-    joker::Jokers,
+    joker::{Jokers, Rarity},
     rank::HandRank,
     stage::{Blind, Stage},
 };
@@ -458,6 +458,21 @@ fn joker_effect(
             .saturating_mul(3);
         let growth = (0.02 * remaining_blinds as f64).min(0.25);
         effect.xmult *= 1.0 + growth;
+    }
+
+    // Baseball Card is a Joker-on-Joker pass: each Uncommon Joker gets one
+    // X1.5 Mult per owned Baseball Card at that Uncommon Joker's position.
+    // Baseball itself is Rare, so it never multiplies its own effect.
+    let baseballs = lineup
+        .iter()
+        .filter(|other| {
+            matches!(other, Jokers::BaseballCard(_)) && !game.is_joker_debuffed(other.instance_id())
+        })
+        .count();
+    if baseballs > 0 && joker.rarity() == Rarity::Uncommon {
+        for _ in 0..baseballs {
+            effect.xmult *= 1.5;
+        }
     }
 
     if joker.edition() == Edition::Negative {

@@ -154,9 +154,9 @@ fn joker_role(id: &str) -> JokerRole {
         "j_cavendish" | "j_card_sharp" | "j_blackboard" | "j_hologram" | "j_constellation"
         | "j_triboulet" | "j_yorick" | "j_caino" | "j_photograph" | "j_ramen" | "j_acrobat"
         | "j_drivers_license" | "j_duo" | "j_trio" | "j_family" | "j_order" | "j_tribe"
-        | "j_throwback" | "j_baseball" | "j_stencil" | "j_campfire" | "j_lucky_cat"
-        | "j_steel_joker" | "j_glass" | "j_ancient" | "j_hit_the_road" | "j_loyalty_card"
-        | "j_bloodstone" | "j_vampire" | "j_baron" => JokerRole::XMult,
+        | "j_throwback" | "j_stencil" | "j_campfire" | "j_lucky_cat" | "j_steel_joker"
+        | "j_glass" | "j_ancient" | "j_hit_the_road" | "j_loyalty_card" | "j_bloodstone"
+        | "j_vampire" | "j_baron" => JokerRole::XMult,
 
         "j_green_joker" | "j_spare_trousers" | "j_ride_the_bus" | "j_red_card" | "j_supernova"
         | "j_flash" | "j_fortune_teller" | "j_bootstraps" | "j_swashbuckler" => {
