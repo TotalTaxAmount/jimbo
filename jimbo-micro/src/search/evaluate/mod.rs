@@ -382,6 +382,9 @@ pub(crate) fn choose(stats: &[Stats], roots: &[RootCandidate], epsilon: f64) -> 
 /// same survival-first objective the chooser uses. Each line shows the action,
 /// the actual cards, the score estimate, and the rollout stats.
 pub(crate) fn log_top_lines(roots: &[RootCandidate], stats: &[Stats], chosen: Option<usize>) {
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
     let mut ranked: Vec<usize> = (0..roots.len())
         .filter(|index| stats[*index].trials > 0)
         .collect();

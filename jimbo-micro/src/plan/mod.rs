@@ -329,26 +329,28 @@ impl Micro {
                 compare_scores(&left.candidate.evaluation, &right.candidate.evaluation)
             })
         });
-        if !viable.is_empty() {
-            debug!("top clear lines ({} viable):", viable.len());
-        }
-        for (rank, line) in viable.iter().take(TOP_LINE_LOG_LIMIT).enumerate() {
-            let cards = line
-                .candidate
-                .indices
-                .iter()
-                .map(|index| card_display(&hand[*index]))
-                .collect::<Vec<_>>()
-                .join(" ");
-            debug!(
-                "  #{} play cards={} score~{:.0} ({}..{}) cash=${}",
-                rank + 1,
-                cards,
-                line.candidate.evaluation.score,
-                line.candidate.evaluation.min_score,
-                line.candidate.evaluation.max_score,
-                line.cash
-            );
+        if log::log_enabled!(log::Level::Debug) {
+            if !viable.is_empty() {
+                debug!("top clear lines ({} viable):", viable.len());
+            }
+            for (rank, line) in viable.iter().take(TOP_LINE_LOG_LIMIT).enumerate() {
+                let cards = line
+                    .candidate
+                    .indices
+                    .iter()
+                    .map(|index| card_display(&hand[*index]))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                debug!(
+                    "  #{} play cards={} score~{:.0} ({}..{}) cash=${}",
+                    rank + 1,
+                    cards,
+                    line.candidate.evaluation.score,
+                    line.candidate.evaluation.min_score,
+                    line.candidate.evaluation.max_score,
+                    line.cash
+                );
+            }
         }
 
         // Re-order the two best clearing plays for cash. This is the last-hand
@@ -435,6 +437,7 @@ impl Micro {
         let predicted = if belief_active {
             Some(candidate.evaluation.clone())
         } else {
+            crate::profile::score_calls();
             reordered_game(game, candidate.joker_order.as_deref()).calc_score_pure(&played_cards)
         };
         Plan {
@@ -506,6 +509,7 @@ impl Micro {
                         .map(|index| game.jokers[*index].clone())
                         .collect();
                     let cards: Vec<Card> = best.indices.iter().map(|index| hand[*index]).collect();
+                    crate::profile::score_calls();
                     variant
                         .calc_score_pure_summary(&cards)
                         .unwrap_or_else(|| best.evaluation.clone())
