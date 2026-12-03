@@ -496,6 +496,13 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
 
 fn joker_score_in_lineup(game: &Game, joker: &Jokers, lineup: &[&Jokers]) -> i32 {
     let id = joker.id();
+    if id == "j_riff_raff" {
+        // Riff Raff creates up to two Common Jokers on blind select. It only
+        // pays when there is room for those Jokers after it occupies a slot,
+        // and it scales with the number of remaining empty slots.
+        let empty_after = game.joker_slots().saturating_sub(lineup.len());
+        return (empty_after * 60) as i32;
+    }
     let base = joker_base_score(id);
     if base < MIN_JOKER_SCORE {
         return base;

@@ -21,7 +21,10 @@ pub(crate) use self::evaluation::{
     evaluate_build, evaluate_lineup, evaluate_lineup_with_fresh, next_target,
 };
 #[cfg(test)]
-pub(crate) use self::jokers::{MIN_JOKER_SCORE, coverage_adj, joker_score, joker_state_adj};
+pub(crate) use self::jokers::{
+    MIN_JOKER_SCORE, coverage_adj, joker_purchase_gain, joker_score, joker_state_adj,
+    joker_upgrade_sell,
+};
 #[cfg(test)]
 pub(crate) use self::packs::{
     HOLOGRAM_PLAYING_CARD_SCORE, best_pack, pack_content_base, pack_score,

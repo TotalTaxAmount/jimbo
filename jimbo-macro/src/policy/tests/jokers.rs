@@ -200,3 +200,35 @@ fn negative_jokers_are_not_sold_for_a_marginal_replacement() {
         "a Negative Joker must not be sold for a marginal replacement"
     );
 }
+
+#[test]
+fn riff_raff_requires_slots_after_it_is_bought() {
+    let riff = Jokers::RiffRaff(RiffRaff::default());
+    let empty = shop_game(20);
+    let full = {
+        let mut game = shop_game(20);
+        full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
+        game
+    };
+
+    assert!(joker_purchase_gain(&empty, &riff) > 0);
+    assert_eq!(
+        joker_purchase_gain(&full, &riff),
+        0,
+        "Riff Raff has no room to generate Jokers in a full lineup"
+    );
+}
+
+#[test]
+fn riff_raff_is_not_bought_or_sold_for_when_lineup_is_full() {
+    let mut game = shop_game(40);
+    full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
+    game.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::RiffRaff(RiffRaff::default()),
+        4,
+        false,
+    ));
+
+    assert_eq!(best_joker(&game, INTEREST_FLOOR), None);
+    assert_eq!(joker_upgrade_sell(&game, INTEREST_FLOOR), None);
+}

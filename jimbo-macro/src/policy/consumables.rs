@@ -591,7 +591,12 @@ pub(crate) fn tarot_targets(game: &Game, tarot: Tarot) -> Option<(Vec<usize>, i3
             let mut best = None;
             for destination in 0..cards.len() {
                 for source in 0..cards.len() {
-                    if destination == source {
+                    if destination >= source {
+                        // The client resolves Death left-to-right in hand
+                        // order: the left selected card is overwritten by the
+                        // right one. Selection is stored as a set, so targets
+                        // above the source would be silently reversed. Only
+                        // propose a destination that precedes the source.
                         continue;
                     }
                     let src = &cards[source];

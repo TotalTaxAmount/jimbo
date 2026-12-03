@@ -140,6 +140,12 @@ fn blind_consumable_skips_a_dead_fool() {
 #[test]
 fn blind_consumable_prefers_death_over_weaker_target_tarots() {
     let mut game = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
+    // Death only targets a destination left of its source; make the left card
+    // the weak one so the effect is genuinely positive.
+    game.available = Available::from_cards(vec![
+        (Card::new(Value::Two, Suit::Club), false),
+        (Card::new(Value::Ace, Suit::Heart), false),
+    ]);
     game.consumables = vec![
         Consumable::Tarot(Tarot::Star),
         Consumable::Tarot(Tarot::Death),

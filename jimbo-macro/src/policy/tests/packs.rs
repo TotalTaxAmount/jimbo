@@ -379,3 +379,26 @@ fn imported_pack_cost_is_not_discounted_again() {
     );
     assert!(!matches!(shop_action(&game), Some(MacroAction::BuyPack(_))));
 }
+
+#[test]
+fn death_never_targets_a_right_hand_card_as_destination() {
+    // A strong Ace to the left of a weak Two is tempting to copy left-to-right,
+    // but the client resolves Death in hand order: left is overwritten by
+    // right. Only a destination before its source is legal/faithful here.
+    let mut game = game_with_hand(vec![
+        (Value::Ace, Suit::Spade),
+        (Value::Two, Suit::Club),
+        (Value::Five, Suit::Heart),
+    ]);
+    open_pack(&mut game, vec![PackContent::Tarot(Tarot::Death)], 1);
+
+    let action = pack_action(&game).expect("Death is useful");
+    let MacroAction::PickPackCard { targets, .. } = action else {
+        panic!("expected a pack pick");
+    };
+    assert_eq!(targets.len(), 2);
+    assert!(
+        targets[0] < targets[1],
+        "destination must precede source: {targets:?}"
+    );
+}
