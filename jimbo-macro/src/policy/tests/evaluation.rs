@@ -244,3 +244,19 @@ fn baseball_is_neutral_on_its_own() {
     let only = evaluate_lineup(&game, &[Jokers::BaseballCard(BaseballCard::default())], 4);
     assert_eq!(only.best_score, plain.best_score);
 }
+
+#[test]
+fn coverage_blend_rewards_a_baseball_boosted_uncommon() {
+    let mut game = game();
+    game.total_hands_played = 2;
+    let sharp = Jokers::CardSharp(CardSharp::default());
+    let baseball = Jokers::BaseballCard(BaseballCard::default());
+
+    let without = evaluate_lineup(&game, std::slice::from_ref(&sharp), 4);
+    let with = evaluate_lineup(&game, &[sharp.clone(), baseball], 4);
+    assert!(with.coverage > without.coverage);
+
+    let lineup = [&sharp];
+    let adj = coverage_adj(&game, &lineup, 4, &[false]);
+    assert!(adj > 0.0, "a real coverage improvement must be positive");
+}

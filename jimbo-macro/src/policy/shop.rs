@@ -3,7 +3,7 @@
 use balatro_types::Ante;
 use log::{debug, info};
 
-use balatro_rs::{game::Game, stage::Stage, voucher::Voucher};
+use balatro_rs::{game::Game, joker::Jokers, stage::Stage, voucher::Voucher};
 
 use super::consumables::{
     best_direct_consumable, best_primary_planet, best_shop_consumable_use, card_keep_value,
@@ -11,8 +11,9 @@ use super::consumables::{
 };
 use super::evaluation::evaluate_build;
 use super::jokers::{
-    MIN_JOKER_SCORE, has_joker, joker_fits, joker_purchase_gain, joker_score, joker_upgrade_sell,
-    unusable_joker_index, worst_non_negative_joker,
+    COVERAGE_UPGRADE_MARGIN, MIN_JOKER_SCORE, coverage_adj, has_joker, joker_base_score,
+    joker_fits, joker_purchase_gain, joker_score, joker_upgrade_sell, unusable_joker_index,
+    worst_non_negative_joker,
 };
 use super::packs::{PackCandidate, best_core_pack_candidate, best_pack_candidate};
 use super::suits::primary_suit;
@@ -434,24 +435,37 @@ pub(crate) fn best_shop_joker_score(game: &Game, floor: usize) -> Option<(i32, u
 
 pub(crate) fn best_joker(game: &Game, floor: usize) -> Option<usize> {
     let discount = game.vouchers.discount_pct();
-    game.shop
-        .jokers
-        .iter()
-        .enumerate()
-        .filter_map(|(index, offer)| {
-            let cost = offer.effective_cost(discount);
-            let score = joker_score(game, &offer.item);
-            if score < MIN_JOKER_SCORE
-                || !affordable(cost, game.money, floor)
-                || !joker_fits(game, &offer.item)
-            {
-                return None;
-            }
-            let gain = joker_purchase_gain(game, &offer.item);
-            (gain >= MIN_JOKER_SCORE).then_some((gain - cost.min(20) as i32, index))
-        })
-        .max_by_key(|(score, index)| (*score, *index))
-        .map(|(_, index)| index)
+    let mut best: Option<(f64, usize)> = None;
+    for (index, offer) in game.shop.jokers.iter().enumerate() {
+        let new = &offer.item;
+        let cost = offer.effective_cost(discount);
+        if joker_base_score(new.id()) < MIN_JOKER_SCORE || !affordable(cost, game.money, floor) {
+            continue;
+        }
+        let tier_gain = joker_purchase_gain(game, new);
+        let mut lineup: Vec<&Jokers> = game.jokers.iter().collect();
+        lineup.push(new);
+        let mut fresh = vec![false; lineup.len()];
+        if let Some(last) = fresh.last_mut() {
+            *last = true;
+        }
+        let coverage_adj = coverage_adj(game, &lineup, game.money.saturating_sub(cost), &fresh);
+        let utility = tier_gain as f64 + coverage_adj;
+        let net = utility - cost.min(20) as f64;
+        if tier_gain < MIN_JOKER_SCORE && coverage_adj < COVERAGE_UPGRADE_MARGIN {
+            continue;
+        }
+        if utility < MIN_JOKER_SCORE as f64 || !joker_fits(game, new) {
+            continue;
+        }
+        let better = best.as_ref().is_none_or(|(best_net, best_index)| {
+            net > *best_net || (net == *best_net && index < *best_index)
+        });
+        if better {
+            best = Some((net, index));
+        }
+    }
+    best.map(|(_, index)| index)
 }
 
 /// Search for improvement even with a nominally full lineup. Late antes

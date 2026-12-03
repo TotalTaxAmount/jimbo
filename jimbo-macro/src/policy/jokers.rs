@@ -8,6 +8,7 @@ use balatro_rs::{
 };
 use balatro_types::Ante;
 
+use super::evaluation::{evaluate_build, evaluate_lineup_with_fresh};
 use super::shop::affordable;
 use super::suits::{
     ALL_PLANETS, hand_contains, hand_share, hand_trigger_share, primary_hand, suit_share,
@@ -22,6 +23,18 @@ const JOKER_UPGRADE_MARGIN: i32 = 15;
 
 /// Above this score a current Joker counts as strong.
 const STRONG_JOKER_SCORE: i32 = 200;
+
+/// Weight of one full coverage unit relative to Teacher 3 tier points.
+/// Coverage is a bounded tie-break/filter, not the sole ranker.
+const COVERAGE_WEIGHT: f64 = 40.0;
+
+/// Clamp a coverage delta before weighting so one rare high hand cannot
+/// dominate the tier prior.
+const MAX_COVERAGE_ADJ: f64 = 1.5;
+
+/// Minimum improvement a coverage-only case must clear before it can replace
+/// a Joker that the tier prior considers marginal.
+pub(crate) const COVERAGE_UPGRADE_MARGIN: f64 = 20.0;
 
 pub(crate) fn upgrade_margin(worst_score: i32) -> i32 {
     if worst_score >= STRONG_JOKER_SCORE {
@@ -81,7 +94,7 @@ pub(crate) fn joker_upgrade_sell(game: &Game, floor: usize) -> Option<usize> {
     let before: Vec<&Jokers> = game.jokers.iter().collect();
     let baseline = lineup_score(game, &before);
     let discount = game.vouchers.discount_pct();
-    let mut best: Option<(i32, usize, usize)> = None;
+    let mut best: Option<(f64, usize, usize)> = None;
     for (old_index, old) in game.jokers.iter().enumerate() {
         if old.edition() == Edition::Negative {
             continue;
@@ -96,17 +109,32 @@ pub(crate) fn joker_upgrade_sell(game: &Game, floor: usize) -> Option<usize> {
             .collect();
         for (offer_index, offer) in game.shop.jokers.iter().enumerate() {
             let new = &offer.item;
+            let cost = offer.effective_cost(discount);
             if joker_fits(game, new)
                 || joker_base_score(new.id()) < MIN_JOKER_SCORE
-                || !affordable(offer.effective_cost(discount), cash, floor)
+                || !affordable(cost, cash, floor)
             {
                 continue;
             }
             after.push(new);
-            let gain = lineup_score(game, &after) - baseline;
+            let tier_gain = lineup_score(game, &after) - baseline;
+            let mut fresh = vec![false; after.len()];
+            if let Some(last) = fresh.last_mut() {
+                *last = true;
+            }
+            let coverage_adj = coverage_adj(game, &after, cash.saturating_sub(cost), &fresh);
             after.pop();
-            let net = gain - offer.effective_cost(discount).min(20) as i32;
-            if gain >= margin && best.is_none_or(|b| (net, old_index, offer_index) > b) {
+            let utility = tier_gain as f64 + coverage_adj;
+            let net = utility - cost.min(20) as f64;
+            let tier_ok = tier_gain >= margin;
+            let coverage_ok = coverage_adj >= COVERAGE_UPGRADE_MARGIN;
+            let better = best
+                .as_ref()
+                .is_none_or(|(best_net, best_old, best_offer)| {
+                    net > *best_net
+                        || (net == *best_net && (old_index, offer_index) < (*best_old, *best_offer))
+                });
+            if (tier_ok || coverage_ok) && utility >= margin as f64 && better {
                 best = Some((net, old_index, offer_index));
             }
         }
@@ -120,6 +148,24 @@ pub(crate) fn joker_purchase_gain(game: &Game, joker: &Jokers) -> i32 {
     let before = lineup_score(game, &lineup);
     lineup.push(joker);
     lineup_score(game, &lineup) - before
+}
+
+/// Bounded coverage contribution, in Teacher 3 tier-point units. The tier
+/// score remains the primary ranker; coverage can promote or demote near ties
+/// and provide a second reason to replace a marginal Joker.
+pub(crate) fn coverage_adj(
+    game: &Game,
+    lineup: &[&Jokers],
+    cash_after: usize,
+    fresh_offers: &[bool],
+) -> f64 {
+    let before = evaluate_build(game, game.money);
+    let owned: Vec<Jokers> = lineup.iter().map(|joker| (*joker).clone()).collect();
+    let after = evaluate_lineup_with_fresh(game, &owned, cash_after, fresh_offers);
+    if !before.finite() || !after.finite() {
+        return 0.0;
+    }
+    (after.coverage - before.coverage).clamp(-MAX_COVERAGE_ADJ, MAX_COVERAGE_ADJ) * COVERAGE_WEIGHT
 }
 
 fn lineup_score(game: &Game, lineup: &[&Jokers]) -> i32 {
@@ -186,7 +232,7 @@ fn joker_role(id: &str) -> JokerRole {
     }
 }
 
-fn joker_base_score(id: &str) -> i32 {
+pub(crate) fn joker_base_score(id: &str) -> i32 {
     match id {
         // S-tier: run-winning engines, unconditional xMult, boss insurance.
         "j_blueprint" | "j_brainstorm" | "j_cavendish" | "j_triboulet" | "j_yorick"
