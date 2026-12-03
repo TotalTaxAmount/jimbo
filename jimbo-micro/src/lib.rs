@@ -13,6 +13,7 @@ mod candidates;
 mod economy;
 mod order;
 mod plan;
+pub mod profile;
 mod rollout;
 mod search;
 mod worlds;
@@ -218,6 +219,8 @@ impl Micro {
         belief: Option<BeliefHand>,
         intent: Option<BlindIntent>,
     ) -> Plan {
+        #[cfg(feature = "profile")]
+        let _profile_decision = profile::DecisionTimer::start();
         let start = Instant::now();
         // A/B switch: force the exact branch enumeration for internal
         // ranking. Full predictions are exact either way.

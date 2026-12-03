@@ -442,6 +442,7 @@ impl CandidateGenerator {
             // no order to maximise. Keep the card order optimisation (cards
             // are visible) and never return a Joker order.
             let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+            crate::profile::score_calls();
             let current = game.calc_score_pure_summary(&cards)?;
             let (indices, _) = self.best_card_order(game, hand, indices, current, None);
             let cards_len = indices.len();
@@ -945,6 +946,7 @@ impl CandidateGenerator {
         cards: &[Card],
         made: Option<&MadeHandTemplate>,
     ) -> Option<ScoreEvaluation> {
+        crate::profile::score_calls();
         match made {
             Some(made) => game.calc_score_pure_made_summary(cards, made.reordered(cards)),
             None => game.calc_score_pure_summary(cards),

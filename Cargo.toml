@@ -37,6 +37,9 @@ default-run = "jimbo"
 name = "jimbo-env"
 path = "src/bin/jimbo_env/main.rs"
 
+[features]
+micro-profile = ["jimbo-micro/profile"]
+
 [dependencies]
 balatro-rs.workspace = true
 balatro-types.workspace = true

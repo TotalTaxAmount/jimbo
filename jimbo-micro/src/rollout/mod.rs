@@ -167,6 +167,7 @@ pub(crate) fn simulate(
     deadline: Option<Instant>,
 ) -> Option<Trial> {
     let mut sim = game.clone();
+    crate::profile::clone_root_setup();
     sim.deck = Deck::from_cards(world.deck.clone());
     if let Some(hand) = &world.hand {
         sim.available = Available::from_cards(hand.iter().map(|card| (*card, false)).collect());
@@ -185,6 +186,7 @@ pub(crate) fn simulate(
         sim.jokers = jokers.clone();
     }
     sim.register_jokers();
+    crate::profile::clone_registration();
 
     match action.resolve(world.hand.as_deref())? {
         Resolved::Play(cards) => {
@@ -209,6 +211,7 @@ pub(crate) fn policy_value(
     deadline: Option<Instant>,
 ) -> Option<Trial> {
     let mut sim = game.clone();
+    crate::profile::clone_continuation_entry();
     sim.reseed(seed);
     policy_loop(&mut sim, generator, strategy, deadline)
 }
@@ -231,6 +234,7 @@ fn policy_loop(
     let reserve_ids: HashSet<usize> = reserve.iter().copied().collect();
 
     for _ in 0..MAX_POLICY_STEPS {
+        crate::profile::policy_steps();
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Some(Trial::terminal(
                 TrialStatus::Deadline,
@@ -364,12 +368,14 @@ pub(crate) fn select_cards(game: &mut Game, selected: &[Card]) {
 
 /// Greedy rollout policy: play the subset with the highest expected score.
 fn best_play(game: &Game, hand: &[Card]) -> Option<(Vec<Card>, f64)> {
+    crate::profile::best_play_calls();
     let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
     let mut best: Option<(f64, Vec<Card>)> = None;
 
     for count in 1..=max_cards {
         for selection in (0..hand.len()).combinations(count) {
             let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
+            crate::profile::score_calls();
             if let Some(evaluation) = game.calc_score_pure_summary(&cards)
                 && best
                     .as_ref()

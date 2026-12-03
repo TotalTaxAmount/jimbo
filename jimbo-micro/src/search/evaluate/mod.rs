@@ -163,6 +163,7 @@ impl Micro {
         let jobs: Vec<(usize, usize)> = (0..worlds.len())
             .flat_map(|world| (0..roots.len()).map(move |root| (root, world)))
             .collect();
+        crate::profile::evaluate_jobs(jobs.len() as u64);
         let admitted: Vec<AtomicU8> = (0..worlds.len()).map(|_| AtomicU8::new(0)).collect();
         let run_job = |job: &(usize, usize)| -> Option<(usize, usize, Trial)> {
             let (root, world) = *job;
@@ -194,6 +195,12 @@ impl Micro {
             .map(|world| deadline.is_none() || admitted[world].load(Ordering::Acquire) == 1)
             .collect();
         let (stats, report) = aggregate_world_trials(&world_trials, &admitted_flags);
+        crate::profile::evaluate_outcomes(
+            report.incomplete as u64,
+            report.horizon_trials as u64,
+            report.deadline_trials as u64,
+            report.invalid_count as u64,
+        );
         debug!(
             "evaluate: worlds={} admitted={} complete={} incomplete={} rejected={} horizon_trials={} deadline_trials={} invalid_count={} roots={} trials={} took {:.2}s",
             report.requested,

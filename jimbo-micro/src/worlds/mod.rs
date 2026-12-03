@@ -217,8 +217,10 @@ fn score_world_play(
             return None;
         }
         rank.get_or_insert(made.rank);
+        crate::profile::score_calls();
         world.calc_score_pure_made_summary(&cards, made)
     } else {
+        crate::profile::score_calls();
         world.calc_score_pure_summary(&cards)
     }
 }

@@ -34,6 +34,164 @@ mod restore;
 #[cfg(test)]
 mod tests;
 
+/// Feature-gated profiling: counting allocator plus an exit report.
+///
+/// The report goes to stderr so benchmark stdout stays byte-identical when
+/// the feature is enabled. Nothing in this module is compiled without
+/// `micro-profile`.
+#[cfg(feature = "micro-profile")]
+mod profile_report {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static START: OnceLock<Instant> = OnceLock::new();
+    static PRINTED: AtomicBool = AtomicBool::new(false);
+
+    static ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+    static DEALLOCS: AtomicU64 = AtomicU64::new(0);
+    static FREE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    /// Thin `System` wrapper that counts allocations and bytes.
+    pub(super) struct CountingAllocator;
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: delegates to the system allocator with the same layout.
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: delegates to the system allocator with the same layout.
+            let ptr = unsafe { System.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: `ptr` came from this allocator with the same layout.
+            unsafe { System.dealloc(ptr, layout) };
+            DEALLOCS.fetch_add(1, Ordering::Relaxed);
+            FREE_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: `ptr` came from this allocator with the same layout.
+            let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+            if !new_ptr.is_null() {
+                // Count a growable buffer resize as one new allocation plus
+                // one release of the old block.
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+                DEALLOCS.fetch_add(1, Ordering::Relaxed);
+                FREE_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            }
+            new_ptr
+        }
+    }
+
+    /// Prints the report when the process returns from `main`.
+    pub(super) struct ReportGuard;
+
+    impl Drop for ReportGuard {
+        fn drop(&mut self) {
+            emit();
+        }
+    }
+
+    pub(super) fn install() -> ReportGuard {
+        START.get_or_init(Instant::now);
+        ReportGuard
+    }
+
+    /// Print the profile report once.
+    ///
+    /// Exit paths that call `std::process::exit` skip destructors, so they
+    /// call this directly. The `PRINTED` flag keeps the output single-shot.
+    pub(super) fn emit() {
+        if PRINTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let wall = START.get_or_init(Instant::now).elapsed();
+        // Snapshot allocation totals before formatting allocates anything.
+        let allocs = ALLOCS.load(Ordering::Relaxed);
+        let alloc_bytes = ALLOC_BYTES.load(Ordering::Relaxed);
+        let deallocs = DEALLOCS.load(Ordering::Relaxed);
+        let free_bytes = FREE_BYTES.load(Ordering::Relaxed);
+        let micro = jimbo_micro::profile::snapshot();
+        let score = balatro_rs::profile::snapshot();
+
+        eprintln!(
+            "micro-profile: wall={:.2}s decisions={} decision_total={:.2}s p50={:.1}ms p95={:.1}ms p99={:.1}ms max={:.1}ms",
+            wall.as_secs_f64(),
+            micro.decisions,
+            micro.decision_total_ms / 1000.0,
+            micro.decision_p50_ms,
+            micro.decision_p95_ms,
+            micro.decision_p99_ms,
+            micro.decision_max_ms
+        );
+        eprintln!(
+            "micro-profile: calls best_play={} subsets_enumerated={} score_calls={} policy_steps={} evaluate_jobs={}",
+            micro.best_play_calls,
+            micro.subsets_enumerated,
+            micro.score_calls,
+            micro.policy_steps,
+            micro.evaluate_jobs
+        );
+        eprintln!(
+            "micro-profile: worlds incomplete={} horizon_trials={} deadline_trials={} invalid_trials={}",
+            micro.incomplete_worlds,
+            micro.horizon_trials,
+            micro.deadline_trials,
+            micro.invalid_trials
+        );
+        eprintln!(
+            "micro-profile: clones root_setup={} recursive_child={} continuation_entry={} registration={}",
+            micro.clone_root_setup,
+            micro.clone_recursive_child,
+            micro.clone_continuation_entry,
+            micro.clone_registration
+        );
+        eprintln!(
+            "micro-profile: score clones candidate={} probability_branch={} endpoint_pass={} lowhigh attempts={} passes={} failures={} time={:.2}ms exact_requests={} exact_branches={} mc_requests={} score_passes={}",
+            score.clone_candidate_score,
+            score.clone_probability_branch,
+            score.clone_endpoint_pass,
+            score.expected_lowhigh_attempts,
+            score.expected_lowhigh_passes,
+            score.expected_lowhigh_failures,
+            score.expected_lowhigh_ns as f64 / 1_000_000.0,
+            score.exact_requests,
+            score.exact_branches,
+            score.mc_requests,
+            score.score_passes
+        );
+        eprintln!(
+            "micro-profile: alloc allocs={} alloc_bytes={} deallocs={} free_bytes={} live_bytes={}",
+            allocs,
+            alloc_bytes,
+            deallocs,
+            free_bytes,
+            alloc_bytes.saturating_sub(free_bytes)
+        );
+    }
+}
+
+#[cfg(feature = "micro-profile")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: profile_report::CountingAllocator = profile_report::CountingAllocator;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -79,6 +237,8 @@ const SEED_SUITE: [u64; 8] = [
 
 fn main_error(error: impl std::fmt::Display) -> ! {
     eprintln!("bench: {error}");
+    #[cfg(feature = "micro-profile")]
+    profile_report::emit();
     std::process::exit(1)
 }
 
@@ -131,6 +291,8 @@ fn config_fingerprint(path: &Path, cli_debug: &str, micro_debug: &str) -> u64 {
 
 #[tokio::main]
 async fn main() {
+    #[cfg(feature = "micro-profile")]
+    let _profile_guard = profile_report::install();
     let cli = match parse_cli() {
         Ok(cli) => cli,
         Err(error) => main_error(error),
@@ -344,13 +506,19 @@ async fn main() {
                 Err(error) => main_error(error),
             };
             if !matched {
+                #[cfg(feature = "micro-profile")]
+                profile_report::emit();
                 std::process::exit(1);
             }
             return;
         }
         match replay_failure(path, &micro) {
             Ok(true) => return,
-            Ok(false) => std::process::exit(1),
+            Ok(false) => {
+                #[cfg(feature = "micro-profile")]
+                profile_report::emit();
+                std::process::exit(1);
+            }
             Err(error) => main_error(error),
         }
     }
@@ -376,6 +544,8 @@ async fn main() {
                 Err(error) => main_error(error),
             };
             if !matched {
+                #[cfg(feature = "micro-profile")]
+                profile_report::emit();
                 std::process::exit(1);
             }
             return;
@@ -542,6 +712,8 @@ async fn main() {
     }
 
     if failed {
+        #[cfg(feature = "micro-profile")]
+        profile_report::emit();
         std::process::exit(1);
     }
 }

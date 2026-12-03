@@ -3,6 +3,9 @@ name = "jimbo-micro"
 version.workspace = true
 edition.workspace = true
 
+[features]
+profile = ["balatro-rs/profile"]
+
 [dependencies]
 balatro-rs.workspace = true
 balatro-types.workspace = true

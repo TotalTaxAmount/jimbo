@@ -32,6 +32,7 @@ pub(crate) fn evaluate_root(
     seed: u64,
 ) -> Option<Trial> {
     let mut sim = game.clone();
+    crate::profile::clone_root_setup();
     sim.deck = Deck::from_cards(world.deck.clone());
     if let Some(hand) = &world.hand {
         sim.available = balatro_rs::available::Available::from_cards(
@@ -55,6 +56,7 @@ pub(crate) fn evaluate_root(
     // registration time, so a permuted lineup needs a fresh registry. This
     // also gives each rollout its own effect instances.
     sim.register_jokers();
+    crate::profile::clone_registration();
 
     if !apply_action(&mut sim, action, world.hand.as_deref()) {
         return None;
@@ -128,6 +130,7 @@ fn search(
             break;
         }
         let mut sim = game.clone();
+        crate::profile::clone_recursive_child();
         if !apply_action(&mut sim, &action, None) {
             continue;
         }

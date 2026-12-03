@@ -133,6 +133,7 @@ impl CandidateGenerator {
         limit: usize,
         worlds: Option<&ScoringWorlds>,
     ) -> Vec<Candidate> {
+        crate::profile::best_play_calls();
         let mut ranked: Vec<&Candidate> = set.candidates.iter().collect();
         ranked.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
         ranked.truncate(limit);
@@ -159,6 +160,7 @@ impl CandidateGenerator {
         for count in 1..=max_cards {
             selections.extend((0..hand.len()).combinations(count));
         }
+        crate::profile::subsets_enumerated(selections.len() as u64);
 
         let candidates: Vec<Candidate> = if self.can_parallelize(selections.len()) {
             selections
@@ -205,6 +207,7 @@ impl CandidateGenerator {
                     return None;
                 }
                 let rank = made.rank;
+                crate::profile::score_calls();
                 let evaluation = game.calc_score_pure_made_summary(&cards, made)?;
                 (evaluation, Some(rank))
             }
@@ -249,9 +252,11 @@ impl CandidateGenerator {
                         .map(|(evaluation, _)| evaluation),
                     None => {
                         let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
+                        crate::profile::score_calls();
                         game.calc_score_pure_summary(&cards)
                     }
                 };
+                crate::profile::subsets_enumerated(1);
                 if let Some(evaluation) = evaluation {
                     candidates.push(Candidate {
                         indices: selection,
@@ -294,6 +299,7 @@ impl CandidateGenerator {
     /// order it with [`Self::order_candidate`] afterwards; ordering every
     /// candidate is only worthwhile for the final decision.
     pub(crate) fn top_play_unordered(&self, game: &Game, hand: &[Card]) -> Option<Candidate> {
+        crate::profile::best_play_calls();
         let mut candidates = self.enumerate(game, hand);
         candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
         candidates.into_iter().next()
@@ -307,6 +313,7 @@ impl CandidateGenerator {
         hand: &[Card],
         worlds: Option<&ScoringWorlds>,
     ) -> Option<Candidate> {
+        crate::profile::best_play_calls();
         let mut candidates = self.enumerate_any(game, hand, worlds);
         candidates.sort_by(|a, b| compare_scores(&a.evaluation, &b.evaluation));
         candidates.into_iter().next()
@@ -528,6 +535,7 @@ impl CandidateGenerator {
         worlds: Option<&ScoringWorlds>,
     ) -> Option<Candidate> {
         let cards: Vec<Card> = indices.iter().map(|index| hand[*index]).collect();
+        crate::profile::score_calls();
         let current = game.calc_score_pure_summary(&cards)?;
         let (indices, evaluation) = self.best_card_order(game, hand, indices, current, worlds);
         Some(Candidate {

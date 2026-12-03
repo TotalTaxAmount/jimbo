@@ -149,6 +149,7 @@ impl Micro {
                 .seed
                 .wrapping_add((trial as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut sim = game.clone();
+            crate::profile::clone_root_setup();
             sim.deck = balatro_rs::deck::Deck::from_cards(world.deck.clone());
             if let Some(hand) = &world.hand {
                 sim.available =
@@ -167,6 +168,7 @@ impl Micro {
                 sim.jokers = jokers.clone();
             }
             sim.register_jokers();
+            crate::profile::clone_registration();
             match action.resolve(world.hand.as_deref()) {
                 Some(rollout::Resolved::Play(cards)) => {
                     rollout::select_cards(&mut sim, &cards);
@@ -197,6 +199,7 @@ impl Micro {
                 }
             }
             sim.register_jokers();
+            crate::profile::clone_registration();
             rollout::policy_value(&sim, &self.inner, strategy, seed, deadline)
         };
 
@@ -559,6 +562,7 @@ impl Micro {
         let predicted = if belief_active {
             Some(root.evaluation.clone())
         } else {
+            crate::profile::score_calls();
             reordered_game(game, root.order.as_deref()).calc_score_pure(&cards)
         };
         Plan {
