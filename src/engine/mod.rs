@@ -6,6 +6,7 @@ use std::time::Duration;
 use balatro_rs::{
     card::{Card, card_display},
     game::Game,
+    hand::SelectHand,
     stage::Stage,
 };
 use log::{debug, info, warn};
@@ -44,6 +45,27 @@ pub fn score_delta_matches(before: f64, predicted: f64, actual_delta: f64) -> bo
 pub fn score_delta_in_range(before: f64, actual_delta: f64, min: f64, max: f64) -> bool {
     let actual_after = before + actual_delta;
     actual_after >= before + min && actual_after <= before + max
+}
+
+/// Best-effort scoring trace for the play the macro plan intended. Only used
+/// when a shadow mismatch is already being logged; it never affects the run.
+fn predicted_trace(before: &Game, plan: &Plan) -> Vec<String> {
+    if plan.play_count == 0 {
+        return Vec::new();
+    }
+    let hand = before.available.cards();
+    let positions = plan.hand_order.as_ref().unwrap_or(&plan.fallback_play);
+    let cards: Vec<Card> = positions
+        .iter()
+        .take(plan.play_count)
+        .filter_map(|&position| hand.get(position).copied())
+        .collect();
+    let Ok(made) = SelectHand::new(cards).best_hand_with_rules(before.hand_rules()) else {
+        return Vec::new();
+    };
+    let mut game = before.clone();
+    let (_, trace) = game.calc_score_traced(made);
+    trace.0.into_iter().map(|step| step.describe()).collect()
 }
 
 pub struct Engine {
@@ -336,6 +358,7 @@ impl Engine {
                 )
             })
             .collect();
+        let predicted_trace = predicted_trace(before, plan);
         warn!(
             "shadow mismatch: predicted {:.2} ({}..{}) / {:+.2}$, actual {actual_score} / {actual_money:+}$; blind={:?}; boss={:?}; target={}; score={}; ante={:?}; round={}; jokers={jokers:?}; order={:?}; fallback={:?}; hand_order={:?}",
             prediction.score,
@@ -358,6 +381,7 @@ impl Engine {
             "predicted_min": prediction.min_score,
             "predicted_max": prediction.max_score,
             "predicted_money": prediction.money_delta,
+            "predicted_trace": predicted_trace,
             "actual_score": actual_score,
             "actual_money": actual_money,
             "triggers": prediction.triggers,
