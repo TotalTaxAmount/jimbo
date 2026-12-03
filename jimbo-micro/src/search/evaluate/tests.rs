@@ -1,9 +1,13 @@
 use std::collections::HashSet;
 
-use balatro_rs::card::{Card, Suit, Value};
+use balatro_rs::{
+    card::{Card, Suit, Value},
+    deck::Deck,
+    stage::Blind,
+};
 
 use super::*;
-use crate::rollout::Trial;
+use crate::rollout::{RootAction, Trial};
 use crate::test_support::*;
 use crate::worlds::aggregate_evaluations;
 use crate::*;
@@ -68,4 +72,109 @@ fn stats_accumulate_endless_scores_without_truncation() {
     assert_eq!(stats.clears, 1);
     assert_eq!(stats.mean_progress(), (1e40 + 1e17) / 2.0);
     assert_eq!(stats.mean_margin(), 1e40 - 1e38);
+}
+
+fn evaluation(score: f64) -> ScoreEvaluation {
+    ScoreEvaluation {
+        score,
+        money_delta: 0.0,
+        min_score: score,
+        max_score: score,
+        triggers: 0,
+        exact: true,
+        jokers_after: Vec::new(),
+    }
+}
+
+fn evaluation_fixture() -> (Game, Vec<RootCandidate>) {
+    let cards = vec![
+        Card::new(Value::King, Suit::Heart),
+        Card::new(Value::Queen, Suit::Club),
+        Card::new(Value::Nine, Suit::Diamond),
+    ];
+    let mut game = game_with(cards.clone(), Vec::new());
+    game.deck = Deck::from_cards(vec![
+        Card::new(Value::Two, Suit::Spade),
+        Card::new(Value::Three, Suit::Spade),
+        Card::new(Value::Four, Suit::Spade),
+        Card::new(Value::Five, Suit::Spade),
+        Card::new(Value::Six, Suit::Spade),
+        Card::new(Value::Seven, Suit::Spade),
+    ]);
+    game.blind = Some(Blind::Small);
+    game.discards_remaining = 3;
+    game.required_score_override = Some(60.0);
+
+    let play_root = |index: usize, label: &str| RootCandidate {
+        label: label.to_string(),
+        kind: RootKind::Play {
+            indices: vec![index],
+            evaluation: evaluation(40.0),
+        },
+        action: RootAction {
+            play: Some(vec![cards[index]]),
+            discard: None,
+            play_indices: Some(vec![index]),
+            discard_indices: None,
+            joker_order: None,
+        },
+        joint: None,
+    };
+    let roots = vec![
+        play_root(0, "play:king"),
+        play_root(1, "play:queen"),
+        RootCandidate {
+            label: "discard:nine".to_string(),
+            kind: RootKind::Discard { indices: vec![2] },
+            action: RootAction {
+                play: None,
+                discard: Some(vec![cards[2]]),
+                play_indices: None,
+                discard_indices: Some(vec![2]),
+                joker_order: None,
+            },
+            joint: None,
+        },
+    ];
+    (game, roots)
+}
+
+fn assert_same_stats(serial: &[Stats], parallel: &[Stats]) {
+    assert_eq!(serial.len(), parallel.len());
+    for (left, right) in serial.iter().zip(parallel) {
+        assert_eq!(left.trials, right.trials);
+        assert_eq!(left.clears, right.clears);
+        assert_eq!(left.cash_sum.to_bits(), right.cash_sum.to_bits());
+        assert_eq!(left.margin_sum.to_bits(), right.margin_sum.to_bits());
+        assert_eq!(left.progress_sum.to_bits(), right.progress_sum.to_bits());
+    }
+}
+
+#[test]
+fn root_world_parallel_and_serial_evaluate_match() {
+    let (game, roots) = evaluation_fixture();
+    let config = |parallel: bool| jimbo_types::MicroConfig {
+        worlds: 4,
+        search_budget_ms: None,
+        order_budget_ms: None,
+        joint_budget_ms: None,
+        parallel,
+        ..jimbo_types::MicroConfig::default()
+    };
+    let serial_micro = Micro::with_config(config(false));
+    let parallel_micro = Micro::with_config(config(true));
+    let worlds = serial_micro.rollout_worlds(&game, None);
+    assert!(worlds.len() > 1);
+
+    let serial = serial_micro.evaluate(&game, &roots, &worlds);
+    let parallel = parallel_micro.evaluate(&game, &roots, &worlds);
+
+    assert_same_stats(&serial, &parallel);
+    // Unlimited budgets admit every world, so every root keeps the same
+    // paired sample count.
+    assert!(serial.iter().all(|stats| stats.trials == worlds.len()));
+    assert_eq!(
+        choose(&serial, &roots, serial_micro.risk_epsilon),
+        choose(&parallel, &roots, parallel_micro.risk_epsilon)
+    );
 }

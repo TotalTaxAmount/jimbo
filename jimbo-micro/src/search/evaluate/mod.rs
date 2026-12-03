@@ -1,5 +1,6 @@
 //! Rollout evaluation, root selection, and debug logging.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use balatro_rs::{card::card_display, game::Game};
@@ -115,28 +116,6 @@ impl Micro {
                 }),
         )
     }
-    /// Evaluate one complete world. Once a world starts it runs to the end,
-    /// so every root keeps the same paired sample count; the budget only
-    /// decides whether another world starts.
-    fn evaluate_world(
-        &self,
-        game: &Game,
-        roots: &[RootCandidate],
-        world: &World,
-        trial: usize,
-        deadline: Option<Instant>,
-    ) -> Option<Vec<Trial>> {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return None;
-        }
-        // Once a world starts, finish it. The deadline only gates new worlds;
-        // cutting inside a world loses paired samples and wastes the work
-        // already done for the other roots.
-        roots
-            .iter()
-            .map(|root| self.evaluate_root_task(game, root, world, trial, None))
-            .collect()
-    }
     pub(crate) fn evaluate(
         &self,
         game: &Game,
@@ -146,25 +125,34 @@ impl Micro {
         let start = Instant::now();
         let deadline = self.search_budget.map(|budget| start + budget);
 
-        let outcomes: Vec<Option<Vec<Trial>>> = if self.parallel {
-            worlds
-                .par_iter()
-                .enumerate()
-                .map(|(trial, world)| self.evaluate_world(game, roots, world, trial, deadline))
-                .collect()
+        // Each independent (root, world) pair is one job. Jobs are listed
+        // world-major so reductions add each root's trials in world order,
+        // matching the old world-at-a-time accumulation exactly.
+        let jobs: Vec<(usize, usize)> = (0..worlds.len())
+            .flat_map(|world| (0..roots.len()).map(move |root| (root, world)))
+            .collect();
+        let admitted: Vec<AtomicU8> = (0..worlds.len()).map(|_| AtomicU8::new(0)).collect();
+        let run_job = |job: &(usize, usize)| -> Option<(usize, Trial)> {
+            let (root, world) = *job;
+            if !admit_world(&admitted[world], deadline) {
+                return None;
+            }
+            // Once a world is admitted, finish all of its roots. The deadline
+            // only gates new worlds, so every root keeps the same paired
+            // sample count; cutting mid-world would bias the comparison.
+            self.evaluate_root_task(game, &roots[root], &worlds[world], world, None)
+                .map(|trial| (root, trial))
+        };
+
+        let outcomes: Vec<Option<(usize, Trial)>> = if self.parallel {
+            jobs.par_iter().map(run_job).collect()
         } else {
-            worlds
-                .iter()
-                .enumerate()
-                .map(|(trial, world)| self.evaluate_world(game, roots, world, trial, deadline))
-                .collect()
+            jobs.iter().map(run_job).collect()
         };
 
         let mut stats = vec![Stats::default(); roots.len()];
-        for trials in outcomes.into_iter().flatten() {
-            for (index, trial) in trials.into_iter().enumerate() {
-                stats[index].add(trial);
-            }
+        for (root, trial) in outcomes.into_iter().flatten() {
+            stats[root].add(trial);
         }
         debug!(
             "evaluate: worlds={} roots={} trials={} took {:.2}s",
@@ -174,6 +162,35 @@ impl Micro {
             start.elapsed().as_secs_f64()
         );
         stats
+    }
+}
+
+/// Admit a world exactly once. Unlimited budgets admit every world. With a
+/// finite budget the first job to reach a world decides: if the deadline has
+/// passed the world is rejected forever, otherwise it is admitted and every
+/// root runs without further deadline checks.
+///
+/// Serial evaluation visits jobs world-major, so this reproduces the old
+/// "finish each world, then check the deadline" behaviour. Parallel evaluation
+/// may admit several worlds concurrently, so a finite-budget run can complete
+/// a different set of worlds than the serial schedule; each completed world is
+/// still a full, paired sample.
+fn admit_world(state: &AtomicU8, deadline: Option<Instant>) -> bool {
+    if deadline.is_none() {
+        return true;
+    }
+    match state.load(Ordering::Acquire) {
+        1 => true,
+        2 => false,
+        _ => {
+            let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            let next = if expired { 2 } else { 1 };
+            match state.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => !expired,
+                Err(1) => true,
+                Err(_) => false,
+            }
+        }
     }
 }
 
