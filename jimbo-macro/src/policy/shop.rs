@@ -158,7 +158,11 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
         game.joker_slots(),
         game.consumables.len(),
         game.consumable_slots(),
-        best_shop_joker_score(game, core),
+        best_shop_joker_score(game, core).map(|(score, index)| (
+            index,
+            game.shop.jokers[index].effective_cost(game.vouchers.discount_pct()),
+            score
+        )),
         best_pack_candidate(game, luxury).map(|candidate| (
             candidate.index,
             game.shop.packs[candidate.index].effective_cost(game.vouchers.discount_pct()),
