@@ -347,3 +347,35 @@ fn hologram_prioritizes_standard_packs_and_playing_cards() {
     without.shop.packs = game.shop.packs.clone();
     assert_eq!(best_pack(&without, INTEREST_FLOOR), Some(1));
 }
+
+#[test]
+fn imported_pack_cost_is_not_discounted_again() {
+    // Live offers carry the client's reported buy price. Re-applying the
+    // shop-wide discount would make the policy believe a $6 pack costs $4-$5
+    // and try to buy it with $5.
+    let mut game = shop_game(5);
+    game.shop.packs.push(
+        ShopOffer::with_cost(
+            pack(
+                PackCategory::Arcana,
+                vec![PackContent::Tarot(Tarot::Hermit)],
+            ),
+            6,
+            false,
+        )
+        .at_client_index(0),
+    );
+    assert_eq!(
+        game.shop.packs[0].effective_cost(game.vouchers.discount_pct()),
+        6
+    );
+    assert!(!matches!(shop_action(&game), Some(MacroAction::BuyPack(_))));
+
+    // Even with a discount voucher, the imported price is authoritative.
+    game.vouchers = Vouchers::from_owned(vec![Voucher::ClearanceSale]);
+    assert_eq!(
+        game.shop.packs[0].effective_cost(game.vouchers.discount_pct()),
+        6
+    );
+    assert!(!matches!(shop_action(&game), Some(MacroAction::BuyPack(_))));
+}

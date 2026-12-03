@@ -146,9 +146,11 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
     let pressure = reserve.pressure;
 
     debug!(
-        "shop candidates: money={} reserve={} reroll_cost={} free_rerolls={} rerolls={} jokers={}/{} consumables={}/{} best_joker={:?} best_pack={:?} best_consumable={:?}",
+        "shop candidates: money={} debt={} reserve={} discount={} reroll_cost={} free_rerolls={} rerolls={} jokers={}/{} consumables={}/{} best_joker={:?} best_pack={:?} best_consumable={:?}",
         game.money,
+        game.debt,
         core,
+        game.vouchers.discount_pct(),
         game.reroll_cost,
         game.free_rerolls,
         game.rerolls_this_shop,
@@ -157,7 +159,11 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
         game.consumables.len(),
         game.consumable_slots(),
         best_shop_joker_score(game, core),
-        best_pack_candidate(game, luxury).map(|candidate| candidate.score),
+        best_pack_candidate(game, luxury).map(|candidate| (
+            candidate.index,
+            game.shop.packs[candidate.index].effective_cost(game.vouchers.discount_pct()),
+            candidate.score
+        )),
         best_direct_consumable(game, luxury),
     );
 
