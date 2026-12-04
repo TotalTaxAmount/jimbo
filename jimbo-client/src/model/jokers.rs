@@ -217,6 +217,21 @@ fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
             if let Some(value) = ability_number(ability, &["extra"]) {
                 state.aux = value;
             }
+            // A zero counter is ambiguous only when the payload has no
+            // display value. Surface a stale exporter/client instead of
+            // silently scoring Fortune Teller as +0.
+            if info.key == "j_fortune_teller"
+                && state.counter == 0.0
+                && !info
+                    .value
+                    .effect
+                    .as_deref()
+                    .is_some_and(|effect| effect.contains("Currently"))
+            {
+                warn!(
+                    "Fortune Teller current Mult is missing; rebuild/reload the balatrobot exporter or expose value.effect"
+                );
+            }
         }
         "j_constellation" | "j_vampire" | "j_hologram" | "j_lucky_cat" | "j_glass" | "j_ramen" => {
             // `x_mult` is the live accumulated value; `Xmult` is the stale
