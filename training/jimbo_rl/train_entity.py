@@ -1,9 +1,9 @@
 """Entity-transformer training for value + per-action Q heads.
 
 This path is intentionally **not** behavior cloning. It never reads
-``chosen_action``, ``chosen_action_index``, or ``sample.policy``. The only
-action-side supervision is the counterfactual per-action Q target built from
-``record.search.stats`` (``sample.q``), and it is masked per action. The action
+``chosen_action`` or ``chosen_action_index``. The only action-side supervision
+is the counterfactual per-action Q target built from ``record.search.stats``
+(``sample.q``), and it is masked per action. The action
 tokens come from ``jimbo_rl.policy.encode_action`` so the same interface can be
 used by later online RL with legal actions instead of search-stat actions.
 
@@ -67,8 +67,8 @@ from .schema import (
     DEPTH_MAX_ANTE,
     DEPTH_MIN_ANTE,
 )
-from .train import LABEL_MAPPING, compute_metrics, compute_q_metrics
-from .train import metrics_to_float as _base_metrics_to_float
+from .metrics import LABEL_MAPPING, compute_metrics, compute_q_metrics
+from .metrics import metrics_to_float as _base_metrics_to_float
 
 # --- encoded data -----------------------------------------------------------
 
@@ -235,9 +235,9 @@ def collect_samples(
     *,
     limit: int | None = None,
 ) -> tuple[Sample, ...]:
-    """Yield value/Q samples with policy-target construction disabled."""
+    """Yield value/Q samples with run-level labels."""
 
-    samples = list(iter_samples(runs, include_policy=False))
+    samples = list(iter_samples(runs))
     if limit is not None:
         if limit < 0:
             raise ValueError("sample limit must be non-negative")

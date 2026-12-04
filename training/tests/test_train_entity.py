@@ -8,7 +8,6 @@ import math
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
 from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,11 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.dataset import RunGroup, Sample, load_runs  # noqa: E402
 from jimbo_rl.entities import EntityVocab  # noqa: E402
-from jimbo_rl.policy import (  # noqa: E402
-    PolicyTarget,
-    QTarget,
-    encode_action,
-)
+from jimbo_rl.policy import QTarget, encode_action  # noqa: E402
 from jimbo_rl.schema import DEPTH_BINS  # noqa: E402
 
 try:  # Torch is optional in this environment.
@@ -49,7 +44,7 @@ if _HAS_TORCH:
     )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v3_sample.jsonl"
+FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v5_sample.jsonl"
 
 
 class _Obs(dict):
@@ -181,7 +176,6 @@ def _sample(
     *,
     observation: _Obs | None = None,
     q: QTarget | None = None,
-    policy: PolicyTarget | None = None,
     win: int = 1,
     depth: int = 3,
     run_id: str = "run-1",
@@ -201,7 +195,6 @@ def _sample(
         depth_label_exact=True,
         end_reason="win",
         is_next_observation=False,
-        policy=policy,
         q=q,
     )
 
@@ -324,13 +317,11 @@ class TrainEntityTests(unittest.TestCase):
         self.assertEqual(components["q_count"], 0.0)
         self.assertEqual(components["q_loss"], 0.0)
 
-    def test_chosen_action_and_policy_do_not_change_loss(self) -> None:
+    def test_chosen_action_does_not_change_loss(self) -> None:
         run_a = _run_with_chosen(0, "CashOut")
         run_b = _run_with_chosen(1, {"BuyJoker": 0})
         samples_a = collect_samples([run_a])
         samples_b = collect_samples([run_b])
-        self.assertIsNone(samples_a[0].policy)
-        self.assertIsNone(samples_b[0].policy)
         self.assertEqual(samples_a[0].q, samples_b[0].q)
 
         data_a = encode_samples(samples_a)
@@ -359,31 +350,6 @@ class TrainEntityTests(unittest.TestCase):
         loss_b, components_b = batch_loss(model, batch_b)
         torch.testing.assert_close(loss_a, loss_b)
         self.assertEqual(components_a, components_b)
-
-        # Even an explicitly attached policy target must be ignored: the
-        # training encoder/loss have no chosen-action input at all.
-        q = samples_a[0].q
-        assert q is not None
-        policy_a = PolicyTarget(
-            action_features=q.action_features,
-            action_mask=q.action_mask,
-            target_probs=(1.0, 0.0),
-            utilities=q.q_win,
-            legal_indices=q.legal_indices,
-            keys=q.keys,
-            chosen_index=0,
-            best_index=0,
-            stage=q.stage,
-        )
-        policy_b = replace(policy_a, target_probs=(0.0, 1.0), chosen_index=1)
-        data_policy_a = encode_samples([replace(samples_a[0], policy=policy_a)])
-        data_policy_b = encode_samples([replace(samples_a[0], policy=policy_b)])
-        batch_policy_a = make_batch(data_policy_a, [0], vocab)
-        batch_policy_b = make_batch(data_policy_b, [0], vocab)
-        loss_policy_a, components_policy_a = batch_loss(model, batch_policy_a)
-        loss_policy_b, components_policy_b = batch_loss(model, batch_policy_b)
-        torch.testing.assert_close(loss_policy_a, loss_policy_b)
-        self.assertEqual(components_policy_a, components_policy_b)
 
     def test_evaluate_reports_q_calibration(self) -> None:
         samples = [_sample(q=_q_target(), step=0), _sample(q=None, step=1)]

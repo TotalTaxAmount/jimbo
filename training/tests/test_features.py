@@ -24,10 +24,15 @@ from jimbo_rl.features import (  # noqa: E402
     STAKE_VARIANTS,
     encode_observation,
 )
-from jimbo_rl.schema import load_jsonl, validate_observation  # noqa: E402
+from jimbo_rl.schema import (  # noqa: E402
+    ante_to_index,
+    index_to_ante,
+    load_jsonl,
+    validate_observation,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v3_sample.jsonl"
+FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v5_sample.jsonl"
 
 try:  # Torch is optional in this environment.
     import torch  # noqa: F401
@@ -37,13 +42,7 @@ except Exception:  # pragma: no cover - depends on the host environment
     _HAS_TORCH = False
 
 if _HAS_TORCH:
-    from jimbo_rl.model import (  # noqa: E402
-        ValueNet,
-        ante_to_index,
-        index_to_ante,
-    )
-    from jimbo_rl.schema import DEPTH_BINS  # noqa: E402
-    from jimbo_rl.train import LABEL_MAPPING  # noqa: E402
+    from jimbo_rl.metrics import LABEL_MAPPING  # noqa: E402
 
 
 def _reverse_mapping(value: Any) -> Any:
@@ -300,9 +299,10 @@ class FeatureTestCase(unittest.TestCase):
     def _micro_names(self) -> list[str]:
         return [name for name in FEATURE_NAMES if name.startswith("micro/")]
 
-    def test_v1_observation_encodes_zero_micro_block(self) -> None:
+    def test_observation_without_micro_context_encodes_zero_block(self) -> None:
         raw = copy.deepcopy(self.records[0].raw["observation"])
-        self.assertEqual(raw["schema_version"], 1)
+        self.assertEqual(raw["schema_version"], 3)
+        self.assertNotIn("micro_context", raw)
         features = encode_observation(raw)
         names = self._micro_names()
         self.assertEqual(len(names), 8)
@@ -425,27 +425,14 @@ class FeatureTestCase(unittest.TestCase):
             self.assertLessEqual(abs(value), FEATURE_CLAMP, name)
 
 
-@unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")
-class ModelTestCase(unittest.TestCase):
-    def test_model_heads_and_expected_ante(self) -> None:
-        model = ValueNet(input_dim=FEATURE_DIM, hidden_sizes=(32,), dropout=0.0)
-        model.eval()
-        features = torch.zeros((2, FEATURE_DIM), dtype=torch.float32)
-        win_logits, depth_logits = model(features)
-        self.assertEqual(tuple(win_logits.shape), (2,))
-        self.assertEqual(DEPTH_BINS, 38)
-        self.assertEqual(tuple(depth_logits.shape), (2, 38))
-        probabilities = model.depth_probabilities(depth_logits)
-        self.assertTrue(torch.allclose(probabilities.sum(dim=-1), torch.ones(2)))
-        expected = model.expected_ante(depth_logits)
-        self.assertTrue(bool(((expected >= 1) & (expected <= 38)).all()))
-
+class DepthMappingTestCase(unittest.TestCase):
     def test_ante_index_round_trip(self) -> None:
         for ante in (1, 7, 38):
             self.assertEqual(ante_to_index(ante), ante - 1)
             self.assertEqual(index_to_ante(ante_to_index(ante)), ante)
             self.assertEqual(index_to_ante(ante - 1), ante)
 
+    @unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")
     def test_label_mapping_uses_full_depth_range(self) -> None:
         depth = LABEL_MAPPING["depth"]
         self.assertEqual(depth["min_ante"], 1)

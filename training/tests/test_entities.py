@@ -28,7 +28,7 @@ from jimbo_rl.entities import (  # noqa: E402
 from jimbo_rl.features import FEATURE_DIM, encode_observation  # noqa: E402
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v3_sample.jsonl"
+FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v5_sample.jsonl"
 
 
 def _raw(record) -> dict:

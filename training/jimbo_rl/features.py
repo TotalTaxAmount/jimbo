@@ -1,6 +1,6 @@
 """Deterministic, versioned observation encoder for the value model.
 
-``encode_observation`` turns one ``jimbo.macro.observation`` v1, v2, or v3
+``encode_observation`` turns one ``jimbo.macro.observation`` v2 or v3
 object into a fixed-size ``list[float]``. The layout is data independent: the
 same block and slot names are emitted for every observation, so ``FEATURE_DIM``
 never changes with the contents of a run.
@@ -11,8 +11,8 @@ the current blind's ``p_clear``/expected cash while a blind is running. These
 are belief-aware planner estimates, not hidden card identities or future draws.
 
 The v3 ``setup`` block appends one-hot run identity at the very end of the
-vector: 15 deck variants followed by 8 stakes. v1/v2 observations have no
-setup fields and therefore encode the defaults Red deck / White stake.
+vector: 15 deck variants followed by 8 stakes. v2 observations have no setup
+fields and therefore encode the defaults Red deck / White stake.
 
 Hidden-information contract
 ---------------------------
@@ -744,7 +744,7 @@ def _encode_micro_context(builder: _Builder, obs: Any) -> None:
 def _encode_run_setup(builder: _Builder, obs: Any) -> None:
     """Encode the v3 deck/stake one-hots.
 
-    v1/v2 observations have no setup fields, so missing values fall back to
+    v2 observations have no setup fields, so missing values fall back to
     Red/White. Unknown values use the same fallback instead of growing the
     vocabulary, which keeps ``FEATURE_DIM`` fixed.
     """

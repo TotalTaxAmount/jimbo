@@ -2,31 +2,31 @@
 
 ``jimbo-env`` owns the run loop and Micro. In ``external`` mode it blocks on
 stdin once per non-blind macro decision and prints one compact JSON object per
-stdout line. This module drives that protocol for four policies:
+stdout line. This module drives that protocol for three policies:
 
 - ``heuristic``: spawn the binary with ``--policy heuristic`` and only collect
   the terminal result. No checkpoint or PyTorch model is loaded.
-- ``model``: spawn the binary with ``--policy external`` and score every
-  decision with a saved :class:`~jimbo_rl.model.ValueNet` pointer policy.
 - ``value``: probe every legal action on a cloned state, score each resulting
-  observation with ``V_win``/``V_depth``, and choose one step of value
-  lookahead.
-- ``q``: score every legal action directly with the per-action Q heads
-  (``q_win`` logit and terminal-ante distribution) and choose one action. No
-  probe is sent; the decision already carries every legal action.
+  observation with the entity transformer's ``V_win``/``V_depth`` heads, and
+  choose one step of value lookahead.
+- ``q``: score every legal action directly with the entity transformer's
+  per-action Q heads (``q_win`` logit and terminal-ante distribution) and
+  choose one action. No probe is sent; the decision already carries every legal
+  action.
 
 Blind stages never reach the external policy, so no blind actions are sent.
-
-``--policy value`` and ``--policy q`` accept both MLP :class:`ValueNet`
-checkpoints and entity-transformer checkpoints; the transformer has no policy
-head, so ``--policy model`` rejects it.
+``--policy value`` and ``--policy q`` both require an explicit ``--checkpoint``
+holding an entity-transformer model and vocabulary.
 
 Run from ``training/``::
 
-    python -m jimbo_rl.closed_loop --policy model --seeds 1 2 3 4 5
-    python -m jimbo_rl.closed_loop --policy value --seeds 1 2 3 4 5
-    python -m jimbo_rl.closed_loop --policy q --seeds 1 2 3 4 5
-    python -m jimbo_rl.closed_loop --policy q --deck Blue --stake Red
+    python -m jimbo_rl.closed_loop --policy heuristic --seeds 1 2 3 4 5
+    python -m jimbo_rl.closed_loop --policy value \
+        --checkpoint runs/entity_transformer/best.pt --seeds 1 2 3 4 5
+    python -m jimbo_rl.closed_loop --policy q \
+        --checkpoint runs/entity_transformer/best.pt --seeds 1 2 3 4 5
+    python -m jimbo_rl.closed_loop --policy q --deck Blue --stake Red \
+        --checkpoint runs/entity_transformer/best.pt
 
 ``--deck``/``--stake`` select the setup for generated runs and are ignored
 with ``--fixture``, which carries its own setup. The env validates the names
@@ -61,21 +61,14 @@ from .entity_transformer import (
     entity_batch_to_tensors,
     load_checkpoint as load_entity_checkpoint,
 )
-from .features import FEATURE_DIM, encode_observation
-from .model import ValueNet, ValueNetConfig
-from .policy import ACTION_FEATURE_DIM, encode_action
+from .policy import encode_action
 from .schema import DEPTH_BINS, DEPTH_MAX_ANTE, DEPTH_MIN_ANTE
-from .train import load_checkpoint, load_model_weights, resolve_device
-
-ScoringModel = ValueNet | EntityTransformer
+from .train_entity import resolve_device
 
 REACH_THRESHOLDS: tuple[int, ...] = (8, 10, 15, 20, 30, 38)
 
 DEFAULT_ENV_BIN = Path("target/release/jimbo-env")
 DEFAULT_CONFIG = Path("datasets/stage3/bench.yaml")
-DEFAULT_CHECKPOINT = Path("datasets/runs/stage3_best_policy.pt")
-DEFAULT_VALUE_CHECKPOINT = Path("datasets/runs/stage3_policy_bc3/best.pt")
-DEFAULT_Q_CHECKPOINT = Path("datasets/runs/stage3_q/best.pt")
 DEFAULT_DECK = "Red"
 DEFAULT_STAKE = "White"
 
@@ -235,86 +228,6 @@ def _legal_positions(decision: Mapping[str, Any], count: int) -> list[int]:
     return positions
 
 
-def _score_decision(
-    model: ValueNet,
-    decision: Mapping[str, Any],
-    device: torch.device,
-) -> tuple[list[float], list[int]]:
-    """Score one decision and return ``(logits, legal_positions)``."""
-
-    if isinstance(model, EntityTransformer):
-        raise ClosedLoopError(
-            "entity-transformer checkpoints have no policy head; use "
-            "--policy q or --policy value"
-        )
-
-    legal = _legal_actions(decision)
-    positions = _legal_positions(decision, len(legal))
-
-    observation = decision.get("observation")
-    if not isinstance(observation, Mapping):
-        raise ClosedLoopError("decision observation is not an object")
-
-    action_rows: list[tuple[float, ...]] = []
-    for entry in legal:
-        row = encode_action(entry)
-        if len(row) != model.config.action_feature_dim:
-            raise ClosedLoopError(
-                f"action feature dim {len(row)} != "
-                f"{model.config.action_feature_dim}"
-            )
-        action_rows.append(row)
-
-    observation_values = encode_observation(observation)
-    if len(observation_values) != model.config.input_dim:
-        raise ClosedLoopError(
-            f"observation feature dim {len(observation_values)} != "
-            f"{model.config.input_dim}"
-        )
-
-    observation_features = torch.tensor(
-        [observation_values], dtype=torch.float32, device=device
-    )
-    action_features = torch.tensor(
-        [action_rows], dtype=torch.float32, device=device
-    )
-    legal_set = set(positions)
-    mask_row = [
-        1.0 if position in legal_set else 0.0
-        for position in range(len(legal))
-    ]
-    mask = torch.tensor(
-        [mask_row],
-        dtype=torch.float32,
-        device=device,
-    )
-
-    with torch.no_grad():
-        hidden = model.encode(observation_features)
-        logits = model.score_actions(
-            hidden, action_features, torch.ones_like(mask)
-        )
-    return logits.squeeze(0).detach().cpu().tolist(), positions
-
-
-def model_action_index(
-    model: ValueNet,
-    decision: Mapping[str, Any],
-    *,
-    device: torch.device,
-    temperature: float = 0.0,
-    rng: random.Random | None = None,
-) -> int:
-    """Choose one positional legal-action index with the policy head."""
-
-    logits, positions = _score_decision(model, decision, device)
-    legal_logits = [logits[position] for position in positions]
-    local_index = choose_action(
-        legal_logits, temperature=temperature, rng=rng
-    )
-    return positions[local_index]
-
-
 # --- one-step value lookahead ------------------------------------------------
 
 
@@ -424,11 +337,12 @@ def _entity_observation_tensors(
         raise ClosedLoopError(f"{context}: {error}") from error
 
 
-def _score_entity_observation_value(
+def _score_observation_value(
     model: EntityTransformer,
     observation: Mapping[str, Any],
     device: torch.device,
-    vocab: EntityVocab | None,
+    *,
+    vocab: EntityVocab | None = None,
 ) -> tuple[float, float]:
     """Return ``(p_win, expected_ante)`` from the entity value heads."""
 
@@ -462,58 +376,8 @@ def _score_entity_observation_value(
     return p_win, expected_ante
 
 
-def _score_observation_value(
-    model: ScoringModel,
-    observation: Mapping[str, Any],
-    device: torch.device,
-    *,
-    vocab: EntityVocab | None = None,
-) -> tuple[float, float]:
-    """Return ``(p_win, expected_ante)`` for one observation."""
-
-    if isinstance(model, EntityTransformer):
-        return _score_entity_observation_value(
-            model, observation, model.device, vocab
-        )
-
-    try:
-        observation_values = encode_observation(observation)
-    except Exception as error:  # noqa: BLE001 - re-raised with context
-        raise ClosedLoopError(
-            f"encode probe observation: {error}"
-        ) from error
-    if len(observation_values) != model.config.input_dim:
-        raise ClosedLoopError(
-            f"probe observation feature dim {len(observation_values)} != "
-            f"{model.config.input_dim}"
-        )
-
-    features = torch.tensor(
-        [observation_values], dtype=torch.float32, device=device
-    )
-    with torch.no_grad():
-        hidden = model.encode(features)
-        win_logits, depth_logits = model.value_heads(hidden)
-        p_win = float(
-            model.win_probability(win_logits).reshape(-1)[0].item()
-        )
-        expected_ante = float(
-            model.expected_ante(depth_logits).reshape(-1)[0].item()
-        )
-
-    if not math.isfinite(p_win) or not 0.0 <= p_win <= 1.0:
-        raise ClosedLoopError(
-            f"value head produced an invalid p_win {p_win!r}"
-        )
-    if not math.isfinite(expected_ante):
-        raise ClosedLoopError(
-            "value head produced a non-finite expected_ante"
-        )
-    return p_win, expected_ante
-
-
 def _score_value_probe(
-    model: ScoringModel,
+    model: EntityTransformer,
     probe: Mapping[str, Any],
     device: torch.device,
     *,
@@ -553,7 +417,7 @@ def _score_value_probe(
 def _load_checkpoint_mapping(
     checkpoint_path: Path, device: torch.device
 ) -> Mapping[str, Any]:
-    """Read a raw checkpoint mapping so entity and MLP schemas can be told apart."""
+    """Read a raw checkpoint mapping before rebuilding the entity model."""
 
     try:
         checkpoint = torch.load(
@@ -572,8 +436,8 @@ def _load_checkpoint_mapping(
 
 def load_entity_model(
     checkpoint_path: Path, device: torch.device
-) -> tuple[EntityTransformer, EntityVocab] | None:
-    """Load an entity-transformer checkpoint, or return ``None`` for an MLP one.
+) -> tuple[EntityTransformer, EntityVocab]:
+    """Load an entity-transformer checkpoint and its vocabulary.
 
     Entity checkpoints carry ``entity_schema_version`` and are rebuilt through
     :func:`jimbo_rl.entity_transformer.load_checkpoint`. The returned model is
@@ -583,7 +447,10 @@ def load_entity_model(
 
     checkpoint = _load_checkpoint_mapping(checkpoint_path, device)
     if "entity_schema_version" not in checkpoint:
-        return None
+        raise ClosedLoopError(
+            f"checkpoint {checkpoint_path} is not an entity-transformer "
+            "checkpoint"
+        )
     del checkpoint  # free the detection copy before rebuilding the model
 
     try:
@@ -610,127 +477,30 @@ def load_entity_model(
     return model, vocab
 
 
-def _load_value_net(
-    checkpoint_path: Path,
-    device: torch.device,
-    *,
-    require_q: bool = False,
-) -> tuple[ValueNet, tuple[str, ...]]:
-    """Load a checkpoint into a ValueNet and return its missing policy keys.
-
-    With ``require_q`` the checkpoint must also carry every Q-head tensor;
-    otherwise loading fails instead of silently scoring random Q weights.
-    """
-
-    try:
-        checkpoint = load_checkpoint(checkpoint_path, device=device)
-    except Exception as error:  # noqa: BLE001 - re-raised with context
-        raise ClosedLoopError(
-            f"load checkpoint {checkpoint_path}: {error}"
-        ) from error
-
-    raw_config = checkpoint.get("model_config")
-    if not isinstance(raw_config, Mapping):
-        raise ClosedLoopError(
-            f"checkpoint {checkpoint_path} has no model_config mapping"
-        )
-    try:
-        model_config = ValueNetConfig.from_dict(raw_config)
-    except Exception as error:  # noqa: BLE001 - re-raised with context
-        raise ClosedLoopError(f"invalid model_config: {error}") from error
-
-    if model_config.input_dim != FEATURE_DIM:
-        raise ClosedLoopError(
-            f"checkpoint input_dim {model_config.input_dim} != "
-            f"observation feature dim {FEATURE_DIM}"
-        )
-    if model_config.action_feature_dim != ACTION_FEATURE_DIM:
-        raise ClosedLoopError(
-            f"checkpoint action_feature_dim "
-            f"{model_config.action_feature_dim} != "
-            f"action feature dim {ACTION_FEATURE_DIM}"
-        )
-
-    model = ValueNet(model_config).to(device)
-    state = checkpoint.get("model_state")
-    if not isinstance(state, Mapping):
-        raise ClosedLoopError(
-            f"checkpoint {checkpoint_path} has no model_state mapping"
-        )
-    try:
-        missing = load_model_weights(model, state, require_q=require_q)
-    except Exception as error:  # noqa: BLE001 - re-raised with context
-        raise ClosedLoopError(
-            f"load model weights from {checkpoint_path}: {error}"
-        ) from error
-
-    model.eval()
-    for parameter in model.parameters():
-        parameter.requires_grad_(False)
-    return model, missing
-
-
-def load_policy_model(
-    checkpoint_path: Path, device: torch.device
-) -> ValueNet:
-    """Load the pointer-policy checkpoint once for all seeds.
-
-    Entity-transformer checkpoints have no policy head and are rejected here;
-    use ``--policy q`` or ``--policy value`` for them.
-    """
-
-    if load_entity_model(checkpoint_path, device) is not None:
-        raise ClosedLoopError(
-            f"checkpoint {checkpoint_path} is an entity-transformer checkpoint "
-            "with no policy head; use --policy q or --policy value"
-        )
-
-    model, missing = _load_value_net(checkpoint_path, device)
-    if missing:
-        raise ClosedLoopError(
-            "checkpoint has no policy-head weights; closed-loop action "
-            f"selection would be random (missing: {', '.join(missing[:5])})"
-        )
-    return model
-
-
 def load_value_model(
     checkpoint_path: Path, device: torch.device
-) -> ValueNet | EntityTransformer:
-    """Load a checkpoint for value lookahead.
+) -> EntityTransformer:
+    """Load an entity-transformer checkpoint for value lookahead.
 
-    MLP checkpoints keep their existing behavior. Entity-transformer
-    checkpoints are rebuilt with their vocab and scored through the entity
-    value heads. A checkpoint without value-head weights fails in weight
-    loading; the policy head is not needed because value mode never uses it.
+    The checkpoint is rebuilt with its vocabulary and scored through the entity
+    value heads. Q-head weights are present in every entity checkpoint but are
+    not used by value mode.
     """
 
-    entity = load_entity_model(checkpoint_path, device)
-    if entity is not None:
-        return entity[0]
-
-    model, _missing = _load_value_net(checkpoint_path, device)
+    model, _vocab = load_entity_model(checkpoint_path, device)
     return model
 
 
 def load_q_model(
     checkpoint_path: Path, device: torch.device
-) -> ValueNet | EntityTransformer:
-    """Load a Q-lookahead checkpoint once for all seeds.
+) -> EntityTransformer:
+    """Load an entity-transformer checkpoint once for Q lookahead.
 
-    Q mode needs the ``q_encoder``/``q_win_head``/``q_depth_head`` weights.
-    A checkpoint without them is rejected instead of scoring random Q values.
-    Policy-head weights are not required. Entity-transformer checkpoints are
-    accepted and rebuilt with their vocab.
+    Q mode uses the per-action ``q_win_head``/``q_depth_head`` weights that are
+    stored in every entity checkpoint.
     """
 
-    entity = load_entity_model(checkpoint_path, device)
-    if entity is not None:
-        return entity[0]
-
-    model, _missing_policy = _load_value_net(
-        checkpoint_path, device, require_q=True
-    )
+    model, _vocab = load_entity_model(checkpoint_path, device)
     return model
 
 
@@ -878,13 +648,19 @@ def _q_scores_from_values(
     return scores
 
 
-def _score_entity_q_decision(
+def _score_q_decision(
     model: EntityTransformer,
     decision: Mapping[str, Any],
     device: torch.device,
-    vocab: EntityVocab | None,
+    *,
+    vocab: EntityVocab | None = None,
 ) -> list[QActionScore]:
-    """Score every legal action of one decision with entity Q heads."""
+    """Score every legal action of one decision with the entity Q heads.
+
+    Only positions marked legal by ``legal_mask`` are returned. ``p_win`` is
+    ``sigmoid(q_win_logit)`` and ``expected_ante`` is
+    ``sum(softmax(q_depth_logits) * ante)`` over terminal antes 1..38.
+    """
 
     legal = _legal_actions(decision)
     positions = _legal_positions(decision, len(legal))
@@ -914,7 +690,7 @@ def _score_entity_q_decision(
         [action_rows], dtype=torch.float32, device=device
     )
     # Every row is a legal-list entry, so all rows are valid inputs. The
-    # separate legal_mask is applied after scoring, as in the MLP path.
+    # separate legal_mask is applied after scoring.
     action_mask = torch.ones(
         (1, len(action_rows)), dtype=torch.bool, device=device
     )
@@ -944,85 +720,7 @@ def _score_entity_q_decision(
     ):
         raise ClosedLoopError("entity Q depth logits have an unexpected shape")
 
-    return _q_scores_from_values(
-        win_rows[0], depth_rows[0], legal, positions
-    )
-
-
-def _score_q_decision(
-    model: ScoringModel,
-    decision: Mapping[str, Any],
-    device: torch.device,
-    *,
-    vocab: EntityVocab | None = None,
-) -> list[QActionScore]:
-    """Score every legal action of one decision with the Q heads.
-
-    The model may score padding rows too; only positions marked legal by
-    ``legal_mask`` are returned. ``p_win`` is ``sigmoid(q_win_logit)`` and
-    ``expected_ante`` is ``sum(softmax(q_depth_logits) * ante)``.
-    """
-
-    if isinstance(model, EntityTransformer):
-        return _score_entity_q_decision(
-            model, decision, model.device, vocab
-        )
-
-    legal = _legal_actions(decision)
-    positions = _legal_positions(decision, len(legal))
-
-    observation = decision.get("observation")
-    if not isinstance(observation, Mapping):
-        raise ClosedLoopError("decision observation is not an object")
-
-    action_rows: list[tuple[float, ...]] = []
-    for entry in legal:
-        row = encode_action(entry)
-        if len(row) != model.config.action_feature_dim:
-            raise ClosedLoopError(
-                f"action feature dim {len(row)} != "
-                f"{model.config.action_feature_dim}"
-            )
-        action_rows.append(row)
-
-    observation_values = encode_observation(observation)
-    if len(observation_values) != model.config.input_dim:
-        raise ClosedLoopError(
-            f"observation feature dim {len(observation_values)} != "
-            f"{model.config.input_dim}"
-        )
-
-    observation_features = torch.tensor(
-        [observation_values], dtype=torch.float32, device=device
-    )
-    action_features = torch.tensor(
-        [action_rows], dtype=torch.float32, device=device
-    )
-
-    with torch.no_grad():
-        hidden = model.encode(observation_features)
-        q_win_logits, q_depth_logits = model.score_q(
-            hidden, action_features
-        )
-
-    win_rows = q_win_logits.detach().cpu().tolist()
-    depth_rows = q_depth_logits.detach().cpu().tolist()
-    if (
-        not isinstance(win_rows, list)
-        or len(win_rows) != 1
-        or not isinstance(win_rows[0], list)
-    ):
-        raise ClosedLoopError("Q win logits have an unexpected shape")
-    if (
-        not isinstance(depth_rows, list)
-        or len(depth_rows) != 1
-        or not isinstance(depth_rows[0], list)
-    ):
-        raise ClosedLoopError("Q depth logits have an unexpected shape")
-
-    return _q_scores_from_values(
-        win_rows[0], depth_rows[0], legal, positions
-    )
+    return _q_scores_from_values(win_rows[0], depth_rows[0], legal, positions)
 
 
 def _log_q_decision(
@@ -1054,7 +752,7 @@ def _log_q_decision(
 
 
 def _make_q_selector(
-    model: ScoringModel,
+    model: EntityTransformer,
     device: torch.device,
     *,
     risk_epsilon: float,
@@ -1063,8 +761,7 @@ def _make_q_selector(
 ) -> Callable[[Mapping[str, Any]], int]:
     """Return a selector that scores the decision's own legal actions."""
 
-    if isinstance(model, EntityTransformer):
-        vocab = _resolve_entity_vocab(model, vocab)
+    vocab = _resolve_entity_vocab(model, vocab)
 
     def select_action(decision: Mapping[str, Any]) -> int:
         legal = _legal_actions(decision)
@@ -1721,24 +1418,6 @@ def _resolve_seeds(args: argparse.Namespace) -> list[int]:
     return seeds
 
 
-def _make_selector(
-    model: ValueNet,
-    device: torch.device,
-    temperature: float,
-    rng: random.Random,
-) -> Callable[[Mapping[str, Any]], int]:
-    def select_action(decision: Mapping[str, Any]) -> int:
-        return model_action_index(
-            model,
-            decision,
-            device=device,
-            temperature=temperature,
-            rng=rng,
-        )
-
-    return select_action
-
-
 def _log_value_decision(
     decision: Mapping[str, Any],
     legal: Sequence[Mapping[str, Any]],
@@ -1774,7 +1453,7 @@ def _log_value_decision(
 
 
 def _make_value_selector(
-    model: ScoringModel,
+    model: EntityTransformer,
     device: torch.device,
     *,
     risk_epsilon: float,
@@ -1784,8 +1463,7 @@ def _make_value_selector(
     [Mapping[str, Any], Callable[[Sequence[int]], Sequence[Mapping[str, Any]]]],
     int,
 ]:
-    if isinstance(model, EntityTransformer):
-        vocab = _resolve_entity_vocab(model, vocab)
+    vocab = _resolve_entity_vocab(model, vocab)
 
     def select_action(
         decision: Mapping[str, Any],
@@ -1812,11 +1490,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--policy",
-        choices=("heuristic", "model", "value", "q"),
-        default="model",
+        choices=("heuristic", "value", "q"),
+        default="heuristic",
         help=(
-            "heuristic baseline, checkpoint pointer policy, one-step value "
-            "lookahead, or direct per-action Q scoring (default: model)"
+            "heuristic baseline, one-step value lookahead, or direct "
+            "per-action Q scoring (default: heuristic)"
         ),
     )
     parser.add_argument(
@@ -1824,10 +1502,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "model checkpoint; defaults to "
-            "datasets/runs/stage3_best_policy.pt for --policy model, "
-            "datasets/runs/stage3_policy_bc3/best.pt for --policy value, and "
-            "datasets/runs/stage3_q/best.pt for --policy q"
+            "entity-transformer checkpoint; required by --policy value and "
+            "--policy q"
         ),
     )
     parser.add_argument(
@@ -1873,15 +1549,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--env-bin", type=Path, default=DEFAULT_ENV_BIN)
     parser.add_argument(
         "--device", choices=("auto", "cpu", "cuda"), default="auto"
-    )
-    parser.add_argument(
-        "--temperature",
-        type=float,
-        default=0.0,
-        help=(
-            "0 is greedy; positive samples softmax(logits / temperature); "
-            "ignored by --policy value and --policy q"
-        ),
     )
     parser.add_argument(
         "--risk-epsilon",
@@ -1967,10 +1634,6 @@ def _print_summary(report: Mapping[str, Any], output: Path | None) -> None:
 def _run(args: argparse.Namespace) -> int:
     if args.ante_cap < 1:
         raise ClosedLoopError("--ante-cap must be at least 1")
-    if not math.isfinite(args.temperature) or args.temperature < 0.0:
-        raise ClosedLoopError(
-            "--temperature must be a non-negative finite number"
-        )
     if (
         args.policy in ("value", "q")
         and (
@@ -1981,10 +1644,9 @@ def _run(args: argparse.Namespace) -> int:
         raise ClosedLoopError(
             "--risk-epsilon must be a non-negative finite number"
         )
-    if args.policy in ("value", "q") and args.temperature != 0.0:
-        print(
-            f"note: --temperature is ignored by --policy {args.policy}",
-            file=sys.stderr,
+    if args.policy in ("value", "q") and args.checkpoint is None:
+        raise ClosedLoopError(
+            f"--policy {args.policy} requires an explicit --checkpoint PATH"
         )
     if args.max_steps is not None and args.max_steps < 0:
         raise ClosedLoopError("--max-steps must be non-negative")
@@ -2015,49 +1677,24 @@ def _run(args: argparse.Namespace) -> int:
         seeds = _resolve_seeds(args)
 
     device: torch.device | None = None
-    model: ScoringModel | None = None
+    model: EntityTransformer | None = None
     vocab: EntityVocab | None = None
     checkpoint: Path | None = None
-    if args.policy in ("model", "value", "q"):
-        checkpoint_path = args.checkpoint
-        if checkpoint_path is None:
-            if args.policy == "value":
-                checkpoint_path = DEFAULT_VALUE_CHECKPOINT
-            elif args.policy == "q":
-                checkpoint_path = DEFAULT_Q_CHECKPOINT
-            else:
-                checkpoint_path = DEFAULT_CHECKPOINT
-        checkpoint = _resolve_input_path(checkpoint_path)
+    if args.policy in ("value", "q"):
+        assert args.checkpoint is not None  # checked above
+        checkpoint = _resolve_input_path(args.checkpoint)
         if not checkpoint.is_file():
-            raise ClosedLoopError(
-                f"checkpoint not found: {checkpoint}"
-                + (
-                    " (Q mode requires a checkpoint trained with Q heads; "
-                    "pass --checkpoint PATH)"
-                    if args.policy == "q"
-                    else ""
-                )
-            )
+            raise ClosedLoopError(f"checkpoint not found: {checkpoint}")
         try:
             device = resolve_device(args.device)
         except Exception as error:  # noqa: BLE001 - re-raised with context
             raise ClosedLoopError(str(error)) from error
 
-        entity = load_entity_model(checkpoint, device)
-        if entity is not None:
-            if args.policy == "model":
-                raise ClosedLoopError(
-                    f"checkpoint {checkpoint} is an entity-transformer "
-                    "checkpoint with no policy head; use --policy q or "
-                    "--policy value"
-                )
-            model, vocab = entity
-        elif args.policy == "value":
+        if args.policy == "value":
             model = load_value_model(checkpoint, device)
-        elif args.policy == "q":
-            model = load_q_model(checkpoint, device)
         else:
-            model = load_policy_model(checkpoint, device)
+            model = load_q_model(checkpoint, device)
+        vocab = model.entity_vocab
         print(
             f"loaded checkpoint: {checkpoint} (device={device})",
             file=sys.stderr,
@@ -2090,11 +1727,6 @@ def _run(args: argparse.Namespace) -> int:
                     risk_epsilon=args.risk_epsilon,
                     verbose=args.verbose,
                     vocab=vocab,
-                )
-            else:
-                rng = random.Random(0 if seed is None else seed)
-                select_action = _make_selector(
-                    model, device, args.temperature, rng
                 )
 
         try:
@@ -2151,9 +1783,6 @@ def _run(args: argparse.Namespace) -> int:
         # setup the env echoed in its start message.
         "deck": None if fixture is not None else args.deck,
         "stake": None if fixture is not None else args.stake,
-        "temperature": (
-            None if args.policy in ("value", "q") else args.temperature
-        ),
         "risk_epsilon": (
             args.risk_epsilon if args.policy in ("value", "q") else None
         ),
@@ -2204,11 +1833,9 @@ __all__ = [
     "choose_q_action",
     "choose_value_action",
     "load_entity_model",
-    "load_policy_model",
     "load_q_model",
     "load_value_model",
     "main",
-    "model_action_index",
     "percentile",
     "run_episode",
     "softmax_probabilities",

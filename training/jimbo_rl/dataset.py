@@ -32,14 +32,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
-from .policy import PolicyTarget, QTarget, build_policy_target, build_q_target
+from .policy import QTarget, build_q_target
 from .schema import (
     DEPTH_MAX_ANTE,
     DEPTH_MIN_ANTE,
     END_REASON_LOSE,
     END_REASON_STEP_CAP,
     END_REASON_WIN,
-    TRANSITION_SCHEMA_VERSION,
     Observation,
     SchemaError,
     TransitionRecord,
@@ -121,7 +120,6 @@ class Sample:
     depth_label_exact: bool
     end_reason: str | None
     is_next_observation: bool = False
-    policy: PolicyTarget | None = None
     q: QTarget | None = None
 
     @property
@@ -155,14 +153,11 @@ def _run_labels(
     if reason == END_REASON_STEP_CAP:
         win_label: int | None = None
     elif terminal.won_game is not None:
-        # v5 game-relative label: independent of the configured ante cap.
+        # Game-relative label: independent of the configured ante cap.
         win_label = 1 if terminal.won_game else 0
-    elif terminal.schema_version >= TRANSITION_SCHEMA_VERSION:
-        # v5 masks the win target when the cap is below the real win ante.
-        win_label = None
     else:
-        # v3/v4 records have no `won_game`; keep the old cap-relative behavior.
-        win_label = None if terminal.win is None else int(terminal.win)
+        # The cap is below the real win ante, so the win target is masked.
+        win_label = None
 
     raw = terminal.final_ante
     if raw is None:
@@ -357,11 +352,6 @@ def iter_samples(
     *,
     include_exploratory: bool = True,
     include_next_observation: bool = False,
-    include_policy: bool = True,
-    policy_temperature: float = 0.7,
-    policy_win_weight: float = 2.0,
-    policy_min_signal: float = 1.0,
-    policy_min_trials: int = 2,
 ) -> Iterator[Sample]:
     """Yield training samples with run-level labels.
 
@@ -369,32 +359,14 @@ def iter_samples(
     explicitly asks for it. The default is one sample per transition, using the
     pre-action observation the chosen action was conditioned on.
 
-    ``policy`` is attached to the pre-action sample from evaluated search
-    stats, or from a one-hot behavior-cloning target when the sample is not
-    exploratory and the record logged a chosen action. Blind records without
-    search stats prefer a logged Micro intent, then a chosen blind
-    ``UseConsumable`` action. The post-action ``next_observation`` sample is a
-    different state and never inherits the pre-action record's policy target.
-
-    ``q`` is attached only when the same record carries ``search.stats``; the
-    Q-path is independent of the policy target, so behavior-only records never
-    get Q targets even when policy cloning is enabled.
+    ``q`` is attached only when the record carries ``search.stats``; records
+    without search stats have no Q target.
     """
 
     for run in runs:
         for record in run.records:
             if record.exploratory and not include_exploratory:
                 continue
-            policy = None
-            if include_policy:
-                policy = build_policy_target(
-                    record,
-                    temperature=policy_temperature,
-                    win_weight=policy_win_weight,
-                    min_signal=policy_min_signal,
-                    min_trials=policy_min_trials,
-                )
-            q = build_q_target(record)
             yield Sample(
                 run_id=run.run_id,
                 seed=run.seed,
@@ -408,8 +380,7 @@ def iter_samples(
                 depth_label_exact=run.depth_label_exact,
                 end_reason=run.end_reason,
                 is_next_observation=False,
-                policy=policy,
-                q=q,
+                q=build_q_target(record),
             )
             if include_next_observation and record.next_observation is not None:
                 yield Sample(
@@ -425,7 +396,6 @@ def iter_samples(
                     depth_label_exact=run.depth_label_exact,
                     end_reason=run.end_reason,
                     is_next_observation=True,
-                    policy=None,
                     q=None,
                 )
 
@@ -470,7 +440,6 @@ def dataset_summary(runs: Sequence[RunGroup]) -> dict[str, object]:
 __all__ = [
     "DatasetBuild",
     "DatasetSplit",
-    "PolicyTarget",
     "QTarget",
     "RunGroup",
     "Sample",

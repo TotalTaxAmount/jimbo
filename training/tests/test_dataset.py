@@ -29,7 +29,7 @@ from jimbo_rl.schema import (  # noqa: E402
 )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v3_sample.jsonl"
+FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v5_sample.jsonl"
 
 
 class FixtureTestCase(unittest.TestCase):
@@ -40,9 +40,9 @@ class FixtureTestCase(unittest.TestCase):
     def test_fixture_loads_and_validates(self) -> None:
         self.assertEqual(len(self.records), 4)
         for record in self.records:
-            self.assertEqual(record.schema_version, 3)
+            self.assertEqual(record.schema_version, 5)
             self.assertEqual(record.schema_name, "jimbo.macro.transition")
-            self.assertEqual(record.observation.schema_version, 1)
+            self.assertEqual(record.observation.schema_version, 3)
             self.assertEqual(record.observation.schema_name, "jimbo.macro.observation")
         self.assertEqual({record.run_id for record in self.records}, {"24301-0"})
         self.assertEqual(sum(1 for record in self.records if record.exploratory), 2)
@@ -67,18 +67,9 @@ class FixtureTestCase(unittest.TestCase):
         with self.assertRaisesRegex(SchemaError, "leaked"):
             validate_transition(raw)
 
-    def test_transition_v5_accepts_observation_v1_and_v2(self) -> None:
-        base = copy.deepcopy(self.records[0].raw)
-        base["schema_version"] = 5
-
-        v1 = validate_transition(copy.deepcopy(base))
-        self.assertEqual(v1.schema_version, 5)
-        self.assertEqual(v1.observation.schema_version, 1)
-        self.assertIsNone(v1.observation.micro_context)
-        self.assertIsNone(v1.observation.deck)
-        self.assertIsNone(v1.observation.stake)
-
-        raw = copy.deepcopy(base)
+    def test_transition_v5_accepts_observation_v2(self) -> None:
+        raw = copy.deepcopy(self.records[0].raw)
+        raw["schema_version"] = 5
         raw["observation"]["schema_version"] = 2
         raw["observation"]["micro_context"] = {
             "last_blind": {
@@ -344,18 +335,6 @@ class FixtureTestCase(unittest.TestCase):
             self.assertEqual(len(paths), 2)
             self.assertEqual({path.name for path in paths}, {"a.jsonl", "b.jsonl"})
 
-    def test_v4_search_metadata_is_accepted(self) -> None:
-        raw = copy.deepcopy(self.records[0].raw)
-        raw["schema_version"] = 4
-        raw["search"] = {
-            "chosen_by_search": True,
-            "chosen_key": "leave_shop",
-            "stats": [],
-        }
-        record = validate_transition(raw)
-        self.assertEqual(record.schema_version, 4)
-        self.assertEqual(record.search["chosen_key"], "leave_shop")
-
     def test_v5_terminal_labels_are_accepted_and_typed(self) -> None:
         raw = copy.deepcopy(self.records[-1].raw)
         raw["schema_version"] = 5
@@ -496,21 +475,6 @@ class FixtureTestCase(unittest.TestCase):
         self.assertTrue(run.depth_label_exact)
         self.assertFalse(run.labeled)
         self.assertEqual(run.exclusion_reason, "masked_win")
-
-    def test_v4_falls_back_to_the_cap_relative_win_flag(self) -> None:
-        terminal = dataclasses.replace(
-            self.records[-1],
-            run_id="v4-cap-1",
-            schema_version=4,
-            final_ante=1,
-            end_reason="win",
-            win=True,
-            won_game=None,
-            ante_cap=None,
-        )
-        run = build_runs([terminal]).runs[0]
-        self.assertEqual(run.win_label, 1)
-        self.assertTrue(run.labeled)
 
     def test_dataset_summary_reflects_v5_game_labels(self) -> None:
         records = [

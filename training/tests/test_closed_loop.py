@@ -39,7 +39,6 @@ from jimbo_rl.closed_loop import (  # noqa: E402
     choose_q_action,
     choose_value_action,
     load_entity_model,
-    load_policy_model,
     load_q_model,
     percentile,
     run_episode,
@@ -51,10 +50,8 @@ from jimbo_rl.entity_transformer import (  # noqa: E402
     EntityTransformerConfig,
     save_checkpoint,
 )
-from jimbo_rl.features import FEATURE_DIM  # noqa: E402
-from jimbo_rl.model import ValueNet  # noqa: E402
 from jimbo_rl.policy import ACTION_FEATURE_DIM, encode_action  # noqa: E402
-from jimbo_rl.schema import DEPTH_BINS, FEATURE_VERSION  # noqa: E402
+from jimbo_rl.schema import DEPTH_BINS  # noqa: E402
 
 
 class _FixedRandom:
@@ -209,9 +206,13 @@ class ChooseValueActionTest(unittest.TestCase):
 
 
 class ValueScoringTest(unittest.TestCase):
+    def _entity_model(self) -> tuple[EntityTransformer, EntityVocab]:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "entity.pt"
+            return _save_entity_checkpoint(path)
+
     def test_terminal_win_and_step_cap_scores(self) -> None:
-        model = ValueNet()
-        model.eval()
+        model, vocab = self._entity_model()
         device = torch.device("cpu")
 
         win = _score_value_probe(
@@ -226,6 +227,7 @@ class ValueScoringTest(unittest.TestCase):
                 "micro_context": None,
             },
             device,
+            vocab=vocab,
         )
         self.assertEqual(win.action_index, 0)
         self.assertEqual(win.p_win, 1.0)
@@ -244,15 +246,15 @@ class ValueScoringTest(unittest.TestCase):
                 "micro_context": None,
             },
             device,
+            vocab=vocab,
         )
         self.assertEqual(step_cap.p_win, 0.0)
         self.assertEqual(step_cap.expected_ante, 12.0)
 
     def test_non_terminal_observation_uses_the_value_heads(self) -> None:
-        model = ValueNet()
-        model.eval()
+        model, vocab = self._entity_model()
         p_win, expected_ante = _score_observation_value(
-            model, {}, torch.device("cpu")
+            model, {}, torch.device("cpu"), vocab=vocab
         )
         self.assertGreaterEqual(p_win, 0.0)
         self.assertLessEqual(p_win, 1.0)
@@ -303,35 +305,31 @@ class ChooseQActionTest(unittest.TestCase):
 
 
 class _FakeQModel:
-    """Duck-typed ValueNet exposing only what Q scoring reads."""
+    """Duck-typed entity transformer exposing only what Q scoring reads."""
 
     def __init__(
         self,
         win_logits: list[float],
         depth_logits: list[list[float]],
     ) -> None:
-        self.config = SimpleNamespace(
-            input_dim=FEATURE_DIM,
-            action_feature_dim=ACTION_FEATURE_DIM,
-        )
+        self.config = SimpleNamespace(action_feature_dim=ACTION_FEATURE_DIM)
+        self.device = torch.device("cpu")
+        self.entity_vocab = EntityVocab()
         self._win = torch.tensor([win_logits], dtype=torch.float32)
         self._depth = torch.tensor([depth_logits], dtype=torch.float32)
         self.scored_actions: int | None = None
 
-    def encode(self, features: torch.Tensor) -> torch.Tensor:
-        return torch.zeros(
-            (features.shape[0], 4), dtype=torch.float32, device=features.device
-        )
-
-    def score_q(
+    def __call__(
         self,
-        hidden: torch.Tensor,
+        *,
         action_features: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        **tensors: object,
+    ) -> SimpleNamespace:
+        del tensors
         self.scored_actions = int(action_features.shape[1])
-        return (
-            self._win.to(action_features.device),
-            self._depth.to(action_features.device),
+        return SimpleNamespace(
+            q_win_logits=self._win.to(action_features.device),
+            q_depth_logits=self._depth.to(action_features.device),
         )
 
 
@@ -417,19 +415,19 @@ class QScoringTest(unittest.TestCase):
         self.assertEqual([score.action_index for score in scores], [0, 2])
         self.assertEqual(model.scored_actions, 3)
 
-    def test_observation_dimension_mismatch_is_rejected(self) -> None:
+    def test_action_feature_dimension_mismatch_is_rejected(self) -> None:
         model = _FakeQModel([0.0, 0.0, 0.0], [[0.0] * DEPTH_BINS] * 3)
-        model.config.input_dim = FEATURE_DIM + 1
+        model.config.action_feature_dim = ACTION_FEATURE_DIM + 1
         with self.assertRaises(ClosedLoopError):
             _score_q_decision(
                 model, _q_decision(), torch.device("cpu")  # type: ignore[arg-type]
             )
 
-    def test_real_model_q_scores_are_in_range(self) -> None:
-        model = ValueNet(
-            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
-        )
-        model.eval()
+    def test_real_entity_q_scores_are_in_range(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "entity.pt"
+            _save_entity_checkpoint(path)
+            model = load_q_model(path, torch.device("cpu"))
         scores = _score_q_decision(
             model, _q_decision(), torch.device("cpu")
         )
@@ -442,11 +440,24 @@ class QScoringTest(unittest.TestCase):
 
 
 class QCliTest(unittest.TestCase):
+    def test_default_policy_is_heuristic(self) -> None:
+        args = build_arg_parser().parse_args([])
+        self.assertEqual(args.policy, "heuristic")
+        self.assertIsNone(args.checkpoint)
+
     def test_q_policy_and_defaults(self) -> None:
         args = build_arg_parser().parse_args(["--policy", "q"])
         self.assertEqual(args.policy, "q")
         self.assertIsNone(args.checkpoint)
         self.assertEqual(args.risk_epsilon, 0.05)
+
+    def test_value_and_q_require_an_explicit_checkpoint(self) -> None:
+        for policy in ("value", "q"):
+            with self.subTest(policy=policy):
+                with self.assertRaisesRegex(
+                    ClosedLoopError, "requires an explicit --checkpoint"
+                ):
+                    _run(build_arg_parser().parse_args(["--policy", policy]))
 
 
 class DeckStakeCliTest(unittest.TestCase):
@@ -532,50 +543,6 @@ class StartMessageSetupTest(unittest.TestCase):
             )
 
 
-class QCheckpointTest(unittest.TestCase):
-    def _save(self, path: Path, state: dict[str, torch.Tensor]) -> None:
-        source = ValueNet(
-            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
-        )
-        torch.save(
-            {
-                "model_state": state,
-                "model_config": source.config.to_dict(),
-                "feature_version": FEATURE_VERSION,
-                "feature_dim": FEATURE_DIM,
-            },
-            path,
-        )
-
-    def test_checkpoint_with_q_weights_loads(self) -> None:
-        source = ValueNet(
-            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "with_q.pt"
-            self._save(path, source.state_dict())
-            model = load_q_model(path, torch.device("cpu"))
-        self.assertIsInstance(model, ValueNet)
-        self.assertFalse(model.training)
-
-    def test_checkpoint_without_q_weights_is_rejected(self) -> None:
-        source = ValueNet(
-            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
-        )
-        state = {
-            key: value
-            for key, value in source.state_dict().items()
-            if not key.startswith(
-                ("q_encoder.", "q_win_head.", "q_depth_head.")
-            )
-        }
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "no_q.pt"
-            self._save(path, state)
-            with self.assertRaisesRegex(ClosedLoopError, "no Q-head weights"):
-                load_q_model(path, torch.device("cpu"))
-
-
 class EntityCheckpointTest(unittest.TestCase):
     def test_entity_loader_detects_checkpoint_and_freezes_weights(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -624,42 +591,18 @@ class EntityCheckpointTest(unittest.TestCase):
             self.assertAlmostEqual(score.p_win, 0.5)
             self.assertAlmostEqual(score.expected_ante, 19.5)
 
-    def test_model_policy_rejects_entity_checkpoints(self) -> None:
+    def test_non_entity_checkpoint_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "entity.pt"
-            _save_entity_checkpoint(path)
-            with self.assertRaisesRegex(ClosedLoopError, "no policy head"):
-                load_policy_model(path, torch.device("cpu"))
+            path = Path(temporary) / "old.pt"
+            torch.save({"model_state": {}, "model_config": {}}, path)
             with self.assertRaisesRegex(
-                ClosedLoopError, "use --policy q or --policy value"
+                ClosedLoopError, "not an entity-transformer"
             ):
-                load_policy_model(path, torch.device("cpu"))
-
-    def test_mlp_checkpoint_loading_is_unchanged(self) -> None:
-        source = ValueNet(
-            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "mlp.pt"
-            torch.save(
-                {
-                    "model_state": source.state_dict(),
-                    "model_config": source.config.to_dict(),
-                    "feature_version": FEATURE_VERSION,
-                    "feature_dim": FEATURE_DIM,
-                },
-                path,
-            )
-            self.assertIsNone(
                 load_entity_model(path, torch.device("cpu"))
-            )
-            model = load_q_model(path, torch.device("cpu"))
-
-        self.assertIsInstance(model, ValueNet)
-        self.assertFalse(model.training)
-        for key, value in source.state_dict().items():
-            torch.testing.assert_close(model.state_dict()[key].cpu(), value.cpu())
-
+            with self.assertRaisesRegex(
+                ClosedLoopError, "not an entity-transformer"
+            ):
+                load_q_model(path, torch.device("cpu"))
 
 @unittest.skipUnless(os.name == "posix", "fake env needs a POSIX shebang")
 class EntitySelectorTest(unittest.TestCase):
@@ -811,38 +754,6 @@ class EntitySelectorTest(unittest.TestCase):
 
         self.assertEqual(code, 0)
 
-    def test_run_rejects_an_entity_checkpoint_for_model_policy(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            checkpoint = directory / "entity.pt"
-            _save_entity_checkpoint(checkpoint)
-            script = self._write_script(
-                directory, "fake-env", _FAKE_ENV
-            )
-            config = directory / "bench.yaml"
-            config.write_text("micro: {}\n", encoding="utf-8")
-
-            with self.assertRaisesRegex(ClosedLoopError, "no policy head"):
-                _run(
-                    build_arg_parser().parse_args(
-                        [
-                            "--policy",
-                            "model",
-                            "--checkpoint",
-                            str(checkpoint),
-                            "--env-bin",
-                            str(script),
-                            "--config",
-                            str(config),
-                            "--device",
-                            "cpu",
-                            "--seeds",
-                            "7",
-                            "--ante-cap",
-                            "1",
-                        ]
-                    )
-                )
 
 
 class MetricsTest(unittest.TestCase):
@@ -1242,16 +1153,12 @@ class ProtocolTest(unittest.TestCase):
             config = directory / "bench.yaml"
             config.write_text("micro: {}\n", encoding="utf-8")
 
-            model = ValueNet()
-            model.eval()
-            with torch.no_grad():
-                model.win_head.weight.zero_()
-                model.win_head.bias.fill_(-20.0)
-
+            model, vocab = _save_entity_checkpoint(directory / "entity.pt")
             select_action = _make_value_selector(
                 model,
                 torch.device("cpu"),
                 risk_epsilon=0.05,
+                vocab=vocab,
             )
             episode = run_episode(
                 env_bin=script,
@@ -1327,12 +1234,12 @@ class ProtocolTest(unittest.TestCase):
             config = directory / "bench.yaml"
             config.write_text("micro: {}\n", encoding="utf-8")
 
-            model = ValueNet()
-            model.eval()
+            model, vocab = _save_entity_checkpoint(directory / "entity.pt")
             select_action = _make_value_selector(
                 model,
                 torch.device("cpu"),
                 risk_epsilon=0.05,
+                vocab=vocab,
             )
 
             with self.assertRaises(EpisodeFailure) as caught:

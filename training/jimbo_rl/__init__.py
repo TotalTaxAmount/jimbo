@@ -1,9 +1,8 @@
-"""Jimbo supervised value-model pipeline (Batch 3.1).
+"""Jimbo entity-transformer value/Q training and serving pipeline.
 
-This package is intentionally import-safe without PyTorch or NumPy installed:
-``schema``, ``dataset``, and ``features`` use only the standard library.
-``model``, ``train``, ``evaluate``, ``closed_loop``, and ``export_onnx`` require
-PyTorch.
+``schema``, ``dataset``, ``policy``, ``entities``, and ``features`` use only the
+standard library. ``metrics``, ``entity_transformer``, ``train_entity``,
+``closed_loop``, ``live_loop``, and ``online_rl`` require PyTorch.
 """
 
 from __future__ import annotations

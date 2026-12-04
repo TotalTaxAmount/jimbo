@@ -631,13 +631,7 @@ class OnlineLearner:
         gamma: float,
         gradient_clip: float | None,
     ) -> "OnlineLearner":
-        loaded = load_entity_model(checkpoint_path, device)
-        if loaded is None:
-            raise OnlineRLError(
-                f"checkpoint {checkpoint_path} is not an entity-transformer "
-                "checkpoint; online RL needs the entity Q model"
-            )
-        model, vocab = loaded
+        model, vocab = load_entity_model(checkpoint_path, device)
         for parameter in model.parameters():
             parameter.requires_grad_(True)
 

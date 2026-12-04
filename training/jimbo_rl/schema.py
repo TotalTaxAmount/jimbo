@@ -1,12 +1,11 @@
 """Transition/observation schema constants and JSONL validation.
 
 The Rust encoder emits one compact JSON object per line with
-``schema_name == "jimbo.macro.transition"`` and ``schema_version`` is 3, 4, or 5.
-Version 4 adds optional search-target metadata. Version 5 adds the terminal-only
-``ante_cap`` and ``won_game`` fields, a game-relative win label that is
-independent of the configured ante cap; older records still omit them. Each
-record embeds a ``jimbo.macro.observation`` v1, v2, or v3 object before the
-action and, for real steps, another one after it.
+``schema_name == "jimbo.macro.transition"`` and ``schema_version == 5``.
+Version 5 adds the terminal-only ``ante_cap`` and ``won_game`` fields, a
+game-relative win label that is independent of the configured ante cap. Each
+record embeds a ``jimbo.macro.observation`` v2 or v3 object before the action
+and, for real steps, another one after it.
 
 Version 5 also extends the ``blind`` stage semantics: a Micro-owned blind step
 may carry non-empty ``legal_actions``, but only ``UseConsumable`` entries. Macro
@@ -26,13 +25,13 @@ contract:
 Observation schema v2 adds an optional ``micro_context`` block with
 belief-aware Micro planner estimates (``p_clear``, ``expected_cash``, and the
 estimated clear ``margin``). These are survival estimates, not hidden-card
-identities or future draws; v1 records still load with ``micro_context=None``.
+identities or future draws.
 
 Observation schema v3 adds the run setup as required non-empty strings:
 ``deck`` (a ``balatro-types::DeckVariant`` Debug name such as ``"Red"``) and
 ``stake`` (a ``balatro-types::Stake`` Debug name such as ``"White"``). Version
-1 and 2 records have no such fields and load with ``deck=None`` and
-``stake=None``; the feature encoder then treats them as Red/White.
+2 records have no such fields and load with ``deck=None`` and ``stake=None``;
+the feature encoder then treats them as Red/White.
 
 Rejecting leakage here keeps a malformed or future encoder from silently
 teaching the value model hidden card identities.
@@ -50,11 +49,11 @@ from typing import Any, Iterator, Mapping, Sequence
 
 TRANSITION_SCHEMA_NAME = "jimbo.macro.transition"
 TRANSITION_SCHEMA_VERSION = 5
-SUPPORTED_TRANSITION_SCHEMA_VERSIONS = (3, 4, 5)
+SUPPORTED_TRANSITION_SCHEMA_VERSIONS = (5,)
 
 OBSERVATION_SCHEMA_NAME = "jimbo.macro.observation"
 OBSERVATION_SCHEMA_VERSION = 3
-SUPPORTED_OBSERVATION_SCHEMA_VERSIONS = (1, 2, 3)
+SUPPORTED_OBSERVATION_SCHEMA_VERSIONS = (2, 3)
 
 # Version of the deterministic observation feature layout in ``features.py``.
 # Bump this whenever FEATURE_NAMES changes meaning or order.
@@ -114,6 +113,25 @@ DEPTH_BINS = DEPTH_MAX_ANTE - DEPTH_MIN_ANTE + 1  # 38
 DEPTH_INDEX_OFFSET = 1
 
 
+def ante_to_index(ante: int) -> int:
+    """Map an ante to its depth class index (``ante - 1``)."""
+
+    index = int(ante) - DEPTH_INDEX_OFFSET
+    if not 0 <= index < DEPTH_BINS:
+        raise ValueError(
+            f"ante {ante} is outside [{DEPTH_MIN_ANTE}, {DEPTH_MAX_ANTE}]"
+        )
+    return index
+
+
+def index_to_ante(index: int) -> int:
+    """Map a depth class index back to an ante (``index + 1``)."""
+
+    if not 0 <= index < DEPTH_BINS:
+        raise ValueError(f"depth index {index} is outside [0, {DEPTH_BINS})")
+    return DEPTH_INDEX_OFFSET + index
+
+
 class SchemaError(ValueError):
     """Raised when a transition/observation record violates the contract."""
 
@@ -123,12 +141,12 @@ class SchemaError(ValueError):
 
 @dataclass(frozen=True)
 class Observation:
-    """Validated ``jimbo.macro.observation`` v1/v2/v3 record.
+    """Validated ``jimbo.macro.observation`` v2/v3 record.
 
     Scalar fields mirror the JSON. Nested entities stay as read-only mappings
     because the feature encoder only reads them; keeping them raw avoids a
     second, lossy model of the Rust structures. ``micro_context`` is ``None``
-    for v1 records; ``deck`` and ``stake`` are ``None`` for v1 and v2 records.
+    for v2 records; ``deck`` and ``stake`` are ``None`` for v2 records.
     """
 
     schema_version: int
@@ -188,7 +206,7 @@ class Observation:
 
 @dataclass(frozen=True)
 class TransitionRecord:
-    """Validated ``jimbo.macro.transition`` v3/v4/v5 record."""
+    """Validated ``jimbo.macro.transition`` v5 record."""
 
     schema_version: int
     schema_name: str
@@ -565,8 +583,8 @@ def validate_observation(data: Any, *, path: str = "observation") -> Observation
     stage = _require_str(_require(obj, "stage", path), f"{path}.stage")
     micro_context = _validate_micro_context(obj.get("micro_context"), f"{path}.micro_context")
 
-    # Run setup exists only from observation v3. Older records must keep
-    # loading, so v1/v2 deliberately ignore any stray deck/stake keys.
+    # Run setup exists only from observation v3. Version 2 records ignore any
+    # stray deck/stake keys and load with the Red/White defaults.
     if version >= 3:
         deck = _require_str(_require(obj, "deck", path), f"{path}.deck")
         stake = _require_str(_require(obj, "stake", path), f"{path}.stake")
@@ -985,6 +1003,8 @@ __all__ = [
     "TRANSITION_SCHEMA_VERSION",
     "SUPPORTED_TRANSITION_SCHEMA_VERSIONS",
     "TransitionRecord",
+    "ante_to_index",
+    "index_to_ante",
     "iter_jsonl",
     "load_jsonl",
     "validate_observation",

@@ -35,7 +35,7 @@ if _HAS_TORCH:
     )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v3_sample.jsonl"
+FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v5_sample.jsonl"
 
 
 @unittest.skipUnless(_HAS_TORCH, "PyTorch is not installed")

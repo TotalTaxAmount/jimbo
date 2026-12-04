@@ -2,7 +2,7 @@
 
 ``jimbo-live --policy external`` attaches to the already-running game and
 blocks once per non-blind macro decision. This module spawns that bridge, loads
-an existing entity-transformer (or MLP) Q checkpoint through
+an existing entity-transformer Q checkpoint through
 :mod:`jimbo_rl.closed_loop`, scores the decision's own legal actions, and sends
 one positional ``{"action_index": N}`` response. Blind stages stay in Rust
 Micro and never reach this server.
@@ -34,15 +34,16 @@ from typing import Any, Callable, Mapping, Sequence
 
 import torch
 
+from .entities import EntityVocab
+from .entity_transformer import EntityTransformer
 from .closed_loop import (
     ClosedLoopError,
     _legal_actions,
     _score_q_decision,
     choose_q_action,
-    load_entity_model,
     load_q_model,
 )
-from .train import resolve_device
+from .train_entity import resolve_device
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 12346
@@ -100,7 +101,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--checkpoint",
         type=Path,
         required=True,
-        help="entity Q or MLP Q checkpoint",
+        help="entity-transformer Q checkpoint",
     )
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -165,14 +166,12 @@ def build_bridge_command(
 
 def load_q_policy(
     checkpoint_path: Path, device: torch.device
-) -> tuple[Any, Any | None]:
-    """Load an entity Q checkpoint, falling back to the existing MLP Q loader."""
+) -> tuple[EntityTransformer, EntityVocab | None]:
+    """Load an entity Q checkpoint and its attached vocabulary."""
 
-    entity = load_entity_model(checkpoint_path, device)
-    if entity is not None:
-        model, vocab = entity
-        return model, vocab
-    return load_q_model(checkpoint_path, device), None
+    model = load_q_model(checkpoint_path, device)
+    vocab = getattr(model, "entity_vocab", None)
+    return model, vocab if isinstance(vocab, EntityVocab) else None
 
 
 def select_q_action(

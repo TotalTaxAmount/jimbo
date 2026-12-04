@@ -1,45 +1,24 @@
-"""Action features and policy targets for the macro policy model.
+"""Action features and counterfactual Q targets for the entity transformer.
 
 This module is intentionally standard-library only. It turns one legal macro
 action (or one blind intent pseudo-action) into a stable, finite feature vector
-and turns either a search summary or a logged decision into a target
-distribution.
+and turns search stats into per-action Q targets.
 
 Action features contain only action structure: the action kind, a small slot
 index, a blind bucket, up to :data:`MAX_ACTION_TARGETS` target indices, and the
 fixed :class:`BlindIntent` parameter block. Card identities and hidden
 information are never read or encoded.
 
-Search targets are built from ``record.search.stats``. Utilities combine the
-search estimate of terminal depth with the game-win rate:
-
-``utility = mean_final_ante + win_weight * game_win_rate``
-
-Newer search summaries carry ``game_win_rate`` directly. Older summaries are
-handled by deriving the game-win rate from ``final_antes`` and the configured
-ante cap, with the cap taken from ``search.ante_cap`` or the observation's
-``ante_end``.
-
-Blind records without search stats use behavior-cloning targets instead: a
-one-hot over a fixed candidate intent set when ``micro.intent`` is logged, or a
-one-hot over the logged legal :class:`UseConsumable` actions. Other macro
-records without search stats and with a valid ``chosen_action_index`` use a
-one-hot over their logged legal actions, so heuristic and non-exploratory
-exploration decisions act as a bootstrap prior. Exploratory records never get
-a behavior target because their actions are random; search targets still apply
-to them because search stats are counterfactual. Value-only records keep their
-existing labels and simply have no policy target.
-
-Q targets are separate from policy targets. :func:`build_q_target` reads the
-same ``search.stats`` but keeps one target per evaluated action: the
-game-relative win rate and a normalized distribution over terminal antes. Q
-targets skip stale/unknown legal indices and apply no low-signal filter.
+:func:`build_q_target` reads ``record.search.stats`` and keeps one target per
+evaluated action: the game-relative win rate and a normalized distribution over
+terminal antes. Newer search summaries carry ``game_win_rate`` directly; older
+summaries derive it from ``final_antes`` and the configured ante cap. Q targets
+skip stale/unknown legal indices and apply no low-signal filter.
 """
 
 from __future__ import annotations
 
 import math
-import statistics
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -72,8 +51,8 @@ ACTION_KINDS: tuple[str, ...] = (
     "BlindIntent",
 )
 
-# Serialized ``BlindIntent`` variant names. The order is the fixed candidate
-# order used by the intent one-hot block and by behavior-cloning targets.
+# Serialized ``BlindIntent`` variant names. The order is the fixed order of
+# the intent one-hot block.
 INTENT_KINDS: tuple[str, ...] = ("Clear", "Farm", "Dig", "Setup")
 
 UNIT_ACTION_KINDS = frozenset({"CashOut", "Reroll", "LeaveShop", "SkipPack"})
@@ -292,16 +271,6 @@ def _normalize_intent(intent: Any) -> tuple[str, tuple[Any, ...]] | None:
     return ("Setup", (play_count, discard_count))
 
 
-def _intent_key(intent: Any) -> str:
-    signature = _normalize_intent(intent)
-    if signature is None:
-        return f"invalid:{intent!r}"
-    kind, params = signature
-    if not params:
-        return kind
-    return f"{kind}({','.join(str(value) for value in params)})"
-
-
 def _encode_intent_block(intent: Any) -> list[float]:
     """Encode the fixed 10-float intent block appended to action features."""
 
@@ -415,60 +384,6 @@ def encode_action(
     return tuple(_clamp(value) for value in values)
 
 
-# --- soft policy targets ----------------------------------------------------
-
-
-@dataclass(frozen=True)
-class PolicyTarget:
-    """Action target for one state with logged legal actions."""
-
-    action_features: tuple[tuple[float, ...], ...]
-    action_mask: tuple[bool, ...]
-    target_probs: tuple[float, ...]
-    utilities: tuple[float, ...]
-    legal_indices: tuple[int, ...]
-    keys: tuple[str, ...]
-    chosen_index: int | None
-    best_index: int | None
-    stage: str
-
-
-def _resolve_action(
-    legal_actions: Sequence[Any], stat: Mapping[str, Any]
-) -> tuple[int, Mapping[str, Any], str] | None:
-    """Map a stat onto its legal action, recovering from a stale index."""
-
-    key = stat.get("key")
-    if not isinstance(key, str) or not key:
-        return None
-
-    legal_index = _as_int(stat.get("legal_index"))
-    if legal_index is not None and 0 <= legal_index < len(legal_actions):
-        candidate = legal_actions[legal_index]
-        if isinstance(candidate, Mapping) and candidate.get("key") == key:
-            return legal_index, candidate, key
-
-    for position, candidate in enumerate(legal_actions):
-        if isinstance(candidate, Mapping) and candidate.get("key") == key:
-            return position, candidate, key
-    return None
-
-
-def _mean_final_ante(stat: Mapping[str, Any]) -> float:
-    explicit = _as_float(stat.get("mean_final_ante"))
-    if explicit is not None:
-        return explicit
-
-    final_antes = stat.get("final_antes")
-    if isinstance(final_antes, Sequence) and not isinstance(
-        final_antes, (str, bytes, bytearray)
-    ):
-        values = [value for value in (_as_float(ante) for ante in final_antes) if value is not None]
-        if values:
-            return sum(values) / len(values)
-    return 0.0
-
-
 def _game_win_rate(
     stat: Mapping[str, Any],
     search: Mapping[str, Any],
@@ -491,7 +406,9 @@ def _game_win_rate(
         final_antes, (str, bytes, bytearray)
     ):
         antes = [
-            ante for ante in (_as_int(value) for value in final_antes) if ante is not None
+            ante
+            for ante in (_as_int(value) for value in final_antes)
+            if ante is not None
         ]
 
     if cap == 8:
@@ -525,310 +442,6 @@ def _resolve_stage(record: Any) -> tuple[str, Any]:
     return stage, observation
 
 
-def _build_search_target(
-    record: Mapping[str, Any],
-    *,
-    temperature: float,
-    win_weight: float,
-    min_signal: float,
-    min_trials: int,
-) -> PolicyTarget | None:
-    """Existing soft target derived from ``record.search.stats``."""
-
-    search = _record_get(record, "search")
-    if not isinstance(search, Mapping):
-        return None
-
-    stats = search.get("stats")
-    if not isinstance(stats, Sequence) or isinstance(stats, (str, bytes, bytearray)):
-        return None
-
-    legal_actions = _record_get(record, "legal_actions")
-    if not isinstance(legal_actions, Sequence) or isinstance(
-        legal_actions, (str, bytes, bytearray)
-    ):
-        return None
-
-    stage, observation = _resolve_stage(record)
-
-    action_features: list[tuple[float, ...]] = []
-    utilities: list[float] = []
-    legal_indices: list[int] = []
-    keys: list[str] = []
-    seen_indices: set[int] = set()
-
-    for raw_stat in stats:
-        if not isinstance(raw_stat, Mapping):
-            continue
-
-        trials = _as_int(raw_stat.get("trials"))
-        if trials is None or trials < min_trials:
-            continue
-
-        resolved = _resolve_action(legal_actions, raw_stat)
-        if resolved is None:
-            continue
-        legal_index, action, key = resolved
-        if legal_index in seen_indices:
-            continue
-
-        utility = _mean_final_ante(raw_stat) + win_weight * _game_win_rate(
-            raw_stat, search, observation
-        )
-        if not math.isfinite(utility):
-            continue
-
-        seen_indices.add(legal_index)
-        action_features.append(
-            encode_action(action, stage=stage, observation=observation)
-        )
-        utilities.append(utility)
-        legal_indices.append(legal_index)
-        keys.append(key)
-
-    if len(utilities) < 2:
-        return None
-
-    if max(utilities) - statistics.median(utilities) < min_signal:
-        return None
-
-    scaled = [utility / temperature for utility in utilities]
-    peak = max(scaled)
-    exponentials = [math.exp(value - peak) for value in scaled]
-    total = sum(exponentials)
-    probabilities = [value / total for value in exponentials]
-
-    chosen_key = search.get("chosen_key")
-    chosen_index: int | None = None
-    if isinstance(chosen_key, str):
-        for position, key in enumerate(keys):
-            if key == chosen_key:
-                chosen_index = position
-                break
-
-    best_index = max(range(len(utilities)), key=lambda position: utilities[position])
-
-    return PolicyTarget(
-        action_features=tuple(action_features),
-        action_mask=tuple(True for _ in utilities),
-        target_probs=tuple(probabilities),
-        utilities=tuple(utilities),
-        legal_indices=tuple(legal_indices),
-        keys=tuple(keys),
-        chosen_index=chosen_index,
-        best_index=best_index,
-        stage=stage,
-    )
-
-
-# Fixed intent candidates used by behavior cloning. Dig bounds are narrowed to
-# the observation's remaining hands and discards below.
-INTENT_FARM_RISK_FLOOR = 0.8
-INTENT_DIG_RISK_FLOOR = 0.8
-
-
-def _blind_intent_candidates(observation: Any) -> list[Any]:
-    """Return the fixed, feasible candidate intents for one blind decision."""
-
-    candidates: list[Any] = [
-        "Clear",
-        {"Farm": {"risk_floor": INTENT_FARM_RISK_FLOOR}},
-    ]
-
-    discards_left = _as_int(_record_get(observation, "discards_left"))
-    hands_left = _as_int(_record_get(observation, "hands_left"))
-
-    can_dig = (discards_left is None or discards_left > 0) and (
-        hands_left is None or hands_left > 0
-    )
-    if can_dig:
-        max_discards = 2 if discards_left is None else min(2, discards_left)
-        max_hands = 2 if hands_left is None else min(2, hands_left)
-        candidates.append(
-            {
-                "Dig": {
-                    "risk_floor": INTENT_DIG_RISK_FLOOR,
-                    "max_discards": max_discards,
-                    "max_hands": max_hands,
-                }
-            }
-        )
-
-    if hands_left is None or hands_left > 0:
-        candidates.append({"Setup": {"play_count": 1, "discard_count": 0}})
-    if discards_left is None or discards_left > 0:
-        candidates.append({"Setup": {"play_count": 0, "discard_count": 1}})
-
-    return candidates
-
-
-def _build_intent_target(
-    intent: Any,
-    *,
-    stage: str,
-    observation: Any,
-) -> PolicyTarget:
-    """One-hot behavior target over fixed intent candidates plus the logged one."""
-
-    candidates = _blind_intent_candidates(observation)
-    signatures = [_normalize_intent(candidate) for candidate in candidates]
-    chosen_signature = _normalize_intent(intent)
-    if chosen_signature is None or chosen_signature not in signatures:
-        candidates.append(intent)
-        chosen_index = len(candidates) - 1
-    else:
-        chosen_index = signatures.index(chosen_signature)
-
-    action_features = tuple(
-        encode_action(candidate, stage=stage, observation=observation)
-        for candidate in candidates
-    )
-    target_probs = tuple(
-        1.0 if position == chosen_index else 0.0
-        for position in range(len(candidates))
-    )
-
-    return PolicyTarget(
-        action_features=action_features,
-        action_mask=tuple(True for _ in candidates),
-        target_probs=target_probs,
-        utilities=target_probs,
-        legal_indices=tuple(range(len(candidates))),
-        keys=tuple(_intent_key(candidate) for candidate in candidates),
-        chosen_index=chosen_index,
-        best_index=chosen_index,
-        stage=stage,
-    )
-
-
-def _legal_action_key(entry: Any, position: int) -> str:
-    if isinstance(entry, Mapping):
-        key = entry.get("key")
-        if isinstance(key, str) and key:
-            return key
-    return f"legal:{position}"
-
-
-def _build_legal_action_target(
-    legal_actions: Sequence[Any],
-    chosen_index: int,
-    *,
-    stage: str,
-    observation: Any,
-) -> PolicyTarget:
-    """One-hot behavior target over the logged legal actions."""
-
-    action_features = tuple(
-        encode_action(action, stage=stage, observation=observation)
-        for action in legal_actions
-    )
-    target_probs = tuple(
-        1.0 if position == chosen_index else 0.0
-        for position in range(len(legal_actions))
-    )
-
-    return PolicyTarget(
-        action_features=action_features,
-        action_mask=tuple(True for _ in legal_actions),
-        target_probs=target_probs,
-        utilities=target_probs,
-        legal_indices=tuple(range(len(legal_actions))),
-        keys=tuple(
-            _legal_action_key(entry, position)
-            for position, entry in enumerate(legal_actions)
-        ),
-        chosen_index=chosen_index,
-        best_index=chosen_index,
-        stage=stage,
-    )
-
-
-def build_behavior_target(record: Mapping[str, Any]) -> PolicyTarget | None:
-    """Build a one-hot behavior-cloning target for a logged decision.
-
-    Search records are handled by :func:`build_policy_target`; this helper
-    returns ``None`` when ``record.search.stats`` exists. Exploratory records
-    return ``None`` too, because their actions are random and should not be
-    cloned. Blind Micro steps with ``micro.intent`` use the fixed intent
-    candidate set. Any other record with a valid ``chosen_action_index`` and
-    non-empty ``legal_actions`` uses a one-hot over those actions. Other
-    records return ``None``.
-    """
-
-    search = _record_get(record, "search")
-    stats = search.get("stats") if isinstance(search, Mapping) else None
-    if isinstance(stats, Sequence) and not isinstance(stats, (str, bytes, bytearray)):
-        return None
-
-    if _record_get(record, "exploratory", False):
-        return None
-
-    stage, observation = _resolve_stage(record)
-
-    if stage == "blind":
-        micro = _record_get(record, "micro")
-        intent = micro.get("intent") if isinstance(micro, Mapping) else None
-        if intent is not None:
-            return _build_intent_target(intent, stage=stage, observation=observation)
-
-    chosen_index = _as_int(_record_get(record, "chosen_action_index"))
-    legal_actions = _record_get(record, "legal_actions")
-    if (
-        chosen_index is not None
-        and isinstance(legal_actions, Sequence)
-        and not isinstance(legal_actions, (str, bytes, bytearray))
-        and len(legal_actions) > 0
-        and 0 <= chosen_index < len(legal_actions)
-    ):
-        return _build_legal_action_target(
-            legal_actions,
-            chosen_index,
-            stage=stage,
-            observation=observation,
-        )
-
-    return None
-
-
-def build_policy_target(
-    record: Mapping[str, Any],
-    *,
-    temperature: float = 0.7,
-    win_weight: float = 2.0,
-    min_signal: float = 1.0,
-    min_trials: int = 2,
-) -> PolicyTarget | None:
-    """Build a policy target for search or behavior-cloning records.
-
-    When ``record.search.stats`` exists, this is the existing soft search
-    target and ``min_signal``/``min_trials`` apply; search takes precedence
-    over behavior cloning and remains available on exploratory records because
-    search stats are counterfactual. Otherwise non-exploratory records with a
-    logged ``chosen_action_index`` use a one-hot behavior target, including
-    ordinary macro stages and blind consumable decisions. Blind records may
-    instead use a fixed intent candidate set when ``micro.intent`` is logged;
-    behavior thresholds do not apply to any behavior target.
-    """
-
-    if not math.isfinite(temperature) or temperature <= 0.0:
-        raise ValueError("temperature must be a positive finite number")
-    if not math.isfinite(win_weight):
-        raise ValueError("win_weight must be finite")
-
-    search = _record_get(record, "search")
-    stats = search.get("stats") if isinstance(search, Mapping) else None
-    if isinstance(stats, Sequence) and not isinstance(stats, (str, bytes, bytearray)):
-        return _build_search_target(
-            record,
-            temperature=temperature,
-            win_weight=win_weight,
-            min_signal=min_signal,
-            min_trials=min_trials,
-        )
-
-    return build_behavior_target(record)
-
-
 # --- counterfactual Q targets -------------------------------------------------
 
 
@@ -839,8 +452,7 @@ class QTarget:
     ``q_win`` is the game-relative win rate of taking each action, and
     ``q_depth`` is the normalized distribution over terminal antes 1..38 for
     that action. Only actions that search actually evaluated are present; the
-    mask is therefore all ``True`` and exists so callers can treat Q targets
-    exactly like the policy action axis.
+    mask is therefore all ``True`` and exists so callers can mask Q rows.
     """
 
     action_features: tuple[tuple[float, ...], ...]
@@ -886,10 +498,9 @@ def _resolve_q_action(
 ) -> tuple[int, Mapping[str, Any], str] | None:
     """Map a stat onto its exact legal action, skipping stale/unknown rows.
 
-    Unlike the policy builder, Q targets never recover a stale ``legal_index``
-    by searching for the key elsewhere: search stats are counterfactual and a
-    mismatched index means the stat no longer describes the current legal
-    action list.
+    Q targets never recover a stale ``legal_index`` by searching for the key
+    elsewhere: search stats are counterfactual and a mismatched index means the
+    stat no longer describes the current legal action list.
     """
 
     key = stat.get("key")
@@ -915,8 +526,8 @@ def build_q_target(
 
     Returns ``None`` when the record has no search stats, fewer than two
     actions survive filtering, or the record has no usable legal actions.
-    Unlike policy targets, Q targets apply no low-signal filter and are built
-    for exploratory records too, because search stats are counterfactual.
+    Q targets apply no low-signal filter and are built for exploratory records
+    too, because search stats are counterfactual.
     """
 
     search = _record_get(record, "search")
@@ -997,10 +608,7 @@ __all__ = [
     "INTENT_FEATURE_NAMES",
     "INTENT_KINDS",
     "MAX_ACTION_TARGETS",
-    "PolicyTarget",
     "QTarget",
-    "build_behavior_target",
-    "build_policy_target",
     "build_q_target",
     "encode_action",
 ]

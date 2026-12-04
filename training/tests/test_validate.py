@@ -12,7 +12,7 @@ from jimbo_rl.schema import validate_transition
 from jimbo_rl.validate import _log_provenance, validate_records
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v3_sample.jsonl"
+FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v5_sample.jsonl"
 
 
 def _records():
