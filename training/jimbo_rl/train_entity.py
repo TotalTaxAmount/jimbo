@@ -24,6 +24,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import multiprocessing
+import os
 import random
 import time
 from dataclasses import dataclass, replace
@@ -211,23 +213,75 @@ def encode_samples(samples: Sequence[Sample]) -> EntityEncodedData:
     )
 
 
-def pre_tokenize(data: EntityEncodedData, vocab: EntityVocab) -> EntityEncodedData:
+# Fork-shared worker state for parallel pre-tokenization. The pool is created
+# before the model or CUDA context, so forking is safe. The observations and
+# vocab are inherited copy-on-write; only the resulting tokens are pickled back.
+_TOKENIZE_WORKER_VOCAB: EntityVocab | None = None
+_TOKENIZE_WORKER_OBSERVATIONS: tuple[Any, ...] = ()
+
+
+def _tokenize_chunk(bounds: tuple[int, int]) -> tuple[EntityTokens, ...]:
+    """Worker entry point; fork inherits the vocab and observation tuple."""
+
+    vocab = _TOKENIZE_WORKER_VOCAB
+    if vocab is None:  # pragma: no cover - only possible on a broken pool
+        raise RuntimeError("tokenize worker started without a vocab")
+    start, end = bounds
+    return tokenize_observations(
+        _TOKENIZE_WORKER_OBSERVATIONS[start:end], vocab
+    )
+
+
+def _resolve_tokenize_workers(requested: int) -> int:
+    if requested < 0:
+        raise ValueError("tokenize workers must be non-negative")
+    if requested == 0:
+        return max(1, min(8, os.cpu_count() or 1))
+    return requested
+
+
+def pre_tokenize(
+    data: EntityEncodedData,
+    vocab: EntityVocab,
+    *,
+    workers: int = 0,
+) -> EntityEncodedData:
     """Tokenize every observation once and cache the entity tokens.
 
-    The tokenizer is pure Python and dominates CPU time when batches tokenize
-    observations on demand. Caching makes epochs index pre-tokenized samples
-    instead of redoing feature construction every time.
+    With ``workers`` > 1, chunked fork workers tokenize in parallel. The pool is
+    created before the model/CUDA initialization, and results are merged in
+    input order. ``workers=0`` selects an automatic count up to eight;
+    ``workers=1`` is the serial fallback.
     """
 
     if data.tokens:
         return data
-    return replace(
-        data,
-        samples=(),
-        tokens=tokenize_observations(
-            [sample.observation for sample in data.samples], vocab
-        ),
-    )
+    observations = tuple(sample.observation for sample in data.samples)
+    worker_count = _resolve_tokenize_workers(workers)
+    if worker_count <= 1 or len(observations) < max(2, worker_count * 2):
+        tokens = tokenize_observations(observations, vocab)
+    else:
+        global _TOKENIZE_WORKER_VOCAB, _TOKENIZE_WORKER_OBSERVATIONS
+        _TOKENIZE_WORKER_VOCAB = vocab
+        _TOKENIZE_WORKER_OBSERVATIONS = observations
+        chunk_size = 256
+        chunks = [
+            (start, min(start + chunk_size, len(observations)))
+            for start in range(0, len(observations), chunk_size)
+        ]
+        collected: list[EntityTokens] = []
+        try:
+            context = multiprocessing.get_context("fork")
+            with context.Pool(processes=worker_count) as pool:
+                for chunk in pool.imap(_tokenize_chunk, chunks, chunksize=1):
+                    collected.extend(chunk)
+        except (OSError, ValueError):  # pragma: no cover - platform fallback
+            collected = list(tokenize_observations(observations, vocab))
+        finally:
+            _TOKENIZE_WORKER_VOCAB = None
+            _TOKENIZE_WORKER_OBSERVATIONS = ()
+        tokens = tuple(collected)
+    return replace(data, samples=(), tokens=tokens)
 
 
 def collect_samples(
@@ -803,6 +857,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="DataLoader workers for pre-tokenized entity batches",
     )
     parser.add_argument(
+        "--tokenize-workers",
+        type=int,
+        default=0,
+        help=(
+            "processes for parallel pre-tokenization; 0=auto (up to 8), "
+            "1=serial"
+        ),
+    )
+    parser.add_argument(
         "--amp",
         action="store_true",
         help="use CUDA fp16 autocast + GradScaler",
@@ -940,8 +1003,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     train_data = encode_samples(train_samples)
     val_data = encode_samples(val_samples)
     if not args.no_cache_tokens:
-        train_data = pre_tokenize(train_data, vocab)
-        val_data = pre_tokenize(val_data, vocab)
+        train_data = pre_tokenize(
+            train_data, vocab, workers=args.tokenize_workers
+        )
+        val_data = pre_tokenize(
+            val_data, vocab, workers=args.tokenize_workers
+        )
     timing["pre_tokenize_seconds"] = time.perf_counter() - pre_start
     # The cached tokens are the full training input. Drop the raw samples so
     # the tokenizer's entity payload is not duplicated during training.
@@ -1156,6 +1223,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--limit-samples must be positive")
     if args.q_loss_weight < 0.0 or args.depth_loss_weight < 0.0:
         raise SystemExit("loss weights must be non-negative")
+    if args.tokenize_workers < 0:
+        raise SystemExit("--tokenize-workers must be non-negative")
     if args.max_tokens <= 0:
         raise SystemExit("--max-tokens must be positive")
     if args.max_positions < args.max_tokens:

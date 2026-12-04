@@ -389,6 +389,14 @@ class TrainEntityTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
         self.assertEqual(components["win_count"], float(len(samples)))
 
+    def test_parallel_pre_tokenize_matches_serial(self) -> None:
+        build = load_runs([FIXTURE])
+        vocab = EntityVocab.from_runs(build.runs)
+        samples = collect_samples(build.runs)
+        serial = pre_tokenize(encode_samples(samples), vocab, workers=1)
+        parallel = pre_tokenize(encode_samples(samples), vocab, workers=2)
+        self.assertEqual(serial.tokens, parallel.tokens)
+
     def test_pre_tokenize_caches_tokens_for_batches(self) -> None:
         samples = [_sample(step=0), _sample(step=1, win=0, depth=5)]
         vocab = EntityVocab.from_observations(
