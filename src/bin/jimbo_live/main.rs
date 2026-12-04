@@ -44,7 +44,7 @@ use jimbo::{
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 
-const DEFAULT_PORT: u16 = 12345;
+const DEFAULT_PORT: u16 = 12346;
 const DEFAULT_MAX_STEPS: usize = 1000;
 const DEFAULT_CONFIG: &str = "datasets/stage3/bench.yaml";
 const FALLBACK_CONFIG: &str = "bench.yaml";
@@ -56,7 +56,7 @@ jimbo-live [options]
                               JSON decisions on stdout and reads
                               {\"action_index\":N} on stdin
   --host <ip>                 BalatroBot host (default: 127.0.0.1)
-  --port <n>                  BalatroBot port (default: 12345)
+  --port <n>                  BalatroBot port (default: 12346)
   --max-steps <n>             stop after this many live actions (default: 1000)
   --config <path>             YAML file whose `micro` block configures Micro
                               (default: datasets/stage3/bench.yaml, then
@@ -727,7 +727,7 @@ mod tests {
         let cli = parse_cli_from(args(&[])).expect("cli");
         assert_eq!(cli.policy, Policy::T5);
         assert_eq!(cli.host, "127.0.0.1");
-        assert_eq!(cli.port, 12345);
+        assert_eq!(cli.port, 12346);
         assert_eq!(cli.max_steps, 1000);
         assert_eq!(cli.config, None);
     }

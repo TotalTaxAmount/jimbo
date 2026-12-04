@@ -14,11 +14,11 @@ Run from ``training/``::
     python -m jimbo_rl.live_loop \
       --policy q \
       --checkpoint ../datasets/runs/entity_opt_full8/best.pt \
-      --host 127.0.0.1 --port 12345 --device cuda
+      --host 127.0.0.1 --port 12346 --device cuda
 
 For the Rust T5 teacher, run the bridge directly instead::
 
-    target/release/jimbo_live --policy t5 --host 127.0.0.1 --port 12345
+    target/release/jimbo_live --policy t5 --host 127.0.0.1 --port 12346
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from .closed_loop import (
 from .train import resolve_device
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 12345
+DEFAULT_PORT = 12346
 DEFAULT_BINARY = Path("target/release/jimbo-live")
 DEFAULT_CONFIG = Path("datasets/stage3/bench.yaml")
 DEFAULT_RISK_EPSILON = 0.05

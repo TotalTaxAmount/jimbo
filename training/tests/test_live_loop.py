@@ -89,7 +89,7 @@ class ArgParserTest(unittest.TestCase):
         args = parser.parse_args(["--checkpoint", "model.pt"])
         self.assertEqual(args.policy, "q")
         self.assertEqual(args.host, "127.0.0.1")
-        self.assertEqual(args.port, 12345)
+        self.assertEqual(args.port, 12346)
         self.assertEqual(args.device, "auto")
         self.assertEqual(args.binary, Path("target/release/jimbo-live"))
         self.assertEqual(args.config, Path("datasets/stage3/bench.yaml"))
