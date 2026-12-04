@@ -314,14 +314,19 @@ def load_runs(
 # --- splitting --------------------------------------------------------------
 
 
-def split_run_groups(
-    runs: Sequence[RunGroup],
+def split_run_ids(
+    run_ids: Iterable[str],
     *,
     seed: int = 0,
     val_fraction: float = 0.1,
     test_fraction: float = 0.1,
-) -> DatasetSplit:
-    """Deterministically split runs (not records) into train/val/test."""
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Deterministically split run ids into ``(train, val, test)``.
+
+    This is the run-level split used by the eager loader and by corpus
+    preparation. It depends only on the ids, so a manifest can be split before
+    every transition is loaded.
+    """
 
     if not 0.0 <= val_fraction < 1.0:
         raise ValueError("val_fraction must be in [0, 1)")
@@ -330,13 +335,13 @@ def split_run_groups(
     if val_fraction + test_fraction >= 1.0:
         raise ValueError("val_fraction + test_fraction must be < 1")
 
-    ordered = sorted(runs, key=lambda run: run.run_id)
+    ordered = sorted(str(run_id) for run_id in run_ids)
     rng = random.Random(seed)
     rng.shuffle(ordered)
     count = len(ordered)
 
     if count == 0:
-        return DatasetSplit((), (), ())
+        return (), (), ()
 
     n_test = int(count * test_fraction + 0.5)
     n_val = int(count * val_fraction + 0.5)
@@ -351,7 +356,30 @@ def split_run_groups(
     test = tuple(ordered[:n_test])
     val = tuple(ordered[n_test : n_test + n_val])
     train = tuple(ordered[n_test + n_val :])
-    return DatasetSplit(train=train, val=val, test=test)
+    return train, val, test
+
+
+def split_run_groups(
+    runs: Sequence[RunGroup],
+    *,
+    seed: int = 0,
+    val_fraction: float = 0.1,
+    test_fraction: float = 0.1,
+) -> DatasetSplit:
+    """Deterministically split runs (not records) into train/val/test."""
+
+    train_ids, val_ids, test_ids = split_run_ids(
+        (run.run_id for run in runs),
+        seed=seed,
+        val_fraction=val_fraction,
+        test_fraction=test_fraction,
+    )
+    by_id = {run.run_id: run for run in runs}
+    return DatasetSplit(
+        train=tuple(by_id[run_id] for run_id in train_ids),
+        val=tuple(by_id[run_id] for run_id in val_ids),
+        test=tuple(by_id[run_id] for run_id in test_ids),
+    )
 
 
 # --- sample iteration -------------------------------------------------------
@@ -462,4 +490,5 @@ __all__ = [
     "load_runs",
     "sample_weight",
     "split_run_groups",
+    "split_run_ids",
 ]

@@ -188,13 +188,86 @@ class EntityTransformerOutput:
     q_depth_logits: Tensor  # [B, A, depth_bins]
 
 
+@dataclass(frozen=True)
+class EntityTensorBatch:
+    """Already-materialized entity batch for the shard fast path.
+
+    Inputs mirror the tensors returned by :func:`entity_batch_to_tensors`, so
+    lazy corpus batches can skip building Python nested tuples.
+    """
+
+    type_ids: Tensor
+    category_ids: Tensor
+    features: Tensor
+    positions: Tensor
+    valid_mask: Tensor
+    global_features: Tensor
+    token_counts: Tensor
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.type_ids.shape[0])
+
+    @property
+    def max_tokens(self) -> int:
+        return int(self.type_ids.shape[1]) if self.type_ids.dim() == 2 else 0
+
+    @property
+    def category_count(self) -> int:
+        if self.category_ids.dim() != 3:
+            return 0
+        return int(self.category_ids.shape[2])
+
+    def __len__(self) -> int:
+        return self.batch_size
+
+
+def _move_tensor_batch(
+    batch: EntityTensorBatch,
+    device: torch.device | str | None,
+) -> dict[str, Tensor]:
+    type_ids = batch.type_ids
+    category_ids = batch.category_ids
+    features = batch.features
+    positions = batch.positions
+    valid_mask = batch.valid_mask
+    global_features = batch.global_features
+
+    if type_ids.dim() != 2:
+        raise ValueError("type_ids must be [batch, tokens]")
+    if category_ids.dim() != 3:
+        raise ValueError("category_ids must be [batch, tokens, categories]")
+    if features.dim() != 3:
+        raise ValueError("features must be [batch, tokens, feature_dim]")
+    if positions.shape != type_ids.shape or valid_mask.shape != type_ids.shape:
+        raise ValueError("positions/valid_mask must match type_ids")
+    if global_features.dim() != 2:
+        raise ValueError("global_features must be [batch, feature_dim]")
+    if type_ids.shape[0] == 0 or type_ids.shape[1] == 0:
+        raise ValueError("cannot convert an empty entity batch")
+
+    tensors = {
+        "type_ids": type_ids,
+        "category_ids": category_ids,
+        "token_features": features,
+        "positions": positions,
+        "valid_mask": valid_mask,
+        "global_features": global_features,
+    }
+    if device is None:
+        return tensors
+    return {key: value.to(device) for key, value in tensors.items()}
+
+
 def entity_batch_to_tensors(
-    batch: EntityBatch,
+    batch: EntityBatch | EntityTensorBatch,
     *,
     device: torch.device | str | None = None,
 ) -> dict[str, Tensor]:
-    """Convert a standard-library :class:`EntityBatch` into torch tensors."""
+    """Convert an entity batch into the model's tensor inputs."""
 
+    if isinstance(batch, EntityTensorBatch):
+        return _move_tensor_batch(batch, device)
     if not isinstance(batch, EntityBatch):
         raise TypeError(f"expected EntityBatch, got {type(batch).__name__}")
     if not batch.type_ids:
@@ -700,6 +773,7 @@ def load_checkpoint(
 
 
 __all__ = [
+    "EntityTensorBatch",
     "EntityTransformer",
     "EntityTransformerConfig",
     "EntityTransformerOutput",

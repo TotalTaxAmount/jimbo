@@ -1,8 +1,9 @@
 """Jimbo entity-transformer value/Q training and serving pipeline.
 
 ``schema``, ``dataset``, ``policy``, ``entities``, and ``features`` use only the
-standard library. ``metrics``, ``entity_transformer``, ``train_entity``,
-``closed_loop``, ``live_loop``, and ``online_rl`` require PyTorch.
+standard library. ``corpus`` and ``prepare_corpus`` require NumPy.
+``metrics``, ``entity_transformer``, ``train_entity``, ``closed_loop``,
+``live_loop``, and ``online_rl`` require PyTorch.
 """
 
 from __future__ import annotations

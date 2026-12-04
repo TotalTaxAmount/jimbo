@@ -264,6 +264,39 @@ python -m jimbo_rl.train_entity \
   --output-dir runs/entity_transformer
 ```
 
+### Prepared corpora (fast/lazy loading)
+
+For large corpora, convert the JSONL runs once into a manifest plus compact
+numeric shards. Preparation scans in parallel, builds the vocabulary from the
+train split only, and writes variable-length token/action arrays without
+materializing every Python record:
+
+```sh
+cd training
+python -m jimbo_rl.prepare_corpus \
+  --data '../datasets/m3/t5_sweep/raw/*.jsonl' \
+  --output ../datasets/m3/t5_corpus_1k \
+  --seed 7 --workers 8 --progress
+```
+
+The output contains `manifest.json`, `vocab.json`, and `shards/*.npz`. Then
+train directly from the directory:
+
+```sh
+python -m jimbo_rl.train_entity \
+  --data ../datasets/m3/t5_corpus_1k \
+  --epochs 12 --batch-size 512 --num-workers 0 --amp --progress \
+  --device cuda --output-dir ../datasets/runs/entity_t5_corpus
+```
+
+The corpus split is fixed by the manifest's `--seed`, `--val-fraction`, and
+`--test-fraction`; those flags are ignored when training from a corpus. Shards
+are loaded lazily and cached, so startup reads only the manifest. `--num-workers
+0` is fastest for this path; worker processes are mainly useful for the JSONL
+loader. On the 1,000-run T5 corpus preparation took about 81 s with 8 workers
+and roughly 200 MB peak RSS (the eager path took 175 s and 21 GB), and a full
+train split pass over 100,920 samples took 1.45 s.
+
 The trainer builds the entity vocabulary from the **train split only**, then
 pre-tokenizes observations once (use `--no-cache-tokens` to tokenize on demand
 in DataLoader workers). Losses are:
@@ -296,9 +329,12 @@ Useful flags:
   `--max-positions` - model size.
 - `--amp` - CUDA fp16 autocast + `GradScaler`.
 - `--num-workers`, `--no-cache-tokens` - tokenization/DataLoader throughput.
+- `--tokenize-workers`, `--progress` - JSONL pre-tokenization parallelism and
+  phase progress.
 - `--limit-runs`, `--limit-samples` - small local runs.
 - `--smoke` - one forward/backward step; writes no checkpoint.
 - `--device`, `--output-dir`, `--log-every` - runtime and output.
+- `--data` - JSONL paths/globs, or a prepared corpus directory.
 
 ## Evaluation
 

@@ -342,14 +342,28 @@ class EntityVocab:
     # -- construction -----------------------------------------------------
 
     @classmethod
-    def from_observations(cls, observations: Iterable[Any]) -> "EntityVocab":
-        """Build a vocab from observations (callers pass the train split only)."""
+    def collect_categories(
+        cls, observations: Iterable[Any]
+    ) -> dict[str, set[str]]:
+        """Collect the learned category keys from observations.
+
+        Callers must pass the train split only. The returned mapping can be
+        merged across runs and passed to :meth:`from_collected`, which lets
+        corpus preparation build a train-only vocab before tokenization.
+        """
 
         collected: dict[str, set[str]] = {
             name: set() for name in _DATA_CATEGORIES
         }
         for observation in observations:
             _collect_observation(observation, collected)
+        return collected
+
+    @classmethod
+    def from_collected(
+        cls, collected: Mapping[str, Iterable[str]]
+    ) -> "EntityVocab":
+        """Build a vocab from category keys collected by :meth:`collect_categories`."""
 
         categories: dict[str, tuple[str, ...]] = {}
         for name in CATEGORY_NAMES:
@@ -360,6 +374,12 @@ class EntityVocab:
             else:
                 categories[name] = _entries(sorted(collected.get(name, ()), key=_key))
         return cls(categories)
+
+    @classmethod
+    def from_observations(cls, observations: Iterable[Any]) -> "EntityVocab":
+        """Build a vocab from observations (callers pass the train split only)."""
+
+        return cls.from_collected(cls.collect_categories(observations))
 
     @classmethod
     def from_runs(cls, runs: Iterable[Any]) -> "EntityVocab":

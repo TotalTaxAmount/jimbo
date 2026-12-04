@@ -38,6 +38,12 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 
+from .corpus import (
+    ShardBatchSampler,
+    ShardDataset,
+    load_corpus,
+    resolve_corpus_path,
+)
 from .dataset import (
     DatasetSplit,
     RunGroup,
@@ -56,6 +62,7 @@ from .entities import (
     tokenize_observations,
 )
 from .entity_transformer import (
+    EntityTensorBatch,
     EntityTransformer,
     EntityTransformerConfig,
     EntityTransformerOutput,
@@ -103,12 +110,16 @@ class EntityEncodedData:
     def action_count(self) -> int:
         return int(self.action_features.shape[1])
 
+    @property
+    def q_sample_count(self) -> int:
+        return int(self.q_loss_mask.any(dim=1).sum())
+
 
 @dataclass(frozen=True)
 class TrainingBatch:
     """One collated batch. ``action_mask``/``q_loss_mask`` identify valid Q rows."""
 
-    entity: EntityBatch
+    entity: EntityBatch | EntityTensorBatch
     win_targets: Tensor
     depth_targets: Tensor
     win_mask: Tensor
@@ -359,11 +370,14 @@ def collect_samples(
 
 
 def make_batch(
-    data: EntityEncodedData,
+    data: EntityEncodedData | ShardDataset,
     indices: Sequence[int],
     vocab: EntityVocab,
 ) -> TrainingBatch:
     """Tokenize the selected observations and stack their labels/Q targets."""
+
+    if isinstance(data, ShardDataset):
+        return data.make_training_batch(indices)
 
     index_tuple = tuple(int(index) for index in indices)
     if not index_tuple:
@@ -409,7 +423,11 @@ class _IndexDataset(Dataset[int]):
 class _BatchCollator:
     """Picklable collate_fn for DataLoader workers."""
 
-    def __init__(self, data: EntityEncodedData, vocab: EntityVocab) -> None:
+    def __init__(
+        self,
+        data: EntityEncodedData | ShardDataset,
+        vocab: EntityVocab,
+    ) -> None:
         self.data = data
         self.vocab = vocab
 
@@ -418,7 +436,7 @@ class _BatchCollator:
 
 
 def make_loader(
-    data: EntityEncodedData,
+    data: EntityEncodedData | ShardDataset,
     vocab: EntityVocab,
     *,
     batch_size: int,
@@ -433,6 +451,20 @@ def make_loader(
         raise ValueError("batch_size must be positive")
     if num_workers < 0:
         raise ValueError("num_workers must be non-negative")
+    if isinstance(data, ShardDataset):
+        return DataLoader(
+            _IndexDataset(len(data)),
+            batch_sampler=ShardBatchSampler(
+                data,
+                batch_size=batch_size,
+                shuffle=shuffle,
+                seed=seed,
+            ),
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            collate_fn=_BatchCollator(data, vocab),
+            persistent_workers=num_workers > 0,
+        )
     generator = torch.Generator()
     generator.manual_seed(seed)
     return DataLoader(
@@ -661,7 +693,7 @@ def _empty_metric_tensors() -> tuple[Tensor, ...]:
 
 def evaluate(
     model: EntityTransformer,
-    data: EntityEncodedData,
+    data: EntityEncodedData | ShardDataset,
     vocab: EntityVocab,
     *,
     batch_size: int,
@@ -791,7 +823,7 @@ def evaluate(
 
 def train_epoch(
     model: EntityTransformer,
-    data: EntityEncodedData,
+    data: EntityEncodedData | ShardDataset,
     vocab: EntityVocab,
     *,
     batch_size: int,
@@ -902,10 +934,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--data",
         nargs="+",
         required=True,
-        help="transition JSONL paths or glob patterns",
+        help=(
+            "transition JSONL paths/glob patterns, or one prepared corpus "
+            "directory containing manifest.json"
+        ),
     )
-    parser.add_argument("--val-fraction", type=float, default=0.1)
-    parser.add_argument("--test-fraction", type=float, default=0.1)
+    parser.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.1,
+        help="JSONL validation fraction; ignored for prepared corpora",
+    )
+    parser.add_argument(
+        "--test-fraction",
+        type=float,
+        default=0.1,
+        help="JSONL test fraction; ignored for prepared corpora",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=256)
@@ -920,8 +965,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help=(
-            "processes for parallel pre-tokenization; 0=auto (up to 8), "
-            "1=serial"
+            "JSONL-only processes for parallel pre-tokenization; 0=auto "
+            "(up to 8), 1=serial. Ignored for prepared corpora."
         ),
     )
     parser.add_argument(
@@ -938,7 +983,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-cache-tokens",
         action="store_true",
-        help="tokenize on demand in DataLoader workers instead of caching all entity tokens",
+        help=(
+            "JSONL-only: tokenize on demand instead of caching all entity "
+            "tokens; prepared corpora are always pre-tokenized"
+        ),
     )
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -1008,11 +1056,87 @@ def _report_loading(
         print(line, file=sys.stderr, flush=True)
 
 
-def _prepare_split(
+@dataclass(frozen=True)
+class _PreparedTrainingData:
+    kind: str
+    vocab: EntityVocab
+    train: EntityEncodedData | ShardDataset
+    val: EntityEncodedData | ShardDataset
+    all_summary: Mapping[str, Any]
+    split_summary: Mapping[str, Mapping[str, Any]]
+    split_ids: Mapping[str, Sequence[str]]
+    timing: dict[str, float]
+
+
+def _prepare_training_data(
     args: argparse.Namespace,
     *,
     progress: bool = False,
-) -> tuple[DatasetSplit, tuple[RunGroup, ...]]:
+) -> _PreparedTrainingData:
+    corpus_path = resolve_corpus_path(args.data)
+    if corpus_path is not None:
+        corpus_start = time.perf_counter()
+        if progress:
+            print(
+                f"opening corpus: {corpus_path}",
+                file=sys.stderr,
+                flush=True,
+            )
+        corpus = load_corpus(corpus_path)
+        train_data = ShardDataset(
+            corpus,
+            "train",
+            limit_runs=args.limit_runs,
+            limit_samples=args.limit_samples,
+        )
+        if len(train_data) == 0:
+            raise SystemExit("corpus train split produced no samples")
+        eval_split = next(
+            split
+            for split in ("val", "test", "train")
+            if corpus.has_split(split)
+        )
+        val_data = ShardDataset(
+            corpus,
+            eval_split,
+            limit_runs=args.limit_runs,
+            limit_samples=args.limit_samples,
+        )
+        if len(val_data) == 0:
+            raise SystemExit("corpus evaluation split produced no samples")
+        timing = {"corpus_load_seconds": time.perf_counter() - corpus_start}
+        split_summary = {
+            "train": corpus.split_summary("train"),
+            "val": corpus.split_summary(eval_split),
+            "test": corpus.split_summary("test"),
+        }
+        split_ids = {
+            "train": corpus.run_ids_for_split("train"),
+            "val": corpus.run_ids_for_split(eval_split),
+            "test": corpus.run_ids_for_split("test"),
+        }
+        if progress:
+            print(
+                f"corpus: train={len(train_data)} "
+                f"(q={train_data.q_sample_count}) "
+                f"eval[{eval_split}]={len(val_data)} "
+                f"(q={val_data.q_sample_count}) "
+                f"shards={train_data.shard_count} "
+                f"load={timing['corpus_load_seconds']:.2f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+        return _PreparedTrainingData(
+            kind="corpus",
+            vocab=corpus.vocab,
+            train=train_data,
+            val=val_data,
+            all_summary=corpus.dataset_summary(),
+            split_summary=split_summary,
+            split_ids=split_ids,
+            timing=timing,
+        )
+
     build = load_runs(
         args.data,
         progress=(
@@ -1046,7 +1170,70 @@ def _prepare_split(
             file=sys.stderr,
             flush=True,
         )
-    return split, build.runs
+    if not split.train:
+        raise SystemExit("train split is empty; provide more runs or reduce fractions")
+
+    # Train-only vocabulary. Validation/test observations are never inspected.
+    vocab = EntityVocab.from_runs(split.train)
+
+    train_samples = collect_samples(split.train, limit=args.limit_samples)
+    if not train_samples:
+        raise SystemExit("train split produced no samples")
+    eval_runs = split.val or split.test or split.train
+    val_samples = collect_samples(eval_runs, limit=args.limit_samples)
+    if not val_samples:
+        raise SystemExit("evaluation split produced no samples")
+
+    timing: dict[str, float] = {}
+    pre_start = time.perf_counter()
+    if progress:
+        print(
+            f"encoding train samples: {len(train_samples)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    train_data = encode_samples(train_samples)
+    if progress:
+        print(
+            f"encoding val samples: {len(val_samples)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    val_data = encode_samples(val_samples)
+    if not args.no_cache_tokens:
+        train_data = pre_tokenize(
+            train_data,
+            vocab,
+            workers=args.tokenize_workers,
+            label="pre-tokenize train",
+            progress=progress,
+        )
+        val_data = pre_tokenize(
+            val_data,
+            vocab,
+            workers=args.tokenize_workers,
+            label="pre-tokenize val",
+            progress=progress,
+        )
+    timing["pre_tokenize_seconds"] = time.perf_counter() - pre_start
+    return _PreparedTrainingData(
+        kind="jsonl",
+        vocab=vocab,
+        train=train_data,
+        val=val_data,
+        all_summary=dataset_summary(build.runs),
+        split_summary={
+            "train": dataset_summary(split.train),
+            "val": dataset_summary(eval_runs),
+            "test": dataset_summary(split.test),
+        },
+        split_ids={
+            "train": [run.run_id for run in split.train],
+            "val": [run.run_id for run in eval_runs],
+            "test": [run.run_id for run in split.test],
+        },
+        timing=timing,
+    )
 
 
 def _model_config(args: argparse.Namespace, vocab: EntityVocab) -> EntityTransformerConfig:
@@ -1064,7 +1251,7 @@ def _model_config(args: argparse.Namespace, vocab: EntityVocab) -> EntityTransfo
 
 def _smoke_step(
     model: EntityTransformer,
-    data: EntityEncodedData,
+    data: EntityEncodedData | ShardDataset,
     vocab: EntityVocab,
     args: argparse.Namespace,
 ) -> dict[str, Any]:
@@ -1098,54 +1285,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     device = resolve_device(args.device)
     set_seed(args.seed)
 
-    split, all_runs = _prepare_split(args, progress=args.progress)
-    if not split.train:
-        raise SystemExit("train split is empty; provide more runs or reduce fractions")
-
-    # Train-only vocabulary. Validation/test observations are never inspected.
-    vocab = EntityVocab.from_runs(split.train)
-
-    train_samples = collect_samples(split.train, limit=args.limit_samples)
-    if not train_samples:
-        raise SystemExit("train split produced no samples")
-    eval_runs = split.val or split.test or split.train
-    val_samples = collect_samples(eval_runs, limit=args.limit_samples)
-    if not val_samples:
-        raise SystemExit("evaluation split produced no samples")
-
-    timing: dict[str, float] = {}
-    pre_start = time.perf_counter()
-    if args.progress:
-        print(
-            f"encoding train samples: {len(train_samples)}",
-            file=sys.stderr,
-            flush=True,
-        )
-    train_data = encode_samples(train_samples)
-    if args.progress:
-        print(
-            f"encoding val samples: {len(val_samples)}",
-            file=sys.stderr,
-            flush=True,
-        )
-    val_data = encode_samples(val_samples)
-    if not args.no_cache_tokens:
-        train_data = pre_tokenize(
-            train_data, vocab,
-            workers=args.tokenize_workers,
-            label="pre-tokenize train",
-            progress=args.progress,
-        )
-        val_data = pre_tokenize(
-            val_data, vocab,
-            workers=args.tokenize_workers,
-            label="pre-tokenize val",
-            progress=args.progress,
-        )
-    timing["pre_tokenize_seconds"] = time.perf_counter() - pre_start
-    # The cached tokens are the full training input. Drop the raw samples so
-    # the tokenizer's entity payload is not duplicated during training.
-    del train_samples, val_samples
+    prepared = _prepare_training_data(args, progress=args.progress)
+    vocab = prepared.vocab
+    train_data = prepared.train
+    val_data = prepared.val
+    timing = prepared.timing
     pin_memory = device.type == "cuda"
 
     config = _model_config(args, vocab)
@@ -1157,19 +1301,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     print(
         json.dumps(
             {
-                "all": dataset_summary(all_runs),
-                "split": {
-                    "train": dataset_summary(split.train),
-                    "val": dataset_summary(eval_runs),
-                    "test": dataset_summary(split.test),
-                },
+                "data_kind": prepared.kind,
+                "all": prepared.all_summary,
+                "split": prepared.split_summary,
                 "vocab_sizes": list(vocab.category_sizes),
                 "train_samples": len(train_data),
                 "val_samples": len(val_data),
-                "train_q_samples": int(
-                    train_data.q_loss_mask.any(dim=1).sum()
-                ),
-                "val_q_samples": int(val_data.q_loss_mask.any(dim=1).sum()),
+                "train_q_samples": train_data.q_sample_count,
+                "val_q_samples": val_data.q_sample_count,
             },
             indent=2,
             sort_keys=True,
@@ -1185,6 +1324,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config_payload: dict[str, Any] = {
         "args": _jsonable(vars(args)),
+        "data_kind": prepared.kind,
         "model_config": config.to_dict(),
         "entity_vocab_sizes": list(vocab.category_sizes),
         "feature_version": FEATURE_VERSION,
@@ -1192,9 +1332,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "action_feature_version": ACTION_FEATURE_VERSION,
         "action_feature_dim": ACTION_FEATURE_DIM,
         "split": {
-            "train": [run.run_id for run in split.train],
-            "val": [run.run_id for run in eval_runs],
-            "test": [run.run_id for run in split.test],
+            key: list(value) for key, value in prepared.split_ids.items()
         },
         "timing": timing,
         "label_mapping": LABEL_MAPPING,
@@ -1344,7 +1482,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "best_metrics": best_metrics,
         "val": final_metrics,
         "val_flat": metrics_to_float(final_metrics),
-        "q_samples": int(val_data.q_loss_mask.any(dim=1).sum()),
+        "q_samples": val_data.q_sample_count,
         "checkpoint_written": True,
     }
     return result
