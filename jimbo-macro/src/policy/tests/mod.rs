@@ -34,6 +34,7 @@ mod packs;
 mod shop;
 mod suits;
 mod support;
+mod threats;
 
 /// Re-exported so the feature modules can pull the helpers in with `use super::*`.
 use self::support::*;

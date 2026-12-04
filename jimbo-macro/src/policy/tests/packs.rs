@@ -1,5 +1,7 @@
 //! Pack scoring, pack contents, and pack actions.
 
+use crate::policy::packs::{best_pack_candidate, pack_expected_gain};
+
 use super::*;
 
 #[test]
@@ -400,5 +402,141 @@ fn death_never_targets_a_right_hand_card_as_destination() {
     assert!(
         targets[0] < targets[1],
         "destination must precede source: {targets:?}"
+    );
+}
+
+#[test]
+fn higher_content_count_raises_pack_ev() {
+    let game = shop_game(30);
+    for category in [
+        PackCategory::Buffoon,
+        PackCategory::Celestial,
+        PackCategory::Arcana,
+        PackCategory::Spectral,
+    ] {
+        let normal =
+            pack_expected_gain(&game, category, PackSize::Normal).expect("public pool estimate");
+        let jumbo =
+            pack_expected_gain(&game, category, PackSize::Jumbo).expect("public pool estimate");
+        let mega =
+            pack_expected_gain(&game, category, PackSize::Mega).expect("public pool estimate");
+        assert!(
+            jumbo > normal,
+            "{category:?}: Jumbo EV {jumbo} should exceed Normal EV {normal}"
+        );
+        // Jumbo and Mega packs have the same content count: four for
+        // Buffoon/Spectral, five otherwise. Only Normal is smaller.
+        assert_eq!(mega, jumbo);
+    }
+
+    // Standard cards come from hidden RNG, so there is deliberately no
+    // invented public-card estimate.
+    assert_eq!(
+        pack_expected_gain(&game, PackCategory::Standard, PackSize::Normal),
+        None
+    );
+}
+
+#[test]
+fn a_build_that_can_use_the_category_raises_pack_ev() {
+    let vanilla = shop_game(30);
+    let mut focused = shop_game(30);
+    for _ in 0..4 {
+        focused.planetarium.play(HandRank::Flush);
+    }
+
+    let vanilla_ev =
+        pack_expected_gain(&vanilla, PackCategory::Celestial, PackSize::Normal).unwrap();
+    let focused_ev =
+        pack_expected_gain(&focused, PackCategory::Celestial, PackSize::Normal).unwrap();
+    assert!(
+        focused_ev > vanilla_ev,
+        "a Flush build should value Celestial contents more: {focused_ev} vs {vanilla_ev}"
+    );
+
+    // A full consumable inventory cannot use most Arcana targets, so the
+    // same public Tarot pool is worth less.
+    let mut full_inventory = shop_game(30);
+    full_inventory.consumables = (0..full_inventory.consumable_slots())
+        .map(|_| Consumable::Planet(Planets::Pluto))
+        .collect();
+    let blocked_ev =
+        pack_expected_gain(&full_inventory, PackCategory::Arcana, PackSize::Normal).unwrap();
+    let open_ev = pack_expected_gain(&vanilla, PackCategory::Arcana, PackSize::Normal).unwrap();
+    assert!(
+        open_ev > blocked_ev,
+        "free consumable slots should raise Arcana EV: {open_ev} vs {blocked_ev}"
+    );
+}
+
+#[test]
+fn same_category_packs_rank_by_ev_at_equal_cost() {
+    let mut game = shop_game(30);
+    // Give the build a focus hand so Celestial packs clear the minimum prior.
+    for _ in 0..4 {
+        game.planetarium.play(HandRank::Flush);
+    }
+    game.shop.packs.push(ShopOffer::with_cost(
+        Pack {
+            category: PackCategory::Celestial,
+            size: PackSize::Jumbo,
+            contents: Vec::new(),
+        },
+        4,
+        false,
+    ));
+    game.shop.packs.push(ShopOffer::with_cost(
+        Pack {
+            category: PackCategory::Celestial,
+            size: PackSize::Normal,
+            contents: Vec::new(),
+        },
+        4,
+        false,
+    ));
+
+    let normal_ev = pack_expected_gain(&game, PackCategory::Celestial, PackSize::Normal).unwrap();
+    let jumbo_ev = pack_expected_gain(&game, PackCategory::Celestial, PackSize::Jumbo).unwrap();
+    assert!(jumbo_ev > normal_ev);
+    assert_eq!(best_pack(&game, INTEREST_FLOOR), Some(0));
+}
+
+#[test]
+fn unopened_pack_score_ignores_hidden_contents() {
+    let mut empty = shop_game(30);
+    empty.shop.packs.push(ShopOffer::with_cost(
+        Pack {
+            category: PackCategory::Arcana,
+            size: PackSize::Normal,
+            contents: Vec::new(),
+        },
+        4,
+        false,
+    ));
+
+    let mut populated = shop_game(30);
+    populated.shop.packs.push(ShopOffer::with_cost(
+        Pack {
+            category: PackCategory::Arcana,
+            size: PackSize::Normal,
+            // Deliberately strong, illegal-for-Arcana contents. If the
+            // scorer peeked, this pack would look much better than the twin.
+            contents: vec![
+                PackContent::Joker(Jokers::Blueprint(Blueprint::default())),
+                PackContent::Planet(Planets::Jupiter),
+                PackContent::Tarot(Tarot::Death),
+            ],
+        },
+        4,
+        false,
+    ));
+
+    let empty_candidate = best_pack_candidate(&empty, INTEREST_FLOOR).expect("pack is affordable");
+    let populated_candidate =
+        best_pack_candidate(&populated, INTEREST_FLOOR).expect("pack is affordable");
+    assert_eq!(empty_candidate.score, populated_candidate.score);
+    assert_eq!(
+        best_pack(&empty, INTEREST_FLOOR),
+        best_pack(&populated, INTEREST_FLOOR)
     );
 }

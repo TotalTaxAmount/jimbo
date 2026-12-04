@@ -6,10 +6,11 @@ mod jokers;
 mod packs;
 mod shop;
 mod suits;
+mod threats;
 
 pub(crate) use self::consumables::blind_consumable_action;
 pub(crate) use self::packs::pack_action;
-pub use self::shop::{INTEREST_FLOOR, POLICY_ID, policy_config_hash, shop_action};
+pub use self::shop::{INTEREST_FLOOR, POLICY_ID, POLICY_REVISION, policy_config_hash, shop_action};
 
 // Re-exported for the policy tests, which use `super::*`.
 #[cfg(test)]
@@ -36,6 +37,8 @@ pub(crate) use self::shop::{
 };
 #[cfg(test)]
 pub(crate) use self::suits::{hand_contains, primary_suit};
+#[cfg(test)]
+pub(crate) use self::threats::threat_state;
 
 #[cfg(test)]
 mod tests;

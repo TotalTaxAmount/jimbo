@@ -1,5 +1,7 @@
 //! Shop purchases, rerolls, and shop action ordering.
 
+use crate::policy::shop::{reroll_ev_worthwhile, reroll_expected_gain};
+
 use super::*;
 
 #[test]
@@ -247,4 +249,80 @@ fn floor_allows_spending_last_dollar_when_zero() {
     assert!(!affordable(5, 5, 1));
     assert!(!affordable(6, 5, 0));
     assert!(affordable(0, 0, 5));
+}
+
+#[test]
+fn reroll_ev_gate_allows_free_rerolls_and_pressure() {
+    let mut game = shop_game(0);
+    game.free_rerolls = 1;
+    full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
+    assert!(reroll_ev_worthwhile(&game, INTEREST_FLOOR, false));
+
+    game.free_rerolls = 0;
+    game.money = 30;
+    assert!(reroll_ev_worthwhile(&game, INTEREST_FLOOR, true));
+}
+
+#[test]
+fn reroll_ev_gate_respects_the_reserve() {
+    let mut game = shop_game(6);
+    game.reroll_cost = 5;
+    full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
+
+    // Paying the reroll would leave $1, below the $5 floor, so every offer
+    // is unaffordable and the gate must refuse the gamble.
+    assert_eq!(reroll_expected_gain(&game, INTEREST_FLOOR), Some(0.0));
+    assert!(!reroll_ev_worthwhile(&game, INTEREST_FLOOR, false));
+}
+
+#[test]
+fn reroll_ev_gate_falls_back_open_when_ev_is_unavailable() {
+    let mut game = test_game();
+    full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
+
+    assert_eq!(reroll_expected_gain(&game, 0), None);
+    assert!(reroll_ev_worthwhile(&game, 0, false));
+}
+
+#[test]
+fn reroll_ev_uses_public_pool_only() {
+    let mut left = shop_game(30);
+    full_jokers(&mut left, Jokers::TheJoker(TheJoker::default()));
+    let baseline = reroll_expected_gain(&left, INTEREST_FLOOR).expect("shop EV");
+
+    // Hidden unopened-pack contents differ, but every public input is the
+    // same. The next-shelf estimate must not peek.
+    let mut right = left.clone();
+    right.shop.packs.push(ShopOffer::with_cost(
+        pack(
+            PackCategory::Celestial,
+            vec![PackContent::Joker(Jokers::Blueprint(Blueprint::default()))],
+        ),
+        4,
+        false,
+    ));
+    assert_eq!(reroll_expected_gain(&right, INTEREST_FLOOR), Some(baseline));
+
+    // The current shelf is also irrelevant to the next shelf's distribution.
+    let mut visible_change = left.clone();
+    visible_change.shop.jokers.push(ShopOffer::with_cost(
+        Jokers::Blueprint(Blueprint::default()),
+        4,
+        false,
+    ));
+    assert_eq!(
+        reroll_expected_gain(&visible_change, INTEREST_FLOOR),
+        Some(baseline)
+    );
+}
+
+#[test]
+fn reroll_ev_gate_keeps_the_per_shop_limit() {
+    let mut game = shop_game(100);
+    full_jokers(&mut game, Jokers::Blueprint(Blueprint::default()));
+    // Blueprint with no copy target is the fragile band, whose urgent cap is
+    // five rerolls. At the cap, even a permissive EV estimate must stop.
+    game.rerolls_this_shop = 5;
+
+    assert_eq!(shop_action(&game), None);
 }

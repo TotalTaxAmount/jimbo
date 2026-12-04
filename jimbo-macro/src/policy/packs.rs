@@ -5,8 +5,10 @@ use balatro_rs::{
     game::Game,
     joker::Jokers,
     pack::{PackCategory, PackContent, PackSize},
+    pool,
 };
 use balatro_types::Ante;
+use log::debug;
 
 use super::consumables::{
     card_keep_value, planet_score, spectral_score, spectral_targets, tarot_score, tarot_targets,
@@ -30,6 +32,19 @@ pub(crate) const HOLOGRAM_PLAYING_CARD_SCORE: i32 = 750;
 
 /// Minimum prior for a speculative pack to be worth its price.
 const MIN_PACK_PRIOR: i32 = 55;
+
+/// Public-pool expected-value adjustment for unopened packs.
+///
+/// The raw EV is in Teacher 3 tier-point units (the same scale as
+/// `joker_purchase_gain`, `planet_score`, `tarot_score` and `spectral_score`).
+/// A pack whose public EV is roughly [`PACK_EV_REFERENCE`] is treated as
+/// neutral; the difference is squashed through `tanh` so the adjustment is
+/// bounded to +/-[`PACK_EV_MAX_ADJUSTMENT`] and cannot swamp the category
+/// prior. It is a tie-breaker, not a replacement for `pack_score`.
+pub(crate) const PACK_EV_ENABLED: bool = true;
+const PACK_EV_MAX_ADJUSTMENT: f64 = 30.0;
+const PACK_EV_REFERENCE: f64 = 250.0;
+const PACK_EV_SCALE: f64 = 800.0;
 
 /// Category offsets used when picking inside an open pack.
 const JOKER_OFFSET: i32 = 1000;
@@ -64,12 +79,254 @@ pub(crate) fn best_pack(game: &Game, floor: usize) -> Option<usize> {
     best_pack_candidate(game, floor).map(|candidate| candidate.index)
 }
 
+/// Public-pool values for one `pack_candidate` pass.
+///
+/// Values are computed once per shop decision and reused for every offered
+/// pack. `contents` counts come from the public category/size table; hidden
+/// pack contents are never read.
+struct PackEv {
+    /// `(value, probability)` for one freshly rolled Buffoon Joker.
+    buffoon: Vec<(f64, f64)>,
+    planets: Vec<f64>,
+    tarots: Vec<f64>,
+    spectrals: Vec<f64>,
+}
+
+impl PackEv {
+    fn new(game: &Game) -> Self {
+        Self {
+            buffoon: buffoon_outcomes(game),
+            planets: planet_values(game),
+            tarots: tarot_values(game),
+            spectrals: spectral_values(game),
+        }
+    }
+
+    /// Expected best public-pool content value for a pack of this shape.
+    ///
+    /// `None` only for Standard packs: the simulator's playing cards are
+    /// generated from hidden RNG, so there is no credible public card pool.
+    /// Hologram's existing category bonus still covers the common Standard
+    /// case.
+    fn expected_gain(&self, category: PackCategory, size: PackSize) -> Option<f64> {
+        let contents = pool::pack_content_count(category, size);
+        // Celestial pack generation draws distinct contents. Arcana and
+        // Spectral generators draw each content independently; modelling a
+        // pack as distinct contents is conservative for those categories
+        // because a repeat can only raise the expected maximum.
+        match category {
+            PackCategory::Standard => None,
+            PackCategory::Buffoon => {
+                // A Buffoon pack draws without duplicates, but the implemented
+                // Joker pool is large (~100) and a pack holds only 2-4
+                // contents. Treating the draws as independent is a documented
+                // approximation; it slightly overstates duplicate high rolls
+                // and is cheap to evaluate.
+                Some(expected_best_with_replacement(&self.buffoon, contents))
+            }
+            PackCategory::Celestial => {
+                Some(expected_best_without_replacement(&self.planets, contents))
+            }
+            PackCategory::Arcana => Some(expected_best_without_replacement(&self.tarots, contents)),
+            PackCategory::Spectral => {
+                Some(expected_best_without_replacement(&self.spectrals, contents))
+            }
+        }
+    }
+
+    /// Bounded EV contribution in tier-point units.
+    fn adjustment(&self, category: PackCategory, size: PackSize) -> f64 {
+        if !PACK_EV_ENABLED {
+            return 0.0;
+        }
+        let Some(expected) = self.expected_gain(category, size) else {
+            return 0.0;
+        };
+        let normalized = ((expected - PACK_EV_REFERENCE) / PACK_EV_SCALE).tanh();
+        (normalized * PACK_EV_MAX_ADJUSTMENT).clamp(-PACK_EV_MAX_ADJUSTMENT, PACK_EV_MAX_ADJUSTMENT)
+    }
+}
+
+/// Public-pool expected gain for an unopened pack.
+///
+/// The estimate never inspects `Pack::contents` or calls the RNG. It returns
+/// `None` only when no credible public pool exists for the category
+/// (currently Standard playing cards).
+// Test-facing convenience; production uses the once-per-shop cached `PackEv`.
+#[allow(dead_code)]
+pub(crate) fn pack_expected_gain(
+    game: &Game,
+    category: PackCategory,
+    size: PackSize,
+) -> Option<f64> {
+    PackEv::new(game).expected_gain(category, size)
+}
+
+/// Weighted `(value, probability)` outcomes for one fresh Buffoon offer.
+///
+/// Each Joker's probability is its rarity weight share divided by the number
+/// of offerable implemented Jokers of that rarity. Owned Jokers (unless
+/// Showman is owned) and the pool-gated Cavendish are excluded, matching the
+/// public exclusions shop/pack generation applies. Unusable Jokers score zero,
+/// which is also the skip value, so a pack can never be worth less than zero.
+/// Edition rolls are not modelled; the pool uses base editions, which is
+/// conservative for the positive editions a real offer can roll.
+fn buffoon_outcomes(game: &Game) -> Vec<(f64, f64)> {
+    let all = pool::implemented_jokers();
+    let rarity_weights = pool::shop_rarity_weights();
+    let total_weight: f64 = rarity_weights
+        .iter()
+        .map(|(_, weight)| *weight as f64)
+        .sum();
+    let mut outcomes = Vec::new();
+    for (rarity, rarity_weight) in rarity_weights {
+        let all_of_rarity: Vec<&Jokers> = all
+            .iter()
+            .filter(|joker| joker.rarity() == rarity)
+            .collect();
+        let mut candidates: Vec<&Jokers> = all_of_rarity
+            .iter()
+            .copied()
+            .filter(|joker| joker_offerable_public(game, joker))
+            .collect();
+        // Match generation's empty-exclude fallback rather than dropping a
+        // rarity and renormalizing a different distribution. The fallback may
+        // reintroduce an owned Joker, but never a pool-gated Cavendish.
+        if candidates.is_empty() {
+            candidates = all_of_rarity
+                .iter()
+                .copied()
+                .filter(|joker| joker_pool_allowed_public(game, joker))
+                .collect();
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let probability = (rarity_weight as f64 / total_weight) / candidates.len() as f64;
+        for joker in candidates {
+            let value = joker_purchase_gain(game, joker).max(0) as f64;
+            outcomes.push((value, probability));
+        }
+    }
+    outcomes
+}
+
+/// Pool-gated Jokers that require run state before they can be offered.
+pub(crate) fn joker_pool_allowed_public(game: &Game, joker: &Jokers) -> bool {
+    !matches!(joker, Jokers::Cavendish(_)) || game.gros_michel_extinct
+}
+
+pub(crate) fn joker_offerable_public(game: &Game, joker: &Jokers) -> bool {
+    if !joker_pool_allowed_public(game, joker) {
+        return false;
+    }
+    let owned = game
+        .jokers
+        .iter()
+        .any(|held| std::mem::discriminant(held) == std::mem::discriminant(joker));
+    !owned || has_joker(game, "j_showman")
+}
+
+fn planet_values(game: &Game) -> Vec<f64> {
+    pool::planets()
+        .into_iter()
+        .filter(|planet| {
+            !planet.is_secret() || game.planetarium.level(planet.hand_rank()).plays > 0
+        })
+        .map(|planet| planet_score(game, planet).max(0) as f64)
+        .collect()
+}
+
+fn tarot_values(game: &Game) -> Vec<f64> {
+    pool::tarots()
+        .into_iter()
+        .map(|tarot| tarot_score(game, tarot).max(0) as f64)
+        .collect()
+}
+
+fn spectral_values(game: &Game) -> Vec<f64> {
+    pool::spectrals()
+        .into_iter()
+        // Normal Spectral pack contents never include Soul/Black Hole.
+        .filter(|spectral| !spectral.is_rare())
+        .map(|spectral| spectral_score(game, spectral).max(0) as f64)
+        .collect()
+}
+
+/// Expected maximum of `draws` independent weighted draws.
+///
+/// Sorted ascending, `E[max] = sum_i v_i * (F_i^n - F_{i-1}^n)`. The zero
+/// value is included by construction because every content value is floored
+/// at zero; skipping is the zero-gain baseline.
+pub(crate) fn expected_best_with_replacement(outcomes: &[(f64, f64)], draws: usize) -> f64 {
+    if outcomes.is_empty() || draws == 0 {
+        return 0.0;
+    }
+    let mut sorted = outcomes.to_vec();
+    sorted.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let exponent = draws as i32;
+    let mut cumulative = 0.0;
+    let mut expected = 0.0;
+    for (value, probability) in sorted {
+        let next = cumulative + probability;
+        expected += value * (next.powi(exponent) - cumulative.powi(exponent));
+        cumulative = next;
+    }
+    expected.max(0.0)
+}
+
+/// Exact expected maximum of `draws` distinct contents from `values`.
+///
+/// For values sorted descending, item `i` (0-based) is the sample maximum
+/// with probability `C(m - i - 1, n - 1) / C(m, n)`: it must be selected and
+/// the other `n - 1` contents must come from the smaller items below it.
+fn expected_best_without_replacement(values: &[f64], draws: usize) -> f64 {
+    if values.is_empty() || draws == 0 {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|left, right| right.total_cmp(left));
+    let available = sorted.len();
+    let draws = draws.min(available);
+    let denominator = binomial(available, draws);
+    if denominator <= 0.0 {
+        return 0.0;
+    }
+    let expected: f64 = sorted
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let below = available - 1 - index;
+            value * binomial(below, draws - 1) / denominator
+        })
+        .sum();
+    expected.max(0.0)
+}
+
+/// Small, exact binomial coefficient as `f64`. Draw counts are at most 5.
+fn binomial(n: usize, k: usize) -> f64 {
+    if k > n {
+        return 0.0;
+    }
+    let k = k.min(n - k);
+    (0..k).fold(1.0, |acc, index| {
+        acc * (n - index) as f64 / (index + 1) as f64
+    })
+}
+
 /// Value unopened packs using public category, size, cost and current build.
 /// Do not inspect offer.item.contents: that is hidden until the pack opens.
 fn pack_candidate(game: &Game, floor: usize, core_only: bool) -> Option<PackCandidate> {
+    if game.shop.packs.is_empty() {
+        return None;
+    }
     let discount = game.vouchers.discount_pct();
     let empty_slot = game.jokers.len() < game.joker_slots();
     let focused = super::suits::primary_hand(game).is_some();
+    // Public pool values are state-dependent but shared by every offer in
+    // this shop, so compute them once rather than once per pack. The toggle
+    // also avoids the pool scan entirely when the arm is disabled.
+    let pack_ev = PACK_EV_ENABLED.then(|| PackEv::new(game));
     game.shop
         .packs
         .iter()
@@ -101,7 +358,8 @@ fn pack_candidate(game: &Game, floor: usize, core_only: bool) -> Option<PackCand
             if core_only && !core {
                 return None;
             }
-            let mut score = pack_score(game, category, offer.item.size);
+            let size = offer.item.size;
+            let mut score = pack_score(game, category, size);
             match category {
                 PackCategory::Buffoon => score += 35,
                 PackCategory::Celestial if focused => score += 15,
@@ -115,8 +373,20 @@ fn pack_candidate(game: &Game, floor: usize, core_only: bool) -> Option<PackCand
                 PackCategory::Spectral if !empty_slot => score -= 10,
                 _ => {}
             }
+            let expected = pack_ev
+                .as_ref()
+                .and_then(|ev| ev.expected_gain(category, size));
+            let adjustment = pack_ev
+                .as_ref()
+                .map_or(0.0, |ev| ev.adjustment(category, size));
+            let prior = score;
+            score += adjustment.round() as i32;
             // Prefer inexpensive packs, with a modest extra value for more picks.
             score -= (cost.min(30) as i32) * 4;
+            debug!(
+                "pack EV: index={index} category={category:?} size={size:?} contents={} expected={expected:?} adjustment={adjustment:.2} prior={prior} cost={cost} score={score}",
+                pool::pack_content_count(category, size),
+            );
             if score < MIN_PACK_PRIOR {
                 return None;
             }

@@ -17,6 +17,8 @@ use balatro_rs::{
     stage::{Blind, Stage},
 };
 
+use super::threats::{ThreatState, threat_state};
+
 /// One estimated scoring hand.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HandEstimate {
@@ -114,6 +116,58 @@ pub(crate) fn evaluate_lineup_with_fresh(
     cash: usize,
     fresh_offers: &[bool],
 ) -> BuildEstimate {
+    let threat = threat_state(game);
+    // Active debuffs are authoritative and visible. A disabled Joker must not
+    // contribute, and fresh shop offers are never in the debuff set.
+    let mut visible: Vec<Jokers> = Vec::with_capacity(lineup.len());
+    let mut visible_fresh: Vec<bool> = Vec::with_capacity(lineup.len());
+    for (index, joker) in lineup.iter().enumerate() {
+        let fresh = fresh_offers.get(index).copied().unwrap_or(false);
+        if !fresh && game.is_joker_debuffed(joker.instance_id()) {
+            continue;
+        }
+        visible.push(joker.clone());
+        visible_fresh.push(fresh);
+    }
+
+    let estimate = evaluate_lineup_core(game, &visible, cash, &visible_fresh, threat);
+
+    // Pending Crimson Heart disables one Joker when the round starts. Value
+    // the lineup by its worst plausible disabled variant instead of assuming
+    // the boss will pick a harmless Joker.
+    if threat.crimson_heart && !matches!(game.stage, Stage::Blind(_)) && !visible.is_empty() {
+        let mut worst = estimate;
+        for index in 0..visible.len() {
+            if visible_fresh.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let mut reduced = Vec::with_capacity(visible.len() - 1);
+            let mut reduced_fresh = Vec::with_capacity(visible.len() - 1);
+            for (other, joker) in visible.iter().enumerate() {
+                if other == index {
+                    continue;
+                }
+                reduced.push(joker.clone());
+                reduced_fresh.push(visible_fresh.get(other).copied().unwrap_or(false));
+            }
+            let candidate = evaluate_lineup_core(game, &reduced, cash, &reduced_fresh, threat);
+            if candidate.coverage < worst.coverage {
+                worst = candidate;
+            }
+        }
+        return worst;
+    }
+
+    estimate
+}
+
+fn evaluate_lineup_core(
+    game: &Game,
+    lineup: &[Jokers],
+    cash: usize,
+    fresh_offers: &[bool],
+    threat: ThreatState,
+) -> BuildEstimate {
     let effects: Vec<JokerEffect> = lineup
         .iter()
         .enumerate()
@@ -140,9 +194,9 @@ pub(crate) fn evaluate_lineup_with_fresh(
     };
 
     let stats = deck_stats(game);
-    let hand_size = game.hand_size();
-    let hands_available = game.plays_per_round() as f64;
-    let discards = game.discards_per_round() as f64;
+    let hand_size = threat.hand_size;
+    let hands_available = threat.hands;
+    let discards = threat.discards;
 
     let mut details: Vec<HandEstimate> = scoring_ranks()
         .into_iter()
@@ -185,7 +239,9 @@ pub(crate) fn evaluate_lineup_with_fresh(
     // hand, and an unnormalized average over overlapping availabilities
     // systematically overstates a fresh deck's capacity.
     let per_play = best.score;
-    let effective_hands = hands_available.max(1.0);
+    // In a blind this is the *remaining* hand count; outside a blind it is
+    // the next round's allowance including Needle/Water/Manacle.
+    let effective_hands = hands_available.max(0.0);
     let capacity = per_play * effective_hands * 0.85;
     let target = next_target(game).max(1.0);
 
@@ -445,13 +501,23 @@ fn joker_effect(
         "j_tribe" => effect.xmult *= 2.0,
         "j_blueprint" | "j_brainstorm" => {
             // Copy the strongest non-copy multiplier already in the lineup.
-            let best = lineup
+            // Amber Acorn shuffles the Joker order at blind start, so a
+            // position-dependent copy cannot be assumed to find the best
+            // target; use the mean multiplier instead of the maximum.
+            let multipliers: Vec<f64> = lineup
                 .iter()
                 .filter(|other| other.id() != id)
                 .filter(|other| !matches!(other.id(), "j_blueprint" | "j_brainstorm"))
                 .map(|other| joker_effect(game, other, lineup, cash, false).xmult)
-                .fold(1.0, f64::max);
-            effect.xmult *= best;
+                .collect();
+            let copy = if multipliers.is_empty() {
+                1.0
+            } else if threat_state(game).order_unreliable {
+                multipliers.iter().sum::<f64>() / multipliers.len() as f64
+            } else {
+                multipliers.iter().copied().fold(1.0, f64::max)
+            };
+            effect.xmult *= copy;
         }
         _ => {
             // Conservative fallback: no invented scoring contribution. The

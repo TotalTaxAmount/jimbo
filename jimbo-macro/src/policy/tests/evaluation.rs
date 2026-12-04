@@ -10,7 +10,7 @@ use balatro_rs::{
 };
 use balatro_types::{Ante, BossBlind};
 
-use balatro_rs::joker::{BaseballCard, CardSharp, HalfJoker};
+use balatro_rs::joker::{BaseballCard, CardSharp, HalfJoker, TheDuo, TheTrio};
 
 fn game() -> Game {
     let mut game = Game::new(Config::new());
@@ -259,4 +259,95 @@ fn coverage_blend_rewards_a_baseball_boosted_uncommon() {
     let lineup = [&sharp];
     let adj = coverage_adj(&game, &lineup, 4, &[false]);
     assert!(adj > 0.0, "a real coverage improvement must be positive");
+}
+
+#[test]
+fn pending_needle_reduces_capacity_to_one_hand() {
+    let mut needle = game();
+    needle.blind = Some(Blind::Big);
+    needle.current_boss = Some(BossBlind::Needle);
+
+    let mut normal = needle.clone();
+    normal.current_boss = Some(BossBlind::Ox);
+
+    let needle_estimate = evaluate_build(&needle, 4);
+    let normal_estimate = evaluate_build(&normal, 4);
+    assert_eq!(needle_estimate.hands, 1.0);
+    assert_eq!(normal_estimate.hands, 4.0);
+    assert!(needle_estimate.capacity < normal_estimate.capacity);
+}
+
+#[test]
+fn pending_water_removes_the_discard_availability_bonus() {
+    let mut water = game();
+    water.blind = Some(Blind::Big);
+    water.current_boss = Some(BossBlind::Water);
+    water.config.discards = 10;
+
+    let mut dry = water.clone();
+    dry.current_boss = Some(BossBlind::Ox);
+    dry.config.discards = 0;
+
+    // Both bosses use the same 2x target, so only the discard channel differs.
+    assert!((evaluate_build(&water, 4).coverage - evaluate_build(&dry, 4).coverage).abs() < 1e-9);
+}
+
+#[test]
+fn active_crimson_heart_excludes_the_debuffed_joker() {
+    let mut game = game();
+    game.stage = Stage::Blind(Blind::Boss);
+    game.blind = Some(Blind::Boss);
+    game.current_boss = Some(BossBlind::CrimsonHeart);
+    game.plays = 4;
+    game.discards_remaining = 3;
+    let mut duo = Jokers::TheDuo(TheDuo::default());
+    duo.set_instance_id(42);
+    game.jokers = vec![Jokers::TheJoker(TheJoker::default()), duo];
+
+    let with_duo = evaluate_build(&game, 4);
+    game.set_debuffed_jokers([42].into_iter().collect());
+    let debuffed = evaluate_build(&game, 4);
+
+    let mut expected_game = game.clone();
+    expected_game
+        .jokers
+        .retain(|joker| joker.instance_id() != 42);
+    expected_game.set_debuffed_jokers(std::collections::HashSet::new());
+    let expected = evaluate_build(&expected_game, 4);
+
+    assert_eq!(debuffed.capacity, expected.capacity);
+    assert!(debuffed.best_score < with_duo.best_score);
+}
+
+#[test]
+fn pending_crimson_heart_values_the_worst_disabled_joker() {
+    let mut normal = game();
+    normal.blind = Some(Blind::Big);
+    normal.current_boss = Some(BossBlind::Ox);
+    normal.jokers = vec![
+        Jokers::TheJoker(TheJoker::default()),
+        Jokers::TheDuo(TheDuo::default()),
+    ];
+
+    let mut pending = normal.clone();
+    pending.current_boss = Some(BossBlind::CrimsonHeart);
+
+    assert!(evaluate_build(&pending, 4).coverage < evaluate_build(&normal, 4).coverage);
+}
+
+#[test]
+fn amber_acorn_does_not_assume_the_best_copy_target() {
+    let mut reliable = game();
+    reliable.blind = Some(Blind::Big);
+    reliable.current_boss = Some(BossBlind::Ox);
+    reliable.jokers = vec![
+        Jokers::Blueprint(Blueprint::default()),
+        Jokers::TheDuo(TheDuo::default()),
+        Jokers::TheTrio(TheTrio::default()),
+    ];
+
+    let mut shuffled = reliable.clone();
+    shuffled.current_boss = Some(BossBlind::AmberAcorn);
+
+    assert!(evaluate_build(&shuffled, 4).best_score < evaluate_build(&reliable, 4).best_score);
 }

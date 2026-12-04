@@ -4,22 +4,28 @@ use balatro_types::Ante;
 use log::{debug, info};
 
 use balatro_rs::{
+    consumable::Consumable,
     game::Game,
     joker::Jokers,
+    pool,
     stage::Stage,
     voucher::{Voucher, Vouchers},
 };
 
 use super::consumables::{
     best_direct_consumable_t5, best_primary_planet_t5, best_shop_consumable_use_t5,
-    card_keep_value, consumable_keep_value, use_reason, worst_sellable_consumable,
+    card_keep_value, consumable_keep_value, planet_score, tarot_score, use_reason,
+    worst_sellable_consumable,
 };
 use super::evaluation::{COVERAGE_UPGRADE_MARGIN, evaluate_build, projected_coverage_adj};
 use super::jokers::{
     MIN_JOKER_SCORE, coverage_adj, has_joker, joker_base_score, joker_fits, joker_purchase_gain,
     joker_score, joker_upgrade_sell, unusable_joker_index, worst_non_negative_joker,
 };
-use super::packs::{PackCandidate, best_core_pack_candidate, best_pack_candidate};
+use super::packs::{
+    PACK_EV_ENABLED, PackCandidate, best_core_pack_candidate, best_pack_candidate,
+    expected_best_with_replacement, joker_offerable_public, joker_pool_allowed_public,
+};
 use super::suits::primary_suit;
 use crate::MacroAction;
 use crate::util::deck_has_room;
@@ -27,12 +33,14 @@ use jimbo_types::rng::fnv1a;
 
 /// Identifier for the hand-written macro policy that owns shop decisions.
 pub const POLICY_ID: &str = "teacher5";
+/// Human-readable policy revision for provenance/dataset manifests.
+pub const POLICY_REVISION: &str = "t5.2";
 
 /// Stable hash of the shop-policy tuning, for corpus provenance.
 pub fn policy_config_hash() -> u64 {
     fnv1a(
         format!(
-            "{POLICY_ID}:bands={CRITICAL_COVERAGE}/{FRAGILE_COVERAGE}/{ADEQUATE_COVERAGE}:floors={CRITICAL_FLOOR}/{FRAGILE_FLOOR}/{ADEQUATE_FLOOR}:interest"
+            "{POLICY_ID}:{POLICY_REVISION}:bands={CRITICAL_COVERAGE}/{FRAGILE_COVERAGE}/{ADEQUATE_COVERAGE}:floors={CRITICAL_FLOOR}/{FRAGILE_FLOOR}/{ADEQUATE_FLOOR}:interest:pack_ev={PACK_EV_ENABLED}:reroll_ev={REROLL_EV_ENABLED}"
         )
         .as_bytes(),
     )
@@ -45,6 +53,17 @@ pub const INTEREST_FLOOR: usize = 5;
 const REROLL_SURPLUS: usize = 5;
 const NORMAL_REROLL_LIMIT: usize = 2;
 const URGENT_REROLL_LIMIT: usize = 5;
+
+/// One-shop analytical reroll gate.
+///
+/// Rerolling is worthwhile only when the expected best offer on the next
+/// public-pool shelf clears both a small absolute gain and a cash weight tied
+/// to the actual reroll price. The expected gain is in Teacher 3 tier-point
+/// units, not dollars; [`REROLL_EV_CASH_WEIGHT`] is the documented conversion
+/// used to keep expensive rerolls from being treated as free.
+pub(crate) const REROLL_EV_ENABLED: bool = true;
+const REROLL_EV_MIN_GAIN: f64 = 80.0;
+const REROLL_EV_CASH_WEIGHT: f64 = 12.0;
 
 /// Coverage bands for the Teacher 5 reserve. Development defaults, not
 /// calibrated survival probabilities.
@@ -280,7 +299,10 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
     // 9. All actionable purchases/upgrades have already been checked. Do not
     // compare shelf score with worst score again: that creates a dead zone.
     // Rerolling an empty shelf is useful, too. Bound paid and free searches.
-    if reroll_needed(game, pressure, luxury) && can_reroll(game, luxury, pressure) {
+    if reroll_needed(game, pressure, luxury)
+        && can_reroll(game, luxury, pressure)
+        && reroll_ev_worthwhile(game, luxury, pressure)
+    {
         info!(
             "shop: reroll (cost {}, free {}, money {}); rerolls {}",
             game.reroll_cost, game.free_rerolls, game.money, game.rerolls_this_shop
@@ -526,6 +548,260 @@ fn can_reroll(game: &Game, floor: usize, pressure: bool) -> bool {
     game.free_rerolls > 0
         || (game.reroll_cost <= game.money
             && game.money - game.reroll_cost >= floor.saturating_add(surplus))
+}
+
+/// Expected utility of the best affordable offer on the next public-pool
+/// shelf.
+///
+/// This is a one-shop estimate, not a recursive search: it uses the current
+/// public shop-category weights, the legal Joker/Tarot/Planet pools, and the
+/// current build's scores. It never clones the game, calls `Reroll`, reads
+/// the current shelf, or inspects hidden pack contents. `None` means the
+/// estimate is unavailable (for example outside a shop), which the caller
+/// treats as "do not block the legacy reroll behavior".
+///
+/// Affordability is checked after paying the reroll and keeping `floor`.
+/// Unaffordable or unusable offers still occupy probability mass with zero
+/// gain, so a shelf full of dead offers has EV near zero rather than a
+/// renormalized high value. Shelf slots are modelled as independent weighted
+/// draws; the generator excludes duplicate Jokers/consumables within a
+/// shelf, so this is a cheap, slightly optimistic approximation.
+pub(crate) fn reroll_expected_gain(game: &Game, floor: usize) -> Option<f64> {
+    if !matches!(game.stage, Stage::Shop()) {
+        return None;
+    }
+    let cash_after = if game.free_rerolls > 0 {
+        game.money
+    } else {
+        game.money.checked_sub(game.reroll_cost)?
+    };
+    let weights = pool::shop_item_weights(&game.vouchers);
+    let total_weight: f64 = weights.iter().sum();
+    if !total_weight.is_finite() || total_weight <= 0.0 {
+        return None;
+    }
+
+    let mut outcomes: Vec<(f64, f64)> = Vec::new();
+    add_joker_reroll_outcomes(
+        game,
+        weights[0] / total_weight,
+        cash_after,
+        floor,
+        &mut outcomes,
+    );
+    add_tarot_reroll_outcomes(
+        game,
+        weights[1] / total_weight,
+        cash_after,
+        floor,
+        &mut outcomes,
+    );
+    add_planet_reroll_outcomes(
+        game,
+        weights[2] / total_weight,
+        cash_after,
+        floor,
+        &mut outcomes,
+    );
+    // Magic Trick playing cards have hidden identities. Give their category
+    // its true probability mass but zero value: no public card pool exists.
+    // The Fast shop-weight table has no Spectral mass; Spectrals only enter a
+    // shop on Ghost Deck in Real mode, which this estimate does not model.
+    if weights[3] > 0.0 {
+        outcomes.push((0.0, weights[3] / total_weight));
+    }
+    if outcomes.is_empty() {
+        return None;
+    }
+
+    let slots = 2 + game.vouchers.shop_card_slots_bonus();
+    let expected = expected_best_with_replacement(&outcomes, slots);
+    expected.is_finite().then_some(expected.max(0.0))
+}
+
+fn add_joker_reroll_outcomes(
+    game: &Game,
+    category_weight: f64,
+    cash_after: usize,
+    floor: usize,
+    outcomes: &mut Vec<(f64, f64)>,
+) {
+    if category_weight <= 0.0 {
+        return;
+    }
+    let all = pool::implemented_jokers();
+    let rarity_weights = pool::shop_rarity_weights();
+    let total_rarity: f64 = rarity_weights
+        .iter()
+        .map(|(_, weight)| *weight as f64)
+        .sum();
+    let full = game.jokers.len() >= game.joker_slots();
+    // A full lineup can only improve by replacing its worst non-negative
+    // Joker. Subtracting that Joker's score is a conservative approximation:
+    // sale proceeds are ignored and synergy changes are not modelled.
+    let replacement_score = if full {
+        worst_non_negative_joker(game).map(|(_, score)| score)
+    } else {
+        None
+    };
+    for (rarity, rarity_weight) in rarity_weights {
+        let all_of_rarity: Vec<&Jokers> = all
+            .iter()
+            .filter(|joker| joker.rarity() == rarity)
+            .collect();
+        let mut candidates: Vec<&Jokers> = all_of_rarity
+            .iter()
+            .copied()
+            .filter(|joker| joker_offerable_public(game, joker))
+            .collect();
+        if candidates.is_empty() {
+            candidates = all_of_rarity
+                .iter()
+                .copied()
+                .filter(|joker| joker_pool_allowed_public(game, joker))
+                .collect();
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let probability =
+            category_weight * (rarity_weight as f64 / total_rarity) / candidates.len() as f64;
+        for joker in candidates {
+            let cost = game.vouchers.discounted(joker.cost());
+            let value = if affordable(cost, cash_after, floor) {
+                let gain = joker_purchase_gain(game, joker);
+                if full {
+                    replacement_score.map_or(0.0, |worst| (gain - worst).max(0) as f64)
+                } else {
+                    gain.max(0) as f64
+                }
+            } else {
+                0.0
+            };
+            outcomes.push((value, probability));
+        }
+    }
+}
+
+fn add_tarot_reroll_outcomes(
+    game: &Game,
+    category_weight: f64,
+    cash_after: usize,
+    floor: usize,
+    outcomes: &mut Vec<(f64, f64)>,
+) {
+    if category_weight <= 0.0 {
+        return;
+    }
+    let held: Vec<_> = game
+        .consumables
+        .iter()
+        .filter_map(|consumable| match consumable {
+            Consumable::Tarot(tarot) => Some(*tarot),
+            _ => None,
+        })
+        .collect();
+    let pool: Vec<_> = pool::tarots()
+        .into_iter()
+        .filter(|tarot| !held.contains(tarot))
+        .collect();
+    if pool.is_empty() {
+        return;
+    }
+    let probability = category_weight / pool.len() as f64;
+    for tarot in pool {
+        let cost = game.vouchers.discounted(tarot.cost());
+        let value = if affordable(cost, cash_after, floor) {
+            tarot_score(game, tarot).max(0) as f64
+        } else {
+            0.0
+        };
+        outcomes.push((value, probability));
+    }
+}
+
+fn add_planet_reroll_outcomes(
+    game: &Game,
+    category_weight: f64,
+    cash_after: usize,
+    floor: usize,
+    outcomes: &mut Vec<(f64, f64)>,
+) {
+    if category_weight <= 0.0 {
+        return;
+    }
+    let held: Vec<_> = game
+        .consumables
+        .iter()
+        .filter_map(|consumable| match consumable {
+            Consumable::Planet(planet) => Some(*planet),
+            _ => None,
+        })
+        .collect();
+    let pool: Vec<_> = pool::planets()
+        .into_iter()
+        .filter(|planet| !held.contains(planet))
+        .filter(|planet| {
+            !planet.is_secret() || game.planetarium.level(planet.hand_rank()).plays > 0
+        })
+        .collect();
+    if pool.is_empty() {
+        return;
+    }
+    let probability = category_weight / pool.len() as f64;
+    for planet in pool {
+        let cost = game.vouchers.discounted(planet.cost());
+        let value = if affordable(cost, cash_after, floor) {
+            planet_score(game, planet).max(0) as f64
+        } else {
+            0.0
+        };
+        outcomes.push((value, probability));
+    }
+}
+
+/// Whether the next public-pool shelf is worth a reroll under the current
+/// search rules.
+///
+/// Free rerolls pass. A paid reroll must leave `floor` afterwards; once that
+/// is true, pressure and an empty Joker slot pass so emergency behavior is
+/// unchanged. Outside a shop, or if EV cannot be computed, the gate is
+/// permissive (fallback, no dead zone). Otherwise the expected best offer
+/// must clear a small absolute threshold and a cash weight tied to the
+/// current reroll price.
+pub(crate) fn reroll_ev_worthwhile(game: &Game, floor: usize, pressure: bool) -> bool {
+    if !REROLL_EV_ENABLED {
+        return true;
+    }
+    if game.free_rerolls > 0 {
+        return true;
+    }
+    // The gate is only meaningful inside a shop. Outside it, or if the EV
+    // estimate is unavailable, fall back to the legacy reroll behavior.
+    if !matches!(game.stage, Stage::Shop()) {
+        return true;
+    }
+    // A reroll that would breach the reserve is never worthwhile, even in
+    // the emergency band. The integration also checks `can_reroll`; keeping
+    // this hard here makes the gate safe to call on its own.
+    let Some(cash_after) = game.money.checked_sub(game.reroll_cost) else {
+        return false;
+    };
+    if cash_after < floor {
+        return false;
+    }
+    if pressure || game.jokers.len() < game.joker_slots() {
+        return true;
+    }
+    let Some(expected) = reroll_expected_gain(game, floor) else {
+        return true;
+    };
+    let threshold = (game.reroll_cost as f64 * REROLL_EV_CASH_WEIGHT).max(REROLL_EV_MIN_GAIN);
+    debug!(
+        "shop reroll EV: expected={expected:.2} threshold={threshold:.2} reroll_cost={} floor={floor}",
+        game.reroll_cost
+    );
+    expected >= threshold
 }
 
 /// Best affordable shop playing card to feed Hologram, if any.

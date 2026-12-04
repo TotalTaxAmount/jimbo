@@ -32,7 +32,7 @@ pub use observation::{
     MicroContextObs, MicroEstimate, observation_schema_name, observation_schema_version,
 };
 pub use policy::shop_action;
-pub use policy::{POLICY_ID, policy_config_hash};
+pub use policy::{POLICY_ID, POLICY_REVISION, policy_config_hash};
 
 use balatro_rs::{game::Game, stage::Stage};
 
