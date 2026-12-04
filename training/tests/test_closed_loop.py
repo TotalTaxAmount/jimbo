@@ -28,6 +28,7 @@ from jimbo_rl.closed_loop import (  # noqa: E402
     _make_q_selector,
     _make_value_selector,
     _resolve_seeds,
+    _run,
     _score_observation_value,
     _score_q_decision,
     _score_value_probe,
@@ -37,10 +38,18 @@ from jimbo_rl.closed_loop import (  # noqa: E402
     choose_action,
     choose_q_action,
     choose_value_action,
+    load_entity_model,
+    load_policy_model,
     load_q_model,
     percentile,
     run_episode,
     softmax_probabilities,
+)
+from jimbo_rl.entities import EntityVocab  # noqa: E402
+from jimbo_rl.entity_transformer import (  # noqa: E402
+    EntityTransformer,
+    EntityTransformerConfig,
+    save_checkpoint,
 )
 from jimbo_rl.features import FEATURE_DIM  # noqa: E402
 from jimbo_rl.model import ValueNet  # noqa: E402
@@ -343,6 +352,30 @@ def _q_decision(legal_mask: list[int] | None = None) -> dict[str, object]:
     return decision
 
 
+def _save_entity_checkpoint(
+    path: Path,
+) -> tuple[EntityTransformer, EntityVocab]:
+    """Write a tiny deterministic entity checkpoint: zero heads, tied scores."""
+
+    vocab = EntityVocab()
+    config = EntityTransformerConfig.from_vocab(
+        vocab,
+        d_model=16,
+        nhead=4,
+        layers=1,
+        ff=32,
+        dropout=0.0,
+    )
+    torch.manual_seed(0)
+    model = EntityTransformer(config)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    model.eval()
+    save_checkpoint(path, model=model, vocab=vocab)
+    return model, vocab
+
+
 class QScoringTest(unittest.TestCase):
     def test_q_scores_use_sigmoid_and_expected_depth(self) -> None:
         uniform = [0.0] * DEPTH_BINS
@@ -541,6 +574,275 @@ class QCheckpointTest(unittest.TestCase):
             self._save(path, state)
             with self.assertRaisesRegex(ClosedLoopError, "no Q-head weights"):
                 load_q_model(path, torch.device("cpu"))
+
+
+class EntityCheckpointTest(unittest.TestCase):
+    def test_entity_loader_detects_checkpoint_and_freezes_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "entity.pt"
+            source, vocab = _save_entity_checkpoint(path)
+            model, loaded_vocab = load_entity_model(
+                path, torch.device("cpu")
+            )
+
+        self.assertIsNotNone(model)
+        assert model is not None  # narrow for type checkers
+        self.assertIsInstance(model, EntityTransformer)
+        self.assertEqual(loaded_vocab, vocab)
+        self.assertIs(model.entity_vocab, loaded_vocab)
+        self.assertFalse(model.training)
+        self.assertTrue(
+            all(not parameter.requires_grad for parameter in model.parameters())
+        )
+        for key, value in source.state_dict().items():
+            torch.testing.assert_close(model.state_dict()[key].cpu(), value.cpu())
+
+    def test_entity_q_model_loader_accepts_entity_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "entity.pt"
+            _save_entity_checkpoint(path)
+            model = load_q_model(path, torch.device("cpu"))
+
+        self.assertIsInstance(model, EntityTransformer)
+        self.assertFalse(model.training)
+
+    def test_entity_q_scores_follow_the_legal_mask(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "entity.pt"
+            _save_entity_checkpoint(path)
+            model, vocab = load_entity_model(path, torch.device("cpu"))
+
+        assert model is not None
+        scores = _score_q_decision(
+            model,
+            _q_decision([1, 0, 1]),
+            torch.device("cpu"),
+            vocab=vocab,
+        )
+        self.assertEqual([score.action_index for score in scores], [0, 2])
+        for score in scores:
+            self.assertAlmostEqual(score.p_win, 0.5)
+            self.assertAlmostEqual(score.expected_ante, 19.5)
+
+    def test_model_policy_rejects_entity_checkpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "entity.pt"
+            _save_entity_checkpoint(path)
+            with self.assertRaisesRegex(ClosedLoopError, "no policy head"):
+                load_policy_model(path, torch.device("cpu"))
+            with self.assertRaisesRegex(
+                ClosedLoopError, "use --policy q or --policy value"
+            ):
+                load_policy_model(path, torch.device("cpu"))
+
+    def test_mlp_checkpoint_loading_is_unchanged(self) -> None:
+        source = ValueNet(
+            input_dim=FEATURE_DIM, hidden_sizes=(8,), dropout=0.0
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "mlp.pt"
+            torch.save(
+                {
+                    "model_state": source.state_dict(),
+                    "model_config": source.config.to_dict(),
+                    "feature_version": FEATURE_VERSION,
+                    "feature_dim": FEATURE_DIM,
+                },
+                path,
+            )
+            self.assertIsNone(
+                load_entity_model(path, torch.device("cpu"))
+            )
+            model = load_q_model(path, torch.device("cpu"))
+
+        self.assertIsInstance(model, ValueNet)
+        self.assertFalse(model.training)
+        for key, value in source.state_dict().items():
+            torch.testing.assert_close(model.state_dict()[key].cpu(), value.cpu())
+
+
+@unittest.skipUnless(os.name == "posix", "fake env needs a POSIX shebang")
+class EntitySelectorTest(unittest.TestCase):
+    def _write_script(self, directory: Path, name: str, body: str) -> Path:
+        script = directory / name
+        script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    def test_entity_q_selector_chooses_without_a_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            checkpoint = directory / "entity.pt"
+            _save_entity_checkpoint(checkpoint)
+            model, vocab = load_entity_model(
+                checkpoint, torch.device("cpu")
+            )
+            assert model is not None
+            script = self._write_script(
+                directory, "fake-entity-q-env", _FAKE_ENTITY_Q_ENV
+            )
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+
+            select_action = _make_q_selector(
+                model,
+                torch.device("cpu"),
+                risk_epsilon=0.05,
+                vocab=vocab,
+            )
+            episode = run_episode(
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=4,
+                fixture=None,
+                select_action=select_action,
+                supports_probes=False,
+            )
+
+        self.assertEqual(episode["win"], True)
+        self.assertEqual(episode["steps"], 1)
+
+    def test_entity_value_selector_uses_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            checkpoint = directory / "entity.pt"
+            _save_entity_checkpoint(checkpoint)
+            model, vocab = load_entity_model(
+                checkpoint, torch.device("cpu")
+            )
+            assert model is not None
+            script = self._write_script(
+                directory, "fake-entity-value-env", _FAKE_VALUE_ENV
+            )
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+
+            select_action = _make_value_selector(
+                model,
+                torch.device("cpu"),
+                risk_epsilon=0.05,
+                vocab=vocab,
+            )
+            episode = run_episode(
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=4,
+                fixture=None,
+                select_action=select_action,
+                supports_probes=True,
+            )
+
+        self.assertEqual(episode["win"], True)
+        self.assertEqual(episode["steps"], 1)
+
+    def test_run_accepts_an_entity_q_checkpoint_without_a_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            checkpoint = directory / "entity.pt"
+            _save_entity_checkpoint(checkpoint)
+            script = self._write_script(
+                directory, "fake-entity-q-env", _FAKE_ENTITY_Q_ENV
+            )
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+
+            code = _run(
+                build_arg_parser().parse_args(
+                    [
+                        "--policy",
+                        "q",
+                        "--checkpoint",
+                        str(checkpoint),
+                        "--env-bin",
+                        str(script),
+                        "--config",
+                        str(config),
+                        "--device",
+                        "cpu",
+                        "--seeds",
+                        "7",
+                        "--ante-cap",
+                        "1",
+                        "--max-steps",
+                        "4",
+                    ]
+                )
+            )
+
+        self.assertEqual(code, 0)
+
+    def test_run_accepts_an_entity_value_checkpoint_with_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            checkpoint = directory / "entity.pt"
+            _save_entity_checkpoint(checkpoint)
+            script = self._write_script(
+                directory, "fake-entity-value-env", _FAKE_VALUE_ENV
+            )
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+
+            code = _run(
+                build_arg_parser().parse_args(
+                    [
+                        "--policy",
+                        "value",
+                        "--checkpoint",
+                        str(checkpoint),
+                        "--env-bin",
+                        str(script),
+                        "--config",
+                        str(config),
+                        "--device",
+                        "cpu",
+                        "--seeds",
+                        "7",
+                        "--ante-cap",
+                        "1",
+                        "--max-steps",
+                        "4",
+                    ]
+                )
+            )
+
+        self.assertEqual(code, 0)
+
+    def test_run_rejects_an_entity_checkpoint_for_model_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            checkpoint = directory / "entity.pt"
+            _save_entity_checkpoint(checkpoint)
+            script = self._write_script(
+                directory, "fake-env", _FAKE_ENV
+            )
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(ClosedLoopError, "no policy head"):
+                _run(
+                    build_arg_parser().parse_args(
+                        [
+                            "--policy",
+                            "model",
+                            "--checkpoint",
+                            str(checkpoint),
+                            "--env-bin",
+                            str(script),
+                            "--config",
+                            str(config),
+                            "--device",
+                            "cpu",
+                            "--seeds",
+                            "7",
+                            "--ante-cap",
+                            "1",
+                        ]
+                    )
+                )
 
 
 class MetricsTest(unittest.TestCase):
@@ -823,6 +1125,44 @@ emit({
 request = json.loads(sys.stdin.readline())
 if request != {"action_index": 1}:
     fail("unexpected Q response: %r" % (request,))
+emit({"type": "done", "win": True, "final_ante": 2,
+      "end_reason": "win", "steps": 1})
+'''
+
+
+_FAKE_ENTITY_Q_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    emit({"type": "error", "message": message})
+    sys.exit(1)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 1,
+    "observation": {},
+    "legal_actions": [
+        {"index": 0, "key": "cash_out", "action": "CashOut"},
+        {"index": 1, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+request = json.loads(sys.stdin.readline())
+if request != {"action_index": 0}:
+    fail("unexpected entity Q response: %r" % (request,))
 emit({"type": "done", "win": True, "final_ante": 2,
       "end_reason": "win", "steps": 1})
 '''
