@@ -293,9 +293,10 @@ The corpus split is fixed by the manifest's `--seed`, `--val-fraction`, and
 `--test-fraction`; those flags are ignored when training from a corpus. Shards
 are loaded lazily and cached, so startup reads only the manifest. `--num-workers
 0` is fastest for this path; worker processes are mainly useful for the JSONL
-loader. On the 1,000-run T5 corpus preparation took about 81 s with 8 workers
-and roughly 200 MB peak RSS (the eager path took 175 s and 21 GB), and a full
-train split pass over 100,920 samples took 1.45 s.
+loader. On the 1,000-run T5 corpus preparation took about 81 s with 8 workers;
+the largest preparation process peaked around 200 MB (the eager loader needed
+21 GB in one process), and a full train split pass over 100,920 samples took
+1.45 s.
 
 The trainer builds the entity vocabulary from the **train split only**, then
 pre-tokenizes observations once (use `--no-cache-tokens` to tokenize on demand
