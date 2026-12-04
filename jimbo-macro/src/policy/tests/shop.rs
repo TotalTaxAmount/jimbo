@@ -326,3 +326,20 @@ fn reroll_ev_gate_keeps_the_per_shop_limit() {
 
     assert_eq!(shop_action(&game), None);
 }
+
+#[test]
+fn pressure_buys_a_pack_before_a_utility_voucher() {
+    let mut game = shop_game(10);
+    game.config.plays = 1;
+    game.config.discards = 0;
+    game.shop
+        .vouchers
+        .push(ShopOffer::with_cost(Voucher::Wasteful, 10, false));
+    game.shop.packs.push(ShopOffer::with_cost(
+        pack(PackCategory::Buffoon, Vec::new()),
+        4,
+        false,
+    ));
+
+    assert_eq!(shop_action(&game), Some(MacroAction::BuyPack(0)));
+}

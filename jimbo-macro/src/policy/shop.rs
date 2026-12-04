@@ -256,13 +256,16 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
         return Some(action);
     }
 
-    // 5. Vouchers. In the final ante, only prioritize immediate effects.
+    // 5. Vouchers. In the final ante, only prioritize immediate effects. A
+    // fragile build with almost no Jokers gets more immediate power from a
+    // booster pack, so check packs first there instead of spending the last
+    // cash on a utility voucher.
     let voucher = best_voucher(game, luxury).or_else(|| {
         best_voucher(game, core).filter(|&index| {
             voucher_score(game, game.shop.vouchers[index].item) >= CORE_VOUCHER_SCORE
         })
     });
-    if let Some(index) = voucher {
+    let buy_voucher = |index: usize| {
         let voucher = game.shop.vouchers[index].item;
         info!(
             "shop: buy voucher #{} {:?} (score {}); money {}",
@@ -271,13 +274,21 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
             voucher_score(game, voucher),
             game.money
         );
-        return Some(MacroAction::BuyVoucher(index));
+        Some(MacroAction::BuyVoucher(index))
+    };
+    let pack = best_pack_candidate(game, luxury).or_else(|| best_core_pack_candidate(game, core));
+    let prefer_pack = pressure && game.jokers.len() < 2;
+    if !prefer_pack && let Some(index) = voucher {
+        return buy_voucher(index);
     }
 
     // 6. Booster packs.
-    let pack = best_pack_candidate(game, luxury).or_else(|| best_core_pack_candidate(game, core));
     if let Some(candidate) = pack {
         return Some(pack_step(game, candidate));
+    }
+
+    if prefer_pack && let Some(index) = voucher {
+        return buy_voucher(index);
     }
 
     // 7. Feed Hologram with shop playing cards.
