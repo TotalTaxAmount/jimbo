@@ -69,6 +69,25 @@ class EntityTransformerTests(unittest.TestCase):
         model.eval()
         return model
 
+    def test_many_actions_clamp_positions_instead_of_failing(self) -> None:
+        model = self._model()
+        batch_size = len(self.tokens)
+        action_count = 300
+        actions = torch.randn(batch_size, action_count, ACTION_FEATURE_DIM)
+        mask = torch.ones(batch_size, action_count, dtype=torch.bool)
+
+        with torch.no_grad():
+            output = model(
+                **self.tensors,
+                action_features=actions,
+                action_mask=mask,
+            )
+
+        self.assertEqual(output.q_win_logits.shape, (batch_size, action_count))
+        self.assertEqual(
+            output.q_depth_logits.shape, (batch_size, action_count, 38)
+        )
+
     def test_forward_shapes_with_and_without_actions(self) -> None:
         model = self._model()
         batch_size = len(self.tokens)

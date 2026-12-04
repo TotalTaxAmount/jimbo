@@ -418,8 +418,13 @@ class EntityTransformer(nn.Module):
             .unsqueeze(0)
             .expand(batch_size, -1)
         )
-        if int(action_positions.max()) >= self.config.max_positions:
-            raise ValueError("action position exceeds max_positions")
+        # Large legal-action lists (for example a crowded shop) can exceed the
+        # learned position table. Clamp overflow to the final position rather
+        # than failing the whole decision; action identity comes from the
+        # action features and type embedding, not from a unique index.
+        action_positions = action_positions.clamp(
+            max=self.config.max_positions - 1
+        )
 
         embedded = self.action_feature_proj(action_features)
         embedded = embedded + self.token_type_embedding(
@@ -528,10 +533,14 @@ class EntityTransformer(nn.Module):
                 (batch_size, 0), dtype=torch.bool, device=state_embedded.device
             )
 
-        total_tokens = 1 + state_token_count + action_count
-        if total_tokens > self.config.max_tokens:
+        # ``max_tokens`` is a state-token capacity. Legal-action lists can be
+        # much larger than the state (for example a crowded shop), and the
+        # transformer has no fixed sequence bottleneck; only action positions
+        # need clamping. Do not reject a decision just because the legal list
+        # is long.
+        if state_token_count > self.config.max_tokens:
             raise ValueError(
-                f"sequence has {total_tokens} tokens but max_tokens is "
+                f"state has {state_token_count} tokens but max_tokens is "
                 f"{self.config.max_tokens}"
             )
 
