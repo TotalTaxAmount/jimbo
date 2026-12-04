@@ -146,9 +146,6 @@ pub(crate) fn evaluate_lineup_with_fresh(
     if threat.crimson_heart && !matches!(game.stage, Stage::Blind(_)) && !visible.is_empty() {
         let mut worst = estimate;
         for index in 0..visible.len() {
-            if visible_fresh.get(index).copied().unwrap_or(false) {
-                continue;
-            }
             let mut reduced = Vec::with_capacity(visible.len() - 1);
             let mut reduced_fresh = Vec::with_capacity(visible.len() - 1);
             for (other, joker) in visible.iter().enumerate() {
