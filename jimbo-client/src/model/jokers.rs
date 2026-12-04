@@ -162,6 +162,19 @@ fn value_from_effect(effect: &str) -> Option<Value> {
     value_from_name(token)
 }
 
+/// Parse the live "Currently +N" suffix from a dynamic Joker's display text.
+/// Some clients expose the accumulated value only in `value.effect`, while
+/// `state.ability` stays at the base value.
+fn current_effect_number(effect: &str) -> Option<f32> {
+    let tail = effect.split("Currently ").nth(1)?;
+    let token: String = tail
+        .chars()
+        .skip_while(|ch| ch.is_whitespace() || *ch == '+' || *ch == '$')
+        .take_while(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == '-')
+        .collect();
+    token.parse().ok()
+}
+
 fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
     let ability = &info.state.ability;
     let mut state: JokerState = joker.state();
@@ -189,7 +202,16 @@ fn apply_joker_state(joker: &mut Jokers, info: &CardInfo) {
             }
         }
         "j_popcorn" | "j_flash" | "j_red_card" | "j_fortune_teller" => {
+            // Some clients leave `ability.mult` at 0 and expose the
+            // accumulated value only in the display text, e.g.
+            // "+1 Mult per Tarot card used this run (Currently +7)".
             if let Some(value) = ability_number(ability, &["mult"]) {
+                state.counter = value;
+            }
+            if state.counter == 0.0
+                && let Some(effect) = info.value.effect.as_deref()
+                && let Some(value) = current_effect_number(effect)
+            {
                 state.counter = value;
             }
             if let Some(value) = ability_number(ability, &["extra"]) {

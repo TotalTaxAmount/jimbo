@@ -201,6 +201,23 @@ fn imports_green_joker_state() {
 }
 
 #[test]
+fn imports_fortune_teller_current_mult_from_display_text() {
+    let mut state = sample_state();
+    state["jokers"]["cards"][0]["key"] = json!("j_fortune_teller");
+    state["jokers"]["cards"][0]["label"] = json!("Fortune Teller");
+    state["jokers"]["cards"][0]["value"] = json!({
+        "effect": "+1 Mult per Tarot card used this run (Currently +7)"
+    });
+    state["jokers"]["cards"][0]["state"] = json!({
+        "ability": { "mult": 0, "extra": 1 }
+    });
+
+    let game = parse_gamestate(state).expect("Fortune Teller state should parse");
+    assert!((game.jokers[0].state().counter - 7.0).abs() < 1e-6);
+    assert!((game.jokers[0].state().aux - 1.0).abs() < 1e-6);
+}
+
+#[test]
 fn imports_multiple_instances_of_the_same_joker() {
     let mut state = sample_state();
     let mut first = state["jokers"]["cards"][0].clone();
