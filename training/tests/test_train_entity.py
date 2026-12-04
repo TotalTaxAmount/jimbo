@@ -474,6 +474,8 @@ class TrainEntityTests(unittest.TestCase):
         self.assertEqual(args.num_workers, 4)
         self.assertTrue(args.no_cache_tokens)
         self.assertEqual(args.batch_size, 512)
+        self.assertEqual(args.max_positions, 1024)
+        self.assertEqual(args.max_tokens, 512)
 
     def test_smoke_cli_writes_no_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

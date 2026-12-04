@@ -823,7 +823,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--layers", type=int, default=4)
     parser.add_argument("--ff", type=int, default=512)
     parser.add_argument("--dropout", type=float, default=0.1)
-    parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument(
+        "--max-positions",
+        type=int,
+        default=1024,
+        help="positional embedding table size; must be >= --max-tokens",
+    )
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     parser.add_argument(
         "--output-dir",
@@ -874,7 +880,7 @@ def _model_config(args: argparse.Namespace, vocab: EntityVocab) -> EntityTransfo
         ff=args.ff,
         dropout=args.dropout,
         max_tokens=args.max_tokens,
-        max_positions=max(args.max_tokens, 1),
+        max_positions=args.max_positions,
     )
 
 
@@ -1152,6 +1158,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("loss weights must be non-negative")
     if args.max_tokens <= 0:
         raise SystemExit("--max-tokens must be positive")
+    if args.max_positions < args.max_tokens:
+        raise SystemExit("--max-positions must be at least --max-tokens")
     result = train(args)
     print(
         json.dumps(_jsonable({"done": True, **result}), indent=2, sort_keys=True),
