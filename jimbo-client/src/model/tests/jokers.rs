@@ -201,6 +201,21 @@ fn imports_green_joker_state() {
 }
 
 #[test]
+fn imports_fortune_teller_from_consumeable_usage_total() {
+    let mut state = sample_state();
+    state["jokers"]["cards"][0]["key"] = json!("j_fortune_teller");
+    state["jokers"]["cards"][0]["label"] = json!("Fortune Teller");
+    state["jokers"]["cards"][0]["state"] = json!({
+        "ability": { "mult": 0, "extra": 1 }
+    });
+    state["consumeable_usage_total"] = json!({ "tarot": 7, "planet": 2 });
+
+    let game = parse_gamestate(state).expect("Fortune Teller state should parse");
+    assert_eq!(game.tarots_used, 7);
+    assert!((game.jokers[0].state().counter - 7.0).abs() < 1e-6);
+}
+
+#[test]
 fn imports_fortune_teller_current_mult_from_display_text() {
     let mut state = sample_state();
     state["jokers"]["cards"][0]["key"] = json!("j_fortune_teller");

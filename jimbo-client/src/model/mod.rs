@@ -195,6 +195,23 @@ fn build_game(obs: GameState) -> Game {
     }
 
     game.jokers = obs.jokers.cards.iter().filter_map(parse_joker).collect();
+    // Run-level Tarot usage is authoritative for Fortune Teller. Prefer the
+    // structured counter over the display-text fallback in `parse_joker`.
+    let tarots_used = obs
+        .consumeable_usage_total
+        .get("tarot")
+        .copied()
+        .unwrap_or(0);
+    game.tarots_used = tarots_used;
+    if tarots_used > 0 {
+        for joker in game.jokers.iter_mut() {
+            if joker.id() == "j_fortune_teller" {
+                let mut state = joker.state();
+                state.counter = tarots_used as f32;
+                joker.set_state(state);
+            }
+        }
+    }
     // `Game::joker_slots()` adds the deck delta on top of `config.joker_slots`.
     // The client limit is already the effective total, so derive the baseline
     // back out while keeping the Red-deck baseline floor.

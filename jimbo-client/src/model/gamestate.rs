@@ -173,6 +173,10 @@ pub struct GameState {
     /// Garbage tag. Optional so older payloads keep parsing.
     #[serde(default)]
     pub unused_discards: Option<usize>,
+    /// Run-level consumable usage totals (`G.GAME.consumeable_usage_total`),
+    /// e.g. `tarot` for Fortune Teller. Optional for older payloads.
+    #[serde(default)]
+    pub consumeable_usage_total: HashMap<String, usize>,
     #[serde(deserialize_with = "number::i64")]
     pub money: i64,
     pub deck: Option<String>,
