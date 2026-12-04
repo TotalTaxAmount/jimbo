@@ -1,0 +1,1006 @@
+"""Entity-transformer training for value + per-action Q heads.
+
+This path is intentionally **not** behavior cloning. It never reads
+``chosen_action``, ``chosen_action_index``, or ``sample.policy``. The only
+action-side supervision is the counterfactual per-action Q target built from
+``record.search.stats`` (``sample.q``), and it is masked per action. The action
+tokens come from ``jimbo_rl.policy.encode_action`` so the same interface can be
+used by later online RL with legal actions instead of search-stat actions.
+
+Trained:
+* value win BCE and 38-bin depth cross-entropy from run labels;
+* Q win BCE and Q depth cross-entropy on evaluated search actions only.
+
+Not trained:
+* any policy / behavior-cloning / chosen-action loss (there is no such head).
+
+The split is by run (``split_run_groups``), never by record. The vocabulary is
+built from the train split only. Use ``--smoke`` for one forward/backward step
+without writing a checkpoint.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from .dataset import (
+    DatasetSplit,
+    RunGroup,
+    Sample,
+    dataset_summary,
+    iter_samples,
+    load_runs,
+    split_run_groups,
+)
+from .entities import (
+    EntityBatch,
+    EntityVocab,
+    collate_entity_tokens,
+    tokenize_observation,
+)
+from .entity_transformer import (
+    EntityTransformer,
+    EntityTransformerConfig,
+    EntityTransformerOutput,
+    entity_batch_to_tensors,
+    save_checkpoint,
+)
+from .features import FEATURE_DIM, FEATURE_VERSION
+from .policy import ACTION_FEATURE_DIM, ACTION_FEATURE_VERSION
+from .schema import (
+    DEPTH_BINS,
+    DEPTH_INDEX_OFFSET,
+    DEPTH_MAX_ANTE,
+    DEPTH_MIN_ANTE,
+)
+from .train import LABEL_MAPPING, compute_metrics, compute_q_metrics
+from .train import metrics_to_float as _base_metrics_to_float
+
+# --- encoded data -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EntityEncodedData:
+    """Labels and per-sample Q action tensors.
+
+    Observations stay as samples and are tokenized when a batch is built. That
+    avoids storing the 2,554-float global vector per sample in memory.
+    """
+
+    samples: tuple[Sample, ...]
+    win_targets: Tensor
+    depth_targets: Tensor
+    win_mask: Tensor
+    depth_mask: Tensor
+    action_features: Tensor
+    action_mask: Tensor
+    q_win_targets: Tensor
+    q_depth_targets: Tensor
+    q_loss_mask: Tensor
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    @property
+    def action_count(self) -> int:
+        return int(self.action_features.shape[1])
+
+
+@dataclass(frozen=True)
+class TrainingBatch:
+    """One collated batch. ``action_mask``/``q_loss_mask`` identify valid Q rows."""
+
+    entity: EntityBatch
+    win_targets: Tensor
+    depth_targets: Tensor
+    win_mask: Tensor
+    depth_mask: Tensor
+    action_features: Tensor
+    action_mask: Tensor
+    q_win_targets: Tensor
+    q_depth_targets: Tensor
+    q_loss_mask: Tensor
+
+    def __len__(self) -> int:
+        return len(self.win_targets)
+
+
+def _depth_index(label: int) -> int:
+    index = int(label) - DEPTH_INDEX_OFFSET
+    if not 0 <= index < DEPTH_BINS:
+        raise ValueError(
+            f"depth label {label} is outside "
+            f"[{DEPTH_MIN_ANTE}, {DEPTH_MAX_ANTE}]"
+        )
+    return index
+
+
+def encode_samples(samples: Sequence[Sample]) -> EntityEncodedData:
+    """Encode run labels and Q targets. Chosen actions/policies are ignored."""
+
+    samples = tuple(samples)
+    if not samples:
+        raise ValueError("cannot encode an empty sample set")
+
+    win_targets = torch.tensor(
+        [0.0 if sample.win_label is None else float(sample.win_label) for sample in samples],
+        dtype=torch.float32,
+    )
+    depth_targets = torch.tensor(
+        [
+            _depth_index(sample.depth_label) if sample.depth_label is not None else 0
+            for sample in samples
+        ],
+        dtype=torch.long,
+    )
+    win_mask = torch.tensor([sample.win_mask for sample in samples], dtype=torch.bool)
+    depth_mask = torch.tensor(
+        [sample.depth_mask for sample in samples], dtype=torch.bool
+    )
+
+    action_count = max(
+        (
+            len(sample.q.action_features)
+            for sample in samples
+            if sample.q is not None
+        ),
+        default=0,
+    )
+    count = len(samples)
+    action_features = torch.zeros(
+        (count, action_count, ACTION_FEATURE_DIM), dtype=torch.float32
+    )
+    action_mask = torch.zeros((count, action_count), dtype=torch.bool)
+    q_win_targets = torch.zeros((count, action_count), dtype=torch.float32)
+    q_depth_targets = torch.zeros(
+        (count, action_count, DEPTH_BINS), dtype=torch.float32
+    )
+    q_loss_mask = torch.zeros((count, action_count), dtype=torch.bool)
+
+    for row, sample in enumerate(samples):
+        q = sample.q
+        if q is None:
+            continue
+        usable = min(
+            len(q.action_features),
+            len(q.action_mask),
+            len(q.q_win),
+            len(q.q_depth),
+        )
+        if usable <= 0:
+            continue
+        action_features[row, :usable] = torch.tensor(
+            q.action_features[:usable], dtype=torch.float32
+        )
+        mask = torch.tensor(q.action_mask[:usable], dtype=torch.bool)
+        action_mask[row, :usable] = mask
+        q_loss_mask[row, :usable] = mask
+        q_win_targets[row, :usable] = torch.tensor(
+            q.q_win[:usable], dtype=torch.float32
+        )
+        q_depth_targets[row, :usable] = torch.tensor(
+            q.q_depth[:usable], dtype=torch.float32
+        )
+
+    return EntityEncodedData(
+        samples=samples,
+        win_targets=win_targets,
+        depth_targets=depth_targets,
+        win_mask=win_mask,
+        depth_mask=depth_mask,
+        action_features=action_features,
+        action_mask=action_mask,
+        q_win_targets=q_win_targets,
+        q_depth_targets=q_depth_targets,
+        q_loss_mask=q_loss_mask,
+    )
+
+
+def collect_samples(
+    runs: Sequence[RunGroup],
+    *,
+    limit: int | None = None,
+) -> tuple[Sample, ...]:
+    """Yield value/Q samples with policy-target construction disabled."""
+
+    samples = list(iter_samples(runs, include_policy=False))
+    if limit is not None:
+        if limit < 0:
+            raise ValueError("sample limit must be non-negative")
+        samples = samples[:limit]
+    return tuple(samples)
+
+
+def make_batch(
+    data: EntityEncodedData,
+    indices: Sequence[int],
+    vocab: EntityVocab,
+) -> TrainingBatch:
+    """Tokenize the selected observations and stack their labels/Q targets."""
+
+    index_tuple = tuple(int(index) for index in indices)
+    if not index_tuple:
+        raise ValueError("cannot build an empty training batch")
+    index_tensor = torch.tensor(index_tuple, dtype=torch.long)
+
+    entities = collate_entity_tokens(
+        [
+            tokenize_observation(data.samples[index].observation, vocab)
+            for index in index_tuple
+        ]
+    )
+    return TrainingBatch(
+        entity=entities,
+        win_targets=data.win_targets[index_tensor],
+        depth_targets=data.depth_targets[index_tensor],
+        win_mask=data.win_mask[index_tensor],
+        depth_mask=data.depth_mask[index_tensor],
+        action_features=data.action_features[index_tensor],
+        action_mask=data.action_mask[index_tensor],
+        q_win_targets=data.q_win_targets[index_tensor],
+        q_depth_targets=data.q_depth_targets[index_tensor],
+        q_loss_mask=data.q_loss_mask[index_tensor],
+    )
+
+
+# --- loss / forward ---------------------------------------------------------
+
+
+def _forward_batch(
+    model: EntityTransformer,
+    batch: TrainingBatch,
+) -> tuple[EntityTransformerOutput, dict[str, Tensor]]:
+    device = model.device
+    tensors = entity_batch_to_tensors(batch.entity, device=device)
+    output = model(
+        **tensors,
+        action_features=batch.action_features.to(device),
+        action_mask=batch.action_mask.to(device),
+    )
+    targets = {
+        "win_targets": batch.win_targets.to(device),
+        "depth_targets": batch.depth_targets.to(device),
+        "win_mask": batch.win_mask.to(device),
+        "depth_mask": batch.depth_mask.to(device),
+        "q_win_targets": batch.q_win_targets.to(device),
+        "q_depth_targets": batch.q_depth_targets.to(device),
+        "q_loss_mask": batch.q_loss_mask.to(device),
+    }
+    return output, targets
+
+
+def compute_loss(
+    output: EntityTransformerOutput,
+    targets: Mapping[str, Tensor],
+    *,
+    pos_weight: float | Tensor = 1.0,
+    depth_loss_weight: float = 1.0,
+    q_loss_weight: float = 0.5,
+) -> tuple[Tensor, dict[str, float]]:
+    """Value + Q loss. There is no policy/chosen-action term by design."""
+
+    if depth_loss_weight < 0.0 or q_loss_weight < 0.0:
+        raise ValueError("loss weights must be non-negative")
+
+    win_targets = targets["win_targets"]
+    depth_targets = targets["depth_targets"]
+    win_mask = targets["win_mask"].bool()
+    depth_mask = targets["depth_mask"].bool()
+    device = output.win_logits.device
+    dtype = output.win_logits.dtype
+
+    if torch.is_tensor(pos_weight):
+        weight = pos_weight.to(device=device, dtype=dtype).reshape(1)
+    else:
+        weight = torch.tensor([float(pos_weight)], device=device, dtype=dtype)
+
+    bce = F.binary_cross_entropy_with_logits(
+        output.win_logits, win_targets, reduction="none", pos_weight=weight
+    )
+    win_denominator = win_mask.sum().clamp(min=1)
+    win_loss = (bce * win_mask.to(bce.dtype)).sum() / win_denominator
+
+    ce = F.cross_entropy(output.depth_logits, depth_targets, reduction="none")
+    depth_denominator = depth_mask.sum().clamp(min=1)
+    depth_loss = (ce * depth_mask.to(ce.dtype)).sum() / depth_denominator
+
+    q_mask = targets["q_loss_mask"].bool()
+    q_count = int(q_mask.sum()) if q_mask.numel() else 0
+    q_loss = output.win_logits.new_zeros(())
+    q_win_loss = output.win_logits.new_zeros(())
+    q_depth_loss = output.win_logits.new_zeros(())
+    if q_loss_weight > 0.0 and q_count > 0:
+        valid_win_logits = output.q_win_logits[q_mask]
+        valid_win_targets = targets["q_win_targets"][q_mask]
+        q_win_loss = F.binary_cross_entropy_with_logits(
+            valid_win_logits, valid_win_targets
+        )
+        valid_depth_logits = output.q_depth_logits[q_mask]
+        valid_depth_targets = targets["q_depth_targets"][q_mask]
+        q_depth_loss = -(
+            valid_depth_targets * F.log_softmax(valid_depth_logits, dim=-1)
+        ).sum(dim=-1).mean()
+        q_loss = q_win_loss + q_depth_loss
+
+    loss = (
+        win_loss
+        + depth_loss_weight * depth_loss
+        + q_loss_weight * q_loss
+    )
+    return loss, {
+        "loss": float(loss.detach()),
+        "win_loss": float(win_loss.detach()),
+        "depth_loss": float(depth_loss.detach()),
+        "q_loss": float(q_loss.detach()),
+        "q_win_loss": float(q_win_loss.detach()),
+        "q_depth_loss": float(q_depth_loss.detach()),
+        "q_count": float(q_count),
+        "win_count": float(win_mask.sum().detach()),
+        "depth_count": float(depth_mask.sum().detach()),
+    }
+
+
+def batch_loss(
+    model: EntityTransformer,
+    batch: TrainingBatch,
+    *,
+    pos_weight: float | Tensor = 1.0,
+    depth_loss_weight: float = 1.0,
+    q_loss_weight: float = 0.5,
+) -> tuple[Tensor, dict[str, float]]:
+    output, targets = _forward_batch(model, batch)
+    return compute_loss(
+        output,
+        targets,
+        pos_weight=pos_weight,
+        depth_loss_weight=depth_loss_weight,
+        q_loss_weight=q_loss_weight,
+    )
+
+
+# --- metrics ----------------------------------------------------------------
+
+
+def compute_q_calibration(
+    q_win_logits: Tensor,
+    q_win_targets: Tensor,
+    q_loss_mask: Tensor,
+    *,
+    bins: int = 10,
+) -> dict[str, Any]:
+    """Soft-label Brier/ECE over valid per-action Q win predictions."""
+
+    if bins <= 0:
+        raise ValueError("calibration bins must be positive")
+    mask = q_loss_mask.bool().reshape(-1)
+    count = int(mask.sum())
+    if count == 0 or q_win_logits.numel() == 0:
+        return {"calibration_count": 0, "win_brier": None, "win_ece": None}
+
+    probabilities = torch.sigmoid(q_win_logits.reshape(-1))[mask].detach().cpu()
+    labels = q_win_targets.reshape(-1)[mask].detach().cpu().to(probabilities.dtype)
+    brier = float(((probabilities - labels) ** 2).mean())
+
+    totals = [0] * bins
+    label_sums = [0.0] * bins
+    probability_sums = [0.0] * bins
+    for probability, label in zip(
+        probabilities.tolist(), labels.tolist()
+    ):
+        index = min(bins - 1, max(0, int(probability * bins)))
+        totals[index] += 1
+        label_sums[index] += float(label)
+        probability_sums[index] += float(probability)
+    ece = 0.0
+    for index in range(bins):
+        if totals[index] == 0:
+            continue
+        accuracy = label_sums[index] / totals[index]
+        confidence = probability_sums[index] / totals[index]
+        ece += totals[index] / count * abs(accuracy - confidence)
+
+    return {
+        "calibration_count": count,
+        "win_brier": brier,
+        "win_ece": ece,
+    }
+
+
+def compute_q_depth_nll(
+    q_depth_logits: Tensor,
+    q_depth_targets: Tensor,
+    q_loss_mask: Tensor,
+) -> float | None:
+    """Mean soft-target negative log-likelihood over valid Q actions."""
+
+    mask = q_loss_mask.bool().reshape(-1)
+    if int(mask.sum()) == 0 or q_depth_logits.numel() == 0:
+        return None
+    logits = q_depth_logits.reshape(-1, q_depth_logits.shape[-1])[mask]
+    targets = q_depth_targets.reshape(-1, q_depth_targets.shape[-1])[mask]
+    return float(
+        -(
+            targets.to(logits.dtype)
+            * F.log_softmax(logits, dim=-1)
+        ).sum(dim=-1).mean()
+    )
+
+
+def metrics_to_float(metrics: Mapping[str, Any]) -> dict[str, float]:
+    """Flatten value/Q metrics, including Q calibration terms."""
+
+    output = _base_metrics_to_float(metrics)
+    q = metrics.get("q", {})
+    if isinstance(q, Mapping):
+        for key in ("win_brier", "win_ece", "depth_nll", "calibration_count"):
+            value = q.get(key)
+            if isinstance(value, (int, float)) and math.isfinite(float(value)):
+                output[f"q_{key}"] = float(value)
+    return output
+
+
+def _empty_metric_tensors() -> tuple[Tensor, ...]:
+    return (
+        torch.empty((0,)),
+        torch.empty((0,)),
+        torch.empty((0,), dtype=torch.bool),
+        torch.empty((0, DEPTH_BINS)),
+        torch.empty((0,), dtype=torch.long),
+        torch.empty((0,), dtype=torch.bool),
+        torch.empty((0, 0)),
+        torch.empty((0, 0, DEPTH_BINS)),
+        torch.empty((0, 0)),
+        torch.empty((0, 0, DEPTH_BINS)),
+        torch.empty((0, 0), dtype=torch.bool),
+    )
+
+
+def evaluate(
+    model: EntityTransformer,
+    data: EntityEncodedData,
+    vocab: EntityVocab,
+    *,
+    batch_size: int,
+    pos_weight: float | Tensor = 1.0,
+    depth_loss_weight: float = 1.0,
+    q_loss_weight: float = 0.5,
+) -> tuple[dict[str, Any], dict[str, float]]:
+    """Evaluate value and Q metrics over one split."""
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+
+    model.eval()
+    win_logits: list[Tensor] = []
+    win_targets: list[Tensor] = []
+    win_masks: list[Tensor] = []
+    depth_logits: list[Tensor] = []
+    depth_targets: list[Tensor] = []
+    depth_masks: list[Tensor] = []
+    q_win_logits: list[Tensor] = []
+    q_depth_logits: list[Tensor] = []
+    q_win_targets: list[Tensor] = []
+    q_depth_targets: list[Tensor] = []
+    q_masks: list[Tensor] = []
+    losses: list[float] = []
+
+    with torch.no_grad():
+        for start in range(0, len(data), batch_size):
+            indices = range(start, min(start + batch_size, len(data)))
+            batch = make_batch(data, indices, vocab)
+            output, targets = _forward_batch(model, batch)
+            _, components = compute_loss(
+                output,
+                targets,
+                pos_weight=pos_weight,
+                depth_loss_weight=depth_loss_weight,
+                q_loss_weight=q_loss_weight,
+            )
+            losses.append(components["loss"])
+            win_logits.append(output.win_logits.detach().cpu())
+            win_targets.append(targets["win_targets"].detach().cpu())
+            win_masks.append(targets["win_mask"].detach().cpu())
+            depth_logits.append(output.depth_logits.detach().cpu())
+            depth_targets.append(targets["depth_targets"].detach().cpu())
+            depth_masks.append(targets["depth_mask"].detach().cpu())
+            q_win_logits.append(output.q_win_logits.detach().cpu())
+            q_depth_logits.append(output.q_depth_logits.detach().cpu())
+            q_win_targets.append(targets["q_win_targets"].detach().cpu())
+            q_depth_targets.append(targets["q_depth_targets"].detach().cpu())
+            q_masks.append(targets["q_loss_mask"].detach().cpu())
+
+    if win_logits:
+        win_tensor = torch.cat(win_logits)
+        win_target_tensor = torch.cat(win_targets)
+        win_mask_tensor = torch.cat(win_masks)
+        depth_tensor = torch.cat(depth_logits)
+        depth_target_tensor = torch.cat(depth_targets)
+        depth_mask_tensor = torch.cat(depth_masks)
+        q_win_tensor = torch.cat(q_win_logits)
+        q_depth_tensor = torch.cat(q_depth_logits)
+        q_win_target_tensor = torch.cat(q_win_targets)
+        q_depth_target_tensor = torch.cat(q_depth_targets)
+        q_mask_tensor = torch.cat(q_masks)
+    else:  # pragma: no cover - evaluate is never called with an empty split
+        (
+            win_tensor,
+            win_target_tensor,
+            win_mask_tensor,
+            depth_tensor,
+            depth_target_tensor,
+            depth_mask_tensor,
+            q_win_tensor,
+            q_depth_tensor,
+            q_win_target_tensor,
+            q_depth_target_tensor,
+            q_mask_tensor,
+        ) = _empty_metric_tensors()
+
+    metrics = compute_metrics(
+        win_tensor,
+        win_target_tensor,
+        win_mask_tensor,
+        depth_tensor,
+        depth_target_tensor,
+        depth_mask_tensor,
+        depth_min=model.config.depth_min,
+    )
+    q_metrics = compute_q_metrics(
+        q_win_tensor,
+        q_depth_tensor,
+        q_win_target_tensor,
+        q_depth_target_tensor,
+        q_mask_tensor,
+        depth_min=model.config.depth_min,
+    )
+    q_metrics.update(
+        compute_q_calibration(
+            q_win_tensor, q_win_target_tensor, q_mask_tensor
+        )
+    )
+    q_metrics["depth_nll"] = compute_q_depth_nll(
+        q_depth_tensor, q_depth_target_tensor, q_mask_tensor
+    )
+    metrics["q"] = q_metrics
+
+    components = {"loss": sum(losses) / len(losses) if losses else 0.0}
+    return metrics, components
+
+
+# --- training loop ----------------------------------------------------------
+
+
+def train_epoch(
+    model: EntityTransformer,
+    data: EntityEncodedData,
+    vocab: EntityVocab,
+    *,
+    batch_size: int,
+    optimizer: torch.optim.Optimizer,
+    pos_weight: float | Tensor,
+    depth_loss_weight: float,
+    q_loss_weight: float,
+    gradient_clip: float | None,
+    seed: int,
+) -> dict[str, float]:
+    """One shuffled pass over the training split."""
+
+    model.train()
+    order = list(range(len(data)))
+    random.Random(seed).shuffle(order)
+    components_total: dict[str, float] = {}
+    for start in range(0, len(order), batch_size):
+        indices = order[start : start + batch_size]
+        batch = make_batch(data, indices, vocab)
+        optimizer.zero_grad(set_to_none=True)
+        loss, components = batch_loss(
+            model,
+            batch,
+            pos_weight=pos_weight,
+            depth_loss_weight=depth_loss_weight,
+            q_loss_weight=q_loss_weight,
+        )
+        loss.backward()
+        if gradient_clip is not None and gradient_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+        optimizer.step()
+
+        for key, value in components.items():
+            components_total[key] = components_total.get(key, 0.0) + value
+
+    batches = max(1, math.ceil(len(order) / batch_size))
+    result = {key: value / batches for key, value in components_total.items()}
+    result["batches"] = float(batches)
+    return result
+
+
+def resolve_device(requested: str) -> torch.device:
+    if requested == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if requested == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is not available")
+    return torch.device(requested)
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _limited_split(split: DatasetSplit, limit_runs: int | None) -> DatasetSplit:
+    if limit_runs is None:
+        return split
+
+    def take(runs: Sequence[RunGroup]) -> tuple[RunGroup, ...]:
+        return tuple(runs[:limit_runs])
+
+    return DatasetSplit(
+        train=take(split.train), val=take(split.val), test=take(split.test)
+    )
+
+
+# --- CLI --------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--data",
+        nargs="+",
+        required=True,
+        help="transition JSONL paths or glob patterns",
+    )
+    parser.add_argument("--val-fraction", type=float, default=0.1)
+    parser.add_argument("--test-fraction", type=float, default=0.1)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--depth-loss-weight", type=float, default=1.0)
+    parser.add_argument("--q-loss-weight", type=float, default=0.5)
+    parser.add_argument("--positive-class-weight", type=float, default=1.0)
+    parser.add_argument("--gradient-clip", type=float, default=1.0)
+    parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--nhead", type=int, default=4)
+    parser.add_argument("--layers", type=int, default=4)
+    parser.add_argument("--ff", type=int, default=512)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("training/runs/entity_transformer"),
+    )
+    parser.add_argument(
+        "--limit-runs",
+        type=int,
+        default=None,
+        help="use at most this many runs from each split",
+    )
+    parser.add_argument(
+        "--limit-samples",
+        type=int,
+        default=None,
+        help="use at most this many samples from each split",
+    )
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="run one tiny forward/backward step and write no checkpoint",
+    )
+    parser.add_argument("--log-every", type=int, default=1)
+    return parser
+
+
+def _prepare_split(args: argparse.Namespace) -> tuple[DatasetSplit, tuple[RunGroup, ...]]:
+    build = load_runs(args.data)
+    if not build.runs:
+        raise SystemExit("no labeled runs found after filtering")
+    split = split_run_groups(
+        build.runs,
+        seed=args.seed,
+        val_fraction=args.val_fraction,
+        test_fraction=args.test_fraction,
+    )
+    split = _limited_split(split, args.limit_runs)
+    return split, build.runs
+
+
+def _model_config(args: argparse.Namespace, vocab: EntityVocab) -> EntityTransformerConfig:
+    return EntityTransformerConfig.from_vocab(
+        vocab,
+        d_model=args.d_model,
+        nhead=args.nhead,
+        layers=args.layers,
+        ff=args.ff,
+        dropout=args.dropout,
+        max_tokens=args.max_tokens,
+        max_positions=max(args.max_tokens, 1),
+    )
+
+
+def _smoke_step(
+    model: EntityTransformer,
+    data: EntityEncodedData,
+    vocab: EntityVocab,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    indices = list(range(min(max(1, args.batch_size), len(data))))
+    batch = make_batch(data, indices, vocab)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    loss, components = batch_loss(
+        model,
+        batch,
+        pos_weight=args.positive_class_weight,
+        depth_loss_weight=args.depth_loss_weight,
+        q_loss_weight=args.q_loss_weight,
+    )
+    loss.backward()
+    optimizer.step()
+    return {
+        "smoke": True,
+        "checkpoint_written": False,
+        "samples": len(data),
+        "batch_size": len(indices),
+        "tokens": batch.entity.max_tokens,
+        "loss": float(loss.detach()),
+        "components": components,
+        "loss_finite": math.isfinite(float(loss.detach())),
+    }
+
+
+def train(args: argparse.Namespace) -> dict[str, Any]:
+    device = resolve_device(args.device)
+    set_seed(args.seed)
+
+    split, all_runs = _prepare_split(args)
+    if not split.train:
+        raise SystemExit("train split is empty; provide more runs or reduce fractions")
+
+    # Train-only vocabulary. Validation/test observations are never inspected.
+    vocab = EntityVocab.from_runs(split.train)
+
+    train_samples = collect_samples(split.train, limit=args.limit_samples)
+    if not train_samples:
+        raise SystemExit("train split produced no samples")
+    eval_runs = split.val or split.test or split.train
+    val_samples = collect_samples(eval_runs, limit=args.limit_samples)
+    if not val_samples:
+        raise SystemExit("evaluation split produced no samples")
+
+    train_data = encode_samples(train_samples)
+    val_data = encode_samples(val_samples)
+
+    config = _model_config(args, vocab)
+    model = EntityTransformer(config).to(device)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=args.lr, weight_decay=args.weight_decay
+    )
+
+    print(
+        json.dumps(
+            {
+                "all": dataset_summary(all_runs),
+                "split": {
+                    "train": dataset_summary(split.train),
+                    "val": dataset_summary(eval_runs),
+                    "test": dataset_summary(split.test),
+                },
+                "vocab_sizes": list(vocab.category_sizes),
+                "train_samples": len(train_data),
+                "val_samples": len(val_data),
+                "train_q_samples": int(
+                    train_data.q_loss_mask.any(dim=1).sum()
+                ),
+                "val_q_samples": int(val_data.q_loss_mask.any(dim=1).sum()),
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+    if args.smoke:
+        result = _smoke_step(model, train_data, vocab, args)
+        print(json.dumps(_jsonable(result), indent=2, sort_keys=True), flush=True)
+        return result
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    config_payload: dict[str, Any] = {
+        "args": _jsonable(vars(args)),
+        "model_config": config.to_dict(),
+        "entity_vocab_sizes": list(vocab.category_sizes),
+        "feature_version": FEATURE_VERSION,
+        "feature_dim": FEATURE_DIM,
+        "action_feature_version": ACTION_FEATURE_VERSION,
+        "action_feature_dim": ACTION_FEATURE_DIM,
+        "split": {
+            "train": [run.run_id for run in split.train],
+            "val": [run.run_id for run in eval_runs],
+            "test": [run.run_id for run in split.test],
+        },
+        "label_mapping": LABEL_MAPPING,
+        "loss_scope": {
+            "trained": ["value_win", "value_depth", "q_win", "q_depth"],
+            "not_trained": [
+                "policy",
+                "behavior_cloning",
+                "chosen_action",
+                "chosen_action_index",
+            ],
+        },
+    }
+    (args.output_dir / "config.json").write_text(
+        json.dumps(_jsonable(config_payload), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    (args.output_dir / "vocab.json").write_text(
+        json.dumps(vocab.to_dict(), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    history: list[dict[str, Any]] = []
+    best_val_loss = math.inf
+    best_epoch: int | None = None
+    best_metrics: dict[str, Any] | None = None
+
+    for epoch in range(args.epochs):
+        train_components = train_epoch(
+            model,
+            train_data,
+            vocab,
+            batch_size=args.batch_size,
+            optimizer=optimizer,
+            pos_weight=args.positive_class_weight,
+            depth_loss_weight=args.depth_loss_weight,
+            q_loss_weight=args.q_loss_weight,
+            gradient_clip=args.gradient_clip,
+            seed=args.seed + epoch,
+        )
+        val_metrics, val_components = evaluate(
+            model,
+            val_data,
+            vocab,
+            batch_size=args.batch_size,
+            pos_weight=args.positive_class_weight,
+            depth_loss_weight=args.depth_loss_weight,
+            q_loss_weight=args.q_loss_weight,
+        )
+        entry = {
+            "epoch": epoch,
+            "train": train_components,
+            "val_loss": val_components["loss"],
+            "val": val_metrics,
+            "val_flat": metrics_to_float(val_metrics),
+        }
+        history.append(entry)
+        if epoch % max(1, args.log_every) == 0 or epoch == args.epochs - 1:
+            win = val_metrics.get("win", {})
+            depth = val_metrics.get("depth", {})
+            q = val_metrics.get("q", {})
+            print(
+                f"epoch {epoch:3d} train_loss={train_components['loss']:.4f} "
+                f"val_loss={val_components['loss']:.4f} "
+                f"win_auroc={win.get('auroc')} win_acc={win.get('accuracy')} "
+                f"win_ece={win.get('ece')} "
+                f"depth_mae={depth.get('expected_mae')} "
+                f"depth_nll={depth.get('nll')} "
+                f"q_count={q.get('count')} q_top1={q.get('top1')} "
+                f"q_regret={q.get('mean_regret')} "
+                f"q_brier={q.get('win_brier')} q_ece={q.get('win_ece')}",
+                flush=True,
+            )
+            (args.output_dir / "metrics_history.json").write_text(
+                json.dumps(_jsonable(history), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        if val_components["loss"] < best_val_loss:
+            best_val_loss = val_components["loss"]
+            best_epoch = epoch
+            best_metrics = val_metrics
+            save_checkpoint(
+                args.output_dir / "best.pt",
+                model=model,
+                vocab=vocab,
+                optimizer=optimizer,
+                epoch=epoch,
+                extra={
+                    "train_args": _jsonable(vars(args)),
+                    "split": config_payload["split"],
+                    "metrics": _jsonable(entry),
+                    "loss_scope": config_payload["loss_scope"],
+                },
+            )
+
+    final_metrics, final_components = evaluate(
+        model,
+        val_data,
+        vocab,
+        batch_size=args.batch_size,
+        pos_weight=args.positive_class_weight,
+        depth_loss_weight=args.depth_loss_weight,
+        q_loss_weight=args.q_loss_weight,
+    )
+    save_checkpoint(
+        args.output_dir / "checkpoint.pt",
+        model=model,
+        vocab=vocab,
+        optimizer=optimizer,
+        epoch=args.epochs - 1,
+        extra={
+            "train_args": _jsonable(vars(args)),
+            "split": config_payload["split"],
+            "history": _jsonable(history),
+            "metrics": _jsonable({"val": final_metrics, "val_loss": final_components}),
+            "loss_scope": config_payload["loss_scope"],
+        },
+    )
+    (args.output_dir / "metrics_history.json").write_text(
+        json.dumps(_jsonable(history), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    result = {
+        "output_dir": str(args.output_dir),
+        "best_val_loss": best_val_loss,
+        "best_epoch": best_epoch,
+        "best_metrics": best_metrics,
+        "val": final_metrics,
+        "val_flat": metrics_to_float(final_metrics),
+        "q_samples": int(val_data.q_loss_mask.any(dim=1).sum()),
+        "checkpoint_written": True,
+    }
+    return result
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.batch_size <= 0:
+        raise SystemExit("--batch-size must be positive")
+    if args.epochs <= 0 and not args.smoke:
+        raise SystemExit("--epochs must be positive")
+    if args.limit_runs is not None and args.limit_runs <= 0:
+        raise SystemExit("--limit-runs must be positive")
+    if args.limit_samples is not None and args.limit_samples <= 0:
+        raise SystemExit("--limit-samples must be positive")
+    if args.q_loss_weight < 0.0 or args.depth_loss_weight < 0.0:
+        raise SystemExit("loss weights must be non-negative")
+    if args.max_tokens <= 0:
+        raise SystemExit("--max-tokens must be positive")
+    result = train(args)
+    print(
+        json.dumps(_jsonable({"done": True, **result}), indent=2, sort_keys=True),
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
