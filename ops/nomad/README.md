@@ -1,0 +1,123 @@
+# Nomad T5.3 data jobs
+
+Cluster: Nomad 2.1.1, server `10.1.10.219`, worker `nomad-worker-dell`
+(`10.1.10.111`), datacenter `homelab`, node class `compute`.
+
+The worker has:
+
+- `/data` mounted at `/data` (`compute-data` host volume)
+- `/nix/store` mounted read-only
+- the portable T5.3 bench bundle at `/data/jimbo/bundle`
+- no Python/tar/gzip/rsync in the job environment; the jobs use coreutils only
+
+The installed bundle is:
+
+```text
+/data/jimbo/bundle/bin/bench
+/data/jimbo/bundle/lib/{ld-linux,libc,libm,libgcc_s}
+/data/jimbo/bundle/config/bench.yaml
+/data/jimbo/bundle/run_bench.sh
+```
+
+`run_bench.sh` invokes the frozen T5.3 binary through the bundled loader. Do not
+replace it with `--micro-fast`: the existing 1k corpus was generated with the
+full Micro profile. Seed 1000 verification: loss, ante 4, 149 records.
+
+## Preflight
+
+Already passed. To re-run a single check:
+
+```sh
+export NOMAD_ADDR=http://10.1.10.219:4646
+export NOMAD_TOKEN='<management-or-submit-token>'
+python3 ops/nomad/submit.py ops/nomad/preflight.hcl
+```
+
+## Pilot result
+
+`t5-value-pilot` (seeds 10,000-10,099) completed:
+
+- 100/100 complete, 0 errors
+- 3 wins / 97 losses
+- 7.05 minutes wall-clock, ~14 runs/minute
+- output: `/data/jimbo/t5_5k/raw/run_10000.jsonl` ... `run_10099.jsonl`
+
+The 3% pilot win rate is lower than the 7.2% 1k-corpus rate but is a small
+sample; the 4,900-run main job is what will estimate it properly.
+
+## Start the 4,900-run main job
+
+Seeds 10,100-14,999. Combined with the pilot this is the full 5,000-run seed
+range 10,000-14,999.
+
+### Option A: Python submitter (recommended)
+
+No Nomad CLI and no matching version needed:
+
+```sh
+cd /home/totaltaxamount/Dev/jimbo
+export NOMAD_ADDR=http://10.1.10.219:4646
+export NOMAD_TOKEN='<management-or-submit-token>'
+python3 ops/nomad/submit.py ops/nomad/value-main.hcl
+```
+
+After submission the laptop can disconnect. The batch job runs on the Nomad
+worker and writes directly to `/data`.
+
+### Option B: Web UI
+
+1. Open `http://10.1.10.219:4646/ui`.
+2. Log in with the Nomad ACL token.
+3. Jobs -> Run Job.
+4. Paste the full contents of `ops/nomad/value-main.hcl`.
+5. Plan, then Run.
+
+### Option C: Nomad CLI from Nix
+
+Nomad is unfree in nixpkgs:
+
+```sh
+cd /home/totaltaxamount/Dev/jimbo
+export NOMAD_ADDR=http://10.1.10.219:4646
+export NOMAD_TOKEN='<management-or-submit-token>'
+NIXPKGS_ALLOW_UNFREE=1 nix-shell -p nomad --run \
+  'nomad job run ops/nomad/value-main.hcl'
+```
+
+The Python submitter is preferable because the CLI version may differ from the
+server.
+
+## Check progress
+
+Any of:
+
+```sh
+python3 ops/nomad/status.py t5-value-main
+python3 ops/nomad/status.py
+```
+
+or the Web UI job page. Each allocation is one seed, so `complete` is the run
+count. Expected main-job time is about **6 hours** at the pilot throughput.
+
+After all 5,000 files exist, run the summary job:
+
+```sh
+python3 ops/nomad/submit.py ops/nomad/summary.hcl
+```
+
+It writes `/data/jimbo/t5_5k/summary.txt` with files/done/wins/losses/errors and
+prints the same summary to the allocation log.
+
+## Notes
+
+- The final validation/corpus build happens on the local machine after pulling
+  `/data/jimbo/t5_5k/` with `rsync`/SSH.
+- The worker has no Python/tar/gzip/rsync in the Nomad task environment, so any
+  future jobs should use coreutils or the bundle.
+- CPU utilization was about 75% with 12 one-core allocations. The node has 12
+  reservable cores; more allocations will queue unless the reservation is
+  changed or the desktop client is added.
+- The management/bootstrap token should be rotated; create a scoped token for
+  job submission and a read-only token for status checks.
+- The temporary HTTP server and temporary firewall opening used to install the
+  bundle were stopped.
