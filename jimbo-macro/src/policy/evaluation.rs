@@ -117,6 +117,14 @@ pub(crate) fn evaluate_lineup_with_fresh(
     fresh_offers: &[bool],
 ) -> BuildEstimate {
     let threat = threat_state(game);
+    let has_active_debuff = lineup.iter().enumerate().any(|(index, joker)| {
+        !fresh_offers.get(index).copied().unwrap_or(false)
+            && game.is_joker_debuffed(joker.instance_id())
+    });
+    let pending_crimson_heart = threat.crimson_heart && !matches!(game.stage, Stage::Blind(_));
+    if !has_active_debuff && !pending_crimson_heart {
+        return evaluate_lineup_core(game, lineup, cash, fresh_offers, threat);
+    }
     // Active debuffs are authoritative and visible. A disabled Joker must not
     // contribute, and fresh shop offers are never in the debuff set.
     let mut visible: Vec<Jokers> = Vec::with_capacity(lineup.len());
