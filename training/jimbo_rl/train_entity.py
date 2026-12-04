@@ -985,10 +985,53 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _prepare_split(args: argparse.Namespace) -> tuple[DatasetSplit, tuple[RunGroup, ...]]:
-    build = load_runs(args.data)
+def _report_loading(
+    done: int,
+    total: int,
+    path: Path | None,
+    *,
+    progress: bool,
+) -> None:
+    if not progress:
+        return
+    if path is None:
+        print(f"loading runs: {total} files", file=sys.stderr, flush=True)
+        return
+    step = max(1, total // 20)
+    if done != total and done != 1 and done % step != 0:
+        return
+    percent = 100.0 * done / total if total else 100.0
+    line = f"loading runs: {done}/{total} files ({percent:5.1f}%)"
+    if sys.stderr.isatty():
+        print(f"\r{line}", end="\n" if done == total else "", file=sys.stderr, flush=True)
+    else:
+        print(line, file=sys.stderr, flush=True)
+
+
+def _prepare_split(
+    args: argparse.Namespace,
+    *,
+    progress: bool = False,
+) -> tuple[DatasetSplit, tuple[RunGroup, ...]]:
+    build = load_runs(
+        args.data,
+        progress=(
+            lambda done, total, path: _report_loading(
+                done, total, path, progress=progress
+            )
+        ),
+    )
     if not build.runs:
         raise SystemExit("no labeled runs found after filtering")
+    if progress:
+        records = sum(len(run.records) for run in build.runs)
+        skipped = len(build.skipped)
+        print(
+            f"loaded runs: {len(build.runs)} ({records} transitions, "
+            f"{skipped} skipped)",
+            file=sys.stderr,
+            flush=True,
+        )
     split = split_run_groups(
         build.runs,
         seed=args.seed,
@@ -996,6 +1039,13 @@ def _prepare_split(args: argparse.Namespace) -> tuple[DatasetSplit, tuple[RunGro
         test_fraction=args.test_fraction,
     )
     split = _limited_split(split, args.limit_runs)
+    if progress:
+        print(
+            f"split: train={len(split.train)} val={len(split.val)} "
+            f"test={len(split.test)}",
+            file=sys.stderr,
+            flush=True,
+        )
     return split, build.runs
 
 
@@ -1048,7 +1098,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     device = resolve_device(args.device)
     set_seed(args.seed)
 
-    split, all_runs = _prepare_split(args)
+    split, all_runs = _prepare_split(args, progress=args.progress)
     if not split.train:
         raise SystemExit("train split is empty; provide more runs or reduce fractions")
 
@@ -1065,7 +1115,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     timing: dict[str, float] = {}
     pre_start = time.perf_counter()
+    if args.progress:
+        print(
+            f"encoding train samples: {len(train_samples)}",
+            file=sys.stderr,
+            flush=True,
+        )
     train_data = encode_samples(train_samples)
+    if args.progress:
+        print(
+            f"encoding val samples: {len(val_samples)}",
+            file=sys.stderr,
+            flush=True,
+        )
     val_data = encode_samples(val_samples)
     if not args.no_cache_tokens:
         train_data = pre_tokenize(

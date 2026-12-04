@@ -30,7 +30,7 @@ import glob
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 from .policy import QTarget, build_q_target
 from .schema import (
@@ -288,12 +288,22 @@ def load_runs(
     *,
     include_step_cap: bool = False,
     include_incomplete: bool = False,
+    progress: Callable[[int, int, Path | None], None] | None = None,
 ) -> DatasetBuild:
-    """Load one or more JSONL files and build run-level labels."""
+    """Load one or more JSONL files and build run-level labels.
 
+    ``progress`` receives ``(completed_files, total_files, last_path)`` after
+    each file; the initial call uses ``last_path=None``.
+    """
+
+    paths = expand_paths(patterns)
+    if progress is not None:
+        progress(0, len(paths), None)
     records: list[TransitionRecord] = []
-    for path in expand_paths(patterns):
+    for index, path in enumerate(paths, start=1):
         records.extend(load_jsonl(path))
+        if progress is not None:
+            progress(index, len(paths), path)
     return build_runs(
         records,
         include_step_cap=include_step_cap,

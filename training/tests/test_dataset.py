@@ -17,6 +17,7 @@ from jimbo_rl.dataset import (  # noqa: E402
     dataset_summary,
     expand_paths,
     iter_samples,
+    load_runs,
     split_run_groups,
 )
 from jimbo_rl.schema import (  # noqa: E402
@@ -46,6 +47,17 @@ class FixtureTestCase(unittest.TestCase):
             self.assertEqual(record.observation.schema_name, "jimbo.macro.observation")
         self.assertEqual({record.run_id for record in self.records}, {"24301-0"})
         self.assertEqual(sum(1 for record in self.records if record.exploratory), 2)
+
+    def test_load_runs_reports_file_progress(self) -> None:
+        calls: list[tuple[int, int, Path | None]] = []
+        build = load_runs(
+            [FIXTURE],
+            progress=lambda done, total, path: calls.append((done, total, path)),
+        )
+        self.assertEqual(len(build.runs), 1)
+        self.assertEqual(calls[0], (0, 1, None))
+        self.assertEqual(calls[-1][0:2], (1, 1))
+        self.assertEqual(calls[-1][2], FIXTURE)
 
     def test_hidden_hand_identity_leak_is_rejected(self) -> None:
         raw = copy.deepcopy(self.records[1].raw)
