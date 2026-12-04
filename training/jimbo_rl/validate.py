@@ -45,7 +45,9 @@ DEFAULT_MIN_JOKER_OFFERS = 20
 _BUILD_RE = re.compile(
     r"^build: rev=(?P<rev>\S+) dirty=(?P<dirty>\S+) "
     r"sim_rev=(?P<sim_rev>\S+) sim_dirty=(?P<sim_dirty>\S+) "
-    r"threads=(?P<threads>\d+) config_hash=(?P<config_hash>\S+)"
+    r"threads=(?P<threads>\d+) "
+    r"(?:policy=\S+ policy_hash=\S+ )?"
+    r"config_hash=(?P<config_hash>\S+)"
 )
 _RUNTIME_RE = re.compile(
     r"^runtime: rev=(?P<rev>\S+) dirty=(?P<dirty>\S+) "

@@ -119,6 +119,20 @@ class DatasetValidationTest(unittest.TestCase):
         self.assertEqual(provenance["config_hash"], ["0xfeed"])
         self.assertEqual(provenance["micro"], ["MicroConfig { worlds: 8 }"])
 
+    def test_log_provenance_accepts_policy_hash_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_text(
+                "build: rev=abc123 dirty=dirty sim_rev=def456 sim_dirty=clean "
+                "threads=16 policy=teacher5 policy_hash=0xabc config_hash=0xfeed\n"
+                "runtime: rev=abc123 dirty=dirty sim_rev=def456 sim_dirty=clean\n",
+                encoding="utf-8",
+            )
+            provenance = _log_provenance(Path(directory))
+        self.assertEqual(provenance["git_rev"], ["abc123"])
+        self.assertEqual(provenance["threads"], [16])
+        self.assertEqual(provenance["config_hash"], ["0xfeed"])
+
     def test_manifest_records_counts_and_policy(self) -> None:
         report = validate_records(_records(), policy="teacher3", role="winning-corpus")
         payload = report.as_dict(policy="teacher3", role="winning-corpus")
