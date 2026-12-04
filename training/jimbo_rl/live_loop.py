@@ -1,0 +1,454 @@
+"""Serve a learned Q checkpoint against a live BalatroBot game.
+
+``jimbo-live --policy external`` attaches to the already-running game and
+blocks once per non-blind macro decision. This module spawns that bridge, loads
+an existing entity-transformer (or MLP) Q checkpoint through
+:mod:`jimbo_rl.closed_loop`, scores the decision's own legal actions, and sends
+one positional ``{"action_index": N}`` response. Blind stages stay in Rust
+Micro and never reach this server.
+
+The bridge is attach-only: this module never starts, resets, or restores a run.
+
+Run from ``training/``::
+
+    python -m jimbo_rl.live_loop \
+      --policy q \
+      --checkpoint ../datasets/runs/entity_opt_full8/best.pt \
+      --host 127.0.0.1 --port 12345 --device cuda
+
+For the Rust T5 teacher, run the bridge directly instead::
+
+    target/release/jimbo_live --policy t5 --host 127.0.0.1 --port 12345
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+import torch
+
+from .closed_loop import (
+    ClosedLoopError,
+    _legal_actions,
+    _score_q_decision,
+    choose_q_action,
+    load_entity_model,
+    load_q_model,
+)
+from .train import resolve_device
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 12345
+DEFAULT_BINARY = Path("target/release/jimbo-live")
+DEFAULT_CONFIG = Path("datasets/stage3/bench.yaml")
+DEFAULT_RISK_EPSILON = 0.05
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+class LiveLoopError(RuntimeError):
+    """A bridge protocol, checkpoint, or action-selection failure."""
+
+
+def _resolve_input_path(path: str | Path) -> Path:
+    """Resolve repo-relative defaults from either the repo root or training/."""
+
+    candidate = Path(path).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    direct = (Path.cwd() / candidate).resolve()
+    if direct.exists():
+        return direct
+    fallback = (REPOSITORY_ROOT / candidate).resolve()
+    if fallback.exists():
+        return fallback
+    return direct
+
+
+def _resolve_binary_path(path: str | Path) -> Path:
+    """Resolve the bridge, accepting Cargo's underscore target spelling."""
+
+    resolved = _resolve_input_path(path)
+    if resolved.is_file():
+        return resolved
+    alternate_name = resolved.name.replace("-", "_")
+    if alternate_name != resolved.name:
+        alternate = resolved.with_name(alternate_name)
+        if alternate.is_file():
+            return alternate
+    return resolved
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Serve a learned Q checkpoint against a live BalatroBot game."
+    )
+    parser.add_argument(
+        "--policy",
+        choices=("q",),
+        default="q",
+        help="serving policy (only direct per-action Q scoring is supported)",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        required=True,
+        help="entity Q or MLP Q checkpoint",
+    )
+    parser.add_argument("--host", default=DEFAULT_HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument(
+        "--device", choices=("auto", "cpu", "cuda"), default="auto"
+    )
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=DEFAULT_BINARY,
+        help=f"jimbo-live bridge binary (default: {DEFAULT_BINARY})",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG,
+        help=f"Micro YAML config passed to the bridge (default: {DEFAULT_CONFIG})",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="maximum live actions before the bridge reports step_cap",
+    )
+    parser.add_argument(
+        "--risk-epsilon",
+        type=float,
+        default=DEFAULT_RISK_EPSILON,
+        help=(
+            "how much p_win may be traded for higher expected ante "
+            f"(default: {DEFAULT_RISK_EPSILON})"
+        ),
+    )
+    return parser
+
+
+def build_bridge_command(
+    *,
+    binary: Path,
+    config: Path,
+    host: str,
+    port: int,
+    max_steps: int | None,
+) -> list[str]:
+    """Build the attach-only external-policy command."""
+
+    command = [
+        str(binary),
+        "--policy",
+        "external",
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--config",
+        str(config),
+    ]
+    if max_steps is not None:
+        command.extend(["--max-steps", str(max_steps)])
+    return command
+
+
+def load_q_policy(
+    checkpoint_path: Path, device: torch.device
+) -> tuple[Any, Any | None]:
+    """Load an entity Q checkpoint, falling back to the existing MLP Q loader."""
+
+    entity = load_entity_model(checkpoint_path, device)
+    if entity is not None:
+        model, vocab = entity
+        return model, vocab
+    return load_q_model(checkpoint_path, device), None
+
+
+def select_q_action(
+    model: Any,
+    decision: Mapping[str, Any],
+    *,
+    device: torch.device,
+    risk_epsilon: float,
+    vocab: Any | None = None,
+) -> int:
+    """Score one decision's legal actions with the Q heads and pick one."""
+
+    scores = _score_q_decision(model, decision, device, vocab=vocab)
+    return choose_q_action(scores, risk_epsilon=risk_epsilon)
+
+
+def _read_message(stream: Any) -> Mapping[str, Any] | None:
+    """Read one non-empty JSON object line, or ``None`` at EOF."""
+
+    while True:
+        line = stream.readline()
+        if line == "":
+            return None
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            message = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise LiveLoopError(
+                f"malformed JSON from jimbo-live: {text[:200]!r}: {error}"
+            ) from error
+        if not isinstance(message, Mapping):
+            raise LiveLoopError(
+                f"jimbo-live emitted a non-object message: {text[:200]!r}"
+            )
+        return message
+
+
+def _validate_done(message: Mapping[str, Any]) -> None:
+    if not isinstance(message.get("win"), bool):
+        raise LiveLoopError("done message has no boolean win")
+    final_ante = message.get("final_ante")
+    if (
+        isinstance(final_ante, bool)
+        or not isinstance(final_ante, int)
+        or final_ante < 0
+    ):
+        raise LiveLoopError(f"done message has invalid final_ante {final_ante!r}")
+    end_reason = message.get("end_reason")
+    if end_reason not in ("win", "lose", "step_cap"):
+        raise LiveLoopError(
+            f"done message has invalid end_reason {end_reason!r}"
+        )
+    if message["win"] != (end_reason == "win"):
+        raise LiveLoopError(
+            "done message win flag disagrees with end_reason"
+        )
+    steps = message.get("steps")
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+        raise LiveLoopError(f"done message has invalid steps {steps!r}")
+
+
+def _reap(process: subprocess.Popen[str], timeout: float = 10.0) -> int:
+    if process.stdin is not None:
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+    try:
+        code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        code = process.wait()
+    if process.stdout is not None:
+        try:
+            process.stdout.close()
+        except OSError:
+            pass
+    return code
+
+
+def drive_bridge(
+    command: Sequence[str],
+    select_action: Callable[[Mapping[str, Any]], int],
+) -> dict[str, Any]:
+    """Spawn the bridge, answer its decisions, and return start/done metadata."""
+
+    try:
+        process = subprocess.Popen(
+            list(command),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    except OSError as error:
+        raise LiveLoopError(
+            f"failed to start jimbo-live {command[0]!r}: {error}"
+        ) from error
+
+    if process.stdin is None or process.stdout is None:
+        _reap(process)
+        raise LiveLoopError("jimbo-live stdin/stdout are not piped")
+
+    start_message: Mapping[str, Any] | None = None
+    done_message: Mapping[str, Any] | None = None
+    error_message: str | None = None
+    decisions = 0
+
+    try:
+        while True:
+            message = _read_message(process.stdout)
+            if message is None:
+                break
+
+            kind = message.get("type")
+            if kind == "start":
+                if start_message is not None:
+                    raise LiveLoopError("jimbo-live emitted more than one start")
+                start_message = message
+                print(
+                    "live start: "
+                    f"policy={message.get('policy')} "
+                    f"teacher={message.get('teacher')} "
+                    f"seed={message.get('seed')} "
+                    f"ante={message.get('ante')} "
+                    f"deck={message.get('deck')} "
+                    f"stake={message.get('stake')}",
+                    file=sys.stderr,
+                )
+            elif kind == "decision":
+                if start_message is None:
+                    raise LiveLoopError("jimbo-live emitted a decision before start")
+                legal = _legal_actions(message)
+                started = time.perf_counter()
+                index = select_action(message)
+                latency_ms = (time.perf_counter() - started) * 1000.0
+                if (
+                    isinstance(index, bool)
+                    or not isinstance(index, int)
+                    or not 0 <= index < len(legal)
+                ):
+                    raise LiveLoopError(
+                        f"policy returned invalid action_index {index!r} "
+                        f"for {len(legal)} legal action(s)"
+                    )
+                try:
+                    process.stdin.write(
+                        json.dumps({"action_index": index}) + "\n"
+                    )
+                    process.stdin.flush()
+                except (BrokenPipeError, OSError) as error:
+                    raise LiveLoopError(
+                        f"write action to jimbo-live: {error}"
+                    ) from error
+                decisions += 1
+                chosen_key = legal[index].get("key")
+                print(
+                    f"live decision step={message.get('step')} "
+                    f"stage={message.get('stage')} ante={message.get('ante')} "
+                    f"legal={len(legal)} chosen={index}:{chosen_key} "
+                    f"latency={latency_ms:.1f}ms",
+                    file=sys.stderr,
+                )
+            elif kind == "done":
+                if start_message is None:
+                    raise LiveLoopError("jimbo-live emitted done before start")
+                _validate_done(message)
+                done_message = message
+                break
+            elif kind == "error":
+                raw = message.get("message", "unknown error")
+                error_message = raw if isinstance(raw, str) else str(raw)
+                break
+            else:
+                raise LiveLoopError(f"unknown protocol message type {kind!r}")
+    except Exception:
+        _reap(process)
+        raise
+
+    code = _reap(process)
+    if error_message is not None:
+        suffix = f" (exit code {code})" if code not in (0, None) else ""
+        raise LiveLoopError(f"jimbo-live error{suffix}: {error_message}")
+    if done_message is None:
+        raise LiveLoopError(
+            f"jimbo-live ended without a done message (exit code {code})"
+        )
+    if code != 0:
+        raise LiveLoopError(f"jimbo-live exited with status {code}")
+    if start_message is None:
+        raise LiveLoopError("jimbo-live emitted no start message")
+
+    return {
+        "start": start_message,
+        "done": done_message,
+        "decisions": decisions,
+    }
+
+
+def _run(args: argparse.Namespace) -> int:
+    if args.policy != "q":
+        raise LiveLoopError("only --policy q is supported")
+    if not math.isfinite(args.risk_epsilon) or args.risk_epsilon < 0.0:
+        raise LiveLoopError("--risk-epsilon must be a non-negative finite number")
+    if args.max_steps is not None and args.max_steps < 0:
+        raise LiveLoopError("--max-steps must be non-negative")
+
+    binary = _resolve_binary_path(args.binary)
+    if not binary.is_file():
+        raise LiveLoopError(
+            f"jimbo-live not found: {binary}\n"
+            "build it from the repository root with: "
+            "cargo build --release --bin jimbo_live"
+        )
+    config = _resolve_input_path(args.config)
+    if not config.is_file():
+        raise LiveLoopError(f"config not found: {config}")
+    checkpoint = _resolve_input_path(args.checkpoint)
+    if not checkpoint.is_file():
+        raise LiveLoopError(f"checkpoint not found: {checkpoint}")
+
+    try:
+        device = resolve_device(args.device)
+    except Exception as error:  # noqa: BLE001 - re-raised with context
+        raise LiveLoopError(str(error)) from error
+    model, vocab = load_q_policy(checkpoint, device)
+    print(
+        f"loaded checkpoint: {checkpoint} (device={device})",
+        file=sys.stderr,
+    )
+
+    def selector(decision: Mapping[str, Any]) -> int:
+        return select_q_action(
+            model,
+            decision,
+            device=device,
+            risk_epsilon=args.risk_epsilon,
+            vocab=vocab,
+        )
+
+    command = build_bridge_command(
+        binary=binary,
+        config=config,
+        host=args.host,
+        port=args.port,
+        max_steps=args.max_steps,
+    )
+    episode = drive_bridge(command, selector)
+    print(json.dumps(episode["done"], sort_keys=True))
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    try:
+        return _run(args)
+    except (LiveLoopError, ClosedLoopError) as error:
+        print(f"live_loop: {error}", file=sys.stderr)
+        return 1
+
+
+__all__ = [
+    "LiveLoopError",
+    "build_arg_parser",
+    "build_bridge_command",
+    "drive_bridge",
+    "load_q_policy",
+    "main",
+    "select_q_action",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

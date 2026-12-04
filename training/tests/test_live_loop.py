@@ -1,0 +1,202 @@
+"""Tests for the live Q-model bridge server."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from jimbo_rl.closed_loop import QActionScore  # noqa: E402
+from jimbo_rl.live_loop import (  # noqa: E402
+    LiveLoopError,
+    _resolve_binary_path,
+    _validate_done,
+    build_arg_parser,
+    build_bridge_command,
+    drive_bridge,
+    select_q_action,
+)
+
+FAKE_BRIDGE = r'''#!/usr/bin/env python3
+import json
+import sys
+
+print(
+    json.dumps(
+        {
+            "type": "start",
+            "policy": "external",
+            "teacher": "test-teacher",
+            "seed": "TEST",
+            "ante": 1,
+            "deck": "Red",
+            "stake": "White",
+        }
+    ),
+    flush=True,
+)
+print(
+    json.dumps(
+        {
+            "type": "decision",
+            "step": 0,
+            "stage": "shop",
+            "ante": 1,
+            "legal_actions": [
+                {"index": 0, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+                {"index": 1, "key": "leave_shop", "action": "LeaveShop"},
+            ],
+            "legal_mask": [1, 1],
+            "observation": {},
+            "micro_context": {},
+        }
+    ),
+    flush=True,
+)
+line = sys.stdin.readline()
+if not line:
+    sys.exit("fake bridge: missing action response")
+response = json.loads(line)
+if response != {"action_index": 1}:
+    sys.exit(f"fake bridge: unexpected response {response!r}")
+print(
+    json.dumps(
+        {
+            "type": "done",
+            "win": False,
+            "final_ante": 1,
+            "end_reason": "lose",
+            "steps": 1,
+        }
+    ),
+    flush=True,
+)
+'''
+
+
+class ArgParserTest(unittest.TestCase):
+    def test_defaults_and_required_checkpoint(self) -> None:
+        parser = build_arg_parser()
+        args = parser.parse_args(["--checkpoint", "model.pt"])
+        self.assertEqual(args.policy, "q")
+        self.assertEqual(args.host, "127.0.0.1")
+        self.assertEqual(args.port, 12345)
+        self.assertEqual(args.device, "auto")
+        self.assertEqual(args.binary, Path("target/release/jimbo-live"))
+        self.assertEqual(args.config, Path("datasets/stage3/bench.yaml"))
+        self.assertIsNone(args.max_steps)
+        self.assertAlmostEqual(args.risk_epsilon, 0.05)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            parser.parse_args([])
+
+    def test_binary_path_accepts_cargo_underscore_spelling(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            underscored = root / "jimbo_live"
+            underscored.write_text("", encoding="utf-8")
+            resolved = _resolve_binary_path(root / "jimbo-live")
+        self.assertEqual(resolved, root / "jimbo_live")
+
+    def test_bridge_command_is_attach_only(self) -> None:
+        command = build_bridge_command(
+            binary=Path("/tmp/jimbo-live"),
+            config=Path("bench.yaml"),
+            host="10.0.0.2",
+            port=9000,
+            max_steps=7,
+        )
+        self.assertEqual(command[0], "/tmp/jimbo-live")
+        self.assertIn("--policy", command)
+        self.assertEqual(command[command.index("--policy") + 1], "external")
+        self.assertEqual(command[command.index("--host") + 1], "10.0.0.2")
+        self.assertEqual(command[command.index("--port") + 1], "9000")
+        self.assertEqual(command[command.index("--max-steps") + 1], "7")
+        for forbidden in ("start", "restore", "force_blind", "seed", "deck"):
+            self.assertNotIn(forbidden, command)
+
+
+class QSelectionTest(unittest.TestCase):
+    def test_scores_are_chosen_by_q_and_risk(self) -> None:
+        decision = {
+            "legal_actions": [
+                {"index": 0, "key": "a", "action": "LeaveShop"},
+                {"index": 1, "key": "b", "action": "Reroll"},
+            ],
+            "legal_mask": [1, 1],
+            "observation": {},
+        }
+        scores = [
+            QActionScore(0, "a", 0.20, 3.0),
+            QActionScore(1, "b", 0.90, 2.0),
+        ]
+        with mock.patch(
+            "jimbo_rl.live_loop._score_q_decision", return_value=scores
+        ) as score:
+            chosen = select_q_action(
+                object(),
+                decision,
+                device=torch.device("cpu"),
+                risk_epsilon=0.05,
+            )
+        self.assertEqual(chosen, 1)
+        score.assert_called_once()
+
+
+class DriveBridgeTest(unittest.TestCase):
+    def _write_fake_bridge(self, directory: Path) -> Path:
+        path = directory / "fake_bridge.py"
+        path.write_text(FAKE_BRIDGE, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_fake_bridge_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = self._write_fake_bridge(Path(directory))
+            result = drive_bridge([str(bridge)], lambda decision: 1)
+
+        self.assertEqual(result["decisions"], 1)
+        self.assertEqual(result["start"]["teacher"], "test-teacher")
+        self.assertEqual(result["done"]["end_reason"], "lose")
+        self.assertFalse(result["done"]["win"])
+
+    def test_invalid_action_is_rejected_before_sending(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = self._write_fake_bridge(Path(directory))
+            with self.assertRaises(LiveLoopError):
+                drive_bridge([str(bridge)], lambda decision: 9)
+
+    def test_done_validation_rejects_bad_terminal_fields(self) -> None:
+        _validate_done(
+            {
+                "win": True,
+                "final_ante": 8,
+                "end_reason": "win",
+                "steps": 42,
+            }
+        )
+        with self.assertRaises(LiveLoopError):
+            _validate_done(
+                {
+                    "win": True,
+                    "final_ante": 8,
+                    "end_reason": "lose",
+                    "steps": 42,
+                }
+            )
+        with self.assertRaises(LiveLoopError):
+            _validate_done({"win": True, "final_ante": 8, "steps": 42})
+
+
+if __name__ == "__main__":
+    unittest.main()
