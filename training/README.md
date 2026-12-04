@@ -81,8 +81,9 @@ done
 ```
 
 Generated datasets belong under `datasets/`, which is git-ignored and outside
-`target/`, so `cargo clean` does not delete them. The pilot set from search
-bootstrap lives in `datasets/pilot/`.
+`target/`, so `cargo clean` does not delete them. The current T5.3 value dataset
+lives in `datasets/m3/t5_sweep/` (views under `datasets/m3/t5_train_view/`
+and `datasets/m3/t5_mixed_view/`).
 
 `--micro-fast` is the preferred profile for reproducible observation features:
 it uses the fixed two-world deterministic Micro profile (`worlds=2`,
@@ -100,11 +101,10 @@ Before training on a corpus, validate it and write a provenance manifest:
 
 ```sh
 nix-shell --run 'cd training && python3 -m jimbo_rl.validate \
-  --data "../datasets/m3/win_t3/*.jsonl" \
-  --manifest "../datasets/m3/win_t3/manifest.json" \
-  --log-dir "../datasets/m3/win_t3" \
-  --policy teacher3 \
-  --role winning-corpus'
+  --data "../datasets/m3/t5_train_view/*.jsonl" \
+  --manifest "../datasets/m3/t5_train_validation.json" \
+  --policy teacher5 \
+  --role value-corpus'
 ```
 
 The validator checks terminal reward/win/`won_game` agreement, non-terminal
@@ -387,17 +387,17 @@ python -m jimbo_rl.closed_loop \
   --policy heuristic \
   --seeds 1 2 3 4 5 \
   --ante-cap 8 \
-  --config datasets/stage3/bench.yaml \
+  --config datasets/m3/bench.yaml \
   --env-bin target/release/jimbo-env \
   --output runs/closed_loop_heuristic.json
 
 # One-step value lookahead with the entity V_win/V_depth heads.
 python -m jimbo_rl.closed_loop \
   --policy value \
-  --checkpoint runs/entity_transformer/best.pt \
+  --checkpoint ../datasets/runs/entity_t5_mixed12/best.pt \
   --seeds 1 2 3 4 5 \
   --ante-cap 8 \
-  --config datasets/stage3/bench.yaml \
+  --config datasets/m3/bench.yaml \
   --env-bin target/release/jimbo-env \
   --device cpu \
   --risk-epsilon 0.05 \
@@ -406,10 +406,10 @@ python -m jimbo_rl.closed_loop \
 # Direct per-action Q scoring; no probes are sent.
 python -m jimbo_rl.closed_loop \
   --policy q \
-  --checkpoint runs/entity_transformer/best.pt \
+  --checkpoint ../datasets/runs/entity_t5_mixed12/best.pt \
   --seeds 1 2 3 4 5 \
   --ante-cap 8 \
-  --config datasets/stage3/bench.yaml \
+  --config datasets/m3/bench.yaml \
   --env-bin target/release/jimbo-env \
   --device cpu \
   --risk-epsilon 0.05 \
