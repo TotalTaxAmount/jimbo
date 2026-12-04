@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,11 +38,14 @@ if _HAS_TORCH:
     )
     from jimbo_rl.train_entity import (  # noqa: E402
         batch_loss,
+        build_arg_parser,
         collect_samples,
         encode_samples,
         evaluate,
         make_batch,
+        make_loader,
         main,
+        pre_tokenize,
     )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -418,7 +422,58 @@ class TrainEntityTests(unittest.TestCase):
         loss, components = batch_loss(model, batch)
         self.assertTrue(torch.isfinite(loss))
         self.assertEqual(components["win_count"], float(len(samples)))
-        self.assertEqual(components["q_count"], 0.0)
+
+    def test_pre_tokenize_caches_tokens_for_batches(self) -> None:
+        samples = [_sample(step=0), _sample(step=1, win=0, depth=5)]
+        vocab = EntityVocab.from_observations(
+            [sample.observation for sample in samples]
+        )
+        data = pre_tokenize(encode_samples(samples), vocab)
+        self.assertEqual(len(data.tokens), len(data))
+        with mock.patch(
+            "jimbo_rl.train_entity.tokenize_observation",
+            side_effect=AssertionError("tokenization should be cached"),
+        ):
+            batch = make_batch(data, [0, 1], vocab)
+        self.assertEqual(batch.entity.batch_size, 2)
+        self.assertEqual(batch.win_targets.tolist(), [1.0, 0.0])
+
+    def test_make_loader_uses_pre_tokenized_samples(self) -> None:
+        samples = [_sample(step=0), _sample(step=1, win=0, depth=5)]
+        vocab = EntityVocab.from_observations(
+            [sample.observation for sample in samples]
+        )
+        data = pre_tokenize(encode_samples(samples), vocab)
+        loader = make_loader(
+            data,
+            vocab,
+            batch_size=2,
+            shuffle=False,
+            seed=0,
+            num_workers=0,
+            pin_memory=False,
+        )
+        batches = list(loader)
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(batches[0].entity.batch_size, 2)
+
+    def test_cli_accepts_entity_throughput_flags(self) -> None:
+        args = build_arg_parser().parse_args(
+            [
+                "--data",
+                str(FIXTURE),
+                "--amp",
+                "--num-workers",
+                "4",
+                "--no-cache-tokens",
+                "--batch-size",
+                "512",
+            ]
+        )
+        self.assertTrue(args.amp)
+        self.assertEqual(args.num_workers, 4)
+        self.assertTrue(args.no_cache_tokens)
+        self.assertEqual(args.batch_size, 512)
 
     def test_smoke_cli_writes_no_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -25,13 +25,15 @@ import argparse
 import json
 import math
 import random
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.utils.data import DataLoader, Dataset
 
 from .dataset import (
     DatasetSplit,
@@ -44,9 +46,11 @@ from .dataset import (
 )
 from .entities import (
     EntityBatch,
+    EntityTokens,
     EntityVocab,
     collate_entity_tokens,
     tokenize_observation,
+    tokenize_observations,
 )
 from .entity_transformer import (
     EntityTransformer,
@@ -87,9 +91,10 @@ class EntityEncodedData:
     q_win_targets: Tensor
     q_depth_targets: Tensor
     q_loss_mask: Tensor
+    tokens: tuple[EntityTokens, ...] = ()
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return int(self.win_targets.shape[0])
 
     @property
     def action_count(self) -> int:
@@ -206,6 +211,25 @@ def encode_samples(samples: Sequence[Sample]) -> EntityEncodedData:
     )
 
 
+def pre_tokenize(data: EntityEncodedData, vocab: EntityVocab) -> EntityEncodedData:
+    """Tokenize every observation once and cache the entity tokens.
+
+    The tokenizer is pure Python and dominates CPU time when batches tokenize
+    observations on demand. Caching makes epochs index pre-tokenized samples
+    instead of redoing feature construction every time.
+    """
+
+    if data.tokens:
+        return data
+    return replace(
+        data,
+        samples=(),
+        tokens=tokenize_observations(
+            [sample.observation for sample in data.samples], vocab
+        ),
+    )
+
+
 def collect_samples(
     runs: Sequence[RunGroup],
     *,
@@ -233,12 +257,15 @@ def make_batch(
         raise ValueError("cannot build an empty training batch")
     index_tensor = torch.tensor(index_tuple, dtype=torch.long)
 
-    entities = collate_entity_tokens(
-        [
-            tokenize_observation(data.samples[index].observation, vocab)
-            for index in index_tuple
-        ]
-    )
+    if data.tokens:
+        entities = collate_entity_tokens([data.tokens[index] for index in index_tuple])
+    else:
+        entities = collate_entity_tokens(
+            [
+                tokenize_observation(data.samples[index].observation, vocab)
+                for index in index_tuple
+            ]
+        )
     return TrainingBatch(
         entity=entities,
         win_targets=data.win_targets[index_tensor],
@@ -250,6 +277,60 @@ def make_batch(
         q_win_targets=data.q_win_targets[index_tensor],
         q_depth_targets=data.q_depth_targets[index_tensor],
         q_loss_mask=data.q_loss_mask[index_tensor],
+    )
+
+
+class _IndexDataset(Dataset[int]):
+    """Dataset of sample indices; collation builds one entity batch."""
+
+    def __init__(self, count: int) -> None:
+        self.count = count
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __getitem__(self, index: int) -> int:
+        return index
+
+
+class _BatchCollator:
+    """Picklable collate_fn for DataLoader workers."""
+
+    def __init__(self, data: EntityEncodedData, vocab: EntityVocab) -> None:
+        self.data = data
+        self.vocab = vocab
+
+    def __call__(self, indices: Sequence[int]) -> TrainingBatch:
+        return make_batch(self.data, indices, self.vocab)
+
+
+def make_loader(
+    data: EntityEncodedData,
+    vocab: EntityVocab,
+    *,
+    batch_size: int,
+    shuffle: bool,
+    seed: int,
+    num_workers: int,
+    pin_memory: bool,
+) -> DataLoader[TrainingBatch]:
+    """Build a DataLoader over pre-tokenized entity samples."""
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    if num_workers < 0:
+        raise ValueError("num_workers must be non-negative")
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+    return DataLoader(
+        _IndexDataset(len(data)),
+        batch_size=batch_size,
+        shuffle=shuffle,
+        generator=generator if shuffle else None,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        collate_fn=_BatchCollator(data, vocab),
+        persistent_workers=num_workers > 0,
     )
 
 
@@ -474,6 +555,9 @@ def evaluate(
     pos_weight: float | Tensor = 1.0,
     depth_loss_weight: float = 1.0,
     q_loss_weight: float = 0.5,
+    num_workers: int = 0,
+    pin_memory: bool = False,
+    amp: bool = False,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Evaluate value and Q metrics over one split."""
 
@@ -495,17 +579,29 @@ def evaluate(
     losses: list[float] = []
 
     with torch.no_grad():
-        for start in range(0, len(data), batch_size):
-            indices = range(start, min(start + batch_size, len(data)))
-            batch = make_batch(data, indices, vocab)
-            output, targets = _forward_batch(model, batch)
-            _, components = compute_loss(
-                output,
-                targets,
-                pos_weight=pos_weight,
-                depth_loss_weight=depth_loss_weight,
-                q_loss_weight=q_loss_weight,
-            )
+        loader = make_loader(
+            data,
+            vocab,
+            batch_size=batch_size,
+            shuffle=False,
+            seed=0,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+        )
+        for batch in loader:
+            with torch.autocast(
+                device_type=model.device.type,
+                dtype=torch.float16,
+                enabled=amp and model.device.type == "cuda",
+            ):
+                output, targets = _forward_batch(model, batch)
+                _, components = compute_loss(
+                    output,
+                    targets,
+                    pos_weight=pos_weight,
+                    depth_loss_weight=depth_loss_weight,
+                    q_loss_weight=q_loss_weight,
+                )
             losses.append(components["loss"])
             win_logits.append(output.win_logits.detach().cpu())
             win_targets.append(targets["win_targets"].detach().cpu())
@@ -592,33 +688,56 @@ def train_epoch(
     q_loss_weight: float,
     gradient_clip: float | None,
     seed: int,
+    num_workers: int = 0,
+    pin_memory: bool = False,
+    amp: bool = False,
 ) -> dict[str, float]:
     """One shuffled pass over the training split."""
 
     model.train()
-    order = list(range(len(data)))
-    random.Random(seed).shuffle(order)
+    loader = make_loader(
+        data,
+        vocab,
+        batch_size=batch_size,
+        shuffle=True,
+        seed=seed,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+    amp_enabled = amp and model.device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
     components_total: dict[str, float] = {}
-    for start in range(0, len(order), batch_size):
-        indices = order[start : start + batch_size]
-        batch = make_batch(data, indices, vocab)
+    for batch in loader:
         optimizer.zero_grad(set_to_none=True)
-        loss, components = batch_loss(
-            model,
-            batch,
-            pos_weight=pos_weight,
-            depth_loss_weight=depth_loss_weight,
-            q_loss_weight=q_loss_weight,
-        )
-        loss.backward()
-        if gradient_clip is not None and gradient_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
-        optimizer.step()
+        with torch.autocast(
+            device_type=model.device.type,
+            dtype=torch.float16,
+            enabled=amp_enabled,
+        ):
+            loss, components = batch_loss(
+                model,
+                batch,
+                pos_weight=pos_weight,
+                depth_loss_weight=depth_loss_weight,
+                q_loss_weight=q_loss_weight,
+            )
+        if amp_enabled:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            if gradient_clip is not None and gradient_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            if gradient_clip is not None and gradient_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip)
+            optimizer.step()
 
         for key, value in components.items():
             components_total[key] = components_total.get(key, 0.0) + value
 
-    batches = max(1, math.ceil(len(order) / batch_size))
+    batches = max(1, len(loader))
     result = {key: value / batches for key, value in components_total.items()}
     result["batches"] = float(batches)
     return result
@@ -676,7 +795,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--test-fraction", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=4,
+        help="DataLoader workers for pre-tokenized entity batches",
+    )
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="use CUDA fp16 autocast + GradScaler",
+    )
+    parser.add_argument(
+        "--no-cache-tokens",
+        action="store_true",
+        help="tokenize on demand in DataLoader workers instead of caching all entity tokens",
+    )
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--depth-loss-weight", type=float, default=1.0)
@@ -794,8 +929,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     if not val_samples:
         raise SystemExit("evaluation split produced no samples")
 
+    timing: dict[str, float] = {}
+    pre_start = time.perf_counter()
     train_data = encode_samples(train_samples)
     val_data = encode_samples(val_samples)
+    if not args.no_cache_tokens:
+        train_data = pre_tokenize(train_data, vocab)
+        val_data = pre_tokenize(val_data, vocab)
+    timing["pre_tokenize_seconds"] = time.perf_counter() - pre_start
+    # The cached tokens are the full training input. Drop the raw samples so
+    # the tokenizer's entity payload is not duplicated during training.
+    del train_samples, val_samples
+    pin_memory = device.type == "cuda"
 
     config = _model_config(args, vocab)
     model = EntityTransformer(config).to(device)
@@ -845,6 +990,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "val": [run.run_id for run in eval_runs],
             "test": [run.run_id for run in split.test],
         },
+        "timing": timing,
         "label_mapping": LABEL_MAPPING,
         "loss_scope": {
             "trained": ["value_win", "value_depth", "q_win", "q_depth"],
@@ -871,6 +1017,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     best_metrics: dict[str, Any] | None = None
 
     for epoch in range(args.epochs):
+        train_start = time.perf_counter()
         train_components = train_epoch(
             model,
             train_data,
@@ -882,7 +1029,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             q_loss_weight=args.q_loss_weight,
             gradient_clip=args.gradient_clip,
             seed=args.seed + epoch,
+            num_workers=args.num_workers,
+            pin_memory=pin_memory,
+            amp=args.amp,
         )
+        train_seconds = time.perf_counter() - train_start
+        val_start = time.perf_counter()
         val_metrics, val_components = evaluate(
             model,
             val_data,
@@ -891,10 +1043,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             pos_weight=args.positive_class_weight,
             depth_loss_weight=args.depth_loss_weight,
             q_loss_weight=args.q_loss_weight,
+            num_workers=args.num_workers,
+            pin_memory=pin_memory,
+            amp=args.amp,
         )
+        val_seconds = time.perf_counter() - val_start
         entry = {
             "epoch": epoch,
             "train": train_components,
+            "train_seconds": train_seconds,
+            "val_seconds": val_seconds,
             "val_loss": val_components["loss"],
             "val": val_metrics,
             "val_flat": metrics_to_float(val_metrics),
