@@ -27,6 +27,7 @@ import math
 import multiprocessing
 import os
 import random
+import sys
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -240,11 +241,45 @@ def _resolve_tokenize_workers(requested: int) -> int:
     return requested
 
 
+def _report_pre_tokenize(
+    label: str,
+    done: int,
+    total: int,
+    started: float,
+    *,
+    progress: bool,
+    final: bool = False,
+) -> None:
+    if not progress:
+        return
+    elapsed = max(time.perf_counter() - started, 1e-9)
+    percent = 100.0 * done / total if total else 100.0
+    rate = done / elapsed
+    if sys.stderr.isatty():
+        suffix = " done" if final else ""
+        print(
+            f"\r{label}: {done}/{total} ({percent:5.1f}%) "
+            f"{rate:,.0f}/s elapsed {elapsed:.1f}s{suffix}",
+            end="\n" if final else "",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(
+            f"{label}: {done}/{total} ({percent:5.1f}%) "
+            f"{rate:,.0f}/s elapsed {elapsed:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def pre_tokenize(
     data: EntityEncodedData,
     vocab: EntityVocab,
     *,
     workers: int = 0,
+    label: str = "pre-tokenize",
+    progress: bool = False,
 ) -> EntityEncodedData:
     """Tokenize every observation once and cache the entity tokens.
 
@@ -258,30 +293,54 @@ def pre_tokenize(
         return data
     observations = tuple(sample.observation for sample in data.samples)
     worker_count = _resolve_tokenize_workers(workers)
+    chunk_size = 256
+    chunks = [
+        (start, min(start + chunk_size, len(observations)))
+        for start in range(0, len(observations), chunk_size)
+    ]
+    started = time.perf_counter()
+    _report_pre_tokenize(
+        label, 0, len(observations), started, progress=progress
+    )
+    collected: list[EntityTokens] = []
     if worker_count <= 1 or len(observations) < max(2, worker_count * 2):
-        tokens = tokenize_observations(observations, vocab)
+        try:
+            for start, end in chunks:
+                collected.extend(
+                    tokenize_observations(observations[start:end], vocab)
+                )
+                _report_pre_tokenize(
+                    label, len(collected), len(observations), started,
+                    progress=progress,
+                )
+        finally:
+            _report_pre_tokenize(
+                label, len(collected), len(observations), started,
+                progress=progress, final=True,
+            )
     else:
         global _TOKENIZE_WORKER_VOCAB, _TOKENIZE_WORKER_OBSERVATIONS
         _TOKENIZE_WORKER_VOCAB = vocab
         _TOKENIZE_WORKER_OBSERVATIONS = observations
-        chunk_size = 256
-        chunks = [
-            (start, min(start + chunk_size, len(observations)))
-            for start in range(0, len(observations), chunk_size)
-        ]
-        collected: list[EntityTokens] = []
         try:
             context = multiprocessing.get_context("fork")
             with context.Pool(processes=worker_count) as pool:
                 for chunk in pool.imap(_tokenize_chunk, chunks, chunksize=1):
                     collected.extend(chunk)
+                    _report_pre_tokenize(
+                        label, len(collected), len(observations), started,
+                        progress=progress,
+                    )
         except (OSError, ValueError):  # pragma: no cover - platform fallback
             collected = list(tokenize_observations(observations, vocab))
         finally:
             _TOKENIZE_WORKER_VOCAB = None
             _TOKENIZE_WORKER_OBSERVATIONS = ()
-        tokens = tuple(collected)
-    return replace(data, samples=(), tokens=tokens)
+            _report_pre_tokenize(
+                label, len(collected), len(observations), started,
+                progress=progress, final=True,
+            )
+    return replace(data, samples=(), tokens=tuple(collected))
 
 
 def collect_samples(
@@ -866,6 +925,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--progress",
+        action=argparse.BooleanOptionalAction,
+        default=sys.stderr.isatty(),
+        help="show pre-tokenization and epoch progress on stderr",
+    )
+    parser.add_argument(
         "--amp",
         action="store_true",
         help="use CUDA fp16 autocast + GradScaler",
@@ -1004,10 +1069,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     val_data = encode_samples(val_samples)
     if not args.no_cache_tokens:
         train_data = pre_tokenize(
-            train_data, vocab, workers=args.tokenize_workers
+            train_data, vocab,
+            workers=args.tokenize_workers,
+            label="pre-tokenize train",
+            progress=args.progress,
         )
         val_data = pre_tokenize(
-            val_data, vocab, workers=args.tokenize_workers
+            val_data, vocab,
+            workers=args.tokenize_workers,
+            label="pre-tokenize val",
+            progress=args.progress,
         )
     timing["pre_tokenize_seconds"] = time.perf_counter() - pre_start
     # The cached tokens are the full training input. Drop the raw samples so
@@ -1090,6 +1161,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     best_metrics: dict[str, Any] | None = None
 
     for epoch in range(args.epochs):
+        if args.progress:
+            print(
+                f"training epoch {epoch + 1}/{args.epochs}",
+                file=sys.stderr,
+                flush=True,
+            )
         train_start = time.perf_counter()
         train_components = train_epoch(
             model,
