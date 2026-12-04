@@ -20,8 +20,26 @@ Notes
   the first loop has one clear objective.
 * Epsilon decays once per collected decision by ``--epsilon-decay`` and is
   clamped at ``--epsilon-end``.
-* ``best.pt`` is the latest checkpoint (there is no held-out evaluation in the
-  online loop); ``checkpoint.pt`` is written alongside it.
+* ``checkpoint.pt`` is always the latest checkpoint. ``best.pt`` is written
+  only when a held-out evaluation improves on the best evaluation so far. The
+  comparison is lexicographic: wins first, then mean final ante. Evaluations
+  with any environment failure are recorded but never selected as best.
+  With no evaluation configured (the default), ``best.pt`` is never touched.
+* Held-out evaluation is opt-in. It uses the same env/config/deck/stake/ante
+  cap, epsilon ``0``, no replay inserts, and no gradient updates. Recommended
+  invocation for real runs::
+
+      --eval-seed-start 4000 --eval-seed-count 20 --eval-every 50
+
+* ``metrics.jsonl`` gets one JSON row per training episode (successful or
+  failed). ``summary.json`` is refreshed after every episode with the run
+  config, eval history, best eval, and cumulative train stats. A JSON summary
+  is also printed to stdout at the end.
+* ``--resume CHECKPOINT`` restores the online model, target network, optimiser
+  state, episode/decision/training-step counters, epsilon, eval history, and
+  prior episode results. The replay buffer is **not** persisted: a resumed run
+  starts with an empty buffer and must refill it to ``--warmup`` before
+  training resumes. Metrics are appended to the existing ``metrics.jsonl``.
 * The replay buffer keeps tokenized observations in memory. Raw JSON
   transitions are not written by this module.
 
@@ -31,6 +49,13 @@ Run from ``training/``::
         --checkpoint datasets/runs/stage3_q/best.pt \
         --output-dir datasets/runs/online_rl_pilot \
         --episodes 10 --warmup 256 --train-every 1
+
+    # Resume and evaluate every 50 episodes.
+    python -m jimbo_rl.online_rl \
+        --resume datasets/runs/online_rl_pilot/checkpoint.pt \
+        --output-dir datasets/runs/online_rl_pilot \
+        --episodes 100 --eval-seed-start 4000 --eval-seed-count 20 \
+        --eval-every 50
 """
 
 from __future__ import annotations
@@ -40,7 +65,9 @@ import json
 import math
 import os
 import random
+import statistics
 import sys
+import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,6 +99,7 @@ from .entities import (
 from .entity_transformer import (
     EntityTransformer,
     entity_batch_to_tensors,
+    load_checkpoint as load_entity_checkpoint,
     save_checkpoint,
 )
 from .features import FEATURE_DIM, FEATURE_VERSION
@@ -88,6 +116,27 @@ ActionFeatures = Sequence[Sequence[float]]
 
 class OnlineRLError(RuntimeError):
     """A configuration or checkpoint error detected before online training."""
+
+
+# --- resume state -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ResumeState:
+    """Counters and history restored from an online-RL checkpoint.
+
+    ``start_episode`` is the next global episode index. The replay buffer is
+    deliberately absent: it is not persisted by this pilot.
+    """
+
+    start_episode: int
+    decisions: int
+    training_steps: int
+    epsilon: float
+    failures: int
+    episode_results: tuple[Mapping[str, Any], ...]
+    eval_history: tuple[Mapping[str, Any], ...]
+    best_eval: Mapping[str, Any] | None
 
 
 # --- transitions and replay -------------------------------------------------
@@ -611,6 +660,169 @@ class OnlineLearner:
             gradient_clip=gradient_clip,
         )
 
+    @classmethod
+    def resume_from_checkpoint(
+        cls,
+        checkpoint_path: Path,
+        *,
+        device: torch.device,
+        learning_rate: float,
+        weight_decay: float,
+        gamma: float,
+        gradient_clip: float | None,
+    ) -> tuple["OnlineLearner", ResumeState]:
+        """Rebuild a learner and its counters from an online-RL checkpoint.
+
+        The online and target weights and the optimiser state are restored.
+        The replay buffer is not stored in checkpoints and is not restored.
+        """
+
+        try:
+            loaded = load_entity_checkpoint(checkpoint_path, device=device)
+        except Exception as error:  # noqa: BLE001 - re-raised with context
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} could not be loaded: "
+                f"{error}"
+            ) from error
+
+        model = loaded.get("model")
+        vocab = loaded.get("vocab")
+        if not isinstance(model, EntityTransformer) or not isinstance(
+            vocab, EntityVocab
+        ):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} did not rebuild an "
+                "entity model and vocab"
+            )
+        model.to(device)
+        for parameter in model.parameters():
+            parameter.requires_grad_(True)
+
+        extra = loaded.get("extra")
+        if extra is None:
+            extra = {}
+        if not isinstance(extra, Mapping):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has invalid extra metadata"
+            )
+
+        target_model = EntityTransformer(model.config).to(device)
+        target_state = extra.get("target_state")
+        try:
+            if target_state is None:
+                target_model.load_state_dict(model.state_dict())
+            else:
+                target_model.load_state_dict(target_state)
+        except Exception as error:  # noqa: BLE001 - re-raised with context
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has an incompatible "
+                f"target state: {error}"
+            ) from error
+
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=learning_rate, weight_decay=weight_decay
+        )
+        optimizer_state = loaded.get("optimizer_state")
+        if optimizer_state is not None:
+            try:
+                optimizer.load_state_dict(optimizer_state)
+            except Exception as error:  # noqa: BLE001 - re-raised with context
+                raise OnlineRLError(
+                    f"resume checkpoint {checkpoint_path} has an incompatible "
+                    f"optimizer state: {error}"
+                ) from error
+
+        learner = cls(
+            model=model,
+            target_model=target_model,
+            vocab=vocab,
+            optimizer=optimizer,
+            device=device,
+            gamma=gamma,
+            gradient_clip=gradient_clip,
+        )
+
+        state = extra.get("online_rl")
+        if state is None:
+            state = {}
+        if not isinstance(state, Mapping):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has invalid "
+                "online_rl metadata"
+            )
+
+        def count(key: str) -> int:
+            value = state.get(key, 0)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise OnlineRLError(
+                    f"resume checkpoint {checkpoint_path} has invalid "
+                    f"{key} counter {value!r}"
+                )
+            return value
+
+        last_episode = state.get("episode", -1)
+        if (
+            isinstance(last_episode, bool)
+            or not isinstance(last_episode, int)
+            or last_episode < -1
+        ):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has invalid episode "
+                f"counter {last_episode!r}"
+            )
+        epsilon = state.get("epsilon", 1.0)
+        if (
+            isinstance(epsilon, bool)
+            or not isinstance(epsilon, (int, float))
+            or not math.isfinite(float(epsilon))
+            or not 0.0 <= float(epsilon) <= 1.0
+        ):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has invalid epsilon "
+                f"{epsilon!r}"
+            )
+
+        episode_results = extra.get("episodes", ())
+        if isinstance(episode_results, (str, bytes)) or not isinstance(
+            episode_results, Sequence
+        ):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has invalid episode history"
+            )
+        if not all(isinstance(item, Mapping) for item in episode_results):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has invalid episode history"
+            )
+
+        eval_history = extra.get("eval_history", ())
+        if isinstance(eval_history, (str, bytes)) or not isinstance(
+            eval_history, Sequence
+        ):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has invalid eval history"
+            )
+        if not all(isinstance(item, Mapping) for item in eval_history):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has invalid eval history"
+            )
+
+        best_eval = extra.get("best_eval")
+        if best_eval is not None and not isinstance(best_eval, Mapping):
+            raise OnlineRLError(
+                f"resume checkpoint {checkpoint_path} has invalid best eval"
+            )
+
+        return learner, ResumeState(
+            start_episode=last_episode + 1,
+            decisions=count("decisions"),
+            training_steps=count("training_steps"),
+            epsilon=float(epsilon),
+            failures=count("failures"),
+            episode_results=tuple(dict(item) for item in episode_results),
+            eval_history=tuple(dict(item) for item in eval_history),
+            best_eval=None if best_eval is None else dict(best_eval),
+        )
+
     def sync_target(self) -> None:
         """Copy the online weights into the frozen target network."""
 
@@ -721,6 +933,148 @@ class OnlineLearner:
         }
 
 
+# --- evaluation -------------------------------------------------------------
+
+
+def _mean_or_none(values: Sequence[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def improves_on_best(
+    candidate: Mapping[str, Any] | None,
+    best: Mapping[str, Any] | None,
+) -> bool:
+    """Whether an eval entry improves lexicographically on ``best``.
+
+    The metric is ``(wins, mean_final_ante)``. Evaluations with any failure
+    are never eligible. A strict improvement is required, so exact ties keep
+    the earlier checkpoint.
+    """
+
+    if not isinstance(candidate, Mapping) or not candidate.get("valid"):
+        return False
+    wins = candidate.get("wins")
+    mean_ante = candidate.get("mean_final_ante")
+    if (
+        isinstance(wins, bool)
+        or not isinstance(wins, int)
+        or mean_ante is None
+        or isinstance(mean_ante, bool)
+        or not isinstance(mean_ante, (int, float))
+        or not math.isfinite(float(mean_ante))
+    ):
+        return False
+    candidate_key = (wins, float(mean_ante))
+    if best is None:
+        return True
+    if not isinstance(best, Mapping):
+        return True
+    best_wins = best.get("wins")
+    best_mean = best.get("mean_final_ante")
+    if (
+        isinstance(best_wins, bool)
+        or not isinstance(best_wins, int)
+        or best_mean is None
+        or isinstance(best_mean, bool)
+        or not isinstance(best_mean, (int, float))
+        or not math.isfinite(float(best_mean))
+    ):
+        return True
+    return candidate_key > (best_wins, float(best_mean))
+
+
+def evaluate_policy(
+    *,
+    learner: OnlineLearner,
+    env_bin: Path,
+    config: Path,
+    seeds: Sequence[int],
+    ante_cap: int,
+    max_steps: int | None,
+    deck: str,
+    stake: str,
+    completed_episodes: int,
+    trigger: str,
+) -> dict[str, Any]:
+    """Run greedy held-out episodes without touching replay or the optimiser."""
+
+    seed_list = tuple(int(seed) for seed in seeds)
+    wins = 0
+    final_antes: list[int] = []
+    steps: list[int] = []
+    end_reasons: dict[str, int] = {}
+    failure_details: list[dict[str, Any]] = []
+
+    was_training = learner.model.training
+    learner.model.eval()
+    try:
+        for seed in seed_list:
+            def select_action(
+                decision: Mapping[str, Any],
+                tokens: EntityTokens,
+                rows: ActionRows,
+                positions: tuple[int, ...],
+            ) -> int:
+                del decision
+                values = q_win_values(
+                    learner.model, tokens, rows, device=learner.device
+                )
+                return epsilon_greedy_action(
+                    values, positions, epsilon=0.0
+                )
+
+            try:
+                collected = collect_episode(
+                    env_bin=env_bin,
+                    config=config,
+                    seed=seed,
+                    ante_cap=ante_cap,
+                    max_steps=max_steps,
+                    deck=deck,
+                    stake=stake,
+                    vocab=learner.vocab,
+                    select_action=select_action,
+                    on_transition=None,
+                )
+            except EpisodeFailure as error:
+                failure_details.append(
+                    {"seed": seed, "error": str(error)[:500]}
+                )
+                continue
+
+            result = collected.result
+            if result["win"]:
+                wins += 1
+            final_antes.append(int(result["final_ante"]))
+            steps.append(int(result["steps"]))
+            reason = str(result.get("end_reason", "unknown"))
+            end_reasons[reason] = end_reasons.get(reason, 0) + 1
+    finally:
+        learner.model.train(was_training)
+
+    valid_count = len(final_antes)
+    failures = len(failure_details)
+    return {
+        "episode": int(completed_episodes),
+        "trigger": trigger,
+        "seeds": list(seed_list),
+        "episodes": len(seed_list),
+        "wins": wins,
+        "losses": valid_count - wins,
+        "win_rate": wins / len(seed_list) if seed_list else 0.0,
+        "mean_final_ante": _mean_or_none(final_antes),
+        "median_final_ante": (
+            float(statistics.median(final_antes)) if final_antes else None
+        ),
+        "mean_steps": _mean_or_none([float(value) for value in steps]),
+        "end_reasons": dict(sorted(end_reasons.items())),
+        "failures": failures,
+        "failure_seeds": [item["seed"] for item in failure_details],
+        "failure_examples": failure_details[:5],
+        "valid": bool(seed_list) and failures == 0,
+    }
+
+
 # --- CLI --------------------------------------------------------------------
 
 
@@ -753,8 +1107,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        required=True,
-        help="initial entity-transformer checkpoint (model config + vocab)",
+        default=None,
+        help=(
+            "initial entity-transformer checkpoint (model config + vocab); "
+            "required unless --resume is given"
+        ),
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help=(
+            "resume an online-RL checkpoint (model, target, optimiser, "
+            "counters, epsilon, eval history); replay is not restored"
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -762,7 +1128,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OUTPUT_DIR,
         help="checkpoint directory (default: datasets/runs/online_rl)",
     )
-    parser.add_argument("--episodes", type=int, default=10)
+    parser.add_argument(
+        "--episodes",
+        type=int,
+        default=10,
+        help="number of training episodes to run this invocation",
+    )
     parser.add_argument(
         "--seed",
         type=int,
@@ -777,6 +1148,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="optional macro-step cap forwarded to jimbo-env",
+    )
+    parser.add_argument(
+        "--eval-seed-start",
+        type=int,
+        default=None,
+        help=(
+            "first held-out eval seed (default: --seed + 1000000); "
+            "evaluation is off unless --eval-seed-count > 0"
+        ),
+    )
+    parser.add_argument(
+        "--eval-seed-count",
+        type=int,
+        default=0,
+        help="number of held-out eval seeds (default: 0, evaluation off)",
+    )
+    parser.add_argument(
+        "--eval-every",
+        type=int,
+        default=50,
+        help="evaluate every N training episodes (default: 50)",
+    )
+    parser.add_argument(
+        "--eval-max-steps",
+        type=int,
+        default=None,
+        help=(
+            "macro-step cap for evaluation (default: same as --max-steps)"
+        ),
     )
     parser.add_argument(
         "--replay-capacity",
@@ -837,6 +1237,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
+    if args.checkpoint is None and args.resume is None:
+        raise OnlineRLError("one of --checkpoint or --resume is required")
+    if args.checkpoint is not None and args.resume is not None:
+        raise OnlineRLError("--checkpoint and --resume are mutually exclusive")
     if args.episodes < 1:
         raise OnlineRLError("--episodes must be at least 1")
     if args.seed < 0:
@@ -845,6 +1249,14 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineRLError("--ante-cap must be at least 1")
     if args.max_steps is not None and args.max_steps < 1:
         raise OnlineRLError("--max-steps must be at least 1")
+    if args.eval_seed_start is not None and args.eval_seed_start < 0:
+        raise OnlineRLError("--eval-seed-start must be non-negative")
+    if args.eval_seed_count < 0:
+        raise OnlineRLError("--eval-seed-count must be non-negative")
+    if args.eval_every < 1:
+        raise OnlineRLError("--eval-every must be at least 1")
+    if args.eval_max_steps is not None and args.eval_max_steps < 1:
+        raise OnlineRLError("--eval-max-steps must be at least 1")
     if args.replay_capacity < 1:
         raise OnlineRLError("--replay-capacity must be at least 1")
     if args.batch_size < 1:
@@ -896,6 +1308,12 @@ def _checkpoint_payload(
     training_steps: int,
     replay_size: int,
     epsilon: float,
+    wins: int,
+    failures: int,
+    total_transitions: int,
+    eval_config: Mapping[str, Any],
+    eval_history: Sequence[Mapping[str, Any]],
+    best_eval: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     return {
         "target_state": learner.target_model.state_dict(),
@@ -905,6 +1323,9 @@ def _checkpoint_payload(
             "training_steps": training_steps,
             "replay_size": replay_size,
             "epsilon": epsilon,
+            "wins": wins,
+            "failures": failures,
+            "transitions_collected": total_transitions,
             "gamma": args.gamma,
             "target_update": args.target_update,
             "q_head": "q_win only; q_depth is not trained in this pilot",
@@ -913,9 +1334,16 @@ def _checkpoint_payload(
                 "Double-DQN: online argmax over legal next logits, target "
                 "logit sigmoid bootstrap, terminal reward unchanged"
             ),
+            "replay_persistence": (
+                "not persisted; a resumed run starts with an empty replay "
+                "buffer and refills to --warmup before training"
+            ),
         },
         "args": _jsonable(vars(args)),
         "episodes": _jsonable(tuple(episode_results)),
+        "eval": _jsonable(eval_config),
+        "eval_history": _jsonable(tuple(eval_history)),
+        "best_eval": _jsonable(best_eval),
         "feature_version": FEATURE_VERSION,
         "feature_dim": FEATURE_DIM,
         "action_feature_version": ACTION_FEATURE_VERSION,
@@ -923,38 +1351,29 @@ def _checkpoint_payload(
     }
 
 
-def _save(
-    *,
-    learner: OnlineLearner,
-    args: argparse.Namespace,
-    output_dir: Path,
-    episode: int,
-    episode_results: Sequence[Mapping[str, Any]],
-    decisions: int,
-    training_steps: int,
-    replay_size: int,
-    epsilon: float,
-) -> None:
-    extra = _checkpoint_payload(
-        learner=learner,
-        args=args,
-        episode=episode,
-        episode_results=episode_results,
-        decisions=decisions,
-        training_steps=training_steps,
-        replay_size=replay_size,
-        epsilon=epsilon,
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(_jsonable(payload), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
     )
-    for name in ("checkpoint.pt", "best.pt"):
-        save_checkpoint(
-            output_dir / name,
-            model=learner.model,
-            vocab=learner.vocab,
-            config=learner.model.config,
-            optimizer=learner.optimizer,
-            epoch=episode,
-            extra=extra,
-        )
+    os.replace(temporary, path)
+
+
+def _append_metric(path: Path, row: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_jsonable(row), sort_keys=True) + "\n")
+
+
+def _mean_metric(metrics: Sequence[Mapping[str, float]], key: str) -> float | None:
+    values = [
+        float(item[key])
+        for item in metrics
+        if key in item and math.isfinite(float(item[key]))
+    ]
+    return sum(values) / len(values) if values else None
 
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
@@ -971,41 +1390,125 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     env_bin = _resolve_input_path(args.env_bin)
     config = _resolve_input_path(args.config)
-    checkpoint = _resolve_input_path(args.checkpoint)
     if not env_bin.is_file() or not os.access(env_bin, os.X_OK):
         raise OnlineRLError(f"jimbo-env not found or not executable: {env_bin}")
     if not config.is_file():
         raise OnlineRLError(f"config not found: {config}")
-    if not checkpoint.is_file():
-        raise OnlineRLError(f"checkpoint not found: {checkpoint}")
 
-    learner = OnlineLearner.from_checkpoint(
-        checkpoint,
-        device=device,
-        learning_rate=args.lr,
-        weight_decay=args.weight_decay,
-        gamma=args.gamma,
-        gradient_clip=args.gradient_clip,
-    )
+    if args.resume is not None:
+        resume_path = _resolve_input_path(args.resume)
+        if not resume_path.is_file():
+            raise OnlineRLError(f"resume checkpoint not found: {resume_path}")
+        learner, resume = OnlineLearner.resume_from_checkpoint(
+            resume_path,
+            device=device,
+            learning_rate=args.lr,
+            weight_decay=args.weight_decay,
+            gamma=args.gamma,
+            gradient_clip=args.gradient_clip,
+        )
+    else:
+        checkpoint = _resolve_input_path(args.checkpoint)
+        if not checkpoint.is_file():
+            raise OnlineRLError(f"checkpoint not found: {checkpoint}")
+        learner = OnlineLearner.from_checkpoint(
+            checkpoint,
+            device=device,
+            learning_rate=args.lr,
+            weight_decay=args.weight_decay,
+            gamma=args.gamma,
+            gradient_clip=args.gradient_clip,
+        )
+        resume = ResumeState(
+            start_episode=0,
+            decisions=0,
+            training_steps=0,
+            epsilon=args.epsilon_start,
+            failures=0,
+            episode_results=(),
+            eval_history=(),
+            best_eval=None,
+        )
+
     replay = ReplayBuffer(args.replay_capacity)
     rng = random.Random(args.seed)
     output_dir = Path(args.output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = output_dir / "metrics.jsonl"
+    summary_path = output_dir / "summary.json"
+    best_path = output_dir / "best.pt"
+    latest_path = output_dir / "checkpoint.pt"
+    if args.resume is None:
+        metrics_path.write_text("", encoding="utf-8")
+    else:
+        metrics_path.touch(exist_ok=True)
 
-    epsilon = args.epsilon_start
-    decisions = 0
-    training_steps = 0
-    wins = 0
-    final_antes: list[int] = []
-    episode_results: list[dict[str, Any]] = []
-    total_transitions = 0
-    failures = 0
+    eval_seed_start = (
+        args.eval_seed_start
+        if args.eval_seed_start is not None
+        else args.seed + 1_000_000
+    )
+    eval_seeds = tuple(
+        range(eval_seed_start, eval_seed_start + args.eval_seed_count)
+    )
+    eval_max_steps = (
+        args.eval_max_steps
+        if args.eval_max_steps is not None
+        else args.max_steps
+    )
+    eval_config = {
+        "enabled": bool(eval_seeds),
+        "seed_start": eval_seed_start,
+        "seed_count": args.eval_seed_count,
+        "every": args.eval_every,
+        "max_steps": eval_max_steps,
+        "selection": "lexicographic (wins, mean_final_ante); failures excluded",
+    }
+
+    start_episode = resume.start_episode
+    epsilon = resume.epsilon
+    decisions = resume.decisions
+    training_steps = resume.training_steps
+    failures = resume.failures
+    episode_results: list[dict[str, Any]] = [
+        dict(item) for item in resume.episode_results
+    ]
+    eval_history: list[dict[str, Any]] = [
+        dict(item) for item in resume.eval_history
+    ]
+    best_eval: dict[str, Any] | None = (
+        None if resume.best_eval is None else dict(resume.best_eval)
+    )
+    wins = sum(1 for item in episode_results if item.get("win") is True)
+    final_antes = [
+        int(item["final_ante"])
+        for item in episode_results
+        if isinstance(item.get("final_ante"), int)
+        and not isinstance(item["final_ante"], bool)
+    ]
+    total_transitions = sum(
+        int(item.get("transitions", 0))
+        for item in episode_results
+        if isinstance(item.get("transitions"), int)
+    )
+
+    started_at = time.perf_counter()
+    session_decisions_start = decisions
+    run_episodes = 0
+    last_episode_index = start_episode - 1
+    last_eval_completed: int | None = None
+
+    episode_train_metrics: list[dict[str, float]] = []
+    episode_transitions = 0
+    episode_training_steps = 0
 
     def on_transition(transition: Transition) -> None:
         nonlocal decisions, training_steps, epsilon
+        nonlocal episode_transitions, episode_training_steps
 
         replay.add(transition)
         decisions += 1
+        episode_transitions += 1
         epsilon = max(args.epsilon_end, epsilon * args.epsilon_decay)
         if len(replay) < args.warmup:
             return
@@ -1013,27 +1516,167 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             return
         for _ in range(args.gradient_steps):
             batch = replay.sample(args.batch_size, rng=rng)
-            learner.train_step(batch)
+            episode_train_metrics.append(learner.train_step(batch))
             training_steps += 1
+            episode_training_steps += 1
             if training_steps % args.target_update == 0:
                 learner.sync_target()
 
-    for episode in range(args.episodes):
-        seed = args.seed + episode
+    def select_action(
+        decision: Mapping[str, Any],
+        tokens: EntityTokens,
+        rows: ActionRows,
+        positions: tuple[int, ...],
+    ) -> int:
+        del decision
+        values = q_win_values(learner.model, tokens, rows, device=device)
+        return epsilon_greedy_action(values, positions, epsilon=epsilon, rng=rng)
 
-        def select_action(
-            decision: Mapping[str, Any],
-            tokens: EntityTokens,
-            rows: ActionRows,
-            positions: tuple[int, ...],
-        ) -> int:
-            del decision
-            values = q_win_values(
-                learner.model, tokens, rows, device=device
+    def save_model(path: Path, *, episode: int) -> None:
+        extra = _checkpoint_payload(
+            learner=learner,
+            args=args,
+            episode=episode,
+            episode_results=episode_results,
+            decisions=decisions,
+            training_steps=training_steps,
+            replay_size=len(replay),
+            epsilon=epsilon,
+            wins=wins,
+            failures=failures,
+            total_transitions=total_transitions,
+            eval_config=eval_config,
+            eval_history=eval_history,
+            best_eval=best_eval,
+        )
+        save_checkpoint(
+            path,
+            model=learner.model,
+            vocab=learner.vocab,
+            config=learner.model.config,
+            optimizer=learner.optimizer,
+            epoch=episode if episode >= 0 else None,
+            extra=extra,
+        )
+
+    def summary_payload() -> dict[str, Any]:
+        elapsed = time.perf_counter() - started_at
+        mean_final_ante = (
+            sum(final_antes) / len(final_antes) if final_antes else None
+        )
+        best_checkpoint = (
+            str(best_path)
+            if best_eval is not None and best_path.is_file()
+            else None
+        )
+        train_stats = {
+            "episodes": len(episode_results),
+            "episodes_run": run_episodes,
+            "next_episode": last_episode_index + 1,
+            "decisions": decisions,
+            "wins": wins,
+            "mean_final_ante": mean_final_ante,
+            "transitions_collected": total_transitions,
+            "transitions_stored": len(replay),
+            "training_steps": training_steps,
+            "failures": failures,
+            "epsilon": epsilon,
+        }
+        return {
+            # Backward-compatible flat keys.
+            "episodes": len(episode_results),
+            "episodes_run": run_episodes,
+            "next_episode": last_episode_index + 1,
+            "decisions": decisions,
+            "wins": wins,
+            "mean_final_ante": mean_final_ante,
+            "transitions_stored": len(replay),
+            "transitions_collected": total_transitions,
+            "training_steps": training_steps,
+            "failures": failures,
+            "replay_capacity": replay.capacity,
+            "epsilon": epsilon,
+            "checkpoint": str(latest_path),
+            "best_checkpoint": best_checkpoint,
+            "metrics": str(metrics_path),
+            "summary": str(summary_path),
+            # Run metadata and richer sections.
+            "config": _jsonable(vars(args)),
+            "resume": (
+                str(_resolve_input_path(args.resume))
+                if args.resume is not None
+                else None
+            ),
+            "replay_restored": False,
+            "eval": eval_config,
+            "eval_history": _jsonable(eval_history),
+            "best_eval": _jsonable(best_eval),
+            "train": train_stats,
+            "wall_seconds": elapsed,
+            "episodes_per_second": (
+                run_episodes / elapsed if elapsed > 0.0 else None
+            ),
+            "decisions_per_second": (
+                (decisions - session_decisions_start) / elapsed
+                if elapsed > 0.0
+                else None
+            ),
+        }
+
+    def write_summary() -> None:
+        _write_json_atomic(summary_path, summary_payload())
+
+    def run_eval(trigger: str, completed_episodes: int) -> bool:
+        nonlocal best_eval, last_eval_completed
+
+        entry = evaluate_policy(
+            learner=learner,
+            env_bin=env_bin,
+            config=config,
+            seeds=eval_seeds,
+            ante_cap=args.ante_cap,
+            max_steps=eval_max_steps,
+            deck=args.deck,
+            stake=args.stake,
+            completed_episodes=completed_episodes,
+            trigger=trigger,
+        )
+        eval_history.append(entry)
+        last_eval_completed = completed_episodes
+        improved = improves_on_best(entry, best_eval)
+        if improved:
+            best_eval = entry
+        for failure in entry.get("failure_examples", ())[:1]:
+            print(
+                f"eval seed {failure['seed']} failed: {failure['error']}",
+                file=sys.stderr,
             )
-            return epsilon_greedy_action(
-                values, positions, epsilon=epsilon, rng=rng
-            )
+        print(
+            f"eval {trigger} episode={completed_episodes} "
+            f"wins={entry['wins']}/{entry['episodes']} "
+            f"mean_ante={entry['mean_final_ante']} "
+            f"failures={entry['failures']} "
+            f"improved={improved}",
+            file=sys.stderr,
+        )
+        return improved
+
+    if eval_seeds:
+        improved = run_eval("initial", start_episode)
+        if improved:
+            save_model(best_path, episode=start_episode - 1)
+        write_summary()
+
+    for episode in range(start_episode, start_episode + args.episodes):
+        seed = args.seed + episode
+        run_episodes += 1
+        episode_started = time.perf_counter()
+        episode_train_metrics = []
+        episode_transitions = 0
+        episode_training_steps = 0
+        episode_decisions_start = decisions
+        result: dict[str, Any] | None = None
+        error_message: str | None = None
 
         try:
             collected = collect_episode(
@@ -1050,21 +1693,76 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
         except EpisodeFailure as error:
             failures += 1
+            error_message = str(error)
             print(
                 f"episode {episode} seed {seed} failed: {error}",
                 file=sys.stderr,
             )
             if getattr(error, "stderr_tail", ""):
                 print(error.stderr_tail, file=sys.stderr)
-            continue
+        else:
+            result = dict(collected.result)
+            result["transitions"] = len(collected.transitions)
+            episode_results.append(result)
+            total_transitions += len(collected.transitions)
+            wins += 1 if result["win"] else 0
+            final_antes.append(int(result["final_ante"]))
 
-        result = dict(collected.result)
-        result["transitions"] = len(collected.transitions)
-        episode_results.append(result)
-        total_transitions += len(collected.transitions)
-        wins += 1 if result["win"] else 0
-        final_antes.append(int(result["final_ante"]))
-        if episode % args.log_every == 0 or episode == args.episodes - 1:
+        last_episode_index = episode
+        episode_wall_seconds = time.perf_counter() - episode_started
+        episode_mean_loss = _mean_metric(episode_train_metrics, "loss")
+        episode_mean_target = _mean_metric(episode_train_metrics, "target_mean")
+        episode_mean_q = _mean_metric(episode_train_metrics, "chosen_q_mean")
+
+        improved = False
+        if eval_seeds and (episode + 1) % args.eval_every == 0:
+            improved = run_eval("periodic", episode + 1)
+            if improved:
+                save_model(best_path, episode=episode)
+
+        elapsed = time.perf_counter() - started_at
+        metrics_row = {
+            "episode": episode,
+            "seed": seed,
+            "failed": result is None,
+            "error": error_message,
+            "win": None if result is None else bool(result["win"]),
+            "final_ante": None if result is None else int(result["final_ante"]),
+            "end_reason": None if result is None else result.get("end_reason"),
+            "steps": None if result is None else int(result["steps"]),
+            "transitions": episode_transitions,
+            "episode_decisions": decisions - episode_decisions_start,
+            "decisions": decisions,
+            "epsilon": epsilon,
+            "replay_size": len(replay),
+            "training_steps": training_steps,
+            "episode_training_steps": episode_training_steps,
+            "loss_mean": episode_mean_loss,
+            "target_mean": episode_mean_target,
+            "chosen_q_mean": episode_mean_q,
+            "wall_seconds": elapsed,
+            "episode_wall_seconds": episode_wall_seconds,
+            "episodes_per_second": (
+                run_episodes / elapsed if elapsed > 0.0 else None
+            ),
+            "decisions_per_second": (
+                (decisions - session_decisions_start) / elapsed
+                if elapsed > 0.0
+                else None
+            ),
+            "env_failures": failures,
+        }
+        _append_metric(metrics_path, metrics_row)
+
+        if result is None:
+            print(
+                f"episode {episode} seed {seed} failed after "
+                f"{episode_transitions} transitions",
+                file=sys.stderr,
+            )
+        elif episode % args.log_every == 0 or episode == (
+            start_episode + args.episodes - 1
+        ):
             print(
                 f"episode {episode} seed {seed} "
                 f"win={result['win']} "
@@ -1073,48 +1771,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 f"transitions={len(collected.transitions)} "
                 f"buffer={len(replay)} "
                 f"training_steps={training_steps} "
-                f"epsilon={epsilon:.4f}",
+                f"epsilon={epsilon:.4f} "
+                f"loss={episode_mean_loss}",
                 file=sys.stderr,
             )
-        _save(
-            learner=learner,
-            args=args,
-            output_dir=output_dir,
-            episode=episode,
-            episode_results=episode_results,
-            decisions=decisions,
-            training_steps=training_steps,
-            replay_size=len(replay),
-            epsilon=epsilon,
-        )
 
-    _save(
-        learner=learner,
-        args=args,
-        output_dir=output_dir,
-        episode=max(0, args.episodes - 1),
-        episode_results=episode_results,
-        decisions=decisions,
-        training_steps=training_steps,
-        replay_size=len(replay),
-        epsilon=epsilon,
-    )
+        save_model(latest_path, episode=episode)
+        write_summary()
 
-    summary = {
-        "episodes": len(episode_results),
-        "decisions": decisions,
-        "wins": wins,
-        "mean_final_ante": (
-            sum(final_antes) / len(final_antes) if final_antes else None
-        ),
-        "transitions_stored": len(replay),
-        "transitions_collected": total_transitions,
-        "training_steps": training_steps,
-        "failures": failures,
-        "replay_capacity": replay.capacity,
-        "epsilon": epsilon,
-        "checkpoint": str(output_dir / "checkpoint.pt"),
-    }
+    completed_episodes = last_episode_index + 1
+    if eval_seeds and last_eval_completed != completed_episodes:
+        improved = run_eval("final", completed_episodes)
+        if improved:
+            save_model(best_path, episode=last_episode_index)
+
+    save_model(latest_path, episode=last_episode_index)
+    summary = summary_payload()
+    _write_json_atomic(summary_path, summary)
     print(json.dumps(summary, sort_keys=True), flush=True)
     return summary
 
@@ -1138,12 +1811,15 @@ __all__ = [
     "OnlineLearner",
     "OnlineRLError",
     "ReplayBuffer",
+    "ResumeState",
     "SelectAction",
     "Transition",
     "build_arg_parser",
     "collect_episode",
     "double_dqn_targets",
     "epsilon_greedy_action",
+    "evaluate_policy",
+    "improves_on_best",
     "main",
     "q_win_values",
     "train",
