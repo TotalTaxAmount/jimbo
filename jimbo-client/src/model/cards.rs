@@ -76,6 +76,12 @@ pub(super) fn parse_playing_card(info: &CardInfo) -> Option<Card> {
 }
 
 pub(super) fn hand_rank_from_name(name: &str) -> Option<HandRank> {
+    // The live client can expose the localization placeholder when the real
+    // hand name is not known yet. Treat it as unknown instead of warning on
+    // every gamestate parse.
+    if matches!(name, "[poker hand]" | "[Poker Hand]") {
+        return None;
+    }
     HandRank::iter().find(|rank| match rank {
         HandRank::HighCard => name == "High Card",
         HandRank::OnePair => name == "Pair",
