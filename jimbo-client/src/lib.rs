@@ -150,14 +150,6 @@ impl BalatroBot {
     // against the client's raw gamestate before sending, then parses the
     // post-action gamestate.
 
-    /// Buy the shop card (Joker, consumable, or playing card) at the client's
-    /// mixed `shop.cards` index.
-    pub async fn buy_shop_card(&self, index: usize) -> BotResult<Game> {
-        let live = self.live_state().await?;
-        live.require_card("shop", index)?;
-        self.buy_at("card", index).await
-    }
-
     /// Buy the Joker at the client's mixed `shop.cards` index.
     pub async fn buy_joker(&self, index: usize) -> BotResult<Game> {
         let live = self.live_state().await?;

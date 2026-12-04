@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 
 use balatro_rs::stage::Blind;
 use balatro_types::{DeckVariant, Stake};
@@ -6,8 +6,8 @@ use jimbo::engine::MacroAction;
 use serde_json::json;
 
 use super::*;
-use crate::blind::blind_name;
-use crate::cli::{DatasetConfig, parse_cli_from, parse_u64};
+use crate::cli::{load_micro_config, parse_cli_from, parse_u64};
+use jimbo::engine::macros::observation::blind_key;
 
 #[test]
 fn parses_hex_and_decimal_seeds() {
@@ -75,11 +75,19 @@ fn deck_and_stake_parsers_accept_cli_forms() {
 
 #[test]
 fn unknown_top_level_yaml_keys_are_ignored() {
-    let config: DatasetConfig = serde_yaml_ng::from_str(
+    let path = std::env::temp_dir().join(format!(
+        "jimbo-env-config-{}-{}.yaml",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    fs::write(
+        &path,
         "cases: 10\nmode: run\nmicro:\n  worlds: 1\n  search_budget_ms: 0\n",
     )
-    .expect("config");
-    assert_eq!(config.micro.expect("micro").worlds, 1);
+    .expect("write config");
+    let micro = load_micro_config(&path).expect("config");
+    fs::remove_file(&path).ok();
+    assert_eq!(micro.worlds, 1);
 }
 
 #[test]
@@ -91,9 +99,9 @@ fn end_reasons_are_stable() {
 
 #[test]
 fn blind_names_match_the_observation_vocabulary() {
-    assert_eq!(blind_name(Blind::Small), "small");
-    assert_eq!(blind_name(Blind::Big), "big");
-    assert_eq!(blind_name(Blind::Boss), "boss");
+    assert_eq!(blind_key(Blind::Small), "small");
+    assert_eq!(blind_key(Blind::Big), "big");
+    assert_eq!(blind_key(Blind::Boss), "boss");
 }
 
 #[test]

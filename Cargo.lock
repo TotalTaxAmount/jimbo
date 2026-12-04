@@ -682,7 +682,6 @@ version = "0.1.0"
 dependencies = [
  "balatro-rs",
  "balatro-types",
- "itertools 0.15.0",
  "jimbo-client",
  "jimbo-macro",
  "jimbo-micro",

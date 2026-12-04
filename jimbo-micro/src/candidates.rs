@@ -221,7 +221,7 @@ impl CandidateGenerator {
             joint: None,
         })
     }
-    /// Compatibility helper for callers that only need the scored subsets.
+    /// Scored subsets for one hand, without card/joker ordering.
     pub(crate) fn enumerate(&self, game: &Game, hand: &[Card]) -> Vec<Candidate> {
         self.enumerate_set(game, hand, None).candidates
     }

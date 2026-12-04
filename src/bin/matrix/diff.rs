@@ -447,6 +447,7 @@ pub(crate) fn macro_diff(live: &Game, sim: &Game, flags: MacroFlags) -> (Vec<Str
 /// Identity of every shop shelf, used only for the distributional report.
 /// Costs are omitted: they are already part of the deterministic money check
 /// when a purchase happens.
+#[allow(clippy::type_complexity)]
 fn shop_identity(
     game: &Game,
 ) -> (

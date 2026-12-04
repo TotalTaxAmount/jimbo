@@ -27,7 +27,7 @@ fn mouth_excludes_disallowed_hand_types_from_search() {
     game.mouth_only_hand = Some(HandRank::OnePair);
 
     let generator = CandidateGenerator::new();
-    let candidates = generator.enumerate(&game, &hand);
+    let candidates = generator.enumerate_set(&game, &hand, None).candidates;
     assert!(!candidates.is_empty());
     for candidate in &candidates {
         let cards: Vec<Card> = candidate.indices.iter().map(|index| hand[*index]).collect();
@@ -56,7 +56,7 @@ fn cerulean_bell_play_candidates_always_include_the_forced_card() {
     game.set_forced_card_id(forced);
 
     let generator = CandidateGenerator::new();
-    let candidates = generator.enumerate(&game, &hand);
+    let candidates = generator.enumerate_set(&game, &hand, None).candidates;
     assert!(!candidates.is_empty());
     for candidate in &candidates {
         assert!(
@@ -84,7 +84,7 @@ fn eye_excludes_repeated_hand_types_from_search() {
     game.set_hand_ranks_played_this_round([HandRank::TwoPair].into_iter().collect());
 
     let generator = CandidateGenerator::new();
-    let candidates = generator.enumerate(&game, &hand);
+    let candidates = generator.enumerate_set(&game, &hand, None).candidates;
     assert!(!candidates.is_empty());
     for candidate in &candidates {
         let cards: Vec<Card> = candidate.indices.iter().map(|index| hand[*index]).collect();

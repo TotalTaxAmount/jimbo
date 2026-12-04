@@ -153,7 +153,7 @@ impl PackEv {
 /// `None` only when no credible public pool exists for the category
 /// (currently Standard playing cards).
 // Test-facing convenience; production uses the once-per-shop cached `PackEv`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn pack_expected_gain(
     game: &Game,
     category: PackCategory,

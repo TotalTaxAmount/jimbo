@@ -306,9 +306,6 @@ fn build_game(obs: GameState) -> Game {
     game.planets_used = balatro_rs::planet::Planets::iter()
         .filter(|planet| game.planetarium.level(planet.hand_rank()).level > 1)
         .collect();
-    game.planets_used = balatro_rs::planet::Planets::iter()
-        .filter(|planet| game.planetarium.level(planet.hand_rank()).level > 1)
-        .collect();
     game.set_hand_ranks_played_this_round(played_this_round(&obs.hands));
     // The Eye's own `hands` set is authoritative (a boss reroll can make it
     // differ from the global played-this-round counters), while Card Sharp /

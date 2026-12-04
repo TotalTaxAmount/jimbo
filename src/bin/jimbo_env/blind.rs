@@ -2,11 +2,11 @@
 
 use balatro_rs::{
     game::Game,
-    stage::{Blind, End, Stage},
+    stage::{End, Stage},
 };
 use jimbo::engine::{
     Macro,
-    macros::{LastBlindFeedback, MicroContext, MicroEstimate},
+    macros::{LastBlindFeedback, MicroContext, MicroEstimate, observation::blind_key},
     micro::{Micro, Plan},
     run::{AppliedMicroPlan, RunConfig, RunEnd, apply_micro_plan},
 };
@@ -81,7 +81,7 @@ fn blind_step(
     }
 
     let blind_ante = game.ante_current.as_usize();
-    let blind_name = game.blind.map(blind_name);
+    let blind_name = game.blind.map(blind_key);
     let score_before = game.score;
     let required_score = game.required_score();
     let intent = macros.blind_intent(game);
@@ -151,13 +151,5 @@ pub(crate) fn end_reason(end: RunEnd) -> &'static str {
         RunEnd::Win => "win",
         RunEnd::Lose => "lose",
         RunEnd::StepCap => "step_cap",
-    }
-}
-
-pub(crate) fn blind_name(blind: Blind) -> &'static str {
-    match blind {
-        Blind::Small => "small",
-        Blind::Big => "big",
-        Blind::Boss => "boss",
     }
 }

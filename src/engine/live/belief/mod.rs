@@ -13,20 +13,10 @@ use jimbo_micro::belief::{SortObservation, SortPattern};
 /// Obtain the rank and suit hidden/visible patterns from the live client and
 /// restore the original hand order.
 ///
-/// This is deliberately not wired into the engine step loop: observing sort
-/// patterns costs two extra RPC round-trips and a rearrange. Call it from an
-/// explicit hidden-hand preprocessing path, once per decision and from that
-/// decision's gamestate, so reveal/redraw changes are re-observed. On an error
-/// after sorting, the live hand may be left in the last sorted order; callers
+/// The engine calls this once per hidden-hand decision from that decision's
+/// gamestate, so reveal/redraw changes are re-observed. On an error after
+/// sorting, the live hand may be left in the last sorted order; callers
 /// should re-read the gamestate before acting.
-pub async fn observe_sort_patterns(
-    bot: &BalatroBot,
-) -> Result<SortObservation, Box<dyn Error + Send + Sync>> {
-    let before = bot.get_gamestate().await?;
-    observe_sort_patterns_from(bot, &before).await
-}
-
-/// [`observe_sort_patterns`] using an already-fetched game state.
 pub async fn observe_sort_patterns_from(
     bot: &BalatroBot,
     before: &Game,

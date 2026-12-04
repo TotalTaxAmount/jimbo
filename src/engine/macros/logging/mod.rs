@@ -54,12 +54,12 @@
 //!
 //! A cap below the real win ante cannot establish a game win. For
 //! `ante_cap < 8`, and for every harness `step_cap`, `won_game` is `None` so
-//! downstream labelers mask it instead of teaching a false loss. `win` keeps
-//! its version-1 through version-4 cap-relative meaning for compatibility.
+//! downstream labelers mask it instead of teaching a false loss. `win` is the
+//! cap-relative outcome; use `won_game` for the game-relative label.
 //!
 //! ## Search targets
 //!
-//! Version 4 adds an optional `search` summary on macro steps evaluated by a
+//! The optional `search` summary is attached to macro steps evaluated by a
 //! [`MacroSearch`](super::search::MacroSearch). It records the recommendation,
 //! every evaluated action's trials/wins/Wilson bound/depth, the search config,
 //! and `chosen_by_search`. The summary holds no observations or hidden card
@@ -97,7 +97,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use serde::{Deserialize, Serialize};
@@ -112,13 +112,11 @@ use crate::engine::micro::BlindIntent;
 
 /// Version of the transition JSONL schema.
 ///
-/// Version 2 added `next_observation`. Version 3 added `exploratory`. Version 4
-/// adds an optional `search` target summary, defaulted to `None`. Version 5 adds
-/// the terminal-only `ante_cap` and `won_game` fields, also defaulted to `None`,
-/// so version-1 through version-4 records still deserialize. The observation
-/// schema is versioned separately; observation v2 adds the optional
-/// `micro_context` block, v3 adds the required `deck` and `stake` run-setup
-/// strings, and older observations default to empty context and Red/White.
+/// Version 5 carries the terminal-only `ante_cap` and `won_game` fields, the
+/// optional `search` target summary, and `exploratory` provenance. The
+/// observation schema is versioned separately: v2 adds the optional
+/// `micro_context` block and v3 adds the required `deck` and `stake` run-setup
+/// strings.
 pub const SCHEMA_VERSION: u32 = 5;
 
 /// Stable schema identifier for dataset manifests.
@@ -140,8 +138,7 @@ pub struct TransitionRecord {
     pub blind: Option<String>,
     pub observation: MacroObservation,
     /// Observation after the executed macro or Micro step. `None` only for a
-    /// synthetic harness termination that executed no action. Defaulted so
-    /// version-1 records still deserialize.
+    /// synthetic harness termination that executed no action.
     #[serde(default)]
     pub next_observation: Option<MacroObservation>,
     pub legal_actions: Vec<LegalActionRecord>,
@@ -150,24 +147,21 @@ pub struct TransitionRecord {
     pub chosen_action_index: Option<usize>,
     pub chosen_action: Option<MacroAction>,
     /// True only when `chosen_action` came from the epsilon-greedy exploration
-    /// sampler. Policy actions and Micro blind steps are `false`. Defaulted so
-    /// version-2 records still deserialize.
+    /// sampler. Policy actions and Micro blind steps are `false`.
     #[serde(default)]
     pub exploratory: bool,
     pub reward: f64,
     pub done: bool,
     /// Cap-relative outcome: did the run clear the Boss Blind of
-    /// `RunConfig.ante_cap`? Kept as-is for version-1 through version-4
-    /// compatibility. A cap-1 smoke win is `true` even though it did not win the
-    /// real game; use `won_game` for the game-relative label.
+    /// `RunConfig.ante_cap`? A cap-1 smoke win is `true` even though it did not
+    /// win the real game; use `won_game` for the game-relative label.
     pub win: Option<bool>,
     /// Set on the terminal record (`done == true`).
     pub final_ante: Option<usize>,
     /// `"win"`, `"lose"`, or `"step_cap"` on the terminal record.
     pub end_reason: Option<String>,
     /// Configured `RunConfig.ante_cap` for the run. Set only on the terminal
-    /// record; defaulted and skipped when absent so version-1 through version-4
-    /// records still deserialize.
+    /// record; skipped when absent on non-terminal records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ante_cap: Option<usize>,
     /// Game-relative outcome: did the run clear the real ante-8 win? `None`
@@ -180,7 +174,6 @@ pub struct TransitionRecord {
     pub micro: Option<MicroSummary>,
     /// Search targets attached to a macro step when a [`MacroSearch`] chose or
     /// evaluated the action. Absent for plain heuristic runs and blind steps.
-    /// Defaulted so version-1 through version-3 records still deserialize.
     ///
     /// [`MacroSearch`]: super::search::MacroSearch
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,11 +218,6 @@ impl TransitionRecord {
             micro: None,
             search: None,
         }
-    }
-
-    /// Compact one-line JSON, suitable for JSONL.
-    pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(self)
     }
 }
 
@@ -283,7 +271,6 @@ pub struct MicroOutcome {
 /// Appends [`TransitionRecord`]s to a JSONL file.
 #[derive(Debug)]
 pub struct TransitionLogger {
-    path: PathBuf,
     writer: BufWriter<File>,
 }
 
@@ -298,14 +285,8 @@ impl TransitionLogger {
         }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
-            path,
             writer: BufWriter::new(file),
         })
-    }
-
-    /// Path this logger writes to.
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Append one record as a JSON line.

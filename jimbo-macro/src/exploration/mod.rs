@@ -106,21 +106,12 @@ impl Exploration {
     }
 }
 
-/// Choose a uniformly random legal action with probability `epsilon`.
+/// Choose a uniformly random legal action with probability `epsilon`, plus
+/// whether the action came from the sampler.
 ///
 /// `rng` is consumed even when the policy wins the coin flip, so a caller that
 /// derives the RNG per step stays reproducible. Samples never come from outside
 /// [`legal_macro_actions`]; if that list is empty the policy action wins.
-pub fn choose_action(
-    game: &Game,
-    policy_action: Option<MacroAction>,
-    epsilon: f64,
-    rng: &mut StdRng,
-) -> Option<MacroAction> {
-    choose_action_labeled(game, policy_action, epsilon, rng).action
-}
-
-/// [`choose_action`] plus whether the action came from the sampler.
 pub fn choose_action_labeled(
     game: &Game,
     policy_action: Option<MacroAction>,

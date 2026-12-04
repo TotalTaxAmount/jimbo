@@ -57,8 +57,7 @@ pub use config::{
 };
 pub use engine::MacroSearch;
 pub use stats::{
-    ActionSearchStats, SearchDecision, SearchSummary, capped_action_indices, capped_actions,
-    wilson_lower_bound,
+    ActionSearchStats, SearchDecision, SearchSummary, capped_action_indices, wilson_lower_bound,
 };
 
 #[cfg(test)]

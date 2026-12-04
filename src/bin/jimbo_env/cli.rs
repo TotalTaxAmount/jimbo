@@ -1,20 +1,17 @@
 //! Command-line parsing and YAML config loading for `jimbo-env`.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use balatro_types::{DeckVariant, Stake};
 use jimbo::{
     config::MicroConfig,
-    engine::run::{parse_deck_variant, parse_stake},
+    engine::{
+        macros::GAME_WIN_ANTE,
+        run::{parse_deck_variant, parse_stake},
+    },
 };
-use serde::Deserialize;
 
-const DEFAULT_DATASET_CONFIG: &str = "datasets/stage3/bench.yaml";
-const DEFAULT_BENCH_CONFIG: &str = "bench.yaml";
-pub(crate) const DEFAULT_ANTE_CAP: usize = 8;
+pub(crate) const DEFAULT_ANTE_CAP: usize = GAME_WIN_ANTE;
 
 const USAGE: &str = "\
 jimbo-env [options]
@@ -67,14 +64,6 @@ pub(crate) struct Cli {
     pub(crate) policy: Option<Policy>,
     pub(crate) max_steps: Option<usize>,
     pub(crate) fixture: Option<PathBuf>,
-}
-
-/// The YAML surface we consume. Unknown top-level keys are ignored, while the
-/// `micro` block is parsed by `MicroConfig`'s own (strict) serde rules.
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct DatasetConfig {
-    #[serde(default)]
-    pub(crate) micro: Option<MicroConfig>,
 }
 
 // ---------------------------------------------------------------------------
@@ -179,20 +168,11 @@ fn parse_number(name: &str, value: &str) -> Result<usize, String> {
 }
 
 pub(crate) fn resolve_config_path(cli: &Cli) -> Result<PathBuf, String> {
-    if let Some(path) = &cli.config {
-        return Ok(path.clone());
-    }
-    let dataset = Path::new(DEFAULT_DATASET_CONFIG);
-    if dataset.is_file() {
-        return Ok(dataset.to_path_buf());
-    }
-    Ok(PathBuf::from(DEFAULT_BENCH_CONFIG))
+    Ok(jimbo::config::resolve_micro_config_path(
+        cli.config.as_deref(),
+    ))
 }
 
 pub(crate) fn load_micro_config(path: &Path) -> Result<MicroConfig, String> {
-    let source = fs::read_to_string(path)
-        .map_err(|error| format!("read config {}: {error}", path.display()))?;
-    let config: DatasetConfig = serde_yaml_ng::from_str(&source)
-        .map_err(|error| format!("parse config {}: {error}", path.display()))?;
-    Ok(config.micro.unwrap_or_default())
+    jimbo::config::load_micro_config(path)
 }

@@ -877,10 +877,7 @@ fn ids_to_indices(game: &Game, ids: &[usize]) -> MatrixResult<Vec<usize>> {
 
 /// Index of the first card in the live hand matching `predicate`.
 fn first_matching_index(game: &Game, predicate: impl Fn(&Card) -> bool) -> Option<usize> {
-    game.available
-        .cards()
-        .iter()
-        .position(|card| predicate(card))
+    game.available.cards().iter().position(predicate)
 }
 
 fn first_face_index(game: &Game) -> Option<usize> {
@@ -1187,10 +1184,10 @@ async fn execute_step(
             if !indices.contains(&forced_index) {
                 indices.push(forced_index);
             }
-            if indices.len() < 2 {
-                if let Some(other) = (0..cards.len()).find(|index| !indices.contains(index)) {
-                    indices.push(other);
-                }
+            if indices.len() < 2
+                && let Some(other) = (0..cards.len()).find(|index| !indices.contains(index))
+            {
+                indices.push(other);
             }
             let ids: Vec<usize> = indices
                 .iter()

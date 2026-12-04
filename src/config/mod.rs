@@ -3,7 +3,10 @@
 //! Environmental overrides exist for experiments and benchmarking; the file is
 //! the source of truth for live play.
 
-use std::{env, fmt, fs, io, path::PathBuf};
+use std::{
+    env, fmt, fs, io,
+    path::{Path, PathBuf},
+};
 
 use serde::Deserialize;
 
@@ -11,6 +14,38 @@ pub use jimbo_types::MicroConfig;
 
 pub const CONFIG_PATH_ENV: &str = "JIMBO_CONFIG";
 pub const DEFAULT_CONFIG_PATH: &str = "jimbo.yaml";
+pub const DEFAULT_DATASET_CONFIG_PATH: &str = "datasets/stage3/bench.yaml";
+pub const DEFAULT_BENCH_CONFIG_PATH: &str = "bench.yaml";
+
+/// Resolve the YAML file whose `micro` block configures a simulator run.
+///
+/// An explicit path always wins. Otherwise prefer the generated dataset
+/// config and fall back to the repository's `bench.yaml`.
+pub fn resolve_micro_config_path(explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    let dataset = Path::new(DEFAULT_DATASET_CONFIG_PATH);
+    if dataset.is_file() {
+        return dataset.to_path_buf();
+    }
+    PathBuf::from(DEFAULT_BENCH_CONFIG_PATH)
+}
+
+/// Load the `micro` block from a dataset/bench YAML file.
+pub fn load_micro_config(path: &Path) -> Result<MicroConfig, String> {
+    #[derive(Debug, Default, Deserialize)]
+    struct DatasetConfig {
+        #[serde(default)]
+        micro: Option<MicroConfig>,
+    }
+
+    let source = fs::read_to_string(path)
+        .map_err(|error| format!("read config {}: {error}", path.display()))?;
+    let config: DatasetConfig = serde_yaml_ng::from_str(&source)
+        .map_err(|error| format!("parse config {}: {error}", path.display()))?;
+    Ok(config.micro.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]

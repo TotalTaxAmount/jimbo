@@ -139,26 +139,7 @@ pub fn patterns_from_hand(
     )
 }
 
-/// Build the unseen multiset by removing one copy of each known/visible card
-/// from an explicit full deck composition.
-///
-/// Matching ignores ids but treats rank, suit, enhancement, edition, seal, and
-/// permanent bonus chips as part of the card identity. Cards in `known` that
-/// do not occur in `full` are ignored. The caller is responsible for supplying
-/// the full composition from player-known information only.
-pub fn unseen_multiset(full: &[Card], known: &[Card]) -> Vec<Card> {
-    let mut remaining = full.to_vec();
-    for card in known {
-        if let Some(index) = remaining
-            .iter()
-            .position(|candidate| same_identity(candidate, card))
-        {
-            remaining.remove(index);
-        }
-    }
-    remaining
-}
-
+#[cfg(test)]
 fn same_identity(a: &Card, b: &Card) -> bool {
     a.value == b.value
         && a.suit == b.suit
@@ -281,14 +262,6 @@ impl BeliefHand {
         self
     }
 
-    /// Attach patterns from the live sort observation.
-    pub fn with_sort_observation(self, observation: &SortObservation) -> Self {
-        self.with_patterns(
-            Some(observation.rank.clone()),
-            Some(observation.suit.clone()),
-        )
-    }
-
     /// Fill both patterns by sorting `cards` with the client comparator.
     ///
     /// Simulation only: `cards` must contain the true hidden identities. For
@@ -308,6 +281,7 @@ impl BeliefHand {
         self.slots.iter().filter(|slot| slot.is_hidden()).count()
     }
 
+    #[cfg(test)]
     pub fn hidden_positions(&self) -> Vec<usize> {
         self.slots
             .iter()
@@ -325,6 +299,7 @@ impl BeliefHand {
     }
 
     /// Whether a complete hand reproduces every observed sort pattern.
+    #[cfg(test)]
     pub fn accepts(&self, hand: &[Card]) -> bool {
         let hidden_ids = self.hidden_ids();
         self.accepts_with(hand, &hidden_ids)

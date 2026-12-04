@@ -379,6 +379,7 @@ pub(super) fn run_search_fixture(
 /// `new_run_with_setup(seed, ante_cap, deck, stake)` instead of a campaign
 /// case derived from `campaign_seed`, with `run-<seed>` as the
 /// transition-log run id.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_runs(
     config: &BenchConfig,
     micro: &Micro,

@@ -15,7 +15,7 @@ pub use self::shop::{INTEREST_FLOOR, POLICY_ID, POLICY_REVISION, policy_config_h
 // Re-exported for the policy tests, which use `super::*`.
 #[cfg(test)]
 pub(crate) use self::consumables::{
-    CONSTELLATION_PLANET_BONUS, best_consumable, best_direct_consumable, planet_score, tarot_score,
+    CONSTELLATION_PLANET_BONUS, best_direct_consumable, planet_score, tarot_score,
 };
 #[cfg(test)]
 pub(crate) use self::evaluation::{

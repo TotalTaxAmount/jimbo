@@ -24,7 +24,10 @@ fn planet_choice_prefers_played_hands_over_unplayed_ones() {
         3,
         false,
     ));
-    assert_eq!(best_consumable(&game, INTEREST_FLOOR), Some(1));
+    assert_eq!(
+        best_direct_consumable(&game, INTEREST_FLOOR).map(|(index, _)| index),
+        Some(1)
+    );
 }
 
 #[test]

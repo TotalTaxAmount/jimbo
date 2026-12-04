@@ -126,11 +126,6 @@ impl SearchSummary {
             stats: decision.stats.clone(),
         }
     }
-
-    /// Total completed trials across every evaluated action.
-    pub fn completed_trials(&self) -> usize {
-        self.stats.iter().map(|stats| stats.trials).sum()
-    }
 }
 
 impl ActionSearchStats {
@@ -268,19 +263,8 @@ pub fn wilson_lower_bound(wins: usize, trials: usize) -> f64 {
 }
 
 /// Deterministic evaluation order: the policy action first (when legal), then
-/// the legal list's stable order, truncated to `max_actions`.
-pub fn capped_actions(
-    legal: &[MacroAction],
-    policy_action: Option<&MacroAction>,
-    max_actions: usize,
-) -> Vec<MacroAction> {
-    capped_action_indices(legal, policy_action, max_actions)
-        .into_iter()
-        .map(|(_, action)| action)
-        .collect()
-}
-
-/// [`capped_actions`] with each action's index in the original legal list.
+/// the legal list's stable order, truncated to `max_actions`, with each
+/// action's index in the original legal list.
 ///
 /// The policy action keeps its original legal index even when it moves to the
 /// front of the evaluation order.
@@ -293,12 +277,11 @@ pub fn capped_action_indices(
     let mut actions = Vec::with_capacity(legal.len().min(limit));
     let mut seen = HashSet::new();
 
-    if let Some(policy_action) = policy_action {
-        if let Some(index) = legal_action_index(legal, policy_action)
-            && seen.insert(policy_action.key())
-        {
-            actions.push((index, policy_action.clone()));
-        }
+    if let Some(policy_action) = policy_action
+        && let Some(index) = legal_action_index(legal, policy_action)
+        && seen.insert(policy_action.key())
+    {
+        actions.push((index, policy_action.clone()));
     }
     for (index, action) in legal.iter().enumerate() {
         if actions.len() >= limit {

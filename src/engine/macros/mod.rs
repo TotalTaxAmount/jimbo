@@ -16,6 +16,5 @@ pub use logging::{
 pub use search::{
     ActionSearchStats, FAST_MICRO_PROFILE, FAST_MICRO_WORLDS, GAME_WIN_ANTE, MacroSearch,
     SearchConfig, SearchConfigSummary, SearchDecision, SearchMicroSummary, SearchSummary,
-    SuccessiveHalvingConfig, capped_action_indices, capped_actions, fast_micro_config,
-    wilson_lower_bound,
+    SuccessiveHalvingConfig, capped_action_indices, fast_micro_config, wilson_lower_bound,
 };

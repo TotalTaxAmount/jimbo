@@ -13,9 +13,8 @@ use balatro_rs::{
 };
 
 use super::consumables::{
-    best_direct_consumable_t5, best_primary_planet_t5, best_shop_consumable_use_t5,
-    card_keep_value, consumable_keep_value, planet_score, tarot_score, use_reason,
-    worst_sellable_consumable,
+    best_direct_consumable, best_primary_planet, best_shop_consumable_use, card_keep_value,
+    consumable_keep_value, planet_score, tarot_score, use_reason, worst_sellable_consumable,
 };
 use super::evaluation::{COVERAGE_UPGRADE_MARGIN, evaluate_build, projected_coverage_adj};
 use super::jokers::{
@@ -192,11 +191,11 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
             game.shop.packs[candidate.index].effective_cost(game.vouchers.discount_pct()),
             candidate.score
         )),
-        best_direct_consumable_t5(game, luxury),
+        best_direct_consumable(game, luxury),
     );
 
     // 1. Spend held consumables so their slots can be refilled.
-    if let Some(index) = best_shop_consumable_use_t5(game) {
+    if let Some(index) = best_shop_consumable_use(game) {
         let consumable = &game.consumables[index];
         info!(
             "shop: use {} #{} ({}); money {}",
@@ -250,7 +249,7 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
     }
 
     // 4. Focus-hand Planets: cheap, permanent scaling of the hand we play.
-    if let Some((index, value)) = best_primary_planet_t5(game, core)
+    if let Some((index, value)) = best_primary_planet(game, core)
         && let Some(action) = buy_consumable_or_make_room(game, index, value)
     {
         return Some(action);
@@ -301,7 +300,7 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
     }
 
     // 8. Other direct consumables.
-    if let Some((index, value)) = best_direct_consumable_t5(game, luxury)
+    if let Some((index, value)) = best_direct_consumable(game, luxury)
         && let Some(action) = buy_consumable_or_make_room(game, index, value)
     {
         return Some(action);

@@ -179,37 +179,6 @@ fn cap_one_win_keeps_cap_relative_win_and_omits_won_game() {
 }
 
 #[test]
-fn version_four_records_deserialize_without_terminal_labels() {
-    let game = shop_game(10);
-    let mut record = TransitionRecord::new(
-        "run-v4",
-        7,
-        3,
-        MacroObservation::from_game(&game),
-        legal_macro_actions(&game),
-    );
-    record.done = true;
-    record.win = Some(false);
-    record.reward = -1.0;
-    record.final_ante = Some(8);
-    record.end_reason = Some("lose".to_string());
-    record.ante_cap = Some(8);
-    record.won_game = Some(false);
-
-    let mut value = serde_json::to_value(&record).expect("json value");
-    value["schema_version"] = serde_json::json!(4);
-    value.as_object_mut().expect("object").remove("ante_cap");
-    value.as_object_mut().expect("object").remove("won_game");
-
-    let decoded: TransitionRecord = serde_json::from_value(value).expect("v4 record");
-    assert_eq!(decoded.schema_version, 4);
-    assert_eq!(decoded.ante_cap, None);
-    assert_eq!(decoded.won_game, None);
-    assert_eq!(decoded.win, Some(false));
-    assert_eq!(decoded.final_ante, Some(8));
-}
-
-#[test]
 fn transition_round_trips_with_next_observation() {
     let before = shop_game(10);
     let after = hidden_hand_game();
@@ -222,7 +191,7 @@ fn transition_round_trips_with_next_observation() {
     );
     record.next_observation = Some(MacroObservation::from_game(&after));
 
-    let line = record.to_json_line().expect("serialize");
+    let line = serde_json::to_string(&record).expect("serialize");
     let decoded: TransitionRecord = serde_json::from_str(&line).expect("deserialize");
     assert_eq!(decoded, record);
     assert_eq!(decoded.schema_version, SCHEMA_VERSION);
@@ -236,7 +205,7 @@ fn transition_round_trips_with_next_observation() {
 }
 
 #[test]
-fn exploratory_round_trips_and_legacy_records_default_false() {
+fn exploratory_round_trips() {
     let game = shop_game(10);
     let mut record = TransitionRecord::new(
         "run-exploratory",
@@ -248,22 +217,11 @@ fn exploratory_round_trips_and_legacy_records_default_false() {
     record.chosen_action = Some(MacroAction::LeaveShop);
     record.exploratory = true;
 
-    let line = record.to_json_line().expect("serialize");
+    let line = serde_json::to_string(&record).expect("serialize");
     assert!(line.contains("\"exploratory\":true"));
     let decoded: TransitionRecord = serde_json::from_str(&line).expect("deserialize");
     assert!(decoded.exploratory);
     assert_eq!(decoded.schema_version, SCHEMA_VERSION);
-
-    // Version-2 records had no `exploratory` field.
-    let mut legacy: serde_json::Value = serde_json::from_str(&line).expect("json value");
-    legacy["schema_version"] = serde_json::json!(2);
-    legacy
-        .as_object_mut()
-        .expect("object")
-        .remove("exploratory");
-    let legacy: TransitionRecord = serde_json::from_value(legacy).expect("legacy record");
-    assert_eq!(legacy.schema_version, 2);
-    assert!(!legacy.exploratory);
 }
 
 fn sample_search_summary(legal: &[MacroAction], chosen: &MacroAction) -> SearchSummary {
@@ -370,31 +328,10 @@ fn search_summary_round_trips_through_jsonl() {
 }
 
 #[test]
-fn version_three_records_still_deserialize_without_search() {
-    let game = shop_game(10);
-    let record = TransitionRecord::new(
-        "run-v3",
-        3,
-        1,
-        MacroObservation::from_game(&game),
-        legal_macro_actions(&game),
-    );
-    let mut value = serde_json::to_value(&record).expect("json value");
-    assert!(
-        value.get("search").is_none(),
-        "plain heuristic records omit the optional search target"
-    );
-    value["schema_version"] = serde_json::json!(3);
-    let decoded: TransitionRecord = serde_json::from_value(value).expect("v3 record");
-    assert_eq!(decoded.schema_version, 3);
-    assert!(decoded.search.is_none());
-}
-
-#[test]
 fn sample_jsonl_deserializes_with_provenance() {
     let sample = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/transitions_v3_sample.jsonl"
+        "/tests/fixtures/transitions_v5_sample.jsonl"
     ));
     let records: Vec<TransitionRecord> = sample
         .lines()
@@ -404,14 +341,14 @@ fn sample_jsonl_deserializes_with_provenance() {
     assert!(
         records
             .iter()
-            .all(|record| record.schema_version == 3 && record.search.is_none()),
-        "the committed v3 sample must stay readable as a pre-v4 record"
+            .all(|record| record.schema_version == SCHEMA_VERSION && record.search.is_none()),
+        "the committed sample must stay readable as a v5 record"
     );
     assert!(
         records
             .iter()
-            .all(|record| record.ante_cap.is_none() && record.won_game.is_none()),
-        "pre-v5 records must default the terminal v5 labels to None"
+            .any(|record| record.ante_cap.is_some() && record.won_game.is_some()),
+        "the sample's terminal record must carry the v5 labels"
     );
     assert!(
         records

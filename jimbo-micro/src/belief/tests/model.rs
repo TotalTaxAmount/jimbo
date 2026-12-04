@@ -380,32 +380,6 @@ fn from_game_builds_slots_composition_and_boss_context() {
 }
 
 #[test]
-fn unseen_multiset_removes_visible_identities() {
-    let full = vec![
-        card(Value::Ten, Suit::Diamond, 1),
-        card(Value::Ten, Suit::Heart, 2),
-        card(Value::Ten, Suit::Club, 3),
-        card(Value::Nine, Suit::Club, 4),
-    ];
-    let visible = vec![
-        card(Value::Ten, Suit::Diamond, 1000),
-        card(Value::Ten, Suit::Heart, 1001),
-    ];
-    let unseen = unseen_multiset(&full, &visible);
-    assert_eq!(unseen.len(), 2);
-    assert!(
-        unseen
-            .iter()
-            .any(|c| c.value == Value::Ten && c.suit == Suit::Club)
-    );
-    assert!(
-        unseen
-            .iter()
-            .any(|c| c.value == Value::Nine && c.suit == Suit::Club)
-    );
-}
-
-#[test]
 fn accepts_rejects_pattern_length_mismatch() {
     let (hand, hidden, _) = canonical();
     let belief = BeliefHand::from_observation(&hand, &hidden, Vec::new(), BossContext::None)

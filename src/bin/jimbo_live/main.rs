@@ -18,16 +18,15 @@
 //! stops the bridge with an `{"type":"error"}` line instead of guessing.
 
 use std::{
-    fs,
     future::Future,
     io::{self, BufRead, BufReader, BufWriter, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
 use balatro_rs::{
     game::Game,
-    stage::{Blind, End, Stage},
+    stage::{End, Stage},
 };
 use jimbo::{
     balatrobot::{BalatroBot, DEFAULT_HOST},
@@ -36,18 +35,17 @@ use jimbo::{
         live::ExecuteLive,
         macros::{
             LastBlindFeedback, MacroObservation, MicroContext, MicroEstimate, POLICY_ID,
-            legal_action_records, legal_macro_actions, legal_mask, policy_config_hash,
+            legal_action_records, legal_macro_actions, legal_mask, observation::blind_key,
+            policy_config_hash,
         },
         micro::{Action as MicroAction, Micro, Plan},
     },
+    protocol::{Request, read_request_skipping_blank, write_json},
 };
-use serde::Deserialize;
-use serde_json::{Value as JsonValue, json};
+use serde_json::json;
 
 const DEFAULT_PORT: u16 = 12346;
 const DEFAULT_MAX_STEPS: usize = 1000;
-const DEFAULT_CONFIG: &str = "datasets/stage3/bench.yaml";
-const FALLBACK_CONFIG: &str = "bench.yaml";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const USAGE: &str = "\
 jimbo-live [options]
@@ -102,29 +100,6 @@ impl Default for Cli {
     }
 }
 
-/// The YAML surface consumed by the bridge; unknown top-level keys are ignored.
-#[derive(Debug, Default, Deserialize)]
-struct DatasetConfig {
-    #[serde(default)]
-    micro: Option<jimbo::config::MicroConfig>,
-}
-
-/// One external-policy response line.
-#[derive(Debug, Deserialize)]
-struct ClientResponse {
-    #[serde(default)]
-    action_index: Option<usize>,
-    #[serde(default)]
-    probe: Option<Vec<usize>>,
-}
-
-/// A validated client response.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Request {
-    Action(usize),
-    Probe(Vec<usize>),
-}
-
 #[tokio::main]
 async fn main() {
     let _ = pretty_env_logger::try_init();
@@ -145,7 +120,7 @@ async fn main() {
 async fn run_bridge<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), String> {
     let cli = parse_cli()?;
     let config_path = resolve_config_path(&cli);
-    let micro_config = load_micro_config(&config_path)?;
+    let micro_config = jimbo::config::load_micro_config(&config_path)?;
     let micro = Micro::with_config(micro_config);
     let macros = Macro::default();
 
@@ -383,6 +358,7 @@ async fn execute_micro_plan(bot: &BalatroBot, game: &Game, plan: &Plan) -> Resul
 }
 
 /// One non-blind macro decision, owned by Macro (t5) or the external policy.
+#[allow(clippy::too_many_arguments)]
 async fn macro_step<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -424,7 +400,7 @@ async fn macro_step<R: BufRead, W: Write>(
                 }),
             )?;
 
-            match read_request(reader)? {
+            match read_request_skipping_blank(reader)? {
                 Request::Action(index) => legal.get(index).cloned().ok_or_else(|| {
                     format!(
                         "action_index {index} is out of range: {} legal action(s) at step \
@@ -511,14 +487,6 @@ fn end_reason(end: End) -> &'static str {
     }
 }
 
-fn blind_key(blind: Blind) -> &'static str {
-    match blind {
-        Blind::Small => "small",
-        Blind::Big => "big",
-        Blind::Boss => "boss",
-    }
-}
-
 fn micro_action_label(action: &MicroAction) -> String {
     match action {
         MicroAction::Play => "play".to_string(),
@@ -588,48 +556,6 @@ fn validate_indices(indices: &[usize], len: usize, label: &str) -> Result<(), St
     Ok(())
 }
 
-fn write_json<W: Write>(writer: &mut W, value: &JsonValue) -> Result<(), String> {
-    serde_json::to_writer(&mut *writer, value).map_err(|error| format!("write JSON: {error}"))?;
-    writer
-        .write_all(b"\n")
-        .map_err(|error| format!("write newline: {error}"))?;
-    writer
-        .flush()
-        .map_err(|error| format!("flush stdout: {error}"))
-}
-
-fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, String> {
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| format!("read action response: {error}"))?;
-        if read == 0 {
-            return Err("unexpected end of stdin while waiting for an action response".to_string());
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        return parse_request(&line);
-    }
-}
-
-fn parse_request(line: &str) -> Result<Request, String> {
-    let text = line.trim();
-    let response: ClientResponse = serde_json::from_str(text)
-        .map_err(|error| format!("invalid action response {text:?}: {error}"))?;
-    match (response.action_index, response.probe) {
-        (Some(index), None) => Ok(Request::Action(index)),
-        (None, Some(indices)) => Ok(Request::Probe(indices)),
-        (Some(_), Some(_)) => Err(format!(
-            "invalid action response {text:?}: include either action_index or probe, not both"
-        )),
-        (None, None) => Err(format!(
-            "invalid action response {text:?}: include action_index or probe"
-        )),
-    }
-}
-
 fn parse_cli() -> Result<Cli, String> {
     parse_cli_from(std::env::args().skip(1))
 }
@@ -696,27 +622,14 @@ where
 }
 
 fn resolve_config_path(cli: &Cli) -> PathBuf {
-    if let Some(path) = &cli.config {
-        return path.clone();
-    }
-    let dataset = Path::new(DEFAULT_CONFIG);
-    if dataset.is_file() {
-        return dataset.to_path_buf();
-    }
-    PathBuf::from(FALLBACK_CONFIG)
-}
-
-fn load_micro_config(path: &Path) -> Result<jimbo::config::MicroConfig, String> {
-    let source = fs::read_to_string(path)
-        .map_err(|error| format!("read config {}: {error}", path.display()))?;
-    let config: DatasetConfig = serde_yaml_ng::from_str(&source)
-        .map_err(|error| format!("parse config {}: {error}", path.display()))?;
-    Ok(config.micro.unwrap_or_default())
+    jimbo::config::resolve_micro_config_path(cli.config.as_deref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use balatro_rs::stage::Blind;
+    use jimbo::protocol::parse_request;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()

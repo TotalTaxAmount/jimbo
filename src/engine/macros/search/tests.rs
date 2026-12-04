@@ -143,16 +143,18 @@ fn capped_actions_keeps_policy_first_and_truncates() {
         MacroAction::LeaveShop,
         MacroAction::Reroll,
     ];
-    let capped = capped_actions(&legal, Some(&MacroAction::LeaveShop), 2);
-    assert_eq!(
-        capped,
-        vec![MacroAction::LeaveShop, MacroAction::BuyJoker(0)]
-    );
-    assert_eq!(capped_actions(&legal, None, 10), legal);
     assert_eq!(
         capped_action_indices(&legal, Some(&MacroAction::LeaveShop), 2),
         vec![(1, MacroAction::LeaveShop), (0, MacroAction::BuyJoker(0))],
         "the policy action keeps its legal index when moved first"
+    );
+    assert_eq!(
+        capped_action_indices(&legal, None, 10),
+        vec![
+            (0, MacroAction::BuyJoker(0)),
+            (1, MacroAction::LeaveShop),
+            (2, MacroAction::Reroll),
+        ]
     );
 }
 
@@ -454,7 +456,7 @@ fn halving_promotes_the_top_half_and_extends_only_them() {
         .filter(|stats| stats.promoted)
         .collect();
     assert_eq!(promoted.len(), promotion_count_for(&decision, 0.5));
-    assert!(promoted.len() >= 1 && promoted.len() < decision.stats.len());
+    assert!(!promoted.is_empty() && promoted.len() < decision.stats.len());
     for stats in &decision.stats {
         assert_eq!(stats.stage1_trials + stats.stage2_trials, stats.trials);
         assert_eq!(stats.final_antes.len(), stats.trials);

@@ -21,8 +21,9 @@ fn epsilon_one_only_samples_legal_actions_and_covers_exploration_paths() {
 
     for step in 0..512 {
         let mut rng = exploration_rng(0xABBA, "shop-run", step);
-        let action =
-            choose_action(&game, Some(MacroAction::LeaveShop), 1.0, &mut rng).expect("legal");
+        let action = choose_action_labeled(&game, Some(MacroAction::LeaveShop), 1.0, &mut rng)
+            .action
+            .expect("legal");
         assert!(
             legal.contains(&action),
             "sampled an action outside the legal list: {action:?}"
@@ -50,8 +51,9 @@ fn epsilon_one_only_samples_legal_actions_and_covers_exploration_paths() {
     let mut saw_plain_pick = false;
     for step in 0..512 {
         let mut rng = exploration_rng(0xABBA, "pack-run", step);
-        let action =
-            choose_action(&game, Some(MacroAction::SkipPack), 1.0, &mut rng).expect("legal");
+        let action = choose_action_labeled(&game, Some(MacroAction::SkipPack), 1.0, &mut rng)
+            .action
+            .expect("legal");
         assert!(
             legal.contains(&action),
             "sampled an action outside the legal list: {action:?}"
@@ -75,7 +77,9 @@ fn same_seed_and_run_id_reproduce_the_action_sequence() {
         (0..64)
             .map(|step| {
                 let mut rng = exploration_rng(0x5EED, run_id, step);
-                choose_action(&game, Some(MacroAction::LeaveShop), 0.7, &mut rng).expect("legal")
+                choose_action_labeled(&game, Some(MacroAction::LeaveShop), 0.7, &mut rng)
+                    .action
+                    .expect("legal")
             })
             .collect()
     };
@@ -121,7 +125,7 @@ fn disabled_exploration_returns_the_policy_action() {
 
     let mut rng = exploration_rng(1, "run", 0);
     assert_eq!(
-        choose_action(&game, Some(MacroAction::BuyJoker(0)), 0.0, &mut rng),
+        choose_action_labeled(&game, Some(MacroAction::BuyJoker(0)), 0.0, &mut rng).action,
         Some(MacroAction::BuyJoker(0))
     );
 }

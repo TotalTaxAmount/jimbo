@@ -33,7 +33,7 @@ fn sample_context() -> MicroContext {
 fn observation_round_trips_through_json() {
     let game = voucher_shop_game();
     let observation = MacroObservation::from_game(&game);
-    let line = observation.to_json_line().expect("serialize");
+    let line = serde_json::to_string(&observation).expect("serialize");
     let decoded: MacroObservation = serde_json::from_str(&line).expect("deserialize");
     assert_eq!(decoded, observation);
     assert_eq!(observation.schema_version, SCHEMA_VERSION);
@@ -67,7 +67,7 @@ fn observation_v3_round_trips_with_setup_and_micro_context() {
     assert_eq!(last.blind.as_deref(), Some("small"));
     assert!(observation.micro_context.current_blind.is_none());
 
-    let line = observation.to_json_line().expect("serialize");
+    let line = serde_json::to_string(&observation).expect("serialize");
     let decoded: MacroObservation = serde_json::from_str(&line).expect("deserialize");
     assert_eq!(decoded, observation);
     assert_eq!(decoded.deck, "Blue");
@@ -90,26 +90,6 @@ fn version_two_observation_without_setup_defaults_to_red_white() {
     assert_eq!(decoded.schema_version, 2);
     assert_eq!(decoded.deck, "Red");
     assert_eq!(decoded.stake, "White");
-}
-
-#[test]
-fn version_one_observation_without_micro_context_is_empty() {
-    let game = voucher_shop_game();
-    let observation = MacroObservation::from_game_with_context(&game, Some(&sample_context()));
-    let mut value = serde_json::to_value(&observation).expect("json value");
-    value["schema_version"] = serde_json::json!(1);
-    let object = value.as_object_mut().expect("object");
-    object.remove("micro_context");
-    object.remove("deck");
-    object.remove("stake");
-
-    let decoded: MacroObservation = serde_json::from_value(value).expect("v1 observation");
-    assert_eq!(decoded.schema_version, 1);
-    assert_eq!(decoded.deck, "Red");
-    assert_eq!(decoded.stake, "White");
-    assert_eq!(decoded.micro_context, MicroContextObs::default());
-    assert!(decoded.micro_context.last_blind.is_none());
-    assert!(decoded.micro_context.current_blind.is_none());
 }
 
 #[test]
@@ -164,7 +144,7 @@ fn hidden_hand_card_identity_is_absent() {
     assert_ne!(observation.hand[0].rank.as_deref(), Some("two"));
     assert_ne!(observation.hand[0].suit.as_deref(), Some("spade"));
 
-    let line = observation.to_json_line().expect("serialize");
+    let line = serde_json::to_string(&observation).expect("serialize");
     // The hidden Ace of Hearts is the only Ace/Heart in the state.
     assert!(!line.contains("\"ace\""), "leaked rank: {line}");
     assert!(!line.contains("\"heart\""), "leaked suit: {line}");

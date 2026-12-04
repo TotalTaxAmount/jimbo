@@ -146,22 +146,6 @@ pub(crate) fn amber_acorn_game(hand: Vec<Card>, jokers: Vec<Jokers>) -> Game {
     game
 }
 
-pub(crate) fn ambiguous_micro() -> Micro {
-    use jimbo_types::MicroConfig;
-
-    Micro::with_config(MicroConfig {
-        worlds: 8,
-        farm_worlds: 8,
-        search_budget_ms: None,
-        order_budget_ms: None,
-        joint_budget_ms: None,
-        joint_max_evals: Some(200),
-        allow_farming: false,
-        econ_discards: false,
-        ..MicroConfig::default()
-    })
-}
-
 pub(crate) fn hidden_single_card(value: Value) -> Game {
     let mut card = Card::new(value, Suit::Heart);
     card.id = 9001;

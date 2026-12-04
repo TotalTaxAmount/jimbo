@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::macros::search::GAME_WIN_ANTE;
 
 pub struct RunLogging<'a> {
     pub logger: &'a mut TransitionLogger,
@@ -68,10 +69,10 @@ pub(super) fn capture_next_observation(
 /// game win, and a harness step cap is not a game outcome, so both are `None`
 /// and downstream labelers mask the win target.
 pub(crate) fn won_game(final_ante: usize, ante_cap: usize, end: RunEnd) -> Option<bool> {
-    if ante_cap < 8 || end == RunEnd::StepCap {
+    if ante_cap < GAME_WIN_ANTE || end == RunEnd::StepCap {
         return None;
     }
-    Some(final_ante > 8 || (final_ante == 8 && end == RunEnd::Win))
+    Some(final_ante > GAME_WIN_ANTE || (final_ante == GAME_WIN_ANTE && end == RunEnd::Win))
 }
 
 /// Append one record. A no-op when logging is disabled.

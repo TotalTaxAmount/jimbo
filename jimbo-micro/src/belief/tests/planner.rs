@@ -346,7 +346,7 @@ fn ambiguous_hidden_game() -> (Game, BeliefHand) {
 #[test]
 fn belief_p_clear_is_strictly_between_zero_and_one() {
     let (game, belief) = ambiguous_hidden_game();
-    let micro = ambiguous_micro();
+    let micro = joker_micro();
 
     // The deterministic sample must actually contain both identities.
     let seed = micro.world_base_seed(&game);
@@ -414,7 +414,7 @@ fn belief_plan_bypasses_the_sampled_min_score_shortcut() {
         crate::belief::BossContext::None,
     );
 
-    let micro = ambiguous_micro();
+    let micro = joker_micro();
     let seed = micro.world_base_seed(&game);
     let sampled = belief.sample_worlds_seeded(micro.worlds, seed);
     let gold_worlds = sampled
@@ -460,7 +460,7 @@ fn belief_plan_bypasses_the_sampled_min_score_shortcut() {
 #[test]
 fn belief_rollout_worlds_pair_hands_deterministically() {
     let (game, belief) = ambiguous_hidden_game();
-    let micro = ambiguous_micro();
+    let micro = joker_micro();
     let seed = micro.world_base_seed(&game);
     let scoring =
         ScoringWorlds::from_belief(&game, &belief, micro.worlds, seed).expect("belief worlds");

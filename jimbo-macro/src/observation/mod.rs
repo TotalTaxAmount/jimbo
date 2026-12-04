@@ -187,8 +187,8 @@ pub struct MacroObservation {
     pub hidden_joker_count: usize,
 
     // --- Micro planner context (version 2) ------------------------------
-    /// Phase-gated survival feedback from the Micro planner. Empty for
-    /// version-1 records and for stages where it is not meaningful.
+    /// Phase-gated survival feedback from the Micro planner. Empty at stages
+    /// where it is not meaningful.
     #[serde(default)]
     pub micro_context: MicroContextObs,
 }
@@ -430,11 +430,6 @@ impl MacroObservation {
                 .map(|context| context.observation_for(&game.stage))
                 .unwrap_or_default(),
         }
-    }
-
-    /// Compact one-line JSON, suitable for JSONL.
-    pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(self)
     }
 }
 

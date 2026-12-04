@@ -47,8 +47,7 @@ fn parse_boss(value: &str) -> MatrixResult<BossBlind> {
         .trim()
         .to_ascii_lowercase()
         .trim_start_matches("the ")
-        .replace(' ', "_")
-        .replace('-', "_");
+        .replace([' ', '-'], "_");
     BossBlind::iter()
         .find(|boss| {
             let id_token = boss.id().trim_start_matches("bl_");
