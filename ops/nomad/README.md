@@ -152,3 +152,49 @@ The 5k value sweep is complete: 5,000 unique seeds, 360 wins / 4,640 losses,
 
 The last 12 seeds were recovered after the stopped job; the 47 failed
 allocations were duplicate attempts for seeds that had already completed.
+
+## Container migration (phases 1-3)
+
+Prepared:
+
+- `ops/nomad/image/` builds `jimbo-bench:t5.3` with the frozen T5.3 bundle
+  and a Nix bash/coreutils runtime.
+- Dell `nomad-flake/modules/client.nix` enables Docker, allows the `docker`
+  driver, starts a local registry on `10.1.10.111:5000`, and trusts that
+  insecure registry.
+- Desktop `~/nix/nixos/desktop/nomad.nix` enables Docker/Nomad and trusts the
+  Dell registry. `podman.dockerCompat` is disabled to avoid the socket
+  conflict.
+
+The image was built and tested locally:
+
+- `docker load` image: `jimbo-bench:t5.3`
+- seed 1000: 149 records, loss, final ante 4
+
+After reloading Dell and desktop:
+
+```sh
+# Dell
+curl http://10.1.10.111:5000/v2/
+systemctl status docker docker-registry nomad
+
+# desktop
+systemctl status docker nomad
+docker info | grep -A2 'Insecure Registries'
+```
+
+Push the image:
+
+```sh
+# if the laptop Docker daemon trusts the registry
+ops/nomad/image/build.sh /tmp/opencode/jimbo-bundle 10.1.10.111:5000
+
+# otherwise push through an SSH tunnel
+ssh -N -L 5000:10.1.10.111:5000 compute@10.1.10.111 &
+PUSH_REGISTRY=localhost:5000 \
+  ops/nomad/image/build.sh /tmp/opencode/jimbo-bundle 10.1.10.111:5000
+```
+
+Then run a one-seed Docker check on each node before submitting any Docker
+Nomad jobs. The image is `10.1.10.111:5000/jimbo-bench:t5.3` and runs as
+UID/GID 2000.
