@@ -54,7 +54,8 @@ nix shell nixpkgs#python311 nixpkgs#uv
 
 Transitions are JSONL from `bench --mode run --log-transitions`, schema
 `jimbo.macro.transition` **v5** (terminal-only, game-relative win labels; a
-`blind` step may carry `UseConsumable` legal actions), embedding observation
+`blind` step may carry `SellJoker`/`SellConsumable`/`UseConsumable`/
+`ContinueBlind` legal actions), embedding observation
 schema `jimbo.macro.observation` **v2 or v3**. Observation v2 adds a phase-gated
 `micro_context` block with the Micro planner's survival estimates; v3 adds the
 run setup (`deck`/`stake`). Observation v2 loads with an empty context and
@@ -201,9 +202,10 @@ of hidden cards.
 
 ### Action features and Q targets
 
-`jimbo_rl/policy.py` turns one legal action or blind intent into a **50-float**
-feature vector (`ACTION_FEATURE_VERSION = 2`): 16 action-kind one-hots
-(including the Python-only `BlindIntent` pseudo-action), `has_slot`/`slot_norm`,
+`jimbo_rl/policy.py` turns one legal action or blind intent into a **51-float**
+feature vector (`ACTION_FEATURE_VERSION = 3`): 17 action-kind one-hots
+(including the blind-stage `ContinueBlind` control and the Python-only
+`BlindIntent` pseudo-action), `has_slot`/`slot_norm`,
 `has_blind` plus four blind one-hots, `target_count / 8`, eight target slots with
 `present` and `index / 8`, and a fixed 10-float intent block (`has_intent`, the
 Clear/Farm/Dig/Setup one-hots, `play_count / 8`, `discard_count / 8`,
@@ -367,9 +369,11 @@ next section.
 
 ## Closed-loop evaluation
 
-`jimbo-env` owns a full run, including every blind stage, and prints one
-compact JSON object per line. The Python evaluator only chooses non-blind macro
-actions; no blind actions are sent by Python. Build the binary once from the
+`jimbo-env` owns a full run and prints one compact JSON object per line. At a
+blind entry it sends a normal `stage="blind"` decision with Joker-sale,
+consumable-use, and final `ContinueBlind` legal actions; the Python evaluator
+chooses one. `ContinueBlind` hands the blind step to Micro, while a sale or
+consumable use is applied before Micro continues. Build the binary once from the
 repository root:
 
 ```sh
@@ -425,10 +429,10 @@ no implicit default checkpoint paths.
 The checkpoint is an entity-transformer checkpoint with its vocabulary. It is
 loaded once, kept in eval mode, and used for every seed.
 
-Value mode probes every legal action on a cloned state. At each external
-decision it sends `{"probe":[...legal action positions...]}` and reads one
-`probes` response, then sends the chosen `{"action_index":N}`. Each probe is
-scored as follows:
+Value mode probes every legal action on a cloned state, including blind-stage
+sale/`ContinueBlind` actions. At each external decision it sends
+`{"probe":[...legal action positions...]}` and reads one `probes` response, then
+sends the chosen `{"action_index":N}`. Each probe is scored as follows:
 
 - terminal: `win`/`lose` score `p_win = 1.0`/`0.0` with depth `final_ante`;
   `step_cap` is a harness stop, not a game win, so it scores `p_win = 0.0`.
@@ -519,9 +523,10 @@ construction. The PyTorch tests cover the entity tokenizer/transformer,
 value+Q loss and masking, value/Q metrics and calibration, checkpoints,
 `test_train_entity.py` training/evaluation paths, and closed-loop action
 selection. `test_closed_loop.py` covers aggregate metrics, the `jimbo-env` line
-protocol with a fake process, entity value lookahead via probes, direct entity
-Q scoring and selection, explicit-checkpoint requirements, and the probe-free Q
-round trip. `test_online_rl.py` and `test_live_loop.py` cover the online-RL and
+protocol with a fake process, blind-stage sale/`ContinueBlind` decisions,
+entity value lookahead via probes, direct entity Q scoring and selection,
+explicit-checkpoint requirements, and the probe-free Q round trip.
+`test_online_rl.py` and `test_live_loop.py` cover the online-RL and
 live-serving paths.
 
 ## Compatibility and limitations
@@ -529,11 +534,12 @@ live-serving paths.
 - Transition schema v5 is accepted; observation schema v2 and v3 are accepted.
   Other versions are rejected with a line-numbered error. Terminal records
   carry the game-relative `won_game` and its `ante_cap`. A `blind` step may
-  carry non-empty `legal_actions`, but every entry must be a `UseConsumable`
-  action (Macro may spend an in-hand Tarot/Spectral before Micro acts); other
-  blind macro actions are rejected. Observation v2 records have no
-  `micro_context`/setup fields, so their `micro` feature block is zero and they
-  default to a Red/White setup.
+  carry non-empty `legal_actions` containing `SellJoker`, `SellConsumable`,
+  `UseConsumable`, and/or the final `ContinueBlind` control. `ContinueBlind`
+  hands the blind to Micro; a sale or consumable use is a macro action before
+  Micro acts. Other blind macro actions are rejected. Observation v2 records
+  have no `micro_context`/setup fields, so their `micro` feature block is zero
+  and they default to a Red/White setup.
 - Depth targets cover terminal antes 1..38, so early losses keep their exact
   ante instead of collapsing onto ante 7; `depth_label_exact` records the rare
   clamped cases (antes outside 1..38).

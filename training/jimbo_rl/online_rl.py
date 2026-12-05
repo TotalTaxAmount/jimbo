@@ -144,7 +144,7 @@ class ResumeState:
 
 @dataclass(frozen=True)
 class Transition:
-    """One non-blind macro decision and its successor.
+    """One macro decision (including blind sale/continue) and its successor.
 
     ``action_index`` is positional in the decision's ``legal_actions`` list,
     exactly the value sent back to ``jimbo-env``. ``action_mask`` marks the

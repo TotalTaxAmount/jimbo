@@ -199,16 +199,52 @@ class FixtureTestCase(unittest.TestCase):
             {"UseConsumable": {"index": 0, "targets": [0, 1]}},
         )
 
-    def test_blind_rejects_non_consumable_legal_actions(self) -> None:
+    def test_blind_accepts_sell_and_continue_legal_actions(self) -> None:
+        raw = self._blind_with_legal_actions(
+            [
+                {
+                    "index": 0,
+                    "key": "sell_joker:1",
+                    "action": {"SellJoker": 1},
+                },
+                {
+                    "index": 1,
+                    "key": "sell_consumable:0",
+                    "action": {"SellConsumable": 0},
+                },
+                {
+                    "index": 2,
+                    "key": "use_consumable:0:[0]",
+                    "action": {"UseConsumable": {"index": 0, "targets": [0]}},
+                },
+                {
+                    "index": 3,
+                    "key": "continue_blind",
+                    "action": "ContinueBlind",
+                },
+            ]
+        )
+        raw["chosen_action_index"] = 3
+        raw["chosen_action"] = "ContinueBlind"
+
+        record = validate_transition(raw)
+        self.assertEqual(record.stage, "blind")
+        self.assertEqual(len(record.legal_actions), 4)
+        self.assertEqual(record.chosen_action_index, 3)
+        self.assertEqual(record.chosen_action, "ContinueBlind")
+
+    def test_blind_rejects_other_legal_actions(self) -> None:
         for action in (
             "Reroll",
             {"BuyJoker": 0},
             {"PickPackCard": {"index": 0, "targets": []}},
+            {"SellJoker": -1},
+            {"ContinueBlind": {"unexpected": True}},
         ):
             raw = self._blind_with_legal_actions(
                 [{"index": 0, "key": "other", "action": action}]
             )
-            with self.assertRaisesRegex(SchemaError, "UseConsumable"):
+            with self.assertRaisesRegex(SchemaError, "SellJoker"):
                 validate_transition(raw)
 
     def test_build_runs_attaches_terminal_labels(self) -> None:

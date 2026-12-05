@@ -7,11 +7,13 @@ game-relative win label that is independent of the configured ante cap. Each
 record embeds a ``jimbo.macro.observation`` v2 or v3 object before the action
 and, for real steps, another one after it.
 
-Version 5 also extends the ``blind`` stage semantics: a Micro-owned blind step
-may carry non-empty ``legal_actions``, but only ``UseConsumable`` entries. Macro
-can spend an in-hand Tarot/Spectral on its own targets before Micro acts, and
-that macro step is logged like any other transition. All other macro actions are
-still rejected at ``blind``.
+Version 5 also extends the ``blind`` stage semantics: a blind step may carry a
+macro-owned decision before Micro plays. Its ``legal_actions`` may contain
+``SellJoker`` inventory sales, ``SellConsumable`` when the simulator exposes
+them, ``UseConsumable`` target sets for in-hand Tarots/Spectrals, and the unit
+``ContinueBlind`` control action that hands the blind step back to Micro.
+Records with no legal actions (Micro-owned steps from older logs) remain valid.
+Other macro actions are still rejected at ``blind``.
 
 This module deliberately uses only the standard library. It validates the
 parts the supervised pipeline relies on and enforces the hidden-information
@@ -787,6 +789,38 @@ def _is_use_consumable_action(value: Any) -> bool:
     return False
 
 
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def is_blind_macro_action(value: Any) -> bool:
+    """True for a macro action legal at the ``blind`` stage.
+
+    The Rust enum is externally tagged. ``ContinueBlind`` is a unit variant, so
+    it arrives as the bare string ``"ContinueBlind"`` (the explicit
+    ``{"ContinueBlind": null}`` form is accepted too). ``SellJoker`` and
+    ``SellConsumable`` carry a non-negative inventory index, and
+    ``UseConsumable`` carries ``{"index": N, "targets": [...]}``. A
+    legal-action record wraps any of these under ``action``.
+    """
+
+    if isinstance(value, str):
+        return value == "ContinueBlind"
+    if not isinstance(value, Mapping):
+        return False
+    if "action" in value:
+        return is_blind_macro_action(value["action"])
+    if "ContinueBlind" in value:
+        return value["ContinueBlind"] in (None, {})
+    if "SellJoker" in value:
+        return _is_non_negative_int(value["SellJoker"])
+    if "SellConsumable" in value:
+        return _is_non_negative_int(value["SellConsumable"])
+    if "UseConsumable" in value:
+        return _is_use_consumable_action(value)
+    return False
+
+
 def _validate_legal_actions(actions: Any, legal_mask: Any, stage: str, path: str) -> None:
     items = _require_sequence(actions, f"{path}.legal_actions")
     mask = _require_sequence(legal_mask, f"{path}.legal_mask")
@@ -811,10 +845,11 @@ def _validate_legal_actions(actions: Any, legal_mask: Any, stage: str, path: str
 
     if stage == "blind" and items:
         for position, action in enumerate(items):
-            if not _is_use_consumable_action(action):
+            if not is_blind_macro_action(action):
                 _fail(
                     f"{path}.legal_actions[{position}]",
-                    "blind (micro) steps may only list UseConsumable macro actions",
+                    "blind-stage legal actions must be SellJoker, "
+                    "SellConsumable, UseConsumable, or ContinueBlind",
                 )
 
 
@@ -1005,6 +1040,7 @@ __all__ = [
     "TransitionRecord",
     "ante_to_index",
     "index_to_ante",
+    "is_blind_macro_action",
     "iter_jsonl",
     "load_jsonl",
     "validate_observation",

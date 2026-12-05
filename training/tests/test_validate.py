@@ -55,6 +55,37 @@ class DatasetValidationTest(unittest.TestCase):
         )
         self.assertTrue(any("chosen_action does not match" in error for error in report.errors))
 
+    def test_blind_sell_and_continue_actions_are_allowed(self) -> None:
+        records = _records()
+        blind = next(
+            record
+            for record in records
+            if record.stage == "blind" and not record.done
+        )
+        legal_actions = (
+            {
+                "index": 0,
+                "key": "sell_joker:0",
+                "action": {"SellJoker": 0},
+            },
+            {
+                "index": 1,
+                "key": "continue_blind",
+                "action": "ContinueBlind",
+            },
+        )
+        updated = replace(
+            blind,
+            legal_actions=legal_actions,
+            legal_mask=(1, 1),
+            chosen_action_index=1,
+            chosen_action="ContinueBlind",
+        )
+        report = validate_records(
+            [updated if record is blind else record for record in records]
+        )
+        self.assertEqual(report.errors, [])
+
     def test_won_game_must_match_terminal(self) -> None:
         records = _records()
         terminal = next(record for record in records if record.done)

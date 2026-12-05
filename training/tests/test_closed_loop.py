@@ -142,7 +142,7 @@ class ChooseActionTest(unittest.TestCase):
         }
         features = encode_action(entry)
         self.assertEqual(len(features), ACTION_FEATURE_DIM)
-        self.assertEqual(ACTION_FEATURE_DIM, 50)
+        self.assertEqual(ACTION_FEATURE_DIM, 51)
         self.assertTrue(all(math.isfinite(value) for value in features))
 
 
@@ -413,6 +413,41 @@ class QScoringTest(unittest.TestCase):
 
         # The illegitimate middle action scored best but is excluded.
         self.assertEqual([score.action_index for score in scores], [0, 2])
+        self.assertEqual(model.scored_actions, 3)
+
+    def test_blind_decisions_score_sell_use_and_continue_actions(self) -> None:
+        uniform = [0.0] * DEPTH_BINS
+        model = _FakeQModel([0.0, 0.5, 2.0], [uniform, uniform, uniform])
+        decision: dict[str, object] = {
+            "step": 0,
+            "stage": "blind",
+            "ante": 1,
+            "observation": {},
+            "legal_actions": [
+                {"index": 0, "key": "sell_joker:0", "action": {"SellJoker": 0}},
+                {
+                    "index": 1,
+                    "key": "use_consumable:0:[0]",
+                    "action": {
+                        "UseConsumable": {"index": 0, "targets": [0]}
+                    },
+                },
+                {"index": 2, "key": "continue_blind", "action": "ContinueBlind"},
+            ],
+            "legal_mask": [1, 1, 1],
+        }
+
+        scores = _score_q_decision(
+            model,  # type: ignore[arg-type]
+            decision,
+            torch.device("cpu"),
+        )
+
+        self.assertEqual(
+            [score.key for score in scores],
+            ["sell_joker:0", "use_consumable:0:[0]", "continue_blind"],
+        )
+        self.assertEqual(choose_q_action(scores), 2)
         self.assertEqual(model.scored_actions, 3)
 
     def test_action_feature_dimension_mismatch_is_rejected(self) -> None:
@@ -1003,6 +1038,46 @@ sys.exit(0)
 '''
 
 
+_FAKE_BLIND_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    emit({"type": "error", "message": message})
+    sys.exit(1)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "blind",
+    "ante": 1,
+    "observation": {},
+    "legal_actions": [
+        {"index": 0, "key": "sell_joker:0", "action": {"SellJoker": 0}},
+        {"index": 1, "key": "use_consumable:0:[0]",
+         "action": {"UseConsumable": {"index": 0, "targets": [0]}}},
+        {"index": 2, "key": "continue_blind", "action": "ContinueBlind"},
+    ],
+    "legal_mask": [1, 1, 1],
+    "micro_context": {},
+})
+request = json.loads(sys.stdin.readline())
+if request != {"action_index": 2}:
+    fail("unexpected blind response: %r" % (request,))
+emit({"type": "done", "win": True, "final_ante": 2,
+      "end_reason": "win", "steps": 1})
+'''
+
+
 _FAKE_Q_ENV = r'''
 import json
 import sys
@@ -1183,6 +1258,54 @@ class ProtocolTest(unittest.TestCase):
                     "steps": 1,
                 },
             )
+
+    def test_blind_decision_is_offered_to_the_external_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            script = self._write_script(
+                directory, "fake-blind-env", _FAKE_BLIND_ENV
+            )
+            config = directory / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+
+            seen: list[tuple[str, list[str]]] = []
+
+            def select_action(decision: dict[str, object]) -> int:
+                legal = decision["legal_actions"]
+                assert isinstance(legal, list)
+                seen.append(
+                    (
+                        str(decision["stage"]),
+                        [str(entry["key"]) for entry in legal],
+                    )
+                )
+                return len(legal) - 1
+
+            episode = run_episode(
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=4,
+                fixture=None,
+                select_action=select_action,
+            )
+
+            self.assertEqual(
+                seen,
+                [
+                    (
+                        "blind",
+                        [
+                            "sell_joker:0",
+                            "use_consumable:0:[0]",
+                            "continue_blind",
+                        ],
+                    )
+                ],
+            )
+            self.assertTrue(episode["win"])
+            self.assertEqual(episode["end_reason"], "win")
 
     def test_q_mode_chooses_without_a_probe_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

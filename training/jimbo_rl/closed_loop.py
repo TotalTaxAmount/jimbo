@@ -1,7 +1,7 @@
 """Closed-loop evaluation of macro policies against ``jimbo-env``.
 
 ``jimbo-env`` owns the run loop and Micro. In ``external`` mode it blocks on
-stdin once per non-blind macro decision and prints one compact JSON object per
+stdin at every macro-owned decision and prints one compact JSON object per
 stdout line. This module drives that protocol for three policies:
 
 - ``heuristic``: spawn the binary with ``--policy heuristic`` and only collect
@@ -14,7 +14,10 @@ stdout line. This module drives that protocol for three policies:
   choose one action. No probe is sent; the decision already carries every legal
   action.
 
-Blind stages never reach the external policy, so no blind actions are sent.
+At a blind entry the env sends a normal ``stage="blind"`` decision whose legal
+actions are Joker sales, consumable uses, and the final ``ContinueBlind``
+control. Choosing ``ContinueBlind`` hands the blind step to Micro; choosing a
+sale or consumable applies that macro action before Micro continues.
 ``--policy value`` and ``--policy q`` both require an explicit ``--checkpoint``
 holding an entity-transformer model and vocabulary.
 
@@ -1102,11 +1105,6 @@ def _drive_episode(
                     "jimbo-env asked for an external action while running "
                     "the heuristic policy"
                 )
-            if message.get("stage") == "blind":
-                raise EpisodeFailure(
-                    "jimbo-env asked for an external blind decision; "
-                    "Micro must own blind stages"
-                )
             legal = message.get("legal_actions")
             if (
                 not isinstance(legal, Sequence)
@@ -1195,9 +1193,10 @@ def run_episode(
 
     ``select_action`` is ``None`` for ``--policy heuristic``. Otherwise the
     binary runs in external mode and the callback returns a positional legal
-    action index for every non-blind decision. With ``supports_probes`` the
-    callback also receives a probe request function and may ask the env to
-    evaluate cloned next states before choosing.
+    action index for every macro decision, including blind-stage sale or
+    ``ContinueBlind`` decisions. With ``supports_probes`` the callback also
+    receives a probe request function and may ask the env to evaluate cloned
+    next states before choosing.
 
     ``deck`` and ``stake`` are passed straight through to ``jimbo-env`` for
     generated runs and ignored with ``fixture``, which carries its own setup.

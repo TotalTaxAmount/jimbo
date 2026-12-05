@@ -1,8 +1,9 @@
 """Action features and counterfactual Q targets for the entity transformer.
 
 This module is intentionally standard-library only. It turns one legal macro
-action (or one blind intent pseudo-action) into a stable, finite feature vector
-and turns search stats into per-action Q targets.
+action (including the blind-stage sale/continue controls, or one blind intent
+pseudo-action) into a stable, finite feature vector and turns search stats into
+per-action Q targets.
 
 Action features contain only action structure: the action kind, a small slot
 index, a blind bucket, up to :data:`MAX_ACTION_TARGETS` target indices, and the
@@ -26,9 +27,9 @@ from .schema import DEPTH_BINS, DEPTH_MIN_ANTE
 
 # Version of the deterministic action feature layout. Bump this whenever
 # ACTION_FEATURE_NAMES changes meaning or order.
-ACTION_FEATURE_VERSION = 2
+ACTION_FEATURE_VERSION = 3
 
-# Order is part of the feature schema. The first 15 entries mirror the kind
+# Order is part of the feature schema. The first 16 entries mirror the kind
 # names emitted by the Rust ``MacroAction`` serde representation. The final
 # ``BlindIntent`` entry is a Python-only pseudo-action used for behavior
 # cloning of Micro's serialized intent.
@@ -48,6 +49,7 @@ ACTION_KINDS: tuple[str, ...] = (
     "PickPackCard",
     "SkipPack",
     "CashOut",
+    "ContinueBlind",
     "BlindIntent",
 )
 
@@ -55,7 +57,9 @@ ACTION_KINDS: tuple[str, ...] = (
 # the intent one-hot block.
 INTENT_KINDS: tuple[str, ...] = ("Clear", "Farm", "Dig", "Setup")
 
-UNIT_ACTION_KINDS = frozenset({"CashOut", "Reroll", "LeaveShop", "SkipPack"})
+UNIT_ACTION_KINDS = frozenset(
+    {"CashOut", "Reroll", "LeaveShop", "SkipPack", "ContinueBlind"}
+)
 BLIND_ACTION_KINDS = frozenset({"SelectBlind", "SkipBlind"})
 SLOT_ACTION_KINDS = frozenset(
     {
@@ -312,7 +316,8 @@ def encode_action(
     """Encode one action or blind intent into a fixed-size finite vector.
 
     ``record`` may be a legal-action entry with an ``action`` field, a raw
-    transition record, a bare serialized macro action, or a bare serialized
+    transition record, a bare serialized macro action (including blind-stage
+    ``SellJoker``/``SellConsumable``/``ContinueBlind``), or a bare serialized
     ``BlindIntent`` (``"Clear"`` or ``{"Farm": ...}``). Malformed intents still
     set the ``BlindIntent`` kind but leave the intent parameter block zeroed.
     Unknown or malformed non-intent shapes produce an all-zero vector.

@@ -35,6 +35,7 @@ from .schema import (
     END_REASON_WIN,
     TRANSITION_SCHEMA_VERSION,
     TransitionRecord,
+    is_blind_macro_action,
     load_jsonl,
 )
 
@@ -326,12 +327,13 @@ def _check_record(
                     f"{prefix}: chosen_action does not match legal action {index} "
                     f"({record.chosen_action!r} != {expected!r})"
                 )
-            if record.stage == "blind":
-                chosen = record.chosen_action
-                if not isinstance(chosen, Mapping) or "UseConsumable" not in chosen:
-                    errors.append(
-                        f"{prefix}: blind stage may only execute UseConsumable macro actions"
-                    )
+            if record.stage == "blind" and not is_blind_macro_action(
+                record.chosen_action
+            ):
+                errors.append(
+                    f"{prefix}: blind stage may only execute SellJoker, "
+                    "SellConsumable, UseConsumable, or ContinueBlind macro actions"
+                )
 
     # A chosen action must be a member of the legal list by identity, not only
     # by index. This catches stale indices and target-order mismatches.

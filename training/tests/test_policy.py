@@ -77,11 +77,12 @@ def _record(
 
 class ActionFeatureTestCase(unittest.TestCase):
     def test_feature_manifest_is_consistent(self) -> None:
-        self.assertEqual(ACTION_FEATURE_VERSION, 2)
+        self.assertEqual(ACTION_FEATURE_VERSION, 3)
         self.assertEqual(ACTION_FEATURE_DIM, len(ACTION_FEATURE_NAMES))
-        self.assertEqual(ACTION_FEATURE_DIM, 50)
+        self.assertEqual(ACTION_FEATURE_DIM, 51)
         self.assertEqual(len(set(ACTION_FEATURE_NAMES)), ACTION_FEATURE_DIM)
-        self.assertEqual(len(ACTION_KINDS), 16)
+        self.assertEqual(len(ACTION_KINDS), 17)
+        self.assertEqual(ACTION_KINDS[-2:], ("ContinueBlind", "BlindIntent"))
         self.assertEqual(len(INTENT_FEATURE_NAMES), 10)
         self.assertEqual(INTENT_KINDS, ("Clear", "Farm", "Dig", "Setup"))
         self.assertEqual(MAX_ACTION_TARGETS, 8)
@@ -91,7 +92,7 @@ class ActionFeatureTestCase(unittest.TestCase):
         self.assertEqual(len(ACTION_FEATURE_NAMES), len(features))
 
     def test_unit_variant_encodes_only_the_kind(self) -> None:
-        for kind in ("CashOut", "Reroll", "LeaveShop", "SkipPack"):
+        for kind in ("CashOut", "Reroll", "LeaveShop", "SkipPack", "ContinueBlind"):
             with self.subTest(kind=kind):
                 features = encode_action({"action": kind})
                 self.assertEqual(features[ACTION_KINDS.index(kind)], 1.0)
@@ -100,6 +101,31 @@ class ActionFeatureTestCase(unittest.TestCase):
                 self.assertEqual(_at(features, "blind/has_blind"), 0.0)
                 self.assertEqual(_at(features, "targets/target_count"), 0.0)
                 self.assertEqual(sum(features[len(ACTION_KINDS) :]), 0.0)
+
+    def test_continue_blind_round_trips_bare_and_wrapped(self) -> None:
+        wrapped = encode_action({"action": "ContinueBlind"})
+        bare = encode_action("ContinueBlind")
+        null_payload = encode_action({"action": {"ContinueBlind": None}})
+
+        self.assertEqual(wrapped, bare)
+        self.assertEqual(wrapped, null_payload)
+        self.assertEqual(wrapped[ACTION_KINDS.index("ContinueBlind")], 1.0)
+        self.assertEqual(wrapped[ACTION_KINDS.index("BlindIntent")], 0.0)
+
+    def test_blind_stage_sell_joker_encodes_slot_only(self) -> None:
+        features = encode_action(
+            {"action": {"SellJoker": 2}},
+            stage="blind",
+            observation={"stage": "blind"},
+        )
+        self.assertEqual(features[ACTION_KINDS.index("SellJoker")], 1.0)
+        self.assertEqual(_at(features, "slot/has_slot"), 1.0)
+        self.assertEqual(_at(features, "slot/slot_norm"), 2.0 / 8.0)
+        self.assertEqual(_at(features, "blind/has_blind"), 0.0)
+        self.assertEqual(_at(features, "targets/target_count"), 0.0)
+        # The stage must not change the encoded structure; the index is the
+        # only Joker information, never an identity or hidden-state field.
+        self.assertEqual(features, encode_action({"action": {"SellJoker": 2}}))
 
     def test_tuple_variant_encodes_slot(self) -> None:
         features = encode_action({"action": {"BuyJoker": 3}})
