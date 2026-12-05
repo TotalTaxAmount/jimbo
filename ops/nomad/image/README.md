@@ -16,10 +16,11 @@ chmod +x ops/nomad/image/build.sh
 ops/nomad/image/build.sh /tmp/opencode/jimbo-bundle 10.1.10.111:5000
 ```
 
-The image tag is:
+The default image tag is `t5.3`. Pass a new tag as the third argument when the
+bench binary changes:
 
-```text
-jimbo-bench:t5.3
+```sh
+ops/nomad/image/build.sh /tmp/opencode/jimbo-bundle 10.1.10.111:5000 t5.3-microfix-20261205
 ```
 
 Test it locally:

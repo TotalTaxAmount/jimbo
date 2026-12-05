@@ -216,3 +216,23 @@ Dell and one on the desktop:
 The image was pulled from `10.1.10.111:5000/jimbo-bench:t5.3`, the host volume
 mounted at `/data`, and the container ran as UID/GID 2000. No large Q job was
 started.
+
+## Q-search campaign (2026-12-05)
+
+`ops/nomad/search-300.hcl` is running 300 winning runs (240 train / 30 val /
+30 test) with the Micro-fix image:
+
+```text
+10.1.10.111:5000/jimbo-bench:t5.3-microfix-20261205
+```
+
+Each allocation uses 4 cores and runs:
+
+```text
+--search-shadow --search-fast --search-hard-only
+--search-rollouts 4 --search-extra-rollouts 4
+--search-keep-fraction 0.5 --search-actions 4
+```
+
+Pilot seed 10026 produced 320 records, 130 Q states, 464 Q actions, and 2,768
+trials. Output goes to `/data/jimbo/t5_5k/search/` on each node.

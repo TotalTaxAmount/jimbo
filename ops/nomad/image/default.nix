@@ -1,6 +1,7 @@
 {
   pkgs ? import <nixpkgs> { },
   bundle ? ./bundle,
+  tag ? "t5.3",
 }:
 
 let
@@ -25,7 +26,7 @@ let
 
   image = pkgs.dockerTools.buildLayeredImage {
     name = "jimbo-bench";
-    tag = "t5.3";
+    inherit tag;
     contents = [ runtimeEnv ];
     extraCommands = ''
       mkdir -p opt/jimbo
