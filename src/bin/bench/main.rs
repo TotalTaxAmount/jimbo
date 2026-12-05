@@ -302,7 +302,7 @@ fn config_fingerprint(path: &Path, cli_debug: &str, micro_debug: &str) -> u64 {
     hash
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     #[cfg(feature = "micro-profile")]
     let _profile_guard = profile_report::install();
