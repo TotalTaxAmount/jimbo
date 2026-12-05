@@ -56,6 +56,12 @@ curl http://10.1.10.111:5000/v2/
 
 # on the laptop (Docker daemon must trust 10.1.10.111:5000 as insecure)
 ops/nomad/image/build.sh /tmp/opencode/jimbo-bundle 10.1.10.111:5000
+
+# If the laptop Docker daemon does not trust the insecure registry, tunnel
+# localhost:5000 to the Dell registry and push through the tunnel:
+ssh -N -L 5000:10.1.10.111:5000 compute@10.1.10.111 &
+PUSH_REGISTRY=localhost:5000 \
+  ops/nomad/image/build.sh /tmp/opencode/jimbo-bundle 10.1.10.111:5000
 ```
 
 Nomad job image:
