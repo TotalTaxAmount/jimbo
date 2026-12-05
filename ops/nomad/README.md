@@ -121,3 +121,25 @@ prints the same summary to the allocation log.
   job submission and a read-only token for status checks.
 - The temporary HTTP server and temporary firewall opening used to install the
   bundle were stopped.
+
+## Continuation after the stopped main job
+
+`t5-value-main` was stopped after 2,183 unique seeds completed. The 47 failed
+allocations were duplicate attempts for seeds that also completed successfully,
+so they are not missing data.
+
+`value-main2.hcl` runs only the remaining **2,717** seeds, 12,283-14,999. It
+uses the Nix buildEnv profile:
+
+```text
+/data/jimbo/bundle/env/bin/bash
+```
+
+and therefore works on both the Dell and desktop. It is **not submitted**:
+
+```sh
+python3 ops/nomad/submit.py ops/nomad/value-main2.hcl
+```
+
+or paste the file into the Nomad Web UI. After it completes, run
+`ops/nomad/summary.hcl`; it should report 5,000 files, 0 errors.
