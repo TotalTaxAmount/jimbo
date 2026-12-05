@@ -198,3 +198,15 @@ PUSH_REGISTRY=localhost:5000 \
 Then run a one-seed Docker check on each node before submitting any Docker
 Nomad jobs. The image is `10.1.10.111:5000/jimbo-bench:t5.3` and runs as
 UID/GID 2000.
+
+## Container smoke result
+
+`ops/nomad/container-smoke.hcl` ran one seed through the Docker driver on the
+Dell and one on the desktop:
+
+- Dell: 149 records, loss, final ante 4, 320 s
+- desktop: 149 records, loss, final ante 4, 122 s
+
+The image was pulled from `10.1.10.111:5000/jimbo-bench:t5.3`, the host volume
+mounted at `/data`, and the container ran as UID/GID 2000. No large Q job was
+started.
