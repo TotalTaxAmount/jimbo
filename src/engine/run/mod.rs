@@ -60,6 +60,16 @@ pub(crate) use logging::won_game;
 
 use driver::play_run_inner;
 
+/// Periodic per-run progress output.
+#[derive(Debug, Clone)]
+pub struct RunProgress {
+    /// Print after every `every` completed steps. Values below one are treated
+    /// as one.
+    pub every: usize,
+    /// Prefix identifying the run in each line.
+    pub label: String,
+}
+
 /// Hard limits for one simulated run.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -72,6 +82,8 @@ pub struct RunConfig {
     pub max_blind_steps: usize,
     /// Optional one-shot debug capture of the full game before a macro action.
     pub capture: Option<Arc<DecisionCapture>>,
+    /// Optional periodic progress lines written to stderr.
+    pub progress: Option<RunProgress>,
 }
 
 /// One-shot full-state snapshot for reproducing a macro decision.
@@ -144,6 +156,7 @@ impl RunConfig {
                 .saturating_mul(200),
             max_blind_steps: 200,
             capture: None,
+            progress: None,
         }
     }
 }

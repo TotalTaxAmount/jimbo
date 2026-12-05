@@ -258,11 +258,23 @@ resources {
 RAYON_NUM_THREADS = "2"
 ```
 
-The image is `t5.3-tokio1-20261205`, whose bench binary uses
-`#[tokio::main(flavor = "current_thread")]`. A local container test showed
-three threads total (one Tokio, two Rayon) instead of the previous 29. With
-all core reservations removed, this allows about eight searches on the Dell
-and twelve on the desktop without oversubscribing either host.
+The image is `t5.3-progress-20261205`, whose bench binary uses
+`#[tokio::main(flavor = "current_thread")]` and supports per-run progress.
+A local container test showed three threads total (one Tokio, two Rayon)
+instead of the previous 29. With all core reservations removed, this allows
+about eight searches on the Dell and twelve on the desktop without
+oversubscribing either host.
+
+Each allocation passes `--progress-every 10`, so its Docker log contains lines
+like:
+
+```text
+progress run=run-12697 seed=12697 steps=20 records=20 ante=2 stage=shop money=$14 qstates=4 qactions=12 trials=96 elapsed=123.4s
+```
+
+The line is written to stderr and also prints at least once every 60 seconds
+when steps are slow. `records` counts transition-log lines for that run, while
+`qstates`, `qactions`, and `trials` show the Q-search work done so far.
 
 ## Q-search progress
 
@@ -282,6 +294,7 @@ running job. Example output:
 search 138/300 done | live=46 | records=34698 (live 763) | qstates=11193 (live 220) | wins=70 losses=68 mean_ante=7.17 | alloc running=46 pending=0 failed=0
 ```
 
-The old fixed-core job left 8 allocations marked complete with no output file.
-Three of those seeds are in the continuation; five still need a small recovery
-batch before the mixed corpus is built.
+The old attempts left 161 seeds without a completed output file, including the
+23 Dell allocations falsely marked complete after exit 143 and the five earlier
+false completions. All 161 are covered by `search-300c.hcl`; no separate
+recovery batch is needed.

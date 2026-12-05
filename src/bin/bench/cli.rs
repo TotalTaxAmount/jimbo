@@ -27,6 +27,7 @@ pub(super) struct Cli {
     pub(super) replay: Option<PathBuf>,
     pub(super) replay_mismatch: Option<Option<PathBuf>>,
     pub(super) log_transitions: Option<PathBuf>,
+    pub(super) progress_every: Option<usize>,
     pub(super) save_decision_fixture: Option<PathBuf>,
     pub(super) save_decision_step: Option<usize>,
     pub(super) save_decision_run: Option<String>,
@@ -83,6 +84,9 @@ bench [options]
   --replay-mismatch [file]     replay a live shadow mismatch capture
   --log-transitions <path>     with --mode run: append macro/observation/
                                legal-action transition records as JSONL
+  --progress-every <n>         with --mode run: print one progress line every
+                               n steps (seed/run, records, ante, stage,
+                               money, Q states/actions/trials, elapsed)
   --save-decision-fixture <path>
                                with --mode run: write a full-state fixture
                                before the action at --save-decision-step
@@ -219,6 +223,18 @@ where
                     Some(PathBuf::from(args.next().ok_or_else(|| {
                         "--log-transitions needs a file".to_string()
                     })?));
+            }
+            "--progress-every" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--progress-every needs a value".to_string())?;
+                let every: usize = value
+                    .parse()
+                    .map_err(|_| format!("--progress-every must be a number, got {value}"))?;
+                if every == 0 {
+                    return Err("--progress-every must be at least 1".to_string());
+                }
+                cli.progress_every = Some(every);
             }
             "--save-decision-fixture" => {
                 cli.save_decision_fixture =

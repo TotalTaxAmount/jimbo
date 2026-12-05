@@ -57,6 +57,7 @@ pub(super) struct BenchConfig {
     pub(super) deep: bool,
     pub(super) quick: bool,
     pub(super) determinism_every: usize,
+    pub(super) progress_every: usize,
     pub(super) failures: PathBuf,
     pub(super) micro: MicroConfig,
     pub(super) live: LiveConfig,
@@ -104,6 +105,7 @@ impl Default for BenchConfig {
             deep: false,
             quick: false,
             determinism_every: 10,
+            progress_every: 0,
             failures: PathBuf::from("target/bench_failures"),
             micro: MicroConfig {
                 worlds: 8,

@@ -335,6 +335,9 @@ async fn main() {
     if let Err(error) = apply_micro_flags(&cli, &mut config) {
         main_error(error);
     }
+    if let Some(every) = cli.progress_every {
+        config.progress_every = every;
+    }
     if let Err(error) = config.validate() {
         main_error(error);
     }
@@ -433,6 +436,9 @@ async fn main() {
     }
     if cli.save_fixture.is_some() && config.mode != BenchMode::Run {
         main_error("--save-fixture requires --mode run");
+    }
+    if cli.progress_every.is_some() && config.mode != BenchMode::Run {
+        main_error("--progress-every requires --mode run");
     }
     if cli.save_fixture_ante.is_some() && cli.save_fixture.is_none() {
         main_error("--save-fixture-ante requires --save-fixture");

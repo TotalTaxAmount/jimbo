@@ -616,6 +616,17 @@ fn deck_and_stake_flags_parse_cli_names() {
 }
 
 #[test]
+fn progress_every_flag_parses_and_rejects_zero() {
+    let cli =
+        parse_cli_from(["--progress-every", "25"].into_iter().map(str::to_string)).expect("parse");
+    assert_eq!(cli.progress_every, Some(25));
+
+    let error = parse_cli_from(["--progress-every", "0"].into_iter().map(str::to_string))
+        .expect_err("zero interval");
+    assert!(error.contains("at least 1"), "{error}");
+}
+
+#[test]
 fn bench_config_validation_rejects_unsupported_setup() {
     let config = BenchConfig {
         deck: DeckVariant::Erratic,

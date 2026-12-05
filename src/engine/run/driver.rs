@@ -18,13 +18,14 @@ pub(super) fn play_run_inner(
 ) -> Result<RunOutcome, RunError> {
     let started = Instant::now();
     let log_search = logging.is_some();
+    let track_search = log_search || config.progress.is_some();
     let choose_macro = |game: &Game, step: usize| -> MacroChoice {
         let choice = exploration.choose_labeled(game, macros.run_action(game), step);
         if choice.exploratory {
             // Data generation wants a search target even when exploration
             // overrode the recommendation. Skip the extra search when nothing
             // will be logged.
-            let search_summary = if log_search {
+            let search_summary = if track_search {
                 search.and_then(|search| {
                     search.choose(game).map(|decision| {
                         SearchSummary::from_decision(&decision, false, search.config())
@@ -81,6 +82,15 @@ pub(super) fn play_run_inner(
     let mut blind_steps = 0usize;
     let mut blind_macro_done = false;
     let mut micro_context = MicroContext::default();
+    let mut search_states = 0usize;
+    let mut search_actions = 0usize;
+    let mut search_trials = 0usize;
+    let mut last_progress = Instant::now();
+    let mut next_progress = config
+        .progress
+        .as_ref()
+        .map(|progress| progress.every.max(1))
+        .unwrap_or(usize::MAX);
 
     let end = 'run: loop {
         // The current-blind estimate is only meaningful while a blind is in
@@ -89,6 +99,19 @@ pub(super) fn play_run_inner(
             micro_context.current_blind = None;
             blind_macro_done = false;
         }
+
+        maybe_print_progress(
+            config.progress.as_ref(),
+            game,
+            steps,
+            &logging,
+            started,
+            &mut last_progress,
+            &mut next_progress,
+            search_states,
+            search_actions,
+            search_trials,
+        );
 
         if steps >= config.max_steps {
             if logging.is_some() {
@@ -234,6 +257,12 @@ pub(super) fn play_run_inner(
                         break 'run RunEnd::StepCap;
                     }
                     let choice = choose_macro(game, steps);
+                    account_search(
+                        &choice,
+                        &mut search_states,
+                        &mut search_actions,
+                        &mut search_trials,
+                    );
                     let action = choice.action.unwrap_or(MacroAction::LeaveShop);
                     capture_decision(config, &logging, game, steps + 1)?;
                     let pending = logging.is_some().then(|| {
@@ -256,6 +285,18 @@ pub(super) fn play_run_inner(
                         game.ante_current.as_usize(),
                         config.ante_cap,
                     )?;
+                    maybe_print_progress(
+                        config.progress.as_ref(),
+                        game,
+                        steps,
+                        &logging,
+                        started,
+                        &mut last_progress,
+                        &mut next_progress,
+                        search_states,
+                        search_actions,
+                        search_trials,
+                    );
                     if let Some(end) = end {
                         break 'run end;
                     }
@@ -271,6 +312,12 @@ pub(super) fn play_run_inner(
             Stage::End(End::Lose) => break RunEnd::Lose,
             other => {
                 let choice = choose_macro(game, steps);
+                account_search(
+                    &choice,
+                    &mut search_states,
+                    &mut search_actions,
+                    &mut search_trials,
+                );
                 let Some(action) = choice.action else {
                     return Err(RunError::UnsupportedStage(other));
                 };
@@ -382,4 +429,76 @@ fn perform(
     }
     macro_counts.record(&action);
     Ok(())
+}
+
+fn account_search(
+    choice: &MacroChoice,
+    states: &mut usize,
+    actions: &mut usize,
+    trials: &mut usize,
+) {
+    let Some(summary) = &choice.search else {
+        return;
+    };
+    *states += 1;
+    *actions += summary.evaluated_action_count;
+    *trials += summary
+        .stats
+        .iter()
+        .map(|stats| stats.trials)
+        .sum::<usize>();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_print_progress(
+    progress: Option<&RunProgress>,
+    game: &Game,
+    steps: usize,
+    logging: &Option<RunLogging<'_>>,
+    started: Instant,
+    last_progress: &mut Instant,
+    next_progress: &mut usize,
+    search_states: usize,
+    search_actions: usize,
+    search_trials: usize,
+) {
+    let Some(progress) = progress else {
+        return;
+    };
+    if steps == 0 {
+        return;
+    }
+    if steps < *next_progress && last_progress.elapsed() < Duration::from_secs(60) {
+        return;
+    }
+    let records = if logging.is_some() { steps } else { 0 };
+    eprintln!(
+        "progress {} steps={} records={} ante={} stage={} money=${} qstates={} qactions={} trials={} elapsed={:.1}s",
+        progress.label,
+        steps,
+        records,
+        game.ante_current.as_usize(),
+        progress_stage(game),
+        game.money,
+        search_states,
+        search_actions,
+        search_trials,
+        started.elapsed().as_secs_f64()
+    );
+    *last_progress = Instant::now();
+    *next_progress = steps.saturating_add(progress.every.max(1));
+}
+
+fn progress_stage(game: &Game) -> String {
+    match game.stage {
+        Stage::PreBlind() => "pre-blind".to_string(),
+        Stage::Blind(blind) => format!("blind:{blind:?}"),
+        Stage::PostBlind() => "post-blind".to_string(),
+        Stage::Shop() => "shop".to_string(),
+        Stage::End(End::Win) => "win".to_string(),
+        Stage::End(End::Lose) => "lose".to_string(),
+        Stage::PackOpen() => "pack".to_string(),
+        Stage::TarotHand(_) => "tarot".to_string(),
+        Stage::SpectralHand(_) => "spectral".to_string(),
+    }
 }

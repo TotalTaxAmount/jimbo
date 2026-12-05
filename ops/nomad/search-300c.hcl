@@ -237,6 +237,7 @@ timeout 21600 /opt/jimbo/run-bench.sh \
   --search-shadow --search-fast --search-hard-only \
   --search-rollouts 4 --search-extra-rollouts 4 \
   --search-keep-fraction 0.5 --search-actions 4 \
+  --progress-every 10 \
   --config /opt/jimbo/config/bench.yaml \
   --log-transitions "$tmp"
 tail -n 1 "$tmp" | grep -q '"done"[[:space:]]*:[[:space:]]*true'
@@ -246,7 +247,7 @@ EOF
       }
 
       config {
-        image      = "10.1.10.111:5000/jimbo-bench:t5.3-tokio1-20261205"
+        image      = "10.1.10.111:5000/jimbo-bench:t5.3-progress-20261205"
         force_pull = true
         command    = "/bin/sh"
         args       = ["/local/search.sh"]

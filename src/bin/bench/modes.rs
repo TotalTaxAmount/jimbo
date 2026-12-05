@@ -23,8 +23,8 @@ use jimbo::engine::{
     },
     micro::{Action as MicroAction, BlindIntent, Micro},
     run::{
-        DecisionCapture, MacroCounts, RunConfig, RunEnd, RunError, RunLogging, new_run_with_setup,
-        play_run_logged, play_run_searched,
+        DecisionCapture, MacroCounts, RunConfig, RunEnd, RunError, RunLogging, RunProgress,
+        new_run_with_setup, play_run_logged, play_run_searched,
     },
 };
 
@@ -453,6 +453,10 @@ pub(super) fn run_runs(
             (None, Some(run_seed)) => format!("run-{run_seed}"),
             (None, None) => format!("{campaign_seed}-{index}"),
         };
+        run_config.progress = (config.progress_every > 0).then(|| RunProgress {
+            every: config.progress_every,
+            label: format!("run={run_id} seed={seed}"),
+        });
         let meta = |game: &Game| match exact_run_seed {
             Some(run_seed) => exact_run_meta(run_seed, game),
             None => run_meta(campaign_seed, index, game),
