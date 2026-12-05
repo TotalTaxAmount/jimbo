@@ -12,8 +12,9 @@
 //! the $5 interest boundary intact, and always leaves the shop.
 //!
 //! For RL data collection, [`Exploration`] adds deterministic epsilon-greedy
-//! sampling over [`legal_macro_actions`]; it never samples on a Blind stage,
-//! where Micro owns the decision.
+//! sampling over [`legal_macro_actions`]; it never samples on a Blind stage.
+//! There, [`Macro::blind_action`] may first take one non-state-driven macro
+//! action (a Joker sale or consumable use), and Micro then owns hand decisions.
 
 use std::{
     fmt,
@@ -180,6 +181,7 @@ pub struct MacroCounts {
     pub pick_pack: usize,
     pub skip_pack: usize,
     pub cash_out: usize,
+    pub continue_blind: usize,
 }
 
 impl MacroCounts {
@@ -201,11 +203,12 @@ impl MacroCounts {
             MacroAction::PickPackCard { .. } => self.pick_pack += 1,
             MacroAction::SkipPack => self.skip_pack += 1,
             MacroAction::CashOut => self.cash_out += 1,
+            MacroAction::ContinueBlind => self.continue_blind += 1,
         }
     }
 
     /// Every counter in a stable order, for summaries and merge tests.
-    pub fn entries(&self) -> [(&'static str, usize); 15] {
+    pub fn entries(&self) -> [(&'static str, usize); 16] {
         [
             ("select_blind", self.select_blind),
             ("skip_blind", self.skip_blind),
@@ -222,6 +225,7 @@ impl MacroCounts {
             ("pick_pack", self.pick_pack),
             ("skip_pack", self.skip_pack),
             ("cash_out", self.cash_out),
+            ("continue_blind", self.continue_blind),
         ]
     }
 
@@ -246,6 +250,7 @@ impl MacroCounts {
         self.pick_pack += other.pick_pack;
         self.skip_pack += other.skip_pack;
         self.cash_out += other.cash_out;
+        self.continue_blind += other.continue_blind;
     }
 }
 

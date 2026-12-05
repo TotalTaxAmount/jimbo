@@ -1,13 +1,17 @@
+use std::collections::HashSet;
+
 use balatro_rs::{
     available::Available,
     card::{Card, Suit, Value},
     consumable::Consumable,
     deck::Deck,
+    hand::SelectHand,
     joker::{Dna, Jokers, TradingCard},
     spectral::Spectral,
     stage::Blind,
     tarot::Tarot,
 };
+use balatro_types::BossBlind;
 
 use super::*;
 
@@ -85,6 +89,136 @@ fn non_blind_stages_and_unrelated_jokers_request_no_intent() {
 
     let unrelated = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
     assert_eq!(Macro::default().blind_intent(&unrelated), None);
+}
+
+fn boss_blind_game(jokers: Vec<Jokers>, boss: BossBlind) -> Game {
+    let mut game = blind_game_with(jokers, Stage::Blind(Blind::Boss));
+    game.blind = Some(Blind::Boss);
+    game.current_boss = Some(boss);
+    game
+}
+
+#[test]
+fn verdant_leaf_blind_action_sells_a_non_eternal_joker_and_clears_debuffs() {
+    let mut game = boss_blind_game(
+        vec![Jokers::TheJoker(balatro_rs::joker::TheJoker::default())],
+        BossBlind::VerdantLeaf,
+    );
+    let ace = game.available.cards()[0];
+    game.set_debuffed_cards(HashSet::from([ace.id]));
+    assert!(game.is_card_debuffed(&ace));
+
+    let action = Macro::default()
+        .blind_action(&game)
+        .expect("a blind decision");
+    assert_eq!(action, MacroAction::SellJoker(0));
+    action.execute_sim(&mut game).expect("sell the Joker");
+
+    assert!(game.boss_disabled_by_sale());
+    assert_eq!(game.active_boss(), None);
+    assert!(!game.is_card_debuffed(&ace));
+    let hand = SelectHand::new(vec![ace]).best_hand().expect("hand");
+    assert_eq!(
+        game.calc_score(hand),
+        16.0,
+        "the next play scores normally after Verdant Leaf is disabled"
+    );
+}
+
+#[test]
+fn eternal_jokers_cannot_be_sold_in_a_blind() {
+    use balatro_types::joker::Stickers;
+
+    let mut eternal = Jokers::TheJoker(balatro_rs::joker::TheJoker::default());
+    eternal.set_stickers(Stickers {
+        eternal: true,
+        ..Stickers::default()
+    });
+    let mut game = boss_blind_game(vec![eternal], BossBlind::VerdantLeaf);
+
+    assert!(
+        legal_macro_actions(&game).is_empty(),
+        "an eternal-only lineup exposes no sell and no consumable"
+    );
+    assert_eq!(
+        Macro::default().blind_action(&game),
+        Some(MacroAction::ContinueBlind)
+    );
+    assert!(matches!(
+        MacroAction::SellJoker(0).execute_sim(&mut game),
+        Err(balatro_rs::error::GameError::InvalidAction)
+    ));
+    assert_eq!(game.jokers.len(), 1);
+}
+
+#[test]
+fn hidden_jokers_are_not_selected_for_blind_sales() {
+    let mut game = boss_blind_game(
+        vec![Jokers::TheJoker(balatro_rs::joker::TheJoker::default())],
+        BossBlind::VerdantLeaf,
+    );
+    let id = game.jokers[0].instance_id();
+    game.hide_joker(id);
+
+    assert!(
+        legal_macro_actions(&game).contains(&MacroAction::SellJoker(0)),
+        "the sale is mechanically legal"
+    );
+    assert_eq!(
+        Macro::default().blind_action(&game),
+        Some(MacroAction::ContinueBlind),
+        "Macro must not identify which face-down Joker it is selling"
+    );
+}
+
+#[test]
+fn luchador_sale_disables_the_active_boss() {
+    let mut game = boss_blind_game(
+        vec![
+            Jokers::TheJoker(balatro_rs::joker::TheJoker::default()),
+            Jokers::Luchador(balatro_types::joker::Luchador::default()),
+        ],
+        BossBlind::Club,
+    );
+
+    let action = Macro::default()
+        .blind_action(&game)
+        .expect("a blind decision");
+    assert_eq!(action, MacroAction::SellJoker(1));
+    action.execute_sim(&mut game).expect("sell Luchador");
+
+    assert!(game.boss_disabled_by_luchador());
+    assert_eq!(game.active_boss(), None);
+}
+
+#[test]
+fn blind_action_uses_a_consumable_before_continuing() {
+    let mut game = blind_game_with(
+        vec![Jokers::TheJoker(balatro_rs::joker::TheJoker::default())],
+        Stage::Blind(Blind::Small),
+    );
+    game.consumables = vec![Consumable::Tarot(Tarot::Temperance)];
+
+    let action = Macro::default()
+        .blind_action(&game)
+        .expect("a blind decision");
+    assert!(matches!(
+        action,
+        MacroAction::UseConsumable { index: 0, .. }
+    ));
+}
+
+#[test]
+fn blind_action_continues_when_there_is_nothing_to_do() {
+    let game = blind_game_with(Vec::new(), Stage::Blind(Blind::Small));
+    assert_eq!(
+        Macro::default().blind_action(&game),
+        Some(MacroAction::ContinueBlind)
+    );
+
+    let mut shop = blind_game_with(Vec::new(), Stage::Shop());
+    shop.blind = Some(Blind::Small);
+    assert_eq!(Macro::default().blind_action(&shop), None);
 }
 
 #[test]

@@ -348,6 +348,22 @@ fn picks_a_target_pack_card_and_applies_it() {
 }
 
 #[test]
+fn continue_blind_is_a_no_op_with_a_stable_key() {
+    let mut game = blind_game();
+    let before = game.clone();
+
+    MacroAction::ContinueBlind
+        .execute_sim(&mut game)
+        .expect("continue is a no-op");
+
+    assert_eq!(game.stage, before.stage);
+    assert_eq!(game.score, before.score);
+    assert_eq!(game.jokers, before.jokers);
+    assert_eq!(MacroAction::ContinueBlind.key(), "continue_blind");
+    assert!(!MacroAction::ContinueBlind.is_hard_decision());
+}
+
+#[test]
 fn picks_a_plain_pack_card_without_targets() {
     let mut game = open_pack_game(vec![PackContent::Joker(Jokers::TheJoker(
         TheJoker::default(),

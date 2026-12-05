@@ -39,6 +39,7 @@ fn macro_counts_cover_every_action_kind() {
         },
         MacroAction::SkipPack,
         MacroAction::CashOut,
+        MacroAction::ContinueBlind,
     ];
     let mut counts = MacroCounts::default();
     for action in &actions {

@@ -11,13 +11,14 @@ use jimbo::engine::{
     run::{AppliedMicroPlan, RunConfig, RunEnd, apply_micro_plan},
 };
 
-/// Run Micro (and Macro's in-hand consumable) until the stage is no longer
-/// `Blind`, the run ends, or the harness step cap fires.
+/// Run Micro until the stage is no longer `Blind`, the run ends, or the
+/// harness step cap fires.
 ///
 /// This is the single blind-advancement path shared by the main env loop and
 /// speculative probes, so a probe predicts exactly what the main run would do.
-/// `steps` is the caller's main-run step count; a probe passes its speculative
-/// counter.
+/// The caller owns Macro's one in-blind sale/consumable decision before this
+/// helper runs. `steps` is the caller's main-run step count; a probe passes
+/// its speculative counter.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn advance_blind_until_macro(
     game: &mut Game,
@@ -65,7 +66,8 @@ pub(crate) fn advance_blind_until_macro(
     }
 }
 
-/// Macro may spend an in-hand consumable, then Micro owns the blind.
+/// Micro owns one blind hand decision. Macro's in-blind sale/use has already
+/// run in the caller.
 fn blind_step(
     game: &mut Game,
     micro_context: &mut MicroContext,
@@ -73,13 +75,6 @@ fn blind_step(
     macros: &Macro,
     step: usize,
 ) -> Result<(), String> {
-    if let Some(action) = macros.blind_consumable(game) {
-        action.execute_sim(game).map_err(|error| {
-            format!("blind consumable {action:?} failed at step {step}: {error}")
-        })?;
-        return Ok(());
-    }
-
     let blind_ante = game.ante_current.as_usize();
     let blind_name = game.blind.map(blind_key);
     let score_before = game.score;

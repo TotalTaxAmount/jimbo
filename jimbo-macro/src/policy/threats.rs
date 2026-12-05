@@ -28,9 +28,9 @@
 //! - A pending Crimson Heart has not chosen its debuffed Joker yet, so
 //!   `debuffed_jokers` stays zero until the round starts; `crimson_heart`
 //!   still flags the risk.
-//! - Verdant Leaf's required Joker sale is reported, but the current run loop
-//!   cannot sell during a blind. `requires_blind_sale` is diagnostic only and
-//!   must not be read as "handled".
+//! - Verdant Leaf's required Joker sale is reported. The run loop handles it
+//!   through `Macro::blind_action`, but the threat snapshot remains a fact
+//!   about the boss rather than a claim that the sale already happened.
 #![allow(dead_code)]
 
 use balatro_rs::{
@@ -61,8 +61,8 @@ pub(crate) struct ThreatState {
     pub(crate) debuffed_jokers: usize,
     /// True for active or pending Amber Acorn.
     pub(crate) order_unreliable: bool,
-    /// True for active or pending Verdant Leaf. Diagnostic only: the run loop
-    /// cannot sell a Joker during a blind, so T5 must not claim this is handled.
+    /// True for active or pending Verdant Leaf. Macro's blind action sells a
+    /// non-eternal Joker to disable the boss when this is active.
     pub(crate) requires_blind_sale: bool,
 }
 

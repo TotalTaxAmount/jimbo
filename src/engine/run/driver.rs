@@ -79,6 +79,7 @@ pub(super) fn play_run_inner(
     let mut steps = 0usize;
     let mut shops = 0usize;
     let mut blind_steps = 0usize;
+    let mut blind_macro_done = false;
     let mut micro_context = MicroContext::default();
 
     let end = 'run: loop {
@@ -86,6 +87,7 @@ pub(super) fn play_run_inner(
         // progress. Any other stage clears it; last-blind feedback persists.
         if !matches!(game.stage, Stage::Blind(_)) {
             micro_context.current_blind = None;
+            blind_macro_done = false;
         }
 
         if steps >= config.max_steps {
@@ -122,35 +124,46 @@ pub(super) fn play_run_inner(
 
         match game.stage {
             Stage::Blind(_) => {
-                // Macro may spend an in-hand Tarot/Spectral on its own targets
-                // before handing the blind to Micro. This uses no hand or
-                // discard, so Micro's last-blind context is untouched.
-                if let Some(action) = macros.blind_consumable(game) {
-                    capture_decision(config, &logging, game, steps + 1)?;
-                    let pending = logging.is_some().then(|| {
-                        PendingTransition::capture(game, Some(&action), Some(&micro_context))
-                    });
-                    perform(game, action.clone(), &mut macro_counts)?;
-                    steps += 1;
-                    let end = terminal_end(game);
-                    let next = capture_next_observation(&logging, game, Some(&micro_context));
-                    log_transition(
-                        &mut logging,
-                        steps,
-                        pending,
-                        Some(&action),
-                        false,
-                        next,
-                        None,
-                        None,
-                        end,
-                        game.ante_current.as_usize(),
-                        config.ante_cap,
-                    )?;
-                    if let Some(end) = end {
-                        break end;
+                // Macro gets exactly one in-blind decision before Micro owns
+                // the hand: a Joker sale (Verdant Leaf/Luchador) or an
+                // in-hand consumable use. `ContinueBlind` is a no-op that
+                // falls through to Micro. This uses no hand or discard, so
+                // Micro's last-blind context is untouched.
+                if !blind_macro_done {
+                    blind_macro_done = true;
+                    // Only log/ask when there is a real choice. A blind with
+                    // no sellable Joker and no usable consumable goes straight
+                    // to Micro and must not manufacture an empty decision.
+                    if !legal_macro_actions(game).is_empty() {
+                        let action = macros
+                            .blind_action(game)
+                            .unwrap_or(MacroAction::ContinueBlind);
+                        capture_decision(config, &logging, game, steps + 1)?;
+                        let pending = logging.is_some().then(|| {
+                            PendingTransition::capture(game, Some(&action), Some(&micro_context))
+                        });
+                        perform(game, action.clone(), &mut macro_counts)?;
+                        steps += 1;
+                        let end = terminal_end(game);
+                        let next = capture_next_observation(&logging, game, Some(&micro_context));
+                        log_transition(
+                            &mut logging,
+                            steps,
+                            pending,
+                            Some(&action),
+                            false,
+                            next,
+                            None,
+                            None,
+                            end,
+                            game.ante_current.as_usize(),
+                            config.ante_cap,
+                        )?;
+                        if let Some(end) = end {
+                            break end;
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 let pending = logging
                     .is_some()

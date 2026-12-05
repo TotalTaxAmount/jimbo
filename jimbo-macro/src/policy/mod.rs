@@ -1,5 +1,6 @@
 //! Minimal run policy used by the CLI and the simulator.
 
+mod blind;
 mod consumables;
 mod evaluation;
 mod jokers;
@@ -8,6 +9,7 @@ mod shop;
 mod suits;
 mod threats;
 
+pub(crate) use self::blind::blind_action;
 pub(crate) use self::consumables::blind_consumable_action;
 pub(crate) use self::packs::pack_action;
 pub use self::shop::{INTEREST_FLOOR, POLICY_ID, POLICY_REVISION, policy_config_hash, shop_action};

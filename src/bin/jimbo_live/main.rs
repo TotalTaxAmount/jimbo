@@ -5,9 +5,10 @@
 //! default, and can instead ask an external policy (the Python entity Q model)
 //! for one legal macro action at each non-blind decision.
 //!
-//! Blind stages always stay in Rust: Macro may spend an in-hand consumable,
-//! otherwise Micro plans the whole blind step and the bridge applies that plan
-//! to the live client. Non-blind stages use `Macro::run_action` for `--policy
+//! Blind stages always stay in Rust: Macro may sell a Joker or spend an
+//! in-hand consumable once before Micro plans the blind; `ContinueBlind` and
+//! the absence of a macro action both hand the step to Micro. Non-blind stages
+//! use `Macro::run_action` for `--policy
 //! t5`, or emit the same JSON-lines decision shape as `jimbo-env` and block for
 //! `{"action_index": N}` for `--policy external`. Probes are intentionally
 //! unsupported: the Q policy scores the decision's existing legal actions and
@@ -208,7 +209,8 @@ async fn run_bridge<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
     }
 }
 
-/// One live blind step: Macro's in-hand consumable, otherwise Micro's plan.
+/// One live blind step: Macro's in-blind sale/consumable, otherwise Micro's
+/// plan. `ContinueBlind` falls through to Micro.
 async fn blind_step(
     bot: &BalatroBot,
     micro_context: &mut MicroContext,
@@ -217,9 +219,11 @@ async fn blind_step(
     game: &Game,
     step: usize,
 ) -> Result<Game, String> {
-    if let Some(action) = macros.blind_consumable(game) {
+    if let Some(action) = macros.blind_action(game)
+        && !matches!(action, MacroAction::ContinueBlind)
+    {
         let after = live_timeout(
-            &format!("blind consumable {action:?}"),
+            &format!("blind action {action:?}"),
             action.execute_live(bot, game),
         )
         .await?;

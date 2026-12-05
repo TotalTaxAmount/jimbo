@@ -72,18 +72,28 @@ pub enum MacroAction {
     // --- owned inventory (model inventory indices) -----------------------
     SellJoker(usize),
     SellConsumable(usize),
-    UseConsumable { index: usize, targets: Vec<usize> },
+    UseConsumable {
+        index: usize,
+        targets: Vec<usize>,
+    },
 
     // --- shop transitions -------------------------------------------------
     Reroll,
     LeaveShop,
 
     // --- open pack --------------------------------------------------------
-    PickPackCard { index: usize, targets: Vec<usize> },
+    PickPackCard {
+        index: usize,
+        targets: Vec<usize>,
+    },
     SkipPack,
 
     // --- post blind -------------------------------------------------------
     CashOut,
+
+    // --- in-blind controls -------------------------------------------------
+    /// Leave the blind to Micro after Macro has had its one in-blind decision.
+    ContinueBlind,
 }
 
 impl MacroAction {
@@ -133,6 +143,7 @@ impl MacroAction {
             }
             Self::SkipPack => "skip_pack".to_string(),
             Self::CashOut => "cash_out".to_string(),
+            Self::ContinueBlind => "continue_blind".to_string(),
         }
     }
 
@@ -255,6 +266,10 @@ impl MacroAction {
             Self::SkipPack => game.handle_action(Action::SkipPack()),
 
             Self::CashOut => game.handle_action(Action::CashOut(game.reward)),
+
+            // A control action: it hands the current blind to Micro and does
+            // not change simulator state.
+            Self::ContinueBlind => Ok(()),
         }
     }
 }

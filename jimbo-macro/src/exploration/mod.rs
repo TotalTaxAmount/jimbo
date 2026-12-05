@@ -1,19 +1,19 @@
 //! Epsilon-greedy exploration for simulated data collection.
 //!
 //! The hand-coded [`Macro`](super::Macro) policy only buys Jokers, packs, and
-//! planets. It never sells, rerolls, uses non-planet consumables, or picks most
-//! pack contents (including target-bearing pack cards), so a pure-policy
-//! campaign leaves those transitions unrepresented in the RL data. With
-//! probability `epsilon` the run loop instead samples uniformly from
-//! [`legal_macro_actions`], which is exactly the set of transitions the
-//! simulator accepts.
+//! planets outside a blind. It never sells in the shop, rerolls, uses
+//! non-planet consumables, or picks most pack contents (including
+//! target-bearing pack cards), so a pure-policy campaign leaves those
+//! transitions unrepresented in the RL data. With probability `epsilon` the
+//! run loop instead samples uniformly from [`legal_macro_actions`], which is
+//! exactly the set of transitions the simulator accepts.
 //!
 //! Exploration is deterministic. The RNG is re-derived from the run seed, the
 //! run id, and the decision step, so the same campaign seed reproduces the same
 //! action sequence regardless of how the process is scheduled.
 //!
-//! Blind stages are never explored: Micro owns those decisions, and
-//! `legal_macro_actions` is empty there anyway.
+//! Blind stages are never explored here: [`Macro::blind_action`](super::Macro)
+//! owns the one targeted sale/consumable decision before Micro plans the hand.
 
 use balatro_rs::{game::Game, stage::Stage};
 use jimbo_types::rng::{fnv1a, splitmix64};

@@ -17,6 +17,11 @@ use super::blind::{advance_blind_until_macro, end_reason, terminal_end};
 /// Speculatively apply one legal action on a clone and encode the next macro
 /// decision or terminal state.
 ///
+/// A blind decision can contain a Joker sale, a consumable use, or
+/// `ContinueBlind`. Whatever is applied, a clone still in `Stage::Blind` is
+/// advanced through the same Micro helper the main run uses, so the probe
+/// reports the state after the in-blind macro action and a Micro step.
+///
 /// The clone uses the main run's current `steps` as its step-counter baseline,
 /// so a probe that reaches the harness cap reports the same `step_cap` end the
 /// main loop would. The main game and context are never mutated.

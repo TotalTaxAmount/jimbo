@@ -174,7 +174,8 @@ impl MacroFlags {
                 | MacroAction::SkipBlind(_)
                 | MacroAction::SellJoker(_)
                 | MacroAction::SellConsumable(_)
-                | MacroAction::UseConsumable { .. } => {}
+                | MacroAction::UseConsumable { .. }
+                | MacroAction::ContinueBlind => {}
             },
             Step::CashOut => flags.shop = false,
             _ => {}

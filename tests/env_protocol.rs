@@ -616,7 +616,7 @@ fn decision_carries_the_training_observation_legal_actions_and_micro_context() {
 }
 
 #[test]
-fn blind_stages_are_handled_by_micro_and_never_emitted_as_decisions() {
+fn blind_without_macro_actions_goes_straight_to_micro() {
     let dir = temp_dir("blind");
     let config = tiny_config(&dir);
     let fixture_path = dir.join("blind-start.json");
@@ -657,7 +657,8 @@ fn blind_stages_are_handled_by_micro_and_never_emitted_as_decisions() {
         .collect();
     assert!(
         decisions.iter().all(|message| message["stage"] != "blind"),
-        "blind decisions belong to Micro, not the external policy"
+        "this blind has no sellable Joker or usable consumable, so it emits no \
+         blind macro decision"
     );
     assert!(
         decisions

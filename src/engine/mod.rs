@@ -93,9 +93,11 @@ impl Engine {
 
         match game.stage {
             Stage::Blind(_) => {
-                if let Some(action) = self.macros.blind_consumable(&game) {
+                if let Some(action) = self.macros.blind_action(&game)
+                    && !matches!(action, MacroAction::ContinueBlind)
+                {
                     let after = action.execute_live(self.bot.as_ref(), &game).await?;
-                    info!("macro blind consumable {action:?}: money {}", after.money);
+                    info!("macro blind action {action:?}: money {}", after.money);
                     return Ok(());
                 }
                 let intent = self.macros.blind_intent(&game);

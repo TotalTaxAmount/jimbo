@@ -3,8 +3,9 @@
 //! The binary is intentionally small: it owns the simulated run loop, emits
 //! one compact JSON object per line on stdout, and logs on stderr. At every
 //! non-blind macro decision an external policy is asked for one legal-action
-//! index. Blind stages stay with Micro, exactly like the heuristic run loop in
-//! `engine::run`.
+//! index. A blind offers one macro decision first (Joker sales, consumable
+//! uses, or `ContinueBlind`) when legal macro actions exist; Micro then owns
+//! the rest of the blind, exactly like the heuristic run loop in `engine::run`.
 //!
 //! Protocol:
 //!
@@ -23,9 +24,10 @@
 //!
 //! A response may instead be a probe request: a list of legal-action indices
 //! from the current decision. For each index the env clones the game and Micro
-//! context, applies the action to the clone, and (when the clone enters a
-//! blind) advances the clone through the same Macro consumable/Micro loop the
-//! main env uses until it reaches another macro decision stage or a terminal.
+//! context, applies the action to the clone, and (when the clone is in or
+//! enters a blind) advances the clone through the same Micro loop the main env
+//! uses until it reaches another macro decision stage or a terminal. A blind
+//! probe action (including a Joker sale) is therefore followed by Micro.
 //! Probing never mutates the main game or advances the main run's step count;
 //! after the `probes` response the client still sends the normal
 //! `{"action_index":N}` for the main run.
@@ -41,7 +43,7 @@ use balatro_rs::{
 };
 use balatro_types::{DeckVariant, Stake};
 use jimbo::engine::{
-    Macro,
+    Macro, MacroAction,
     fixture::RunFixture,
     macros::{
         MacroObservation, MicroContext, POLICY_ID, legal_action_records, legal_macro_actions,
@@ -149,6 +151,7 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
             reader,
             writer,
             steps: 0,
+            blind_macro_decided: false,
             micro_context: MicroContext::default(),
         };
         let end = env.run()?;
@@ -181,6 +184,9 @@ struct Env<'a, R: BufRead, W: Write> {
     /// Completed macro decisions plus blind Micro plans. Probes never
     /// increment it.
     steps: usize,
+    /// Whether the one blind-level macro decision has already been offered for
+    /// the current blind. Reset when the run leaves `Stage::Blind`.
+    blind_macro_decided: bool,
     micro_context: MicroContext,
 }
 
@@ -192,6 +198,7 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
             // persists.
             if !matches!(self.game.stage, Stage::Blind(_)) {
                 self.micro_context.current_blind = None;
+                self.blind_macro_decided = false;
             }
 
             // A terminal game wins over a step cap that happened to land on
@@ -205,7 +212,36 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
 
             match self.game.stage {
                 Stage::Blind(_) => {
-                    // Micro owns every step of a blind; the helper also
+                    // Macro gets one in-blind decision before Micro owns the
+                    // hand: sell a Joker or use a consumable. `ContinueBlind`
+                    // is a no-op; both it and an empty legal list fall
+                    // through to the shared Micro advance path.
+                    if !self.blind_macro_decided {
+                        self.blind_macro_decided = true;
+                        let legal = legal_macro_actions(self.game);
+                        if !legal.is_empty() {
+                            let action = match self.policy {
+                                Policy::Heuristic => self
+                                    .macros
+                                    .blind_action(self.game)
+                                    .unwrap_or(MacroAction::ContinueBlind),
+                                Policy::External => self.external_action(&legal)?,
+                            };
+                            if !matches!(action, MacroAction::ContinueBlind) {
+                                let step = self.steps;
+                                action.execute_sim(self.game).map_err(|error| {
+                                    format!(
+                                        "blind macro action {action:?} failed at step {step}: \
+                                         {error}"
+                                    )
+                                })?;
+                                self.steps += 1;
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Micro owns the rest of the blind; the helper also
                     // enforces the blind and harness step caps.
                     if let Some(end) = advance_blind_until_macro(
                         self.game,
@@ -252,76 +288,7 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
                 .macros
                 .run_action(self.game)
                 .ok_or_else(|| format!("no heuristic macro action for {:?}", self.game.stage))?,
-            Policy::External => {
-                let observation =
-                    MacroObservation::from_game_with_context(self.game, Some(&self.micro_context));
-                let records = legal_action_records(&legal);
-                let mask = legal_mask(&legal);
-                let step = self.steps;
-                let stage = observation.stage.clone();
-                let ante = observation.ante;
-                let micro_context = serde_json::to_value(&observation.micro_context)
-                    .map_err(|error| format!("encode micro_context: {error}"))?;
-                write_json(
-                    self.writer,
-                    &json!({
-                        "type": "decision",
-                        "step": step,
-                        "stage": stage,
-                        "ante": ante,
-                        "observation": observation,
-                        "legal_actions": records,
-                        "legal_mask": mask,
-                        "micro_context": micro_context,
-                    }),
-                )?;
-
-                loop {
-                    match read_request(self.reader)? {
-                        Request::Action(index) => {
-                            break legal.get(index).cloned().ok_or_else(|| {
-                                format!(
-                                    "action_index {index} is out of range: {} legal action(s) \
-                                     at step {step}",
-                                    legal.len()
-                                )
-                            })?;
-                        }
-                        Request::Probe(indices) => {
-                            if indices.len() > legal.len() {
-                                return Err(format!(
-                                    "probe requests {} actions but only {} are legal at step \
-                                     {step}",
-                                    indices.len(),
-                                    legal.len()
-                                ));
-                            }
-                            let mut probes = Vec::with_capacity(indices.len());
-                            for index in indices {
-                                let action = legal.get(index).ok_or_else(|| {
-                                    format!(
-                                        "probe action index {index} is out of range: {} legal \
-                                         action(s) at step {step}",
-                                        legal.len()
-                                    )
-                                })?;
-                                probes.push(probe_action(
-                                    self.game,
-                                    &self.micro_context,
-                                    index,
-                                    action,
-                                    self.micro,
-                                    self.macros,
-                                    self.run_config,
-                                    self.ante_cap,
-                                    self.steps,
-                                )?);
-                            }
-                            write_json(self.writer, &json!({"type": "probes", "probes": probes}))?;
-                        }
-                    }
-                }
-            }
+            Policy::External => self.external_action(&legal)?,
         };
 
         let step = self.steps;
@@ -330,6 +297,77 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
             .map_err(|error| format!("macro action {action:?} failed at step {step}: {error}"))?;
         self.steps += 1;
         Ok(())
+    }
+
+    /// Emit one decision and block for a legal action index or probe request.
+    fn external_action(&mut self, legal: &[MacroAction]) -> Result<MacroAction, String> {
+        let observation =
+            MacroObservation::from_game_with_context(self.game, Some(&self.micro_context));
+        let records = legal_action_records(legal);
+        let mask = legal_mask(legal);
+        let step = self.steps;
+        let stage = observation.stage.clone();
+        let ante = observation.ante;
+        let micro_context = serde_json::to_value(&observation.micro_context)
+            .map_err(|error| format!("encode micro_context: {error}"))?;
+        write_json(
+            self.writer,
+            &json!({
+                "type": "decision",
+                "step": step,
+                "stage": stage,
+                "ante": ante,
+                "observation": observation,
+                "legal_actions": records,
+                "legal_mask": mask,
+                "micro_context": micro_context,
+            }),
+        )?;
+
+        loop {
+            match read_request(self.reader)? {
+                Request::Action(index) => {
+                    return legal.get(index).cloned().ok_or_else(|| {
+                        format!(
+                            "action_index {index} is out of range: {} legal action(s) at step \
+                             {step}",
+                            legal.len()
+                        )
+                    });
+                }
+                Request::Probe(indices) => {
+                    if indices.len() > legal.len() {
+                        return Err(format!(
+                            "probe requests {} actions but only {} are legal at step {step}",
+                            indices.len(),
+                            legal.len()
+                        ));
+                    }
+                    let mut probes = Vec::with_capacity(indices.len());
+                    for index in indices {
+                        let action = legal.get(index).ok_or_else(|| {
+                            format!(
+                                "probe action index {index} is out of range: {} legal action(s) \
+                                 at step {step}",
+                                legal.len()
+                            )
+                        })?;
+                        probes.push(probe_action(
+                            self.game,
+                            &self.micro_context,
+                            index,
+                            action,
+                            self.micro,
+                            self.macros,
+                            self.run_config,
+                            self.ante_cap,
+                            self.steps,
+                        )?);
+                    }
+                    write_json(self.writer, &json!({"type": "probes", "probes": probes}))?;
+                }
+            }
+        }
     }
 }
 

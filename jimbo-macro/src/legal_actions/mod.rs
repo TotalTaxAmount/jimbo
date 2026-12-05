@@ -9,8 +9,13 @@
 //! | `PostBlind` | `CashOut` |
 //! | `Shop` | affordable buys, sells, usable consumables, `Reroll`, `LeaveShop` |
 //! | `PackOpen` | `PickPackCard` for each legal pick/target set, `SkipPack` |
-//! | `Blind` | `UseConsumable` for in-hand Tarots/Spectrals and legal target sets |
+//! | `Blind` | non-eternal `SellJoker`, usable consumables + target sets, `ContinueBlind` |
 //! | `TarotHand`, `SpectralHand`, `End` | none (Micro/pack controller owns these) |
+//!
+//! A blind lists `ContinueBlind` only when there is at least one real in-blind
+//! macro action. A blind with no sellable Joker and no usable consumable
+//! returns an empty list, so callers are not forced to ask Macro on every
+//! blind.
 //!
 //! Order is deterministic: shelf and inventory indices ascend, and the
 //! transition actions come last. An action's position in this list is its
@@ -130,8 +135,10 @@ fn shop_actions(game: &Game) -> Vec<MacroAction> {
         }
     }
 
-    for index in 0..game.jokers.len() {
-        actions.push(MacroAction::SellJoker(index));
+    for (index, joker) in game.jokers.iter().enumerate() {
+        if !joker.stickers().eternal {
+            actions.push(MacroAction::SellJoker(index));
+        }
     }
     for index in 0..game.consumables.len() {
         actions.push(MacroAction::SellConsumable(index));
@@ -149,14 +156,26 @@ fn shop_actions(game: &Game) -> Vec<MacroAction> {
     actions
 }
 
-/// In-hand Tarot/Spectral uses that are legal while a blind is running.
+/// In-blind macro actions: Joker sales, in-hand consumable uses, and the
+/// control action that hands the blind to Micro.
 ///
-/// Planets are excluded: the shop path already spends them. A target set is
-/// enumerated with the same cardinality helper the pack path uses, so the list
-/// never contains an out-of-range, duplicate, or wrong-size target.
+/// Sell indices ascend first, then consumable target sets in inventory order.
+/// `ContinueBlind` is last so it remains the stable "no state change" choice.
+/// A list with no sell and no usable consumable is empty; `ContinueBlind` is
+/// only listed when Macro has at least one real alternative.
+///
+/// Planets are included here because they are legal in a blind and can matter
+/// for a focused hand. A target set is enumerated with the same cardinality
+/// helper the pack path uses, so the list never contains an out-of-range,
+/// duplicate, or wrong-size target.
 fn blind_actions(game: &Game) -> Vec<MacroAction> {
     let hand_len = game.available.cards().len();
     let mut actions = Vec::new();
+    for (index, joker) in game.jokers.iter().enumerate() {
+        if !joker.stickers().eternal {
+            actions.push(MacroAction::SellJoker(index));
+        }
+    }
     for (index, consumable) in game.consumables.iter().enumerate() {
         if !matches!(
             consumable,
@@ -169,6 +188,9 @@ fn blind_actions(game: &Game) -> Vec<MacroAction> {
         for targets in target_combinations(hand_len, min_targets, max_targets, ordered) {
             actions.push(MacroAction::UseConsumable { index, targets });
         }
+    }
+    if !actions.is_empty() {
+        actions.push(MacroAction::ContinueBlind);
     }
     actions
 }

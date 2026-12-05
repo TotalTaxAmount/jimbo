@@ -158,6 +158,10 @@ impl ExecuteLive for MacroAction {
                 })?;
                 bot.cash_out().await
             }
+
+            // A control action: Micro owns the next live blind step, so there
+            // is nothing to send to the client.
+            Self::ContinueBlind => Ok(game.clone()),
         }
     }
 }

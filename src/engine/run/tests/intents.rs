@@ -3,8 +3,10 @@ use std::fs;
 use balatro_rs::{
     consumable::Consumable,
     joker::{Dna, Jokers, TheJoker, TradingCard},
+    stage::Blind,
     tarot::Tarot,
 };
+use balatro_types::BossBlind;
 
 use super::super::*;
 use super::*;
@@ -113,8 +115,8 @@ fn macro_intent_reaches_the_run_loop_and_round_trips() {
         let records = logged_records(&path);
         let blind = records
             .iter()
-            .find(|record| record["stage"] == "blind")
-            .expect("blind record");
+            .find(|record| record["stage"] == "blind" && record["micro"].is_object())
+            .expect("blind Micro record");
         assert_eq!(blind["micro"]["action"], expected_action);
         assert_eq!(
             blind["micro"]["intent"],
@@ -177,13 +179,17 @@ fn blind_consumable_runs_before_micro_and_keeps_the_next_step() {
     );
     assert_eq!(first["next_observation"]["stage"], "blind");
 
-    // The chosen index must address one of the logged blind consumables.
+    // The chosen index must address one of the logged blind actions. The
+    // blind list may also expose Joker sales and the Continue control action.
     let legal = first["legal_actions"].as_array().expect("legal actions");
     assert!(!legal.is_empty());
+    assert_eq!(legal.last().expect("last")["key"], "continue_blind");
     assert!(legal.iter().all(|action| {
         action["action"]
             .get("UseConsumable")
             .is_some_and(|value| value.get("index").is_some())
+            || action["action"].get("SellJoker").is_some()
+            || action["key"] == "continue_blind"
     }));
     let chosen_index = first["chosen_action_index"].as_u64().expect("chosen index") as usize;
     assert_eq!(
@@ -197,6 +203,105 @@ fn blind_consumable_runs_before_micro_and_keeps_the_next_step() {
     assert!(second["chosen_action"].is_null());
     assert!(second["micro"].is_null());
     assert_eq!(second["next_observation"]["stage"], "end");
+
+    fs::remove_file(path).ok();
+}
+
+#[test]
+fn macro_blind_continue_is_logged_before_micro() {
+    let path = temp_log_path();
+    let mut logger = TransitionLogger::create(&path).expect("create log");
+    let mut game = blind_setup_game(Jokers::TheJoker(TheJoker::default()));
+    let mut micro_calls = 0usize;
+
+    let outcome = play_run_logged(
+        &mut game,
+        &RunConfig::new(1),
+        &Macro::default(),
+        Exploration::disabled(),
+        Some(RunLogging {
+            logger: &mut logger,
+            run_id: "blind-continue-run".to_string(),
+            seed: 1,
+        }),
+        |state, _intent| {
+            micro_calls += 1;
+            state.stage = Stage::End(End::Lose);
+            Ok(None)
+        },
+    )
+    .expect("logged run");
+
+    assert_eq!(outcome.end, RunEnd::Lose);
+    assert_eq!(outcome.macro_counts.continue_blind, 1);
+    assert_eq!(micro_calls, 1);
+
+    logger.flush().expect("flush");
+    drop(logger);
+
+    let records = logged_records(&path);
+    assert_eq!(records[0]["stage"], "blind");
+    assert_eq!(records[0]["chosen_action"], "ContinueBlind");
+    assert!(records[0]["micro"].is_null());
+    assert_eq!(records[1]["stage"], "blind");
+    assert_eq!(
+        records.len(),
+        2,
+        "continue transition then Micro transition"
+    );
+
+    fs::remove_file(path).ok();
+}
+
+#[test]
+fn macro_blind_sale_runs_before_micro_and_logs_a_blind_transition() {
+    let path = temp_log_path();
+    let mut logger = TransitionLogger::create(&path).expect("create log");
+    let mut game = blind_setup_game(Jokers::TheJoker(TheJoker::default()));
+    game.stage = Stage::Blind(Blind::Boss);
+    game.blind = Some(Blind::Boss);
+    game.current_boss = Some(BossBlind::VerdantLeaf);
+    let mut micro_calls = 0usize;
+
+    let outcome = play_run_logged(
+        &mut game,
+        &RunConfig::new(1),
+        &Macro::default(),
+        Exploration::disabled(),
+        Some(RunLogging {
+            logger: &mut logger,
+            run_id: "blind-sale-run".to_string(),
+            seed: 1,
+        }),
+        |state, _intent| {
+            micro_calls += 1;
+            state.stage = Stage::End(End::Lose);
+            Ok(None)
+        },
+    )
+    .expect("logged run");
+
+    assert_eq!(outcome.end, RunEnd::Lose);
+    assert_eq!(outcome.macro_counts.sell_joker, 1);
+    assert_eq!(outcome.macro_counts.continue_blind, 0);
+    assert_eq!(
+        micro_calls, 1,
+        "Micro runs once after the blind sale, not once per loop pass"
+    );
+    assert!(game.jokers.is_empty(), "the Joker was sold");
+    assert!(game.boss_disabled_by_sale());
+
+    logger.flush().expect("flush");
+    drop(logger);
+
+    let records = logged_records(&path);
+    let first = &records[0];
+    assert_eq!(first["stage"], "blind");
+    assert_eq!(first["chosen_action"]["SellJoker"], 0);
+    assert_eq!(first["exploratory"], false);
+    assert!(first["micro"].is_null());
+    assert_eq!(first["next_observation"]["stage"], "blind");
+    assert_eq!(records.len(), 2, "sale transition then Micro transition");
 
     fs::remove_file(path).ok();
 }

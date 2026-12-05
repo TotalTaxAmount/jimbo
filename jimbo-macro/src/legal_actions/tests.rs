@@ -285,7 +285,12 @@ fn blind_enumerates_target_tarot_uses() {
             "missing Star target set"
         );
     }
-    assert_eq!(actions.len(), 7, "only the Star's legal sets are listed");
+    assert_eq!(
+        actions.len(),
+        8,
+        "the Star's legal sets plus ContinueBlind are listed"
+    );
+    assert_eq!(actions.last(), Some(&MacroAction::ContinueBlind));
 }
 
 #[test]
@@ -301,7 +306,8 @@ fn blind_enumerates_target_spectral_uses() {
             targets: vec![target]
         }));
     }
-    assert_eq!(actions.len(), 3);
+    assert_eq!(actions.len(), 4);
+    assert_eq!(actions.last(), Some(&MacroAction::ContinueBlind));
 }
 
 #[test]
@@ -311,10 +317,13 @@ fn blind_enumerates_a_no_target_tarot() {
 
     assert_eq!(
         legal_macro_actions(&game),
-        vec![MacroAction::UseConsumable {
-            index: 0,
-            targets: Vec::new()
-        }]
+        vec![
+            MacroAction::UseConsumable {
+                index: 0,
+                targets: Vec::new()
+            },
+            MacroAction::ContinueBlind,
+        ]
     );
 }
 
@@ -330,9 +339,12 @@ fn blind_target_lists_are_legal_and_duplicate_free() {
     let hand_len = game.available.cards().len();
     let actions = legal_macro_actions(&game);
     assert!(!actions.is_empty());
-    for action in &actions {
+    assert_eq!(actions.last(), Some(&MacroAction::ContinueBlind));
+    for action in &actions[..actions.len() - 1] {
         let MacroAction::UseConsumable { index, targets } = action else {
-            panic!("blind action list must only contain consumable uses: {action:?}");
+            panic!(
+                "blind action list must only contain consumable uses before Continue: {action:?}"
+            );
         };
         assert!(*index < game.consumables.len());
         let consumable = game.consumables[*index];
@@ -468,6 +480,66 @@ fn unordered_tarots_keep_sorted_combinations_only() {
     assert!(
         !actions.contains(&ordered),
         "Star targets are order-insensitive; do not enumerate permutations"
+    );
+}
+
+#[test]
+fn blind_sells_are_non_eternal_stable_and_come_before_continue() {
+    use balatro_rs::joker::Luchador;
+    use balatro_types::joker::Stickers;
+
+    let mut game = blind_game();
+    let mut eternal = Jokers::TheJoker(TheJoker::default());
+    eternal.set_stickers(Stickers {
+        eternal: true,
+        ..Stickers::default()
+    });
+    game.jokers = vec![
+        Jokers::TheJoker(TheJoker::default()),
+        eternal,
+        Jokers::Luchador(Luchador::default()),
+    ];
+    game.consumables = vec![Consumable::Planet(balatro_rs::planet::Planets::Mars)];
+
+    let actions = legal_macro_actions(&game);
+    assert_eq!(
+        &actions[..3],
+        &[
+            MacroAction::SellJoker(0),
+            MacroAction::SellJoker(2),
+            MacroAction::UseConsumable {
+                index: 0,
+                targets: Vec::new(),
+            },
+        ],
+        "sell indices ascend and skip the eternal Joker"
+    );
+    assert_eq!(actions.last(), Some(&MacroAction::ContinueBlind));
+    assert_eq!(
+        actions,
+        legal_macro_actions(&game),
+        "blind enumeration must be deterministic"
+    );
+}
+
+#[test]
+fn verdant_leaf_blind_exposes_only_non_eternal_sells_and_continue() {
+    use balatro_types::{BossBlind, joker::Stickers};
+
+    let mut game = blind_game();
+    game.stage = Stage::Blind(Blind::Boss);
+    game.blind = Some(Blind::Boss);
+    game.current_boss = Some(BossBlind::VerdantLeaf);
+    let mut eternal = Jokers::TheJoker(TheJoker::default());
+    eternal.set_stickers(Stickers {
+        eternal: true,
+        ..Stickers::default()
+    });
+    game.jokers = vec![Jokers::TheJoker(TheJoker::default()), eternal];
+
+    assert_eq!(
+        legal_macro_actions(&game),
+        vec![MacroAction::SellJoker(0), MacroAction::ContinueBlind]
     );
 }
 

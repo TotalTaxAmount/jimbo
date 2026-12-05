@@ -48,9 +48,9 @@ pub struct Macro {
 impl Macro {
     /// The next non-blind action, if the run policy owns this stage.
     ///
-    /// `Blind` and `End` intentionally return `None`: the engine and the
-    /// simulation loop hand blind decisions to Micro (and, later, the blind
-    /// controller) and stop at End.
+    /// `Blind` and `End` intentionally return `None`: the engine calls
+    /// [`Self::blind_action`] first and then hands hand decisions to Micro,
+    /// and stops at End.
     pub fn run_action(&self, game: &Game) -> Option<MacroAction> {
         match game.stage {
             Stage::PreBlind() => Some(MacroAction::SelectBlind(game.next_blind())),
@@ -66,12 +66,27 @@ impl Macro {
         policy::shop_action(game)
     }
 
+    /// The single in-blind action Macro owns before Micro plans a hand.
+    ///
+    /// This is where sales that require macro judgment happen: the cheapest
+    /// non-eternal Joker sale against Verdant Leaf, a Luchador sale that
+    /// disables the active Boss Blind, or a positive-value consumable use.
+    /// `None` means the stage is not a blind. Inside a blind with nothing to
+    /// do, the method returns [`MacroAction::ContinueBlind`], which is a no-op
+    /// that hands control to Micro.
+    pub fn blind_action(&self, game: &Game) -> Option<MacroAction> {
+        if !matches!(game.stage, Stage::Blind(_)) {
+            return None;
+        }
+        Some(policy::blind_action(game).unwrap_or(MacroAction::ContinueBlind))
+    }
+
     /// An in-hand Tarot/Spectral Macro wants to use before Micro takes a blind
     /// step.
     ///
-    /// `None` keeps the existing Micro intent/decide path. The returned action
-    /// uses neither a hand nor a discard, so the blind still needs a later
-    /// Micro decision unless the effect ends it.
+    /// Kept as the consumable-only view for callers that specifically ask for
+    /// one. New blind orchestration should use [`Self::blind_action`], which
+    /// also owns Joker sales and the continue control action.
     pub fn blind_consumable(&self, game: &Game) -> Option<MacroAction> {
         if !matches!(game.stage, Stage::Blind(_)) {
             return None;

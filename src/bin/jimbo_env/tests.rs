@@ -1,9 +1,16 @@
-use std::{fs, path::PathBuf};
+use std::{fs, io::Cursor, path::PathBuf};
 
-use balatro_rs::stage::Blind;
-use balatro_types::{DeckVariant, Stake};
-use jimbo::engine::MacroAction;
-use serde_json::json;
+use balatro_rs::{
+    available::Available,
+    card::{Card, Suit, Value},
+    config::Config,
+    deck::Deck,
+    joker::{Jokers, TheJoker},
+    stage::{Blind, Stage},
+};
+use balatro_types::{BossBlind, DeckVariant, Stake};
+use jimbo::engine::{MacroAction, micro::Micro};
+use serde_json::{Value as JsonValue, json};
 
 use super::*;
 use crate::cli::{load_micro_config, parse_cli_from, parse_u64};
@@ -110,4 +117,151 @@ fn serialized_action_records_use_the_macro_serde_shape() {
     let value = serde_json::to_value(&action).expect("serialize");
     assert_eq!(value, json!({"BuyJoker": 2}));
     assert_eq!(action.key(), "buy_joker:2");
+}
+
+fn blind_decision_game(boss: BossBlind) -> Game {
+    let mut game = Game::new(Config::new());
+    game.stage = Stage::Blind(Blind::Boss);
+    game.blind = Some(Blind::Boss);
+    game.current_boss = Some(boss);
+    game.available = Available::from_cards(vec![(Card::new(Value::Ace, Suit::Heart), false)]);
+    game.deck = Deck::new();
+    game.jokers = vec![Jokers::TheJoker(TheJoker::default())];
+    game.effect_registry
+        .register_jokers(game.jokers.clone(), &game.clone());
+    game.required_score_override = Some(1.0);
+    game.plays = 4;
+    game.discards_remaining = 0;
+    game
+}
+
+fn run_env_once(
+    mut game: Game,
+    policy: Policy,
+    max_steps: usize,
+    input: &str,
+) -> (Game, RunEnd, Vec<JsonValue>) {
+    let micro = Micro::default();
+    let macros = Macro::default();
+    let run_config = RunConfig {
+        max_steps,
+        ..RunConfig::new(1)
+    };
+    let mut reader = Cursor::new(input.as_bytes());
+    let mut output = Vec::new();
+    let end = {
+        let mut env = Env {
+            game: &mut game,
+            policy,
+            run_config: &run_config,
+            ante_cap: 8,
+            micro: &micro,
+            macros: &macros,
+            reader: &mut reader,
+            writer: &mut output,
+            steps: 0,
+            blind_macro_decided: false,
+            micro_context: MicroContext::default(),
+        };
+        env.run().expect("env run")
+    };
+    let records = String::from_utf8(output)
+        .expect("utf8 output")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON line"))
+        .collect();
+    (game, end, records)
+}
+
+#[test]
+fn external_blind_decision_sells_a_joker_then_runs_micro() {
+    let game = blind_decision_game(BossBlind::VerdantLeaf);
+    let legal = jimbo::engine::macros::legal_macro_actions(&game);
+    let sell_index = legal
+        .iter()
+        .position(|action| *action == MacroAction::SellJoker(0))
+        .expect("blind decision exposes the Joker sale");
+    let input = format!("{{\"action_index\":{sell_index}}}\n");
+
+    let (game, end, records) = run_env_once(game, Policy::External, 2, &input);
+
+    let decision = &records[0];
+    assert_eq!(decision["type"], "decision");
+    assert_eq!(
+        decision["stage"], "blind",
+        "the decision is a blind macro step"
+    );
+    let actions = decision["legal_actions"].as_array().expect("legal actions");
+    assert_eq!(actions.last().expect("last")["key"], "continue_blind");
+    assert_eq!(
+        game.active_boss(),
+        None,
+        "the sold Joker disabled Verdant Leaf"
+    );
+    assert_eq!(
+        game.stage,
+        Stage::PostBlind(),
+        "Micro ran after the blind macro action and cleared the blind"
+    );
+    assert_eq!(end, RunEnd::StepCap, "the harness cap bounds the test run");
+}
+
+#[test]
+fn external_continue_blind_falls_through_to_micro() {
+    let game = blind_decision_game(BossBlind::Club);
+    let legal = jimbo::engine::macros::legal_macro_actions(&game);
+    let continue_index = legal
+        .iter()
+        .position(|action| *action == MacroAction::ContinueBlind)
+        .expect("blind decision exposes ContinueBlind");
+    let input = format!("{{\"action_index\":{continue_index}}}\n");
+
+    let (game, _end, records) = run_env_once(game, Policy::External, 1, &input);
+
+    assert_eq!(records[0]["stage"], "blind");
+    assert_eq!(
+        records[0]["legal_actions"].as_array().expect("legal")[continue_index]["key"],
+        "continue_blind"
+    );
+    assert_eq!(
+        game.stage,
+        Stage::PostBlind(),
+        "ContinueBlind is a no-op and Micro advances the blind"
+    );
+}
+
+#[test]
+fn probing_a_blind_sale_advances_through_micro() {
+    let game = blind_decision_game(BossBlind::VerdantLeaf);
+    let legal = jimbo::engine::macros::legal_macro_actions(&game);
+    let sell_index = legal
+        .iter()
+        .position(|action| *action == MacroAction::SellJoker(0))
+        .expect("blind decision exposes the Joker sale");
+    let micro = Micro::default();
+    let macros = Macro::default();
+    let run_config = RunConfig {
+        max_steps: 3,
+        ..RunConfig::new(1)
+    };
+
+    let probe = probe_action(
+        &game,
+        &MicroContext::default(),
+        sell_index,
+        &legal[sell_index],
+        &micro,
+        &macros,
+        &run_config,
+        8,
+        0,
+    )
+    .expect("probe the blind sale");
+
+    assert_eq!(probe["action_index"], sell_index);
+    assert_eq!(
+        probe["stage"], "post_blind",
+        "the probe runs Micro after applying the blind sale"
+    );
+    assert_eq!(probe["done"], false);
 }
