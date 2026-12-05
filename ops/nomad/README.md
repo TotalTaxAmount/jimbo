@@ -162,7 +162,7 @@ Prepared:
 - Dell `nomad-flake/modules/client.nix` enables Docker, allows the `docker`
   driver, starts a local registry on `10.1.10.111:5000`, and trusts that
   insecure registry.
-- Desktop `~/nix/nixos/desktop/nomad.nix` enables Docker/Nomad and trusts the
+- Desktop `~/nix/modules/nomad/default.nix` enables Docker/Nomad and trusts the
   Dell registry. `podman.dockerCompat` is disabled to avoid the socket
   conflict.
 
