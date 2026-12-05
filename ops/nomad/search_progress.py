@@ -197,7 +197,7 @@ def _line(total: int, counts: dict[str, int] | None, aggregate: Aggregate) -> st
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--job", default="t5-search-300b")
+    parser.add_argument("--job", default="t5-search-300c")
     parser.add_argument("--total", type=int, default=300)
     parser.add_argument(
         "--address",

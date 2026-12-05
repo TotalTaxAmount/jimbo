@@ -237,22 +237,32 @@ Each allocation uses 4 cores and runs:
 Pilot seed 10026 produced 320 records, 130 Q states, 464 Q actions, and 2,768
 trials. Output goes to `/data/jimbo/t5_5k/search/` on each node.
 
-## Q-search continuation (CPU-share model)
+## Q-search continuation
 
 The original `t5-search-300` fixed-core job was stopped at 146 completed
-searches. `t5-search-300b.hcl` continues the remaining seeds with:
+allocations, but eight of those had no output file. `t5-search-300b.hcl`
+continued the remaining seeds with CPU shares (`cpu = 2000`,
+`RAYON_NUM_THREADS = "4"`) and reached 46 concurrent searches. Each bench
+process still spawned a multi-thread Tokio runtime with one worker per visible
+CPU, which pushed both nodes above 70 load average, so that job was stopped at
+139 completed output files.
+
+`ops/nomad/search-300c.hcl` is prepared but **not submitted**. It covers the
+161 seeds with no completed file and bounds each container to a cpuset:
 
 ```hcl
 resources {
-  cpu    = 2000
+  cores  = 2
   memory = 1024
 }
-RAYON_NUM_THREADS = "4"
+RAYON_NUM_THREADS = "2"
 ```
 
-This packs many more allocations onto both nodes; the desktop reached roughly
-all 20 reservable threads with 23 concurrent searches. Completed seeds are
-skipped and the failed/in-flight seeds are included again.
+The image is `t5.3-tokio1-20261205`, whose bench binary uses
+`#[tokio::main(flavor = "current_thread")]`. A local container test showed
+three threads total (one Tokio, two Rayon) instead of the previous 29. With
+all core reservations removed, this allows about eight searches on the Dell
+and twelve on the desktop without oversubscribing either host.
 
 ## Q-search progress
 
@@ -261,7 +271,7 @@ Run:
 ```sh
 export NOMAD_ADDR=http://10.1.10.219:4646
 export NOMAD_TOKEN='<token>'
-python3 ops/nomad/search_progress.py --job t5-search-300b --total 300
+python3 ops/nomad/search_progress.py --job t5-search-300c --total 300
 ```
 
 Add `--watch` to print one line every 60 seconds. The reporter scans only
