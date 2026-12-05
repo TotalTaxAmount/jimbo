@@ -236,3 +236,20 @@ Each allocation uses 4 cores and runs:
 
 Pilot seed 10026 produced 320 records, 130 Q states, 464 Q actions, and 2,768
 trials. Output goes to `/data/jimbo/t5_5k/search/` on each node.
+
+## Q-search continuation (CPU-share model)
+
+The original `t5-search-300` fixed-core job was stopped at 146 completed
+searches. `t5-search-300b.hcl` continues the remaining seeds with:
+
+```hcl
+resources {
+  cpu    = 2000
+  memory = 1024
+}
+RAYON_NUM_THREADS = "4"
+```
+
+This packs many more allocations onto both nodes; the desktop reached roughly
+all 20 reservable threads with 23 concurrent searches. Completed seeds are
+skipped and the failed/in-flight seeds are included again.
