@@ -143,3 +143,12 @@ python3 ops/nomad/submit.py ops/nomad/value-main2.hcl
 
 or paste the file into the Nomad Web UI. After it completes, run
 `ops/nomad/summary.hcl`; it should report 5,000 files, 0 errors.
+
+## 5k value result
+
+The 5k value sweep is complete: 5,000 unique seeds, 360 wins / 4,640 losses,
+0 errors, mean final ante 4.278. Prepared corpus:
+`datasets/m3/t5_5k_corpus` (value-only, 160 shards).
+
+The last 12 seeds were recovered after the stopped job; the 47 failed
+allocations were duplicate attempts for seeds that had already completed.
