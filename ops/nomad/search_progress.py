@@ -116,7 +116,8 @@ for f in run_*.jsonl run_*.jsonl.tmp.*; do
 done
 """
     result = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", host, "/run/current-system/sw/bin/bash", "-c", command],
+        ["ssh", "-o", "BatchMode=yes", host, "/run/current-system/sw/bin/bash", "-s"],
+        input=command,
         capture_output=True,
         text=True,
         timeout=120,
