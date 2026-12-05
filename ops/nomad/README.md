@@ -19,9 +19,13 @@ The installed bundle is:
 /data/jimbo/bundle/run_bench.sh
 ```
 
-`run_bench.sh` invokes the frozen T5.3 binary through the bundled loader. Do not
-replace it with `--micro-fast`: the existing 1k corpus was generated with the
-full Micro profile. Seed 1000 verification: loss, ante 4, 149 records.
+`run_bench.sh` invokes the frozen T5.3 binary through the bundled loader. The
+1k and 5k corpora were generated with `datasets/m3/bench.yaml`, i.e. the fast
+profile (`worlds=8`, `recursive_depth=1`, `risk_epsilon=0.125`, unlimited
+budgets, fast scoring). This is **not** the full `jimbo.yaml` profile
+(`worlds=128`, depth 3, 15 s budget). Do not replace it with `--micro-fast`
+(even smaller: two worlds, no lookahead). Seed 1000 verification: loss, ante 4,
+149 records.
 
 ## Preflight
 
@@ -148,7 +152,9 @@ or paste the file into the Nomad Web UI. After it completes, run
 
 The 5k value sweep is complete: 5,000 unique seeds, 360 wins / 4,640 losses,
 0 errors, mean final ante 4.278. Prepared corpus:
-`datasets/m3/t5_5k_corpus` (value-only, 160 shards).
+`datasets/m3/t5_5k_corpus` (value-only, 160 shards). All 264,867 logged Micro
+decisions used the fast `datasets/m3/bench.yaml` profile; this corpus is not a
+full-Micro behavior dataset.
 
 The last 12 seeds were recovered after the stopped job; the 47 failed
 allocations were duplicate attempts for seeds that had already completed.
