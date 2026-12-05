@@ -253,3 +253,25 @@ RAYON_NUM_THREADS = "4"
 This packs many more allocations onto both nodes; the desktop reached roughly
 all 20 reservable threads with 23 concurrent searches. Completed seeds are
 skipped and the failed/in-flight seeds are included again.
+
+## Q-search progress
+
+Run:
+
+```sh
+export NOMAD_ADDR=http://10.1.10.219:4646
+export NOMAD_TOKEN='<token>'
+python3 ops/nomad/search_progress.py --job t5-search-300b --total 300
+```
+
+Add `--watch` to print one line every 60 seconds. The reporter scans only
+completed and in-progress search files on both workers; it does not change the
+running job. Example output:
+
+```text
+search 138/300 done | live=46 | records=34698 (live 763) | qstates=11193 (live 220) | wins=70 losses=68 mean_ante=7.17 | alloc running=46 pending=0 failed=0
+```
+
+The old fixed-core job left 8 allocations marked complete with no output file.
+Three of those seeds are in the continuation; five still need a small recovery
+batch before the mixed corpus is built.
