@@ -522,20 +522,29 @@ legal action.
 
 ## Live serving
 
-`jimbo_rl.live_loop` serves a Q checkpoint against a live BalatroBot game. It
-spawns `jimbo-live --policy external`, answers each non-blind macro decision
-with one positional action index, and never starts or restores a run. Blind
-stages stay in Rust Micro.
+`jimbo_rl.live_loop` serves a Q or value checkpoint against a live
+BalatroBot game. It spawns `jimbo-live --policy external`, answers each
+non-blind macro decision, and never starts or restores a run. Blind stages stay
+in Rust Micro.
 
 ```sh
 cd training
 python -m jimbo_rl.live_loop \
+  --policy q \
   --checkpoint runs/entity_transformer/best.pt \
+  --host 127.0.0.1 --port 12346 --device cuda
+
+python -m jimbo_rl.live_loop \
+  --policy value \
+  --checkpoint ../datasets/runs/value_rl_t5_5k/best.pt \
   --host 127.0.0.1 --port 12346 --device cuda
 ```
 
-`--checkpoint` is required and must be an entity-transformer Q checkpoint.
-Build the bridge from the repository root before serving:
+Value serving uses the bridge's speculative probe support: the bridge clones
+live states, applies each legal action, advances Micro, and returns next-state
+observations for `V_win`/`V_depth` scoring. `--checkpoint` must be an
+entity-transformer value/Q checkpoint. Build the bridge from the repository
+root before serving:
 
 ```sh
 cargo build --release --bin jimbo_live

@@ -1,11 +1,12 @@
-"""Serve a learned Q checkpoint against a live BalatroBot game.
+"""Serve a learned value or Q checkpoint against a live BalatroBot game.
 
 ``jimbo-live --policy external`` attaches to the already-running game and
-blocks once per non-blind macro decision. This module spawns that bridge, loads
-an existing entity-transformer Q checkpoint through
-:mod:`jimbo_rl.closed_loop`, scores the decision's own legal actions, and sends
-one positional ``{"action_index": N}`` response. Blind stages stay in Rust
-Micro and never reach this server.
+blocks once per non-blind macro decision. The Q policy scores the decision's
+own legal actions and sends one positional ``{"action_index": N}`` response.
+The value policy asks the bridge to probe legal actions with
+``{"probe": [indices]}``, scores the returned next states with ``V_win`` and
+``V_depth``, then sends the chosen action. Blind stages stay in Rust Micro and
+never reach this server.
 
 The bridge is attach-only: this module never starts, resets, or restores a run.
 
@@ -14,6 +15,11 @@ Run from ``training/``::
     python -m jimbo_rl.live_loop \
       --policy q \
       --checkpoint ../datasets/runs/entity_opt_full8/best.pt \
+      --host 127.0.0.1 --port 12346 --device cuda
+
+    python -m jimbo_rl.live_loop \
+      --policy value \
+      --checkpoint ../datasets/runs/value_rl_t5_5k/best.pt \
       --host 127.0.0.1 --port 12346 --device cuda
 
 For the Rust T5 teacher, run the bridge directly instead::
@@ -38,17 +44,21 @@ from .entities import EntityVocab
 from .entity_transformer import EntityTransformer
 from .closed_loop import (
     ClosedLoopError,
+    EpisodeFailure,
     _legal_actions,
+    _make_value_selector,
     _score_q_decision,
+    _validate_probes,
     choose_q_action,
     load_q_model,
+    load_value_model,
 )
 from .train_entity import resolve_device
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 12346
 DEFAULT_BINARY = Path("target/release/jimbo-live")
-DEFAULT_CONFIG = Path("datasets/stage3/bench.yaml")
+DEFAULT_CONFIG = Path("datasets/m3/bench.yaml")
 DEFAULT_RISK_EPSILON = 0.05
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -89,19 +99,22 @@ def _resolve_binary_path(path: str | Path) -> Path:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Serve a learned Q checkpoint against a live BalatroBot game."
+        description="Serve a learned value or Q checkpoint against a live BalatroBot game."
     )
     parser.add_argument(
         "--policy",
-        choices=("q",),
+        choices=("q", "value"),
         default="q",
-        help="serving policy (only direct per-action Q scoring is supported)",
+        help=(
+            "serving policy: direct per-action Q scoring or one-step value "
+            "lookahead (default: q)"
+        ),
     )
     parser.add_argument(
         "--checkpoint",
         type=Path,
         required=True,
-        help="entity-transformer Q checkpoint",
+        help="entity-transformer value/Q checkpoint",
     )
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -170,6 +183,16 @@ def load_q_policy(
     """Load an entity Q checkpoint and its attached vocabulary."""
 
     model = load_q_model(checkpoint_path, device)
+    vocab = getattr(model, "entity_vocab", None)
+    return model, vocab if isinstance(vocab, EntityVocab) else None
+
+
+def load_value_policy(
+    checkpoint_path: Path, device: torch.device
+) -> tuple[EntityTransformer, EntityVocab | None]:
+    """Load an entity value checkpoint and its attached vocabulary."""
+
+    model = load_value_model(checkpoint_path, device)
     vocab = getattr(model, "entity_vocab", None)
     return model, vocab if isinstance(vocab, EntityVocab) else None
 
@@ -256,7 +279,9 @@ def _reap(process: subprocess.Popen[str], timeout: float = 10.0) -> int:
 
 def drive_bridge(
     command: Sequence[str],
-    select_action: Callable[[Mapping[str, Any]], int],
+    select_action: Callable[..., int],
+    *,
+    supports_probes: bool = False,
 ) -> dict[str, Any]:
     """Spawn the bridge, answer its decisions, and return start/done metadata."""
 
@@ -311,7 +336,35 @@ def drive_bridge(
                     raise LiveLoopError("jimbo-live emitted a decision before start")
                 legal = _legal_actions(message)
                 started = time.perf_counter()
-                index = select_action(message)
+                if supports_probes:
+                    def request_probes(indices: Sequence[int]):
+                        if process.stdin is None:
+                            raise LiveLoopError(
+                                "jimbo-live stdin is not piped for probes"
+                            )
+                        requested = [int(index) for index in indices]
+                        try:
+                            process.stdin.write(
+                                json.dumps({"probe": requested}) + "\n"
+                            )
+                            process.stdin.flush()
+                        except (BrokenPipeError, OSError) as error:
+                            raise LiveLoopError(
+                                f"write probe request to jimbo-live: {error}"
+                            ) from error
+                        response = _read_message(process.stdout)
+                        if response is None:
+                            raise LiveLoopError(
+                                "jimbo-live ended while waiting for probes"
+                            )
+                        try:
+                            return _validate_probes(response, requested)
+                        except EpisodeFailure as error:
+                            raise LiveLoopError(str(error)) from error
+
+                    index = select_action(message, request_probes)
+                else:
+                    index = select_action(message)
                 latency_ms = (time.perf_counter() - started) * 1000.0
                 if (
                     isinstance(index, bool)
@@ -377,8 +430,8 @@ def drive_bridge(
 
 
 def _run(args: argparse.Namespace) -> int:
-    if args.policy != "q":
-        raise LiveLoopError("only --policy q is supported")
+    if args.policy not in ("q", "value"):
+        raise LiveLoopError("policy must be q or value")
     if not math.isfinite(args.risk_epsilon) or args.risk_epsilon < 0.0:
         raise LiveLoopError("--risk-epsilon must be a non-negative finite number")
     if args.max_steps is not None and args.max_steps < 0:
@@ -402,20 +455,32 @@ def _run(args: argparse.Namespace) -> int:
         device = resolve_device(args.device)
     except Exception as error:  # noqa: BLE001 - re-raised with context
         raise LiveLoopError(str(error)) from error
-    model, vocab = load_q_policy(checkpoint, device)
-    print(
-        f"loaded checkpoint: {checkpoint} (device={device})",
-        file=sys.stderr,
-    )
-
-    def selector(decision: Mapping[str, Any]) -> int:
-        return select_q_action(
+    if args.policy == "value":
+        model, vocab = load_value_policy(checkpoint, device)
+        selector = _make_value_selector(
             model,
-            decision,
-            device=device,
+            device,
             risk_epsilon=args.risk_epsilon,
             vocab=vocab,
         )
+        supports_probes = True
+    else:
+        model, vocab = load_q_policy(checkpoint, device)
+
+        def selector(decision: Mapping[str, Any]) -> int:
+            return select_q_action(
+                model,
+                decision,
+                device=device,
+                risk_epsilon=args.risk_epsilon,
+                vocab=vocab,
+            )
+
+        supports_probes = False
+    print(
+        f"loaded {args.policy} checkpoint: {checkpoint} (device={device})",
+        file=sys.stderr,
+    )
 
     command = build_bridge_command(
         binary=binary,
@@ -424,7 +489,11 @@ def _run(args: argparse.Namespace) -> int:
         port=args.port,
         max_steps=args.max_steps,
     )
-    episode = drive_bridge(command, selector)
+    episode = drive_bridge(
+        command,
+        selector,
+        supports_probes=supports_probes,
+    )
     print(json.dumps(episode["done"], sort_keys=True))
     return 0
 
@@ -444,6 +513,7 @@ __all__ = [
     "build_bridge_command",
     "drive_bridge",
     "load_q_policy",
+    "load_value_policy",
     "main",
     "select_q_action",
 ]

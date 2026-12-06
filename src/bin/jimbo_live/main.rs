@@ -10,9 +10,10 @@
 //! the absence of a macro action both hand the step to Micro. Non-blind stages
 //! use `Macro::run_action` for `--policy
 //! t5`, or emit the same JSON-lines decision shape as `jimbo-env` and block for
-//! `{"action_index": N}` for `--policy external`. Probes are intentionally
-//! unsupported: the Q policy scores the decision's existing legal actions and
-//! never asks the env to clone live states.
+//! `{"action_index": N}` for `--policy external`. External value policies may
+//! also ask the bridge to clone live states with `{"probe":[indices]}`; the
+//! bridge answers with the same speculative probe records used by `jimbo-env`.
+//! Q policies score the decision's existing legal actions directly.
 //!
 //! Every executed action is logged to stderr. A malformed response, an
 //! out-of-range action, an invalid Micro plan, or a Tarot/Spectral hand stage
@@ -24,6 +25,8 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
+
+mod probe;
 
 use balatro_rs::{
     game::Game,
@@ -40,6 +43,7 @@ use jimbo::{
             policy_config_hash,
         },
         micro::{Action as MicroAction, Micro, Plan},
+        run::RunConfig,
     },
     protocol::{Request, read_request_skipping_blank, write_json},
 };
@@ -189,6 +193,7 @@ async fn run_bridge<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
                     writer,
                     &bot,
                     &macros,
+                    &micro,
                     &micro_context,
                     &game,
                     &cli,
@@ -368,6 +373,7 @@ async fn macro_step<R: BufRead, W: Write>(
     writer: &mut W,
     bot: &BalatroBot,
     macros: &Macro,
+    micro: &Micro,
     micro_context: &MicroContext,
     game: &Game,
     cli: &Cli,
@@ -404,21 +410,48 @@ async fn macro_step<R: BufRead, W: Write>(
                 }),
             )?;
 
-            match read_request_skipping_blank(reader)? {
-                Request::Action(index) => legal.get(index).cloned().ok_or_else(|| {
-                    format!(
-                        "action_index {index} is out of range: {} legal action(s) at step \
-                         {step}",
-                        legal.len()
-                    )
-                })?,
-                Request::Probe(indices) => {
-                    return Err(format!(
-                        "probe requests are not supported by jimbo-live (got {indices:?}); \
-                         the Q policy must score the decision's legal actions directly"
-                    ));
+            let ante_cap = game.ante_end.as_usize().max(game.ante_current.as_usize());
+            let mut run_config = RunConfig::new(ante_cap);
+            run_config.max_steps = cli.max_steps;
+
+            let action = loop {
+                match read_request_skipping_blank(reader)? {
+                    Request::Action(index) => {
+                        break legal.get(index).cloned().ok_or_else(|| {
+                            format!(
+                                "action_index {index} is out of range: {} legal action(s) at \
+                                 step {step}",
+                                legal.len()
+                            )
+                        })?;
+                    }
+                    Request::Probe(indices) => {
+                        let mut probes = Vec::with_capacity(indices.len());
+                        for index in indices {
+                            let probe_action = legal.get(index).ok_or_else(|| {
+                                format!(
+                                    "probe action index {index} is out of range: {} legal \
+                                     action(s) at step {step}",
+                                    legal.len()
+                                )
+                            })?;
+                            probes.push(probe::probe_action(
+                                game,
+                                micro_context,
+                                index,
+                                probe_action,
+                                micro,
+                                macros,
+                                &run_config,
+                                ante_cap,
+                                step,
+                            )?);
+                        }
+                        write_json(writer, &json!({"type": "probes", "probes": probes}))?;
+                    }
                 }
-            }
+            };
+            action
         }
     };
 

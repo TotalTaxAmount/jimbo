@@ -25,6 +25,80 @@ from jimbo_rl.live_loop import (  # noqa: E402
     select_q_action,
 )
 
+FAKE_VALUE_BRIDGE = r'''#!/usr/bin/env python3
+import json
+import sys
+
+print(json.dumps({
+    "type": "start",
+    "policy": "external",
+    "teacher": "test-teacher",
+    "seed": "TEST",
+    "ante": 1,
+    "deck": "Red",
+    "stake": "White",
+}), flush=True)
+print(json.dumps({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 1,
+    "legal_actions": [
+        {"index": 0, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+        {"index": 1, "key": "leave_shop", "action": "LeaveShop"},
+    ],
+    "legal_mask": [1, 1],
+    "observation": {},
+    "micro_context": {},
+}), flush=True)
+
+probe_line = sys.stdin.readline()
+if not probe_line:
+    sys.exit("fake bridge: missing probe request")
+if json.loads(probe_line) != {"probe": [0, 1]}:
+    sys.exit("fake bridge: unexpected probe request")
+print(json.dumps({
+    "type": "probes",
+    "probes": [
+        {
+            "action_index": 0,
+            "done": False,
+            "stage": "shop",
+            "ante": 1,
+            "observation": {},
+            "micro_context": {},
+            "win": None,
+            "final_ante": None,
+            "end_reason": None,
+        },
+        {
+            "action_index": 1,
+            "done": False,
+            "stage": "shop",
+            "ante": 1,
+            "observation": {},
+            "micro_context": {},
+            "win": None,
+            "final_ante": None,
+            "end_reason": None,
+        },
+    ],
+}), flush=True)
+
+action_line = sys.stdin.readline()
+if not action_line:
+    sys.exit("fake bridge: missing action response")
+if json.loads(action_line) != {"action_index": 1}:
+    sys.exit("fake bridge: unexpected action response")
+print(json.dumps({
+    "type": "done",
+    "win": False,
+    "final_ante": 1,
+    "end_reason": "lose",
+    "steps": 1,
+}), flush=True)
+'''
+
 FAKE_BRIDGE = r'''#!/usr/bin/env python3
 import json
 import sys
@@ -91,9 +165,14 @@ class ArgParserTest(unittest.TestCase):
         self.assertEqual(args.port, 12346)
         self.assertEqual(args.device, "auto")
         self.assertEqual(args.binary, Path("target/release/jimbo-live"))
-        self.assertEqual(args.config, Path("datasets/stage3/bench.yaml"))
+        self.assertEqual(args.config, Path("datasets/m3/bench.yaml"))
         self.assertIsNone(args.max_steps)
         self.assertAlmostEqual(args.risk_epsilon, 0.05)
+
+        value = parser.parse_args(
+            ["--checkpoint", "model.pt", "--policy", "value"]
+        )
+        self.assertEqual(value.policy, "value")
 
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
@@ -158,6 +237,32 @@ class DriveBridgeTest(unittest.TestCase):
         path.write_text(FAKE_BRIDGE, encoding="utf-8")
         path.chmod(0o755)
         return path
+
+    def _write_fake_value_bridge(self, directory: Path) -> Path:
+        path = directory / "fake_value_bridge.py"
+        path.write_text(FAKE_VALUE_BRIDGE, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_value_bridge_probe_round_trip(self) -> None:
+        seen: list[int] = []
+
+        def selector(decision, probe):
+            probes = probe([0, 1])
+            seen.extend(entry["action_index"] for entry in probes)
+            return 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = self._write_fake_value_bridge(Path(directory))
+            result = drive_bridge(
+                [str(bridge)],
+                selector,
+                supports_probes=True,
+            )
+
+        self.assertEqual(seen, [0, 1])
+        self.assertEqual(result["decisions"], 1)
+        self.assertEqual(result["done"]["end_reason"], "lose")
 
     def test_fake_bridge_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
