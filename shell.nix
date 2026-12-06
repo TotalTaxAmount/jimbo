@@ -5,16 +5,19 @@
         fetchTarball "https://codeload.github.com/oxalica/rust-overlay/tar.gz/a286e5b998e852297a403786f063fb2c9fe7f57a"
       ))
     ];
-    config.allowUnfree = true;
+
+    config = {
+      allowUnfree = true;
+      cudaSupport = true;
+    };
   },
 }:
 
 let
   rustToolchain = pkgs.rust-bin.stable.latest.default;
+
   python = pkgs.python3.withPackages (ps: [
-    (ps.torch.override {
-#    	cudaSupport = true;
-    })
+    ps.torch
     ps.numpy
     ps.pytest
   ]);

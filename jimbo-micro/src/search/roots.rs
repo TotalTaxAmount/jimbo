@@ -144,7 +144,10 @@ impl Micro {
             let evaluation = worlds
                 .and_then(|worlds| worlds.aggregate_play(&indices, None, true))
                 .map(|(evaluation, _)| evaluation)
-                .or_else(|| base_game.calc_score_pure_summary(&cards));
+                .or_else(|| {
+                    crate::profile::score_calls();
+                    base_game.calc_score_pure_summary(&cards)
+                });
             if let Some(evaluation) = evaluation
                 && evaluation.score + 1e-6 >= base.evaluation.score
                 && evaluation.money_delta + 1e-6 >= base.evaluation.money_delta
@@ -232,6 +235,7 @@ impl Micro {
                 } else {
                     root.action.play.as_ref().and_then(|cards| {
                         let variant = reordered_game(game, root.action.joker_order.as_deref());
+                        crate::profile::score_calls();
                         variant.calc_score_pure(cards)
                     })
                 };
@@ -335,6 +339,7 @@ pub(crate) fn cash_if_clears(game: &Game, hand: &[Card], indices: &[usize]) -> O
     }
 
     let mut sim = game.clone();
+    crate::profile::clone_root_setup();
     sim.available = EngineAvailable::from_cards(available);
     sim.handle_action(EngineAction::Play()).ok()?;
     if matches!(sim.stage, EngineStage::PostBlind()) {
