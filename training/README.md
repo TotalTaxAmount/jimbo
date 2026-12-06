@@ -499,6 +499,9 @@ Default stability settings:
   omitted with parallel workers it uses `cpu_count / workers` (capped at 8).
 - `--eval-log-every N` prints `eval progress completed/total` lines every N
   completed seeds; the default is 10 and 0 disables it.
+- `--episode-timeout N` kills one stuck environment episode after N wall-clock
+  seconds and records it as a failure, so one pathological seed cannot block a
+  whole parallel batch. The default is 600; 0 disables it.
 
 ```sh
 cd training
@@ -509,6 +512,7 @@ python -m jimbo_rl.value_rl \
   --output-dir ../datasets/runs/value_rl_t5_5k \
   --episodes 200 --seed 20000 --ante-cap 8 \
   --episode-workers 4 \
+  --episode-timeout 600 \
   --offline-corpus ../datasets/m3/t5_5k_mixed_corpus \
   --offline-ratio 0.5 \
   --risk-epsilon 0.05 \

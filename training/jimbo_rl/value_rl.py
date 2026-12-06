@@ -296,6 +296,7 @@ def collect_value_episode(
     risk_epsilon: float,
     explore_epsilon: float,
     rng: random.Random,
+    episode_timeout: float | None = None,
 ) -> EpisodeCollection:
     """Run one value-lookahead episode and capture every visited macro state."""
 
@@ -330,6 +331,7 @@ def collect_value_episode(
         stake=stake,
         select_action=choose,
         supports_probes=True,
+        episode_timeout=episode_timeout,
     )
     return EpisodeCollection(result=result, states=tuple(states))
 
@@ -354,6 +356,7 @@ def collect_value_batch(
     risk_epsilon: float,
     explore_epsilon: float,
     workers: int,
+    episode_timeout: float | None = None,
     collector: EpisodeCollector = collect_value_episode,
 ) -> list[tuple[int, int, EpisodeCollection | None, Exception | None]]:
     """Collect ``count`` independent episodes, optionally in parallel.
@@ -388,6 +391,7 @@ def collect_value_batch(
                 risk_epsilon=risk_epsilon,
                 explore_epsilon=explore_epsilon,
                 rng=random.Random(seed),
+                episode_timeout=episode_timeout,
             )
             return index, seed, collection, None
         except Exception as error:  # noqa: BLE001 - per-episode failure
@@ -630,6 +634,7 @@ def evaluate_value_policy(
     trigger: str,
     workers: int = 1,
     log_every: int = 0,
+    episode_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run greedy value-lookahead evaluation and aggregate terminal metrics."""
 
@@ -663,6 +668,7 @@ def evaluate_value_policy(
                 stake=stake,
                 select_action=selector,
                 supports_probes=True,
+                episode_timeout=episode_timeout,
             )
         except (EpisodeFailure, ClosedLoopError) as error:
             return seed, None, str(error)[:500]
@@ -845,6 +851,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="optional macro-step cap forwarded to jimbo-env",
     )
     parser.add_argument(
+        "--episode-timeout",
+        type=float,
+        default=600.0,
+        help=(
+            "wall-clock seconds per environment episode before it is killed "
+            "and counted as a failure; 0 disables (default: 600)"
+        ),
+    )
+    parser.add_argument(
         "--risk-epsilon",
         type=float,
         default=DEFAULT_RISK_EPSILON,
@@ -995,6 +1010,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueRLError("--episode-workers must be at least 1")
     if args.env_threads < 0:
         raise ValueRLError("--env-threads must be non-negative")
+    if not math.isfinite(args.episode_timeout) or args.episode_timeout < 0.0:
+        raise ValueRLError("--episode-timeout must be non-negative and finite")
     if args.eval_seed_count < 0:
         raise ValueRLError("--eval-seed-count must be non-negative")
     if args.eval_every < 1:
@@ -1140,6 +1157,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     if env_threads > 0:
         os.environ["RAYON_NUM_THREADS"] = str(env_threads)
     args.env_threads = env_threads
+    episode_timeout = args.episode_timeout if args.episode_timeout > 0 else None
     checkpoint_path = output_dir / "checkpoint.pt"
     best_path = output_dir / "best.pt"
     metrics_path = output_dir / "metrics.jsonl"
@@ -1255,6 +1273,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             trigger=trigger,
             workers=args.episode_workers,
             log_every=args.eval_log_every,
+            episode_timeout=episode_timeout,
         )
         eval_history.append(entry)
         improved = improves_on_best(entry, best_eval)
@@ -1296,6 +1315,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             risk_epsilon=args.risk_epsilon,
             explore_epsilon=args.explore_epsilon,
             workers=args.episode_workers,
+            episode_timeout=episode_timeout,
         )
 
         pending_rows: list[

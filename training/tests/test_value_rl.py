@@ -6,6 +6,7 @@ import contextlib
 import io
 import math
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -21,6 +22,7 @@ except Exception:  # pragma: no cover - depends on the host environment
     _HAS_TORCH = False
 
 if _HAS_TORCH:
+    from jimbo_rl.closed_loop import EpisodeFailure, run_episode  # noqa: E402
     from jimbo_rl.dataset import load_runs  # noqa: E402
     from jimbo_rl.entities import EntityVocab, tokenize_observation  # noqa: E402
     from jimbo_rl.entity_transformer import (  # noqa: E402
@@ -188,6 +190,54 @@ class ValueRLTests(unittest.TestCase):
         self.assertEqual(entry["episodes"], 3)
         self.assertEqual(entry["wins"], 0)
         self.assertAlmostEqual(entry["mean_final_ante"], 2.0)
+
+    def test_run_episode_timeout_kills_hung_env(self) -> None:
+        script = r'''#!/usr/bin/env python3
+import json
+import sys
+import time
+
+print(json.dumps({
+    "type": "start",
+    "policy": "external",
+    "teacher": "timeout-test",
+    "seed": "TEST",
+    "ante": 1,
+    "deck": "Red",
+    "stake": "White",
+}), flush=True)
+print(json.dumps({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 1,
+    "legal_actions": [
+        {"index": 0, "key": "leave_shop", "action": "LeaveShop"},
+        {"index": 1, "key": "reroll", "action": "Reroll"},
+    ],
+    "legal_mask": [1, 1],
+    "observation": {},
+    "micro_context": {},
+}), flush=True)
+time.sleep(60)
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = Path(directory) / "hung_env.py"
+            bridge.write_text(script, encoding="utf-8")
+            bridge.chmod(0o755)
+            with self.assertRaises(EpisodeFailure) as raised:
+                run_episode(
+                    env_bin=bridge,
+                    config=Path("unused.yaml"),
+                    seed=1,
+                    ante_cap=8,
+                    max_steps=None,
+                    fixture=None,
+                    select_action=lambda decision: 1,
+                    supports_probes=False,
+                    episode_timeout=0.5,
+                )
+        self.assertIn("timed out", str(raised.exception))
 
     def test_train_step_and_frozen_trunk(self) -> None:
         build = load_runs([FIXTURE])

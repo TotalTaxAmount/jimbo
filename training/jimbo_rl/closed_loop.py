@@ -52,6 +52,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -1188,6 +1189,7 @@ def run_episode(
     stake: str = DEFAULT_STAKE,
     select_action: Callable[..., int] | None,
     supports_probes: bool = False,
+    episode_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run one ``jimbo-env`` process and return its terminal metrics.
 
@@ -1201,7 +1203,16 @@ def run_episode(
     ``deck`` and ``stake`` are passed straight through to ``jimbo-env`` for
     generated runs and ignored with ``fixture``, which carries its own setup.
     ``jimbo-env`` validates the names.
+
+    ``episode_timeout`` is a wall-clock safety limit for one environment
+    process. When it fires, the child is killed and the episode is reported as
+    a timeout failure instead of blocking a collection batch indefinitely.
     """
+
+    if episode_timeout is not None and (
+        not math.isfinite(episode_timeout) or episode_timeout <= 0.0
+    ):
+        raise ClosedLoopError("episode_timeout must be positive and finite")
 
     command = [str(env_bin)]
     if fixture is not None:
@@ -1232,6 +1243,8 @@ def run_episode(
         command.extend(["--max-steps", str(max_steps)])
 
     stderr_text = ""
+    timed_out = threading.Event()
+    watchdog: threading.Timer | None = None
     stderr_file = tempfile.TemporaryFile(mode="w+b")
     try:
         try:
@@ -1250,6 +1263,18 @@ def run_episode(
                 f"failed to start {env_bin}: {error}"
             ) from error
 
+        if episode_timeout is not None:
+            def kill_on_timeout() -> None:
+                timed_out.set()
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+
+            watchdog = threading.Timer(episode_timeout, kill_on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+
         try:
             episode = _drive_episode(
                 process,
@@ -1258,14 +1283,26 @@ def run_episode(
                 supports_probes=supports_probes,
             )
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             _terminate_process(process)
             stderr_text = _stderr_tail(stderr_file)
+        if timed_out.is_set():
+            raise EpisodeFailure(
+                f"episode timed out after {episode_timeout:.1f}s"
+            )
         return episode
     except EpisodeFailure as error:
+        if timed_out.is_set():
+            error = EpisodeFailure(
+                f"episode timed out after {episode_timeout:.1f}s"
+            )
         if not error.stderr_tail:
             error.stderr_tail = stderr_text
-        raise
+        raise error
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         stderr_file.close()
 
 
