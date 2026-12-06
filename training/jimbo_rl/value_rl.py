@@ -43,7 +43,7 @@ import statistics
 import sys
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -504,11 +504,14 @@ def evaluate_value_policy(
     completed_episodes: int,
     trigger: str,
     workers: int = 1,
+    log_every: int = 0,
 ) -> dict[str, Any]:
     """Run greedy value-lookahead evaluation and aggregate terminal metrics."""
 
     if workers < 1:
         raise ValueError("evaluation workers must be positive")
+    if log_every < 0:
+        raise ValueError("evaluation log interval must be non-negative")
     selector = _make_value_selector(
         model,
         device,
@@ -550,20 +553,49 @@ def evaluate_value_policy(
             None,
         )
 
-    try:
-        if workers == 1 or len(seeds) == 1:
-            outcomes = [evaluate_seed(seed) for seed in seeds]
-        else:
-            with ThreadPoolExecutor(
-                max_workers=min(workers, len(seeds))
-            ) as pool:
-                futures = [pool.submit(evaluate_seed, seed) for seed in seeds]
-                outcomes = [future.result() for future in futures]
-        for seed, episode, error in outcomes:
+    total = len(seeds)
+    completed = 0
+
+    def record(
+        seed: int,
+        episode: Mapping[str, Any] | None,
+        error: str | None,
+    ) -> None:
+        nonlocal completed
+        completed += 1
+        if error is not None:
+            failures.append({"seed": seed, "error": error})
+        elif episode is not None:
+            episodes.append(episode)
+
+        if log_every > 0 and (
+            completed % log_every == 0 or completed == total
+        ):
             if error is not None:
-                failures.append({"seed": seed, "error": error})
+                print(
+                    f"eval progress {completed}/{total} seed={seed} "
+                    f"failed={error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             elif episode is not None:
-                episodes.append(episode)
+                print(
+                    f"eval progress {completed}/{total} seed={seed} "
+                    f"win={episode['win']} ante={episode['final_ante']} "
+                    f"steps={episode['steps']} failures={len(failures)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    try:
+        if workers == 1 or total == 1:
+            for seed in seeds:
+                record(*evaluate_seed(seed))
+        else:
+            with ThreadPoolExecutor(max_workers=min(workers, total)) as pool:
+                futures = [pool.submit(evaluate_seed, seed) for seed in seeds]
+                for future in as_completed(futures):
+                    record(*future.result())
     finally:
         model.train(was_training)
 
@@ -718,6 +750,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="evaluate every N training episodes (default: 50)",
     )
     parser.add_argument(
+        "--eval-log-every",
+        type=int,
+        default=10,
+        help=(
+            "print eval progress every N completed seeds; 0 disables "
+            "(default: 10)"
+        ),
+    )
+    parser.add_argument(
         "--eval-max-steps",
         type=int,
         default=None,
@@ -794,6 +835,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueRLError("--eval-seed-count must be non-negative")
     if args.eval_every < 1:
         raise ValueRLError("--eval-every must be at least 1")
+    if args.eval_log_every < 0:
+        raise ValueRLError("--eval-log-every must be non-negative")
     if args.replay_capacity < 1:
         raise ValueRLError("--replay-capacity must be at least 1")
     if args.batch_size < 1:
@@ -1022,6 +1065,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             completed_episodes=start_episode,
             trigger=trigger,
             workers=args.episode_workers,
+            log_every=args.eval_log_every,
         )
         eval_history.append(entry)
         improved = improves_on_best(entry, best_eval)

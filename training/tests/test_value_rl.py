@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -30,6 +33,7 @@ if _HAS_TORCH:
         ValueReplay,
         ValueSample,
         collect_value_batch,
+        evaluate_value_policy,
         improves_on_best,
         set_train_scope,
         value_samples_for_episode,
@@ -139,6 +143,46 @@ class ValueRLTests(unittest.TestCase):
         self.assertEqual(
             str(results[2][3]), "synthetic episode failure"
         )
+
+    def test_eval_logs_progress_per_completed_seed(self) -> None:
+        result = {
+            "win": False,
+            "final_ante": 2,
+            "end_reason": "lose",
+            "steps": 1,
+        }
+        stderr = io.StringIO()
+        with (
+            mock.patch(
+                "jimbo_rl.value_rl._make_value_selector",
+                return_value=lambda decision, probe: 0,
+            ),
+            mock.patch("jimbo_rl.value_rl.run_episode", return_value=result),
+            contextlib.redirect_stderr(stderr),
+        ):
+            entry = evaluate_value_policy(
+                model=torch.nn.Module(),
+                vocab=object(),
+                device=torch.device("cpu"),
+                env_bin=Path("jimbo-env"),
+                config=Path("bench.yaml"),
+                seeds=[1, 2, 3],
+                ante_cap=8,
+                max_steps=None,
+                deck="Red",
+                stake="White",
+                risk_epsilon=0.05,
+                completed_episodes=0,
+                trigger="initial",
+                workers=2,
+                log_every=1,
+            )
+        text = stderr.getvalue()
+        self.assertEqual(text.count("eval progress"), 3)
+        self.assertIn("3/3", text)
+        self.assertEqual(entry["episodes"], 3)
+        self.assertEqual(entry["wins"], 0)
+        self.assertAlmostEqual(entry["mean_final_ante"], 2.0)
 
     def test_train_step_and_frozen_trunk(self) -> None:
         build = load_runs([FIXTURE])

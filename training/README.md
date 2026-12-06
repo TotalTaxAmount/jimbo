@@ -497,6 +497,8 @@ Default stability settings:
   them, then performs the gradient updates against frozen weights for that
   batch. `--env-threads` bounds Rayon inside each `jimbo-env` process; when
   omitted with parallel workers it uses `cpu_count / workers` (capped at 8).
+- `--eval-log-every N` prints `eval progress completed/total` lines every N
+  completed seeds; the default is 10 and 0 disables it.
 
 ```sh
 cd training
