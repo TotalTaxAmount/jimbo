@@ -1,6 +1,6 @@
 //! Pack scoring, pack contents, and pack actions.
 
-use crate::policy::packs::{best_pack_candidate, pack_expected_gain};
+use crate::policy::packs::{best_pack_candidate, opening_pack_allowed, pack_expected_gain};
 
 use super::*;
 
@@ -539,4 +539,19 @@ fn unopened_pack_score_ignores_hidden_contents() {
         best_pack(&empty, INTEREST_FLOOR),
         best_pack(&populated, INTEREST_FLOOR)
     );
+}
+
+#[test]
+fn opening_pack_fallback_is_narrow_and_public() {
+    // Buffoon only while a Joker slot is open.
+    assert!(opening_pack_allowed(PackCategory::Buffoon, true, 0));
+    assert!(!opening_pack_allowed(PackCategory::Buffoon, false, 0));
+    // Celestial only after at least one hand has been played; never in the
+    // true opening state where the run has no hand evidence yet.
+    assert!(opening_pack_allowed(PackCategory::Celestial, false, 1));
+    assert!(!opening_pack_allowed(PackCategory::Celestial, true, 0));
+    // Everything else stays on the normal reserve path.
+    assert!(!opening_pack_allowed(PackCategory::Arcana, true, 1));
+    assert!(!opening_pack_allowed(PackCategory::Standard, true, 1));
+    assert!(!opening_pack_allowed(PackCategory::Spectral, true, 1));
 }

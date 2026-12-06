@@ -12,7 +12,7 @@ use super::evaluation::{
     BuildEstimate, COVERAGE_UPGRADE_MARGIN, COVERAGE_WEIGHT, EvalContext, MAX_COVERAGE_ADJ,
     evaluate_cached,
 };
-use super::shop::affordable;
+use super::shop::{T61_OPENING_ROLES, affordable};
 use super::suits::{
     ALL_PLANETS, hand_contains, hand_share, hand_trigger_share, primary_hand, suit_share,
     total_plays,
@@ -533,6 +533,25 @@ pub(crate) fn joker_score(game: &Game, joker: &Jokers) -> i32 {
     joker_score_in_lineup(game, joker, &lineup)
 }
 
+/// T6.1-C: a scaling engine with no accumulated output yet should not count as
+/// an established scoring role. Only verified observable counters are used.
+fn opening_zero_output_engine(game: &Game, joker: &Jokers) -> bool {
+    opening_zero_output_engine_with(game, joker, T61_OPENING_ROLES)
+}
+
+pub(crate) fn opening_zero_output_engine_with(game: &Game, joker: &Jokers, enabled: bool) -> bool {
+    if !enabled || game.ante_current > Ante::Two {
+        return false;
+    }
+    match joker.id() {
+        "j_runner" | "j_square" | "j_green_joker" | "j_spare_trousers" | "j_flash"
+        | "j_red_card" => joker.state().counter <= 0.0,
+        "j_ride_the_bus" => game.consecutive_hands_without_face_card() == 0,
+        "j_fortune_teller" => game.tarots_used == 0,
+        _ => false,
+    }
+}
+
 fn joker_score_in_lineup(game: &Game, joker: &Jokers, lineup: &[&Jokers]) -> i32 {
     let id = joker.id();
     if id == "j_riff_raff" {
@@ -617,6 +636,11 @@ fn joker_score_in_lineup(game: &Game, joker: &Jokers, lineup: &[&Jokers]) -> i32
             }
         }
         JokerRole::Utility | JokerRole::Unusable => 0,
+    };
+    let role_adj = if opening_zero_output_engine(game, joker) {
+        role_adj.min(0)
+    } else {
+        role_adj
     };
 
     let mut synergy_adj = 0;

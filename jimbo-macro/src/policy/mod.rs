@@ -34,8 +34,8 @@ pub(crate) use self::packs::{
 };
 #[cfg(test)]
 pub(crate) use self::shop::{
-    affordable, best_joker, best_voucher, coverage_floor_for, coverage_pressure_for,
-    interest_target, voucher_score,
+    best_joker, best_voucher, coverage_floor_for, coverage_pressure_for, interest_target,
+    voucher_score,
 };
 #[cfg(test)]
 pub(crate) use self::suits::{hand_contains, primary_suit};

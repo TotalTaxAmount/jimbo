@@ -19,7 +19,7 @@ use super::jokers::{
     joker_purchase_gain_from_baseline, joker_score, lineup_baseline,
 };
 use super::shop::affordable;
-use super::suits::{is_flush_run, primary_suit};
+use super::suits::{is_flush_run, primary_suit, total_plays};
 use crate::MacroAction;
 use crate::util::deck_has_room;
 
@@ -65,14 +65,47 @@ pub(crate) struct PackCandidate {
     pub(crate) core: bool,
 }
 
+/// Which public pack categories a candidate pass may consider.
+#[derive(Clone, Copy)]
+enum PackFilter {
+    Any,
+    Core,
+    Opening,
+}
+
 /// Best pack worth buying at `floor`.
 pub(crate) fn best_pack_candidate(game: &Game, floor: usize) -> Option<PackCandidate> {
-    pack_candidate(game, floor, false)
+    pack_candidate(game, floor, PackFilter::Any)
 }
 
 /// Best *core* pack worth buying at `floor`.
+///
+/// Kept for existing tests/callers; the shop now uses [`best_pack_candidate`]
+/// plus the opening fallback.
+#[allow(dead_code)]
 pub(crate) fn best_core_pack_candidate(game: &Game, floor: usize) -> Option<PackCandidate> {
-    pack_candidate(game, floor, true)
+    pack_candidate(game, floor, PackFilter::Core)
+}
+
+/// Opening-only fallback for T6.1-A: Celestial once any hand has been played,
+/// or Buffoon while a Joker slot is open. Hidden pack contents are never read.
+pub(crate) fn best_opening_pack_candidate(game: &Game, floor: usize) -> Option<PackCandidate> {
+    if !super::shop::opening_build(game) {
+        return None;
+    }
+    pack_candidate(game, floor, PackFilter::Opening)
+}
+
+pub(crate) fn opening_pack_allowed(
+    category: PackCategory,
+    empty_slot: bool,
+    total_plays: i32,
+) -> bool {
+    match category {
+        PackCategory::Buffoon => empty_slot,
+        PackCategory::Celestial => total_plays > 0,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -326,7 +359,7 @@ fn binomial(n: usize, k: usize) -> f64 {
 
 /// Value unopened packs using public category, size, cost and current build.
 /// Do not inspect offer.item.contents: that is hidden until the pack opens.
-fn pack_candidate(game: &Game, floor: usize, core_only: bool) -> Option<PackCandidate> {
+fn pack_candidate(game: &Game, floor: usize, filter: PackFilter) -> Option<PackCandidate> {
     if game.shop.packs.is_empty() {
         return None;
     }
@@ -365,7 +398,14 @@ fn pack_candidate(game: &Game, floor: usize, core_only: bool) -> Option<PackCand
                 PackCategory::Arcana => has_joker(game, "j_fortune_teller"),
                 PackCategory::Spectral => false,
             };
-            if core_only && !core {
+            let allowed = match filter {
+                PackFilter::Any => true,
+                PackFilter::Core => core,
+                PackFilter::Opening => {
+                    opening_pack_allowed(category, empty_slot, total_plays(game))
+                }
+            };
+            if !allowed {
                 return None;
             }
             let size = offer.item.size;
