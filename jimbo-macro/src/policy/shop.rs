@@ -27,7 +27,7 @@ use super::jokers::{
     lineup_baseline, unusable_joker_index, worst_non_negative_joker,
 };
 use super::packs::{
-    PACK_EV_ENABLED, PackCandidate, best_opening_pack_candidate, best_pack_candidate,
+    PACK_EV_ENABLED, PackCandidate, best_core_pack_candidate, best_pack_candidate,
     expected_best_with_replacement, joker_offerable_public, joker_pool_allowed_public,
 };
 use super::suits::primary_suit;
@@ -38,20 +38,13 @@ use jimbo_types::rng::fnv1a;
 /// Identifier for the hand-written macro policy that owns shop decisions.
 pub const POLICY_ID: &str = "teacher6";
 /// Human-readable policy revision for provenance/dataset manifests.
-pub const POLICY_REVISION: &str = "t6.1-off";
-
-/// T6.1 experimental switches. Toggle independently for ablations; the final
-/// combination is selected by measured outcomes, not assumed.
-pub(crate) const T61_EARLY_CORE: bool = false;
-pub(crate) const T61_INTEREST_REROLLS: bool = false;
-pub(crate) const T61_OPENING_ROLES: bool = false;
-pub(crate) const T61_OPENING_JOKER_LIMIT: usize = 3;
+pub const POLICY_REVISION: &str = "t6.0";
 
 /// Stable hash of the shop-policy tuning, for corpus provenance.
 pub fn policy_config_hash() -> u64 {
     fnv1a(
         format!(
-            "{POLICY_ID}:{POLICY_REVISION}:bands={CRITICAL_COVERAGE}/{FRAGILE_COVERAGE}/{ADEQUATE_COVERAGE}:floors={CRITICAL_FLOOR}/{FRAGILE_FLOOR}/{ADEQUATE_FLOOR}:interest:pack_ev={PACK_EV_ENABLED}:reroll_ev={REROLL_EV_ENABLED}:t61={T61_EARLY_CORE}/{T61_INTEREST_REROLLS}/{T61_OPENING_ROLES}/{T61_OPENING_JOKER_LIMIT}"
+            "{POLICY_ID}:{POLICY_REVISION}:bands={CRITICAL_COVERAGE}/{FRAGILE_COVERAGE}/{ADEQUATE_COVERAGE}:floors={CRITICAL_FLOOR}/{FRAGILE_FLOOR}/{ADEQUATE_FLOOR}:interest:pack_ev={PACK_EV_ENABLED}:reroll_ev={REROLL_EV_ENABLED}"
         )
         .as_bytes(),
     )
@@ -85,13 +78,17 @@ const CRITICAL_FLOOR: usize = 0;
 const FRAGILE_FLOOR: usize = INTEREST_FLOOR;
 const ADEQUATE_FLOOR: usize = 10;
 
+/// Vouchers at or above this score are core purchases (+hand, +discard,
+/// +hand size, +Joker slot).
+const CORE_VOUCHER_SCORE: u8 = 90;
+
 /// A full lineup whose worst Joker is below this is still worth rerolling for.
 const WEAK_JOKER_SCORE: i32 = 130;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ShopReserve {
-    pub(crate) floor: usize,
-    pub(crate) pressure: bool,
+struct ShopReserve {
+    floor: usize,
+    pressure: bool,
 }
 
 /// Shop entry point. The reserve is derived from the visible-state coverage
@@ -156,48 +153,6 @@ pub(crate) fn interest_target(game: &Game) -> usize {
     ((game.interest_max() as f64) / rate).ceil() as usize
 }
 
-/// Whether the current shop is an opening-development shop for T6.1-A.
-pub(crate) fn opening_build(game: &Game) -> bool {
-    opening_build_with(game, T61_EARLY_CORE, T61_OPENING_JOKER_LIMIT)
-}
-
-/// Testable core of [`opening_build`]. Uses actual inventory length, matching
-/// the existing slot convention; Negative Jokers are not special-cased here.
-pub(crate) fn opening_build_with(game: &Game, enabled: bool, limit: usize) -> bool {
-    enabled
-        && game.ante_current <= Ante::Two
-        && game.jokers.len() < limit
-        && game.jokers.len() < game.joker_slots()
-}
-
-/// Whether a paid reroll must preserve the maximum-interest reserve.
-pub(crate) fn protect_reroll_interest_with(game: &Game, pressure: bool, enabled: bool) -> bool {
-    enabled
-        && !pressure
-        && game.free_rerolls == 0
-        && game.ante_current < Ante::Eight
-        && game.jokers.len() >= game.joker_slots()
-}
-
-/// Cash floor used for a paid reroll. T6.1-B raises it to the interest target
-/// only for a non-pressure full lineup outside the final ante.
-fn reroll_floor(game: &Game, luxury: usize, pressure: bool) -> usize {
-    reroll_floor_with(game, luxury, pressure, T61_INTEREST_REROLLS)
-}
-
-pub(crate) fn reroll_floor_with(
-    game: &Game,
-    luxury: usize,
-    pressure: bool,
-    enabled: bool,
-) -> usize {
-    if protect_reroll_interest_with(game, pressure, enabled) {
-        luxury.max(interest_target(game))
-    } else {
-        luxury
-    }
-}
-
 /// Shop policy. Decision order:
 ///
 /// 1. Spend useful held consumables (all Planets, valuable targetless
@@ -213,25 +168,19 @@ pub(crate) fn reroll_floor_with(
 ///
 /// `reserve.floor` is the coverage-based cash reserve. Returning `None` means
 /// "leave the shop".
-pub(crate) fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAction> {
+fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAction> {
     if !matches!(game.stage, Stage::Shop()) {
         return None;
     }
-    let opening = opening_build(game);
+    let core = reserve.floor;
     let luxury = reserve.floor;
-    let core = if opening { 0 } else { luxury };
     let pressure = reserve.pressure;
 
     debug!(
-        "shop candidates: money={} debt={} reserve={} core={} luxury={} opening={} pressure={} interest={} discount={} reroll_cost={} free_rerolls={} rerolls={} jokers={}/{} consumables={}/{}",
+        "shop candidates: money={} debt={} reserve={} discount={} reroll_cost={} free_rerolls={} rerolls={} jokers={}/{} consumables={}/{}",
         game.money,
         game.debt,
-        reserve.floor,
         core,
-        luxury,
-        opening,
-        pressure,
-        interest_target(game),
         game.vouchers.discount_pct(),
         game.reroll_cost,
         game.free_rerolls,
@@ -286,7 +235,7 @@ pub(crate) fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Opt
     }
 
     // 3b. Full lineup: consider the total heuristic gain after replacement.
-    if let Some(index) = joker_upgrade_sell(game, luxury) {
+    if let Some(index) = joker_upgrade_sell(game, core) {
         info!(
             "shop: sell joker #{} {} for lineup upgrade; money {}",
             index,
@@ -307,7 +256,11 @@ pub(crate) fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Opt
     // fragile build with almost no Jokers gets more immediate power from a
     // booster pack, so check packs first there instead of spending the last
     // cash on a utility voucher.
-    let voucher = best_voucher(game, luxury);
+    let voucher = best_voucher(game, luxury).or_else(|| {
+        best_voucher(game, core).filter(|&index| {
+            voucher_score(game, game.shop.vouchers[index].item) >= CORE_VOUCHER_SCORE
+        })
+    });
     let buy_voucher = |index: usize| {
         let voucher = game.shop.vouchers[index].item;
         info!(
@@ -319,13 +272,7 @@ pub(crate) fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Opt
         );
         Some(MacroAction::BuyVoucher(index))
     };
-    let pack = best_pack_candidate(game, luxury).or_else(|| {
-        if opening && core < luxury {
-            best_opening_pack_candidate(game, core)
-        } else {
-            None
-        }
-    });
+    let pack = best_pack_candidate(game, luxury).or_else(|| best_core_pack_candidate(game, core));
     let prefer_pack = pressure && game.jokers.len() < 2;
     if !prefer_pack && let Some(index) = voucher {
         return buy_voucher(index);
@@ -341,7 +288,7 @@ pub(crate) fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Opt
     }
 
     // 7. Feed Hologram with shop playing cards.
-    if let Some(index) = hologram_playing_card(game, luxury) {
+    if let Some(index) = hologram_playing_card(game, core) {
         info!(
             "shop: buy playing card #{} {:?} of {:?} (Hologram); money {}",
             index, game.shop.cards[index].item.value, game.shop.cards[index].item.suit, game.money
@@ -359,49 +306,17 @@ pub(crate) fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Opt
     // 9. All actionable purchases/upgrades have already been checked. Do not
     // compare shelf score with worst score again: that creates a dead zone.
     // Rerolling an empty shelf is useful, too. Bound paid and free searches.
-    let reroll_floor = reroll_floor(game, luxury, pressure);
-    let needed = reroll_needed(game, pressure, luxury);
-    let legacy_affordable = needed && can_reroll(game, luxury, pressure);
-    let protected_affordable = legacy_affordable
-        && (game.free_rerolls > 0 || affordable(game.reroll_cost, game.money, reroll_floor));
-    let ev_ok = protected_affordable && reroll_ev_worthwhile(game, reroll_floor, pressure);
-    if ev_ok {
+    if reroll_needed(game, pressure, luxury)
+        && can_reroll(game, luxury, pressure)
+        && reroll_ev_worthwhile(game, luxury, pressure)
+    {
         info!(
-            "shop: reroll (cost {}, free {}, money {}, floor {}); rerolls {}",
-            game.reroll_cost, game.free_rerolls, game.money, reroll_floor, game.rerolls_this_shop
+            "shop: reroll (cost {}, free {}, money {}); rerolls {}",
+            game.reroll_cost, game.free_rerolls, game.money, game.rerolls_this_shop
         );
         return Some(MacroAction::Reroll);
     }
 
-    let blocker = if !needed {
-        "not_needed"
-    } else if !legacy_affordable {
-        "legacy_affordability"
-    } else if !protected_affordable {
-        "interest_protection"
-    } else {
-        "ev_rejected"
-    };
-    debug!(
-        "shop exit: coverage_floor={} core={} luxury={} opening={} pressure={} interest={} reroll_floor={} reroll_needed={} legacy_affordable={} protected_affordable={} ev_evaluated={} ev_ok={} blocker={} reroll_cost={} free_rerolls={} rerolls={} money={}",
-        reserve.floor,
-        core,
-        luxury,
-        opening,
-        pressure,
-        interest_target(game),
-        reroll_floor,
-        needed,
-        legacy_affordable,
-        protected_affordable,
-        protected_affordable,
-        ev_ok,
-        blocker,
-        game.reroll_cost,
-        game.free_rerolls,
-        game.rerolls_this_shop,
-        game.money,
-    );
     info!(
         "shop: leave (money {}, rerolls {}, jokers {}/{}, consumables {}/{}, pressure {})",
         game.money,
@@ -630,15 +545,6 @@ pub(crate) fn best_joker(game: &Game, floor: usize) -> Option<usize> {
 /// Search for improvement even with a nominally full lineup. Late antes
 /// should convert excess cash into upgrades rather than bank it indefinitely.
 fn reroll_needed(game: &Game, pressure: bool, luxury: usize) -> bool {
-    reroll_needed_with(game, pressure, luxury, T61_INTEREST_REROLLS)
-}
-
-pub(crate) fn reroll_needed_with(
-    game: &Game,
-    pressure: bool,
-    luxury: usize,
-    enabled: bool,
-) -> bool {
     let urgent = pressure || game.ante_current >= Ante::Five;
     let limit = if urgent {
         URGENT_REROLL_LIMIT
@@ -654,9 +560,8 @@ pub(crate) fn reroll_needed_with(
     if worst_non_negative_joker(game).is_some_and(|(_, worst)| worst < WEAK_JOKER_SCORE) {
         return true;
     }
-    let surplus_floor = reroll_floor_with(game, luxury, pressure, enabled);
-    (game.ante_current >= Ante::Five && game.money > surplus_floor)
-        || (game.ante_current >= Ante::Three && game.money >= surplus_floor.saturating_add(25))
+    (game.ante_current >= Ante::Five && game.money > luxury)
+        || (game.ante_current >= Ante::Three && game.money >= luxury.saturating_add(25))
 }
 
 fn can_reroll(game: &Game, floor: usize, pressure: bool) -> bool {
