@@ -32,6 +32,7 @@ if _HAS_TORCH:
         EntityTransformerConfig,
     )
     from jimbo_rl.train_entity import (  # noqa: E402
+        _concat_padded_actions,
         batch_loss,
         build_arg_parser,
         collect_samples,
@@ -376,6 +377,24 @@ class TrainEntityTests(unittest.TestCase):
             value = metrics["q"].get(key)
             self.assertIsNotNone(value, key)
             self.assertTrue(math.isfinite(float(value)), key)
+
+    def test_q_concat_pads_empty_action_batches(self) -> None:
+        empty = torch.zeros((2, 0), dtype=torch.float32)
+        nonempty = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        joined = _concat_padded_actions([empty, nonempty])
+        self.assertEqual(tuple(joined.shape), (5, 4))
+        self.assertTrue(torch.equal(joined[:2], torch.zeros((2, 4))))
+
+        empty_masks = torch.zeros((1, 0), dtype=torch.bool)
+        masks = torch.ones((1, 4), dtype=torch.bool)
+        joined_masks = _concat_padded_actions([empty_masks, masks])
+        self.assertEqual(tuple(joined_masks.shape), (2, 4))
+        self.assertFalse(bool(joined_masks[0].any()))
+
+        empty_depth = torch.zeros((2, 0, DEPTH_BINS), dtype=torch.float32)
+        depth = torch.ones((3, 4, DEPTH_BINS), dtype=torch.float32)
+        joined_depth = _concat_padded_actions([empty_depth, depth])
+        self.assertEqual(tuple(joined_depth.shape), (5, 4, DEPTH_BINS))
 
     def test_existing_fixture_batch_is_finite(self) -> None:
         build = load_runs([FIXTURE])

@@ -675,6 +675,38 @@ def metrics_to_float(metrics: Mapping[str, Any]) -> dict[str, float]:
     return output
 
 
+def _concat_padded_actions(tensors: Sequence[Tensor]) -> Tensor:
+    """Concatenate Q tensors whose action dimension differs by batch.
+
+    Prepared-corpus batches size the action axis from the widest sample in
+    that batch, so a batch with no Q actions has width zero. Pad shorter
+    batches with masked-out zeros before concatenating on the batch axis.
+    """
+
+    if not tensors:
+        return torch.empty((0, 0))
+    width = max(int(tensor.shape[1]) for tensor in tensors)
+    padded: list[Tensor] = []
+    for tensor in tensors:
+        missing = width - int(tensor.shape[1])
+        if missing:
+            pad_shape = list(tensor.shape)
+            pad_shape[1] = missing
+            tensor = torch.cat(
+                (
+                    tensor,
+                    torch.zeros(
+                        pad_shape,
+                        dtype=tensor.dtype,
+                        device=tensor.device,
+                    ),
+                ),
+                dim=1,
+            )
+        padded.append(tensor)
+    return torch.cat(padded, dim=0)
+
+
 def _empty_metric_tensors() -> tuple[Tensor, ...]:
     return (
         torch.empty((0,)),
@@ -767,11 +799,11 @@ def evaluate(
         depth_tensor = torch.cat(depth_logits)
         depth_target_tensor = torch.cat(depth_targets)
         depth_mask_tensor = torch.cat(depth_masks)
-        q_win_tensor = torch.cat(q_win_logits)
-        q_depth_tensor = torch.cat(q_depth_logits)
-        q_win_target_tensor = torch.cat(q_win_targets)
-        q_depth_target_tensor = torch.cat(q_depth_targets)
-        q_mask_tensor = torch.cat(q_masks)
+        q_win_tensor = _concat_padded_actions(q_win_logits)
+        q_depth_tensor = _concat_padded_actions(q_depth_logits)
+        q_win_target_tensor = _concat_padded_actions(q_win_targets)
+        q_depth_target_tensor = _concat_padded_actions(q_depth_targets)
+        q_mask_tensor = _concat_padded_actions(q_masks)
     else:  # pragma: no cover - evaluate is never called with an empty split
         (
             win_tensor,
