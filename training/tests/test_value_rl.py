@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import math
 import sys
 import time
 import unittest
@@ -26,7 +27,11 @@ if _HAS_TORCH:
         EntityTransformer,
         EntityTransformerConfig,
     )
-    from jimbo_rl.train_entity import collect_samples  # noqa: E402
+    from jimbo_rl.train_entity import (  # noqa: E402
+        collect_samples,
+        encode_samples,
+        make_batch,
+    )
     from jimbo_rl.value_rl import (  # noqa: E402
         EpisodeCollection,
         ValueLearner,
@@ -236,6 +241,14 @@ class ValueRLTests(unittest.TestCase):
             p.grad for p in model.value_win_head.parameters() if p.grad is not None
         ]
         self.assertTrue(value_grads)
+
+        offline_batch = make_batch(
+            encode_samples(samples),
+            range(min(4, len(samples))),
+            vocab,
+        )
+        offline_metrics = learner.train_offline_batch(offline_batch)
+        self.assertTrue(math.isfinite(offline_metrics["loss"]))
 
         set_train_scope(model, "all")
         self.assertTrue(all(p.requires_grad for p in model.parameters()))

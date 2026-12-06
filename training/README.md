@@ -509,6 +509,8 @@ python -m jimbo_rl.value_rl \
   --output-dir ../datasets/runs/value_rl_t5_5k \
   --episodes 200 --seed 20000 --ante-cap 8 \
   --episode-workers 4 \
+  --offline-corpus ../datasets/m3/t5_5k_mixed_corpus \
+  --offline-ratio 0.5 \
   --risk-epsilon 0.05 \
   --warmup 256 --train-every 1 --gradient-steps 4 \
   --batch-size 64 --lr 1e-4 --train-scope heads \
@@ -516,6 +518,13 @@ python -m jimbo_rl.value_rl \
   --eval-seed-start 4000 --eval-seed-count 20 --eval-every 50 \
   --device cuda
 ```
+
+`--offline-corpus` mixes prepared value-labelled batches from the corpus train
+split into the gradient updates; `--offline-ratio 0.5` makes half the updates
+offline. The default `--offline-curriculum` weights shards by winning and
+ante-4+ run counts, avoiding a new data collection. Use
+`--no-offline-curriculum` for uniform offline sampling. Omit
+`--offline-corpus` for online-only updates.
 
 Use `--eval-seed-count 100` for a decision-grade comparison. Resume from
 `checkpoint.pt` with `--resume`; the replay buffer is not persisted. The value

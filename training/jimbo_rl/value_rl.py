@@ -52,6 +52,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from .corpus import ShardDataset
 from .closed_loop import (
     DEFAULT_DECK,
     DEFAULT_ENV_BIN,
@@ -79,7 +80,7 @@ from .entity_transformer import (
     save_checkpoint,
 )
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET
-from .train_entity import resolve_device, set_seed
+from .train_entity import TrainingBatch, resolve_device, set_seed
 
 DEFAULT_CONFIG = Path("datasets/m3/bench.yaml")
 DEFAULT_OUTPUT_DIR = Path("datasets/runs/value_rl")
@@ -147,6 +148,72 @@ class ValueReplay:
 
     def __iter__(self):
         return iter(self._items)
+
+
+class OfflineValueReplay:
+    """Shard-backed value replay with optional win/high-ante curriculum.
+
+    Each batch comes from one shard, so the lazy shard cache stays useful.
+    Curriculum mode weights shards by how many winning and deep-ante runs they
+    contain; no new data collection is required.
+    """
+
+    def __init__(
+        self,
+        corpus_path: Path,
+        *,
+        batch_size: int,
+        curriculum: bool = True,
+        win_weight: float = 4.0,
+        depth_weight: float = 1.0,
+        seed: int = 0,
+    ) -> None:
+        if batch_size <= 0:
+            raise ValueError("offline batch size must be positive")
+        if win_weight < 0.0 or depth_weight < 0.0:
+            raise ValueError("curriculum weights must be non-negative")
+        self.dataset = ShardDataset(corpus_path, "train")
+        self.batch_size = batch_size
+        self.rng = random.Random(seed)
+        self.positions = {
+            shard.index: index
+            for index, shard in enumerate(self.dataset.shards)
+        }
+        runs_by_shard: dict[int, list[Any]] = {}
+        for run in self.dataset.corpus.runs_for_split("train"):
+            runs_by_shard.setdefault(run.shard, []).append(run)
+        self.shard_weights: list[float] = []
+        for shard in self.dataset.shards:
+            runs = runs_by_shard.get(shard.index, [])
+            wins = sum(1 for run in runs if run.win_label == 1)
+            deep = sum(
+                1
+                for run in runs
+                if run.depth_label is not None and run.depth_label >= 4
+            )
+            weight = 1.0
+            if curriculum:
+                weight += win_weight * wins + depth_weight * deep
+            self.shard_weights.append(weight)
+
+    def sample(self) -> TrainingBatch:
+        """Sample one value-only batch from a weighted shard."""
+
+        shard = self.rng.choices(
+            self.dataset.shards,
+            weights=self.shard_weights,
+            k=1,
+        )[0]
+        position = self.positions[shard.index]
+        start = int(self.dataset._shard_starts[position])
+        count = len(self.dataset._shard_locals[position])
+        if count <= 0:
+            raise ValueError(f"offline shard {shard.index} has no samples")
+        indices = [
+            start + self.rng.randrange(count)
+            for _ in range(self.batch_size)
+        ]
+        return self.dataset.make_training_batch(indices)
 
 
 @dataclass(frozen=True)
@@ -388,15 +455,59 @@ class ValueLearner:
         self.gradient_clip = gradient_clip
         self.train_scope = train_scope
 
-    def train_step(self, samples: Sequence[ValueSample]) -> dict[str, float]:
-        if not samples:
-            raise ValueError("cannot train on an empty value batch")
+    def _prepare_mode(self) -> None:
         if self.train_scope == "all":
             self.model.train()
         else:
             # Keep dropout and any frozen normalization behavior in eval mode;
             # the two value heads have no dropout of their own.
             self.model.eval()
+
+    def _value_loss(
+        self,
+        output: Any,
+        win_targets: Tensor,
+        win_mask: Tensor,
+        depth_targets: Tensor,
+        depth_mask: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        bce = F.binary_cross_entropy_with_logits(
+            output.win_logits,
+            win_targets,
+            reduction="none",
+            pos_weight=torch.tensor(
+                [self.positive_class_weight],
+                dtype=torch.float32,
+                device=self.device,
+            ),
+        )
+        win_loss = (bce * win_mask.to(bce.dtype)).sum() / win_mask.sum().clamp(
+            min=1
+        )
+        ce = F.cross_entropy(
+            output.depth_logits,
+            depth_targets,
+            reduction="none",
+        )
+        depth_loss = (ce * depth_mask.to(ce.dtype)).sum() / depth_mask.sum().clamp(
+            min=1
+        )
+        loss = win_loss + self.depth_loss_weight * depth_loss
+        return loss, win_loss, depth_loss, win_mask.sum()
+
+    def _backward_and_step(self, loss: Tensor) -> None:
+        self.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        if self.gradient_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(
+                _value_head_parameters(self.model), self.gradient_clip
+            )
+        self.optimizer.step()
+
+    def train_step(self, samples: Sequence[ValueSample]) -> dict[str, float]:
+        if not samples:
+            raise ValueError("cannot train on an empty value batch")
+        self._prepare_mode()
 
         tokens = collate_entity_tokens(
             [sample.observation for sample in samples]
@@ -419,36 +530,50 @@ class ValueLearner:
             dtype=torch.long,
             device=self.device,
         )
+        depth_mask = torch.ones_like(depth_targets, dtype=torch.bool)
 
-        bce = F.binary_cross_entropy_with_logits(
-            output.win_logits,
+        loss, win_loss, depth_loss, win_count = self._value_loss(
+            output,
             win_targets,
-            reduction="none",
-            pos_weight=torch.tensor(
-                [self.positive_class_weight],
-                dtype=torch.float32,
-                device=self.device,
-            ),
+            win_mask,
+            depth_targets,
+            depth_mask,
         )
-        win_loss = (bce * win_mask.to(bce.dtype)).sum() / win_mask.sum().clamp(
-            min=1
-        )
-        depth_loss = F.cross_entropy(output.depth_logits, depth_targets)
-        loss = win_loss + self.depth_loss_weight * depth_loss
-
-        self.optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        if self.gradient_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(
-                _value_head_parameters(self.model), self.gradient_clip
-            )
-        self.optimizer.step()
+        self._backward_and_step(loss)
         return {
             "loss": float(loss.detach()),
             "win_loss": float(win_loss.detach()),
             "depth_loss": float(depth_loss.detach()),
-            "win_count": float(win_mask.sum().detach()),
+            "win_count": float(win_count.detach()),
             "batch": float(len(samples)),
+        }
+
+    def train_offline_batch(self, batch: TrainingBatch) -> dict[str, float]:
+        """Train one pre-tokenized value batch from the offline corpus."""
+
+        if len(batch) == 0:
+            raise ValueError("cannot train on an empty offline batch")
+        self._prepare_mode()
+        tensors = entity_batch_to_tensors(batch.entity, device=self.device)
+        output = self.model(**tensors)
+        win_targets = batch.win_targets.to(self.device, dtype=torch.float32)
+        win_mask = batch.win_mask.to(self.device, dtype=torch.bool)
+        depth_targets = batch.depth_targets.to(self.device, dtype=torch.long)
+        depth_mask = batch.depth_mask.to(self.device, dtype=torch.bool)
+        loss, win_loss, depth_loss, win_count = self._value_loss(
+            output,
+            win_targets,
+            win_mask,
+            depth_targets,
+            depth_mask,
+        )
+        self._backward_and_step(loss)
+        return {
+            "loss": float(loss.detach()),
+            "win_loss": float(win_loss.detach()),
+            "depth_loss": float(depth_loss.detach()),
+            "win_count": float(win_count.detach()),
+            "batch": float(len(batch)),
         }
 
 
@@ -770,6 +895,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_REPLAY_CAPACITY,
         help=f"value replay size (default: {DEFAULT_REPLAY_CAPACITY})",
     )
+    parser.add_argument(
+        "--offline-corpus",
+        type=Path,
+        default=None,
+        help=(
+            "prepared value corpus used as an offline value replay; "
+            "train split only (for example datasets/m3/t5_5k_mixed_corpus)"
+        ),
+    )
+    parser.add_argument(
+        "--offline-ratio",
+        type=float,
+        default=0.5,
+        help=(
+            "fraction of gradient updates drawn from the offline corpus "
+            "(default: 0.5; requires --offline-corpus)"
+        ),
+    )
+    parser.add_argument(
+        "--offline-curriculum",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "weight offline shards by winning and high-ante run counts "
+            "(default: enabled)"
+        ),
+    )
+    parser.add_argument(
+        "--offline-win-weight",
+        type=float,
+        default=4.0,
+        help="additional shard weight per winning run (default: 4.0)",
+    )
+    parser.add_argument(
+        "--offline-depth-weight",
+        type=float,
+        default=1.0,
+        help="additional shard weight per run reaching ante 4+ (default: 1.0)",
+    )
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -839,6 +1003,18 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueRLError("--eval-log-every must be non-negative")
     if args.replay_capacity < 1:
         raise ValueRLError("--replay-capacity must be at least 1")
+    if not 0.0 <= args.offline_ratio <= 1.0:
+        raise ValueRLError("--offline-ratio must be in [0, 1]")
+    if args.offline_win_weight < 0.0 or not math.isfinite(
+        args.offline_win_weight
+    ):
+        raise ValueRLError("--offline-win-weight must be non-negative and finite")
+    if args.offline_depth_weight < 0.0 or not math.isfinite(
+        args.offline_depth_weight
+    ):
+        raise ValueRLError(
+            "--offline-depth-weight must be non-negative and finite"
+        )
     if args.batch_size < 1:
         raise ValueRLError("--batch-size must be at least 1")
     if args.warmup < 0:
@@ -1002,6 +1178,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         train_scope=args.train_scope,
     )
     replay = ValueReplay(args.replay_capacity)
+    offline_replay: OfflineValueReplay | None = None
+    if args.offline_corpus is not None and args.offline_ratio > 0.0:
+        offline_path = _resolve_input_path(args.offline_corpus)
+        if not offline_path.is_dir() and offline_path.name != "manifest.json":
+            raise ValueRLError(f"offline corpus not found: {offline_path}")
+        offline_replay = OfflineValueReplay(
+            offline_path,
+            batch_size=args.batch_size,
+            curriculum=args.offline_curriculum,
+            win_weight=args.offline_win_weight,
+            depth_weight=args.offline_depth_weight,
+            seed=args.seed,
+        )
 
     eval_seeds: list[int] = []
     if args.eval_seed_count > 0:
@@ -1143,12 +1332,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             pending_rows.append((episode, seed, collection, samples))
 
         loss: float | None = None
-        if batch_successes and len(replay) >= args.warmup:
+        updates = args.gradient_steps * batch_successes
+        if updates == 0 and offline_replay is not None:
+            updates = args.gradient_steps
+        if updates > 0 and (
+            len(replay) >= args.warmup or offline_replay is not None
+        ):
             losses: list[float] = []
-            for _ in range(args.gradient_steps * batch_successes):
-                metrics = learner.train_step(
-                    replay.sample(args.batch_size, rng=rng)
+            for _ in range(updates):
+                use_offline = offline_replay is not None and (
+                    len(replay) < args.warmup
+                    or rng.random() < args.offline_ratio
                 )
+                if use_offline:
+                    assert offline_replay is not None
+                    metrics = learner.train_offline_batch(
+                        offline_replay.sample()
+                    )
+                else:
+                    if len(replay) < args.warmup:
+                        continue
+                    metrics = learner.train_step(
+                        replay.sample(args.batch_size, rng=rng)
+                    )
                 training_steps += 1
                 losses.append(metrics["loss"])
             if losses:
