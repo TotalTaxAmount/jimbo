@@ -13,13 +13,18 @@ use balatro_rs::{
 };
 
 use super::consumables::{
+    CONSTELLATION_PLANET_BONUS, DIRECT_CONSUMABLE_MIN, FORTUNE_TELLER_TAROT_MIN,
     best_direct_consumable, best_primary_planet, best_shop_consumable_use, card_keep_value,
-    consumable_keep_value, planet_score, tarot_score, use_reason, worst_sellable_consumable,
+    consumable_keep_value, planet_is_wanted, planet_score, tarot_score, use_reason,
+    worst_sellable_consumable,
 };
-use super::evaluation::{COVERAGE_UPGRADE_MARGIN, evaluate_build, projected_coverage_adj};
+use super::evaluation::{
+    COVERAGE_UPGRADE_MARGIN, EvalContext, evaluate_cached, projected_coverage_adj, reserve_coverage,
+};
 use super::jokers::{
-    MIN_JOKER_SCORE, coverage_adj, has_joker, joker_base_score, joker_fits, joker_purchase_gain,
-    joker_score, joker_upgrade_sell, unusable_joker_index, worst_non_negative_joker,
+    MIN_JOKER_SCORE, coverage_adj_cached, has_joker, joker_base_score, joker_fits,
+    joker_purchase_gain, joker_purchase_gain_from_baseline, joker_score, joker_upgrade_sell,
+    lineup_baseline, unusable_joker_index, worst_non_negative_joker,
 };
 use super::packs::{
     PACK_EV_ENABLED, PackCandidate, best_core_pack_candidate, best_pack_candidate,
@@ -31,9 +36,9 @@ use crate::util::deck_has_room;
 use jimbo_types::rng::fnv1a;
 
 /// Identifier for the hand-written macro policy that owns shop decisions.
-pub const POLICY_ID: &str = "teacher5";
+pub const POLICY_ID: &str = "teacher6";
 /// Human-readable policy revision for provenance/dataset manifests.
-pub const POLICY_REVISION: &str = "t5.3";
+pub const POLICY_REVISION: &str = "t6.0";
 
 /// Stable hash of the shop-policy tuning, for corpus provenance.
 pub fn policy_config_hash() -> u64 {
@@ -64,7 +69,7 @@ pub(crate) const REROLL_EV_ENABLED: bool = true;
 const REROLL_EV_MIN_GAIN: f64 = 80.0;
 const REROLL_EV_CASH_WEIGHT: f64 = 12.0;
 
-/// Coverage bands for the Teacher 5 reserve. Development defaults, not
+/// Coverage bands for the Teacher 6 reserve. Development defaults, not
 /// calibrated survival probabilities.
 const CRITICAL_COVERAGE: f64 = 0.8;
 const FRAGILE_COVERAGE: f64 = 1.2;
@@ -89,17 +94,20 @@ struct ShopReserve {
 /// Shop entry point. The reserve is derived from the visible-state coverage
 /// estimate, then the existing shop core spends against it.
 pub fn shop_action(game: &Game) -> Option<MacroAction> {
+    if !matches!(game.stage, Stage::Shop()) {
+        return None;
+    }
     shop_action_with_reserve(game, coverage_reserve(game))
 }
 
 /// Coverage-based reserve for the current game.
 fn coverage_reserve(game: &Game) -> ShopReserve {
-    let estimate = evaluate_build(game, game.money);
+    let coverage = reserve_coverage(game);
     let target = interest_target(game);
-    if estimate.finite() {
+    if coverage.is_finite() {
         ShopReserve {
-            floor: coverage_floor_for(estimate.coverage, target),
-            pressure: coverage_pressure_for(estimate.coverage),
+            floor: coverage_floor_for(coverage, target),
+            pressure: coverage_pressure_for(coverage),
         }
     } else {
         // Unknown is not zero value. Keep the historical fallback reserve
@@ -169,7 +177,7 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
     let pressure = reserve.pressure;
 
     debug!(
-        "shop candidates: money={} debt={} reserve={} discount={} reroll_cost={} free_rerolls={} rerolls={} jokers={}/{} consumables={}/{} best_joker={:?} best_pack={:?} best_consumable={:?}",
+        "shop candidates: money={} debt={} reserve={} discount={} reroll_cost={} free_rerolls={} rerolls={} jokers={}/{} consumables={}/{}",
         game.money,
         game.debt,
         core,
@@ -181,17 +189,6 @@ fn shop_action_with_reserve(game: &Game, reserve: ShopReserve) -> Option<MacroAc
         game.joker_slots(),
         game.consumables.len(),
         game.consumable_slots(),
-        best_shop_joker_score(game, core).map(|(score, index)| (
-            index,
-            game.shop.jokers[index].effective_cost(game.vouchers.discount_pct()),
-            score
-        )),
-        best_pack_candidate(game, luxury).map(|candidate| (
-            candidate.index,
-            game.shop.packs[candidate.index].effective_cost(game.vouchers.discount_pct()),
-            candidate.score
-        )),
-        best_direct_consumable(game, luxury),
     );
 
     // 1. Spend held consumables so their slots can be refilled.
@@ -478,6 +475,7 @@ pub(crate) fn voucher_score(game: &Game, voucher: Voucher) -> u8 {
 }
 
 /// Best affordable Joker on the shop shelf, ignoring whether a slot is free.
+#[allow(dead_code)]
 pub(crate) fn best_shop_joker_score(game: &Game, floor: usize) -> Option<(i32, usize)> {
     let discount = game.vouchers.discount_pct();
     game.shop
@@ -496,10 +494,14 @@ pub(crate) fn best_shop_joker_score(game: &Game, floor: usize) -> Option<(i32, u
 pub(crate) fn best_joker(game: &Game, floor: usize) -> Option<usize> {
     let discount = game.vouchers.discount_pct();
     let mut best: Option<(f64, usize)> = None;
+    let mut cached = None;
     for (index, offer) in game.shop.jokers.iter().enumerate() {
         let new = &offer.item;
         let cost = offer.effective_cost(discount);
-        if joker_base_score(new.id()) < MIN_JOKER_SCORE || !affordable(cost, game.money, floor) {
+        if !joker_fits(game, new)
+            || joker_base_score(new.id()) < MIN_JOKER_SCORE
+            || !affordable(cost, game.money, floor)
+        {
             continue;
         }
         let tier_gain = joker_purchase_gain(game, new);
@@ -509,7 +511,19 @@ pub(crate) fn best_joker(game: &Game, floor: usize) -> Option<usize> {
         if let Some(last) = fresh.last_mut() {
             *last = true;
         }
-        let coverage_adj = coverage_adj(game, &lineup, game.money.saturating_sub(cost), &fresh);
+        let (ctx, baseline) = cached.get_or_insert_with(|| {
+            let ctx = EvalContext::new(game);
+            let baseline = evaluate_cached(game, &game.jokers, game.money, &[], &ctx);
+            (ctx, baseline)
+        });
+        let coverage_adj = coverage_adj_cached(
+            game,
+            &lineup,
+            game.money.saturating_sub(cost),
+            &fresh,
+            ctx,
+            baseline,
+        );
         let utility = tier_gain as f64 + coverage_adj;
         let net = utility - cost.min(20) as f64;
         if tier_gain < MIN_JOKER_SCORE && coverage_adj < COVERAGE_UPGRADE_MARGIN {
@@ -546,7 +560,8 @@ fn reroll_needed(game: &Game, pressure: bool, luxury: usize) -> bool {
     if worst_non_negative_joker(game).is_some_and(|(_, worst)| worst < WEAK_JOKER_SCORE) {
         return true;
     }
-    game.ante_current >= Ante::Five && game.money > luxury
+    (game.ante_current >= Ante::Five && game.money > luxury)
+        || (game.ante_current >= Ante::Three && game.money >= luxury.saturating_add(25))
 }
 
 fn can_reroll(game: &Game, floor: usize, pressure: bool) -> bool {
@@ -557,7 +572,7 @@ fn can_reroll(game: &Game, floor: usize, pressure: bool) -> bool {
     };
     game.free_rerolls > 0
         || (game.reroll_cost <= game.money
-            && game.money - game.reroll_cost >= floor.saturating_add(surplus))
+            && game.money - game.reroll_cost >= floor.saturating_add(surplus).max(2))
 }
 
 /// Expected utility of the best affordable offer on the next public-pool
@@ -639,6 +654,7 @@ fn add_joker_reroll_outcomes(
     if category_weight <= 0.0 {
         return;
     }
+    let baseline = lineup_baseline(game);
     let all = pool::implemented_jokers();
     let rarity_weights = pool::shop_rarity_weights();
     let total_rarity: f64 = rarity_weights
@@ -679,7 +695,7 @@ fn add_joker_reroll_outcomes(
         for joker in candidates {
             let cost = game.vouchers.discounted(joker.cost());
             let value = if affordable(cost, cash_after, floor) {
-                let gain = joker_purchase_gain(game, joker);
+                let gain = joker_purchase_gain_from_baseline(game, joker, baseline);
                 if full {
                     replacement_score.map_or(0.0, |worst| (gain - worst).max(0) as f64)
                 } else {
@@ -721,8 +737,14 @@ fn add_tarot_reroll_outcomes(
     let probability = category_weight / pool.len() as f64;
     for tarot in pool {
         let cost = game.vouchers.discounted(tarot.cost());
-        let value = if affordable(cost, cash_after, floor) {
-            tarot_score(game, tarot).max(0) as f64
+        let score = tarot_score(game, tarot);
+        let min = if has_joker(game, "j_fortune_teller") {
+            FORTUNE_TELLER_TAROT_MIN
+        } else {
+            DIRECT_CONSUMABLE_MIN
+        };
+        let value = if affordable(cost, cash_after, floor) && score >= min {
+            score as f64
         } else {
             0.0
         };
@@ -761,11 +783,14 @@ fn add_planet_reroll_outcomes(
     let probability = category_weight / pool.len() as f64;
     for planet in pool {
         let cost = game.vouchers.discounted(planet.cost());
-        let value = if affordable(cost, cash_after, floor) {
-            planet_score(game, planet).max(0) as f64
-        } else {
-            0.0
-        };
+        let feed = has_joker(game, "j_constellation");
+        let value =
+            if affordable(cost, cash_after, floor) && (feed || planet_is_wanted(game, planet)) {
+                (planet_score(game, planet) + if feed { CONSTELLATION_PLANET_BONUS } else { 0 })
+                    .max(0) as f64
+            } else {
+                0.0
+            };
         outcomes.push((value, probability));
     }
 }

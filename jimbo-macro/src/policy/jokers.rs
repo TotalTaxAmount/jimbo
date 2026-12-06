@@ -9,8 +9,8 @@ use balatro_rs::{
 use balatro_types::Ante;
 
 use super::evaluation::{
-    COVERAGE_UPGRADE_MARGIN, COVERAGE_WEIGHT, MAX_COVERAGE_ADJ, evaluate_build,
-    evaluate_lineup_with_fresh,
+    BuildEstimate, COVERAGE_UPGRADE_MARGIN, COVERAGE_WEIGHT, EvalContext, MAX_COVERAGE_ADJ,
+    evaluate_cached,
 };
 use super::shop::affordable;
 use super::suits::{
@@ -56,7 +56,7 @@ pub(crate) fn worst_non_negative_joker(game: &Game) -> Option<(usize, i32)> {
     game.jokers
         .iter()
         .enumerate()
-        .filter(|(_, joker)| joker.edition() != Edition::Negative)
+        .filter(|(_, joker)| joker.edition() != Edition::Negative && !joker.stickers().eternal)
         .map(|(index, joker)| (index, joker_score(game, joker)))
         .min_by_key(|(index, score)| (*score, *index))
 }
@@ -70,7 +70,9 @@ pub(crate) fn unusable_joker_index(game: &Game) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, joker)| {
-            joker.edition() != Edition::Negative && joker_base_score(joker.id()) < MIN_JOKER_SCORE
+            joker.edition() != Edition::Negative
+                && !joker.stickers().eternal
+                && joker_base_score(joker.id()) < MIN_JOKER_SCORE
         })
         .min_by_key(|(index, joker)| (joker_score(game, joker), *index))
         .map(|(index, _)| index)
@@ -79,15 +81,17 @@ pub(crate) fn unusable_joker_index(game: &Game) -> Option<usize> {
 /// Best improving shelf replacement, valued against the whole heuristic lineup.
 /// A Negative offer never needs a sale. Account for the sale proceeds.
 pub(crate) fn joker_upgrade_sell(game: &Game, floor: usize) -> Option<usize> {
-    if game.jokers.len() < game.joker_slots() {
+    if game.jokers.len() < game.joker_slots() || game.shop.jokers.is_empty() {
         return None;
     }
     let before: Vec<&Jokers> = game.jokers.iter().collect();
     let baseline = lineup_score(game, &before);
+    let ctx = EvalContext::new(game);
+    let build_before = evaluate_cached(game, &game.jokers, game.money, &[], &ctx);
     let discount = game.vouchers.discount_pct();
     let mut best: Option<(f64, usize, usize)> = None;
     for (old_index, old) in game.jokers.iter().enumerate() {
-        if old.edition() == Edition::Negative {
+        if old.edition() == Edition::Negative || old.stickers().eternal {
             continue;
         }
         let cash = game.money.saturating_add(old.sell_value());
@@ -113,7 +117,14 @@ pub(crate) fn joker_upgrade_sell(game: &Game, floor: usize) -> Option<usize> {
             if let Some(last) = fresh.last_mut() {
                 *last = true;
             }
-            let coverage_adj = coverage_adj(game, &after, cash.saturating_sub(cost), &fresh);
+            let coverage_adj = coverage_adj_cached(
+                game,
+                &after,
+                cash.saturating_sub(cost),
+                &fresh,
+                &ctx,
+                &build_before,
+            );
             after.pop();
             let utility = tier_gain as f64 + coverage_adj;
             let net = utility - cost.min(20) as f64;
@@ -125,7 +136,10 @@ pub(crate) fn joker_upgrade_sell(game: &Game, floor: usize) -> Option<usize> {
                     net > *best_net
                         || (net == *best_net && (old_index, offer_index) < (*best_old, *best_offer))
                 });
-            if (tier_ok || coverage_ok) && utility >= margin as f64 && better {
+            // Never trade away substantial immediate coverage for tier points
+            // when the baseline is already fragile.
+            let safe = build_before.coverage >= 1.2 || coverage_adj >= -20.0;
+            if safe && (tier_ok || coverage_ok) && utility >= margin as f64 && better {
                 best = Some((net, old_index, offer_index));
             }
         }
@@ -135,8 +149,17 @@ pub(crate) fn joker_upgrade_sell(game: &Game, floor: usize) -> Option<usize> {
 
 /// Static marginal utility of filling a slot. No simulation or random draws.
 pub(crate) fn joker_purchase_gain(game: &Game, joker: &Jokers) -> i32 {
+    joker_purchase_gain_from_baseline(game, joker, lineup_baseline(game))
+}
+
+/// Reuse the unchanged baseline across public-pool EV calculations.
+pub(crate) fn lineup_baseline(game: &Game) -> i32 {
+    let lineup: Vec<&Jokers> = game.jokers.iter().collect();
+    lineup_score(game, &lineup)
+}
+
+pub(crate) fn joker_purchase_gain_from_baseline(game: &Game, joker: &Jokers, before: i32) -> i32 {
     let mut lineup: Vec<&Jokers> = game.jokers.iter().collect();
-    let before = lineup_score(game, &lineup);
     lineup.push(joker);
     lineup_score(game, &lineup) - before
 }
@@ -150,9 +173,21 @@ pub(crate) fn coverage_adj(
     cash_after: usize,
     fresh_offers: &[bool],
 ) -> f64 {
-    let before = evaluate_build(game, game.money);
+    let ctx = EvalContext::new(game);
+    let before = evaluate_cached(game, &game.jokers, game.money, &[], &ctx);
+    coverage_adj_cached(game, lineup, cash_after, fresh_offers, &ctx, &before)
+}
+
+pub(crate) fn coverage_adj_cached(
+    game: &Game,
+    lineup: &[&Jokers],
+    cash_after: usize,
+    fresh_offers: &[bool],
+    ctx: &EvalContext,
+    before: &BuildEstimate,
+) -> f64 {
     let owned: Vec<Jokers> = lineup.iter().map(|joker| (*joker).clone()).collect();
-    let after = evaluate_lineup_with_fresh(game, &owned, cash_after, fresh_offers);
+    let after = evaluate_cached(game, &owned, cash_after, fresh_offers, ctx);
     if !before.finite() || !after.finite() {
         return 0.0;
     }
@@ -313,7 +348,11 @@ fn focus_adj(game: &Game, id: &str) -> i32 {
             if share >= 0.35 {
                 adj += 25;
             } else if share < 0.15 {
-                adj -= 85;
+                adj -= if joker_role(id) == JokerRole::XMult {
+                    155
+                } else {
+                    95
+                };
             } else {
                 adj -= 30;
             }
@@ -599,7 +638,41 @@ fn joker_score_in_lineup(game: &Game, joker: &Jokers, lineup: &[&Jokers]) -> i32
         synergy_adj += empty * 35 - other_slots_used * 25;
     }
     if id == "j_ride_the_bus" {
-        synergy_adj += (game.consecutive_hands_without_face_card().min(40) as i32) * 3;
+        let streak = game.consecutive_hands_without_face_card().min(40) as i32;
+        synergy_adj += streak * 3;
+        if game.ante_current >= Ante::Three && streak < 3 {
+            synergy_adj -= 90;
+        }
+        if lineup.iter().any(|j| {
+            matches!(
+                j.id(),
+                "j_scary_face"
+                    | "j_business"
+                    | "j_photograph"
+                    | "j_smiley"
+                    | "j_midas_mask"
+                    | "j_sock_and_buskin"
+            )
+        }) {
+            synergy_adj -= 85;
+        }
+    }
+    // Only penalize an owned, stalled engine. Fresh offers still get a chance
+    // to establish a new build. Avoid scanning the deck on each public-pool offer.
+    let owned = game.jokers.iter().any(|j| std::ptr::eq(j, joker));
+    if owned && game.ante_current >= Ante::Three {
+        let counter = joker.state().counter;
+        synergy_adj += match id {
+            "j_lucky_cat" | "j_campfire" | "j_vampire" if counter <= 1.05 => -80,
+            "j_green_joker" | "j_red_card" | "j_flash" if counter <= 2.0 => -70,
+            "j_ramen" if counter <= 1.5 => -45,
+            _ => 0,
+        };
+    }
+    // If a copy engine has no plausible scoring target, its rarity must not
+    // compensate for having no effect. Actual order is handled by coverage.
+    if role == JokerRole::Copy && x_mults == 0 && total_mult_sources == 0 && chips == 0 {
+        synergy_adj -= 70;
     }
 
     let rarity = match joker.rarity() {

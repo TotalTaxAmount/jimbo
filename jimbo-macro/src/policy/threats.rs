@@ -103,6 +103,26 @@ pub(crate) fn threat_state(game: &Game) -> ThreatState {
     }
 }
 
+/// Known boss following the next Big Blind. Used only for shop reserves;
+/// earlier shops and active blinds keep the original immediate-threat path.
+pub(crate) fn upcoming_boss_threat(game: &Game) -> Option<ThreatState> {
+    if !matches!(game.stage, Stage::Shop()) || game.next_blind() != Blind::Big {
+        return None;
+    }
+    let boss = pending_boss(game, Blind::Boss);
+    Some(ThreatState {
+        blind: Blind::Boss,
+        boss,
+        hands: resource(pending_hands(game, boss)),
+        discards: resource(pending_discards(game, boss)),
+        hand_size: pending_hand_size(game, boss),
+        crimson_heart: boss == Some(BossBlind::CrimsonHeart),
+        debuffed_jokers: 0,
+        order_unreliable: boss == Some(BossBlind::AmberAcorn),
+        requires_blind_sale: boss == Some(BossBlind::VerdantLeaf),
+    })
+}
+
 /// The pending boss that will apply to `blind`, if it is a Boss blind and its
 /// effect is not disabled before the round starts.
 fn pending_boss(game: &Game, blind: Blind) -> Option<BossBlind> {

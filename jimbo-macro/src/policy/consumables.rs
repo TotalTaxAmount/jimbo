@@ -23,11 +23,11 @@ pub(crate) use jimbo_types::cards::card_keep_value;
 
 /// A direct Tarot/Spectral must be at least this valuable before the policy
 /// spends money and an inventory slot on it.
-const DIRECT_CONSUMABLE_MIN: i32 = 300;
+pub(crate) const DIRECT_CONSUMABLE_MIN: i32 = 300;
 
 /// Fortune Teller gains Mult from *any* Tarot, so a target-bearing Tarot is
 /// worth buying at a lower score than the usual direct-consumable threshold.
-const FORTUNE_TELLER_TAROT_MIN: i32 = 150;
+pub(crate) const FORTUNE_TELLER_TAROT_MIN: i32 = 150;
 
 /// Extra direct-consumable value for a Planet that feeds Constellation.
 pub(crate) const CONSTELLATION_PLANET_BONUS: i32 = 60;
@@ -127,7 +127,7 @@ pub(crate) fn is_primary_planet(game: &Game, planet: Planets) -> bool {
 /// A Planet worth spending money on. Before the run has a focus hand, any hand
 /// it has played qualifies; afterwards only the focus hand and hands that make
 /// up a real share of plays.
-fn planet_is_wanted(game: &Game, planet: Planets) -> bool {
+pub(crate) fn planet_is_wanted(game: &Game, planet: Planets) -> bool {
     if primary_hand(game).is_none() {
         return planet_is_active(game, planet);
     }
@@ -407,6 +407,7 @@ pub(crate) fn tarot_score(game: &Game, tarot: Tarot) -> i32 {
         Tarot::World => suit_tarot_score(game, Suit::Spade),
         Tarot::Strength => 390,
         Tarot::Chariot | Tarot::Justice | Tarot::Devil => 410,
+        Tarot::Magician if has_joker(game, "j_lucky_cat") => 470,
         Tarot::Magician | Tarot::Empress | Tarot::Hierophant | Tarot::Lovers | Tarot::Tower => 380,
     }
 }

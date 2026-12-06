@@ -15,7 +15,8 @@ use super::consumables::{
 };
 use super::evaluation::projected_coverage_adj;
 use super::jokers::{
-    MIN_JOKER_SCORE, coverage_adj, has_joker, joker_fits, joker_purchase_gain, joker_score,
+    MIN_JOKER_SCORE, coverage_adj, has_joker, joker_fits, joker_purchase_gain,
+    joker_purchase_gain_from_baseline, joker_score, lineup_baseline,
 };
 use super::shop::affordable;
 use super::suits::{is_flush_run, primary_suit};
@@ -86,19 +87,19 @@ pub(crate) fn best_pack(game: &Game, floor: usize) -> Option<usize> {
 /// pack contents are never read.
 struct PackEv {
     /// `(value, probability)` for one freshly rolled Buffoon Joker.
-    buffoon: Vec<(f64, f64)>,
-    planets: Vec<f64>,
-    tarots: Vec<f64>,
-    spectrals: Vec<f64>,
+    buffoon: std::cell::OnceCell<Vec<(f64, f64)>>,
+    planets: std::cell::OnceCell<Vec<f64>>,
+    tarots: std::cell::OnceCell<Vec<f64>>,
+    spectrals: std::cell::OnceCell<Vec<f64>>,
 }
 
 impl PackEv {
-    fn new(game: &Game) -> Self {
+    fn new() -> Self {
         Self {
-            buffoon: buffoon_outcomes(game),
-            planets: planet_values(game),
-            tarots: tarot_values(game),
-            spectrals: spectral_values(game),
+            buffoon: std::cell::OnceCell::new(),
+            planets: std::cell::OnceCell::new(),
+            tarots: std::cell::OnceCell::new(),
+            spectrals: std::cell::OnceCell::new(),
         }
     }
 
@@ -108,7 +109,7 @@ impl PackEv {
     /// generated from hidden RNG, so there is no credible public card pool.
     /// Hologram's existing category bonus still covers the common Standard
     /// case.
-    fn expected_gain(&self, category: PackCategory, size: PackSize) -> Option<f64> {
+    fn expected_gain(&self, game: &Game, category: PackCategory, size: PackSize) -> Option<f64> {
         let contents = pool::pack_content_count(category, size);
         // Celestial pack generation draws distinct contents. Arcana and
         // Spectral generators draw each content independently; modelling a
@@ -122,24 +123,32 @@ impl PackEv {
                 // contents. Treating the draws as independent is a documented
                 // approximation; it slightly overstates duplicate high rolls
                 // and is cheap to evaluate.
-                Some(expected_best_with_replacement(&self.buffoon, contents))
+                Some(expected_best_with_replacement(
+                    self.buffoon.get_or_init(|| buffoon_outcomes(game)),
+                    contents,
+                ))
             }
-            PackCategory::Celestial => {
-                Some(expected_best_without_replacement(&self.planets, contents))
-            }
-            PackCategory::Arcana => Some(expected_best_without_replacement(&self.tarots, contents)),
-            PackCategory::Spectral => {
-                Some(expected_best_without_replacement(&self.spectrals, contents))
-            }
+            PackCategory::Celestial => Some(expected_best_without_replacement(
+                self.planets.get_or_init(|| planet_values(game)),
+                contents,
+            )),
+            PackCategory::Arcana => Some(expected_best_without_replacement(
+                self.tarots.get_or_init(|| tarot_values(game)),
+                contents,
+            )),
+            PackCategory::Spectral => Some(expected_best_without_replacement(
+                self.spectrals.get_or_init(|| spectral_values(game)),
+                contents,
+            )),
         }
     }
 
     /// Bounded EV contribution in tier-point units.
-    fn adjustment(&self, category: PackCategory, size: PackSize) -> f64 {
+    fn adjustment(expected: Option<f64>) -> f64 {
         if !PACK_EV_ENABLED {
             return 0.0;
         }
-        let Some(expected) = self.expected_gain(category, size) else {
+        let Some(expected) = expected else {
             return 0.0;
         };
         let normalized = ((expected - PACK_EV_REFERENCE) / PACK_EV_SCALE).tanh();
@@ -159,7 +168,7 @@ pub(crate) fn pack_expected_gain(
     category: PackCategory,
     size: PackSize,
 ) -> Option<f64> {
-    PackEv::new(game).expected_gain(category, size)
+    PackEv::new().expected_gain(game, category, size)
 }
 
 /// Weighted `(value, probability)` outcomes for one fresh Buffoon offer.
@@ -172,6 +181,7 @@ pub(crate) fn pack_expected_gain(
 /// Edition rolls are not modelled; the pool uses base editions, which is
 /// conservative for the positive editions a real offer can roll.
 fn buffoon_outcomes(game: &Game) -> Vec<(f64, f64)> {
+    let baseline = lineup_baseline(game);
     let all = pool::implemented_jokers();
     let rarity_weights = pool::shop_rarity_weights();
     let total_weight: f64 = rarity_weights
@@ -204,7 +214,7 @@ fn buffoon_outcomes(game: &Game) -> Vec<(f64, f64)> {
         }
         let probability = (rarity_weight as f64 / total_weight) / candidates.len() as f64;
         for joker in candidates {
-            let value = joker_purchase_gain(game, joker).max(0) as f64;
+            let value = joker_purchase_gain_from_baseline(game, joker, baseline).max(0) as f64;
             outcomes.push((value, probability));
         }
     }
@@ -326,7 +336,7 @@ fn pack_candidate(game: &Game, floor: usize, core_only: bool) -> Option<PackCand
     // Public pool values are state-dependent but shared by every offer in
     // this shop, so compute them once rather than once per pack. The toggle
     // also avoids the pool scan entirely when the arm is disabled.
-    let pack_ev = PACK_EV_ENABLED.then(|| PackEv::new(game));
+    let pack_ev = PACK_EV_ENABLED.then(PackEv::new);
     game.shop
         .packs
         .iter()
@@ -375,10 +385,8 @@ fn pack_candidate(game: &Game, floor: usize, core_only: bool) -> Option<PackCand
             }
             let expected = pack_ev
                 .as_ref()
-                .and_then(|ev| ev.expected_gain(category, size));
-            let adjustment = pack_ev
-                .as_ref()
-                .map_or(0.0, |ev| ev.adjustment(category, size));
+                .and_then(|ev| ev.expected_gain(game, category, size));
+            let adjustment = PackEv::adjustment(expected);
             let prior = score;
             score += adjustment.round() as i32;
             // Prefer inexpensive packs, with a modest extra value for more picks.
