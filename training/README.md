@@ -477,6 +477,44 @@ the fixture's cap and seed win. Other useful flags are `--max-steps` and
 `--torch-threads`. Run heuristic, value, and q as separate invocations and
 compare their JSON reports.
 
+## Value-based online RL
+
+`jimbo_rl.value_rl` is the value-head counterpart to `online_rl`. It collects
+episodes with one-step **value lookahead** (the same selector used by
+`closed_loop --policy value`) and fits `V_win` plus the 38-bin `V_depth` head to
+the episode's Monte-Carlo outcome. Every visited macro state gets the terminal
+win and final-ante target, so losing episodes still train the depth head.
+
+Default stability settings:
+
+- `--train-scope heads` freezes the transformer and trains only the two value
+  heads.
+- Monte-Carlo targets are attached to every visited state, not just the
+  terminal transition.
+- Evaluation uses value lookahead, not a q_win-only proxy.
+- `best.pt` is selected lexicographically by wins then mean final ante.
+
+```sh
+cd training
+python -m jimbo_rl.value_rl \
+  --checkpoint ../datasets/runs/entity_t5_5k_mixed/best.pt \
+  --config ../datasets/m3/bench.yaml \
+  --env-bin ../target/release/jimbo-env \
+  --output-dir ../datasets/runs/value_rl_t5_5k \
+  --episodes 200 --seed 20000 --ante-cap 8 \
+  --risk-epsilon 0.05 \
+  --warmup 256 --train-every 1 --gradient-steps 4 \
+  --batch-size 64 --lr 1e-4 --train-scope heads \
+  --depth-loss-weight 1.0 --positive-class-weight 2.0 \
+  --eval-seed-start 4000 --eval-seed-count 20 --eval-every 50 \
+  --device cuda
+```
+
+Use `--eval-seed-count 100` for a decision-grade comparison. Resume from
+`checkpoint.pt` with `--resume`; the replay buffer is not persisted. The value
+lookahead selector is slower than direct Q scoring because it probes every
+legal action.
+
 ## Live serving
 
 `jimbo_rl.live_loop` serves a Q checkpoint against a live BalatroBot game. It
