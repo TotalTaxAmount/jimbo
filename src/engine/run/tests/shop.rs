@@ -9,17 +9,17 @@ use super::*;
 
 #[test]
 fn buys_a_joker_and_keeps_shopping() {
-    let mut game = shop_game(35);
+    // Leave enough cash above T6.0's coverage reserve to exercise the reroll
+    // path; one Joker can otherwise justify the full interest target.
+    let mut game = shop_game(70);
     game.shop.jokers.push(joker_offer(4));
 
     let action = shop_action(&game).expect("affordable joker");
     assert_eq!(action, MacroAction::BuyJoker(0));
     action.execute_sim(&mut game).expect("buy joker");
 
-    assert_eq!(game.money, 31);
+    assert_eq!(game.money, 66);
     assert_eq!(game.jokers.len(), 1);
-    // One +4 Mult Joker is adequate coverage, so Teacher 5 keeps a $10
-    // reserve and only rerolls with surplus cash above it.
     assert_eq!(shop_action(&game), Some(MacroAction::Reroll));
     MacroAction::LeaveShop
         .execute_sim(&mut game)

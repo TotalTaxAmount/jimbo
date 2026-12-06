@@ -10,7 +10,7 @@ use balatro_rs::{
 };
 use balatro_types::{Ante, BossBlind};
 
-use balatro_rs::joker::{BaseballCard, CardSharp, HalfJoker, TheDuo, TheTrio};
+use balatro_rs::joker::{BaseballCard, CardSharp, HalfJoker, TheDuo};
 
 fn game() -> Game {
     let mut game = Game::new(Config::new());
@@ -192,13 +192,26 @@ fn hidden_contents_do_not_change_the_build_estimate() {
 }
 
 #[test]
-fn half_joker_only_scores_with_a_small_hand() {
-    let mut game = game();
-    game.config.available = 3;
-    let small = evaluate_lineup(&game, &[Jokers::HalfJoker(HalfJoker::default())], 4);
-    game.config.available = 8;
-    let large = evaluate_lineup(&game, &[Jokers::HalfJoker(HalfJoker::default())], 4);
-    assert!(small.best_score > large.best_score);
+fn half_joker_scores_small_made_hands_only() {
+    let game = game();
+    let without = evaluate_lineup(&game, &[], 4);
+    let with = evaluate_lineup(&game, &[Jokers::HalfJoker(HalfJoker::default())], 4);
+    let score = |estimate: &crate::policy::evaluation::BuildEstimate, rank: HandRank| {
+        estimate
+            .hands_detail
+            .iter()
+            .find(|hand| hand.rank == rank)
+            .unwrap_or_else(|| panic!("missing detail for {rank:?}"))
+            .score
+    };
+
+    // T6.x models HalfJoker by the made-hand card count: OnePair uses two
+    // cards, so it gets +20 Mult; Flush uses five and does not.
+    assert!(score(&with, HandRank::OnePair) > score(&without, HandRank::OnePair));
+    assert_eq!(
+        score(&with, HandRank::Flush),
+        score(&without, HandRank::Flush)
+    );
 }
 
 #[test]
@@ -340,14 +353,24 @@ fn amber_acorn_does_not_assume_the_best_copy_target() {
     let mut reliable = game();
     reliable.blind = Some(Blind::Big);
     reliable.current_boss = Some(BossBlind::Ox);
+    // Blueprint copies the Trio (x3 on Three of a Kind), which is the best
+    // copy target for this hand. Amber's mean target is (3 + 2) / 2 = 2.5.
     reliable.jokers = vec![
         Jokers::Blueprint(Blueprint::default()),
-        Jokers::TheDuo(TheDuo::default()),
-        Jokers::TheTrio(TheTrio::default()),
+        Jokers::from_id("j_trio").expect("trio"),
+        Jokers::from_id("j_duo").expect("duo"),
     ];
 
     let mut shuffled = reliable.clone();
     shuffled.current_boss = Some(BossBlind::AmberAcorn);
 
-    assert!(evaluate_build(&shuffled, 4).best_score < evaluate_build(&reliable, 4).best_score);
+    let score = |game: &Game| {
+        evaluate_build(game, 4)
+            .hands_detail
+            .iter()
+            .find(|hand| hand.rank == HandRank::ThreeOfAKind)
+            .expect("three-of-a-kind detail")
+            .score
+    };
+    assert!(score(&shuffled) < score(&reliable));
 }

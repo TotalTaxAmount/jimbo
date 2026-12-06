@@ -64,7 +64,9 @@ fn uses_a_played_planet_and_still_spends_an_unplayed_one() {
 
 #[test]
 fn direct_planet_purchase_excludes_unplayed_hands() {
-    let mut game = shop_game(10);
+    // T6.0's coverage reserve can be the full interest target. Keep enough
+    // cash that this test isolates Planet eligibility rather than affordability.
+    let mut game = shop_game(30);
     game.shop.consumables.push(ShopOffer::with_cost(
         Consumable::Planet(Planets::Neptune),
         3,
@@ -168,7 +170,9 @@ fn fortune_teller_prioritizes_arcana_and_lowers_the_tarot_threshold() {
 
 #[test]
 fn constellation_prioritizes_celestial_and_unplayed_planets() {
-    let mut game = shop_game(10);
+    // Keep enough cash to clear T6.0's coverage reserve; this test is about
+    // the Constellation planet bonus, not affordability.
+    let mut game = shop_game(30);
     game.jokers
         .push(Jokers::Constellation(Constellation::default()));
     let vanilla = test_game();
