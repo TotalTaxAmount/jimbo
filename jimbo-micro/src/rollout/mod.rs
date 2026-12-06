@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use balatro_rs::{
@@ -7,13 +7,15 @@ use balatro_rs::{
     card::{Card, Enhancement},
     deck::Deck,
     game::Game,
+    hand::SelectHand,
     joker::Jokers,
     rank::HandRank,
     stage::{End, Stage},
 };
-use itertools::Itertools;
 
-use super::candidates::CandidateGenerator;
+use super::candidates::{
+    CandidateGenerator, ScoreSignature, for_each_subset, subset_dedupe_allowed,
+};
 
 /// How many policy steps (plays/discards) one rollout may take. Farming adds
 /// a few plays before the finisher, so leave headroom over the old limit.
@@ -368,25 +370,63 @@ pub(crate) fn select_cards(game: &mut Game, selected: &[Card]) {
 }
 
 /// Greedy rollout policy: play the subset with the highest expected score.
+///
+/// Subsets that produce the same made hand and scoring cards are scored once
+/// when [`subset_dedupe_allowed`] holds; the first subset with the best score
+/// still wins, preserving the original strict-`>` tie break.
 fn best_play(game: &Game, hand: &[Card]) -> Option<(Vec<Card>, f64)> {
     let _timer = crate::profile::Timer::new(crate::profile::Metric::BestPlay);
     crate::profile::best_play_calls();
+    if hand.is_empty() {
+        return None;
+    }
     let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
     let mut best: Option<(f64, Vec<Card>)> = None;
+    let mut dedupe = subset_dedupe_allowed(game);
+    let mut cache: HashMap<ScoreSignature, f64> = HashMap::new();
+    let mut cards = [hand[0]; 5];
 
-    for count in 1..=max_cards {
-        for selection in (0..hand.len()).combinations(count) {
-            let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
-            crate::profile::score_calls();
-            if let Some(evaluation) = game.calc_score_pure_summary(&cards)
-                && best
-                    .as_ref()
-                    .is_none_or(|(score, _)| evaluation.score > *score)
-            {
-                best = Some((evaluation.score, cards));
-            }
+    for_each_subset(hand.len(), max_cards, |selection| {
+        for (slot, &index) in selection.iter().enumerate() {
+            cards[slot] = hand[index];
         }
-    }
+        let played = &cards[..selection.len()];
+        crate::profile::score_calls();
+        let score = if dedupe {
+            let Ok(made) = SelectHand::new(played.to_vec()).best_hand_with_rules(game.hand_rules())
+            else {
+                return;
+            };
+            let signature = ScoreSignature::new(&made, played.len());
+            if let Some(score) = cache.get(&signature) {
+                *score
+            } else {
+                let Some(evaluation) = game.calc_score_pure_made_only(made) else {
+                    return;
+                };
+                // The >12-trigger exact fallback samples with thread RNG.
+                // Drop the cache and score every later subset separately.
+                if evaluation.triggers > 12 && !evaluation.exact {
+                    dedupe = false;
+                    cache.clear();
+                } else {
+                    cache.insert(signature, evaluation.score);
+                }
+                evaluation.score
+            }
+        } else {
+            let Some(evaluation) = game.calc_score_pure_summary(played) else {
+                return;
+            };
+            evaluation.score
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, played.to_vec()));
+        }
+    });
 
     best.map(|(score, cards)| (cards, score))
 }

@@ -1,15 +1,17 @@
 //! Candidate generation: score/money play enumeration, rank analysis, and
 //! the candidate ranking helpers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use balatro_rs::{
-    card::Card,
+    card::{Card, Enhancement},
     game::{Game, ScoreEvaluation},
-    hand::SelectHand,
+    hand::{MadeHand, SelectHand},
+    joker::JokerEffects,
     rank::HandRank,
 };
+use balatro_types::BossBlind;
 use itertools::Itertools;
 use rayon::prelude::*;
 
@@ -87,6 +89,105 @@ pub(crate) struct PlayAnalysis {
     pub(crate) by_rank: Vec<(HandRank, PlayStat)>,
 }
 
+/// Stable identity of the scoring computation for one played subset.
+///
+/// When [`subset_dedupe_allowed`] holds, two subsets with the same signature
+/// produce the same score: the made-hand rank, the scoring cards in hand
+/// order, and the number of played cards capture every input the scorer can
+/// read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScoreSignature {
+    rank: HandRank,
+    played: u8,
+    scored: u8,
+    ids: [usize; 5],
+}
+
+impl ScoreSignature {
+    pub(crate) fn new(made: &MadeHand, played: usize) -> Self {
+        let cards = made.hand.cards_slice();
+        let scored = cards.len().min(5) as u8;
+        let mut ids = [0usize; 5];
+        for (slot, card) in cards.iter().take(5).enumerate() {
+            ids[slot] = card.id;
+        }
+        ids[..scored as usize].sort_unstable();
+        Self {
+            rank: made.rank,
+            played: played as u8,
+            scored,
+            ids,
+        }
+    }
+}
+
+/// Whether score-equivalent subsets may share one scoring pass.
+///
+/// The scorer reads cards outside the scoring subset only through held-card
+/// effects, Stone kickers, and the handful of Jokers that explicitly inspect
+/// every played card or the played count. The
+/// [`JokerEffects::score_depends_on_unscored_cards`] method is the exhaustive
+/// classification of that last group.
+pub(crate) fn subset_dedupe_allowed(game: &Game) -> bool {
+    if game.has_splash() || game.active_boss() == Some(BossBlind::Hook) {
+        return false;
+    }
+    if game.available.iter().any(|card| {
+        matches!(
+            card.enhancement,
+            Some(Enhancement::Stone) | Some(Enhancement::Steel)
+        )
+    }) {
+        return false;
+    }
+    !game
+        .jokers
+        .iter()
+        .any(|joker| joker.score_depends_on_unscored_cards())
+}
+
+/// Visit every subset of `1..=max_count` indices in count-major lexicographic
+/// order, reusing one stack buffer. This matches `itertools::combinations`
+/// order without allocating a vector per subset.
+pub(crate) fn for_each_subset(hand_len: usize, max_count: usize, mut visit: impl FnMut(&[usize])) {
+    let max_count = max_count.min(5).min(hand_len);
+    let mut indices = [0usize; 5];
+    for count in 1..=max_count {
+        for (slot, index) in indices[..count].iter_mut().enumerate() {
+            *index = slot;
+        }
+        'subsets: loop {
+            visit(&indices[..count]);
+            let mut slot = count;
+            loop {
+                if slot == 0 {
+                    break 'subsets;
+                }
+                slot -= 1;
+                if indices[slot] < hand_len - count + slot {
+                    indices[slot] += 1;
+                    for next in (slot + 1)..count {
+                        indices[next] = indices[next - 1] + 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Number of subsets visited by [`for_each_subset`].
+pub(crate) fn subset_count(hand_len: usize, max_count: usize) -> usize {
+    let max_count = max_count.min(5).min(hand_len);
+    (1..=max_count)
+        .map(|count| {
+            (0..count).fold(1usize, |acc, index| {
+                acc * (hand_len - count + index + 1) / (index + 1)
+            })
+        })
+        .sum()
+}
+
 impl CandidateGenerator {
     pub fn new() -> Self {
         Self::from_config(&MicroConfig::default())
@@ -157,13 +258,17 @@ impl CandidateGenerator {
     ) -> CandidateSet {
         let _timer = crate::profile::Timer::new(crate::profile::Metric::Enumerate);
         let max_cards = hand.len().min(5).min(game.config.selected_max.max(1));
-        let mut selections: Vec<Vec<usize>> = Vec::new();
-        for count in 1..=max_cards {
-            selections.extend((0..hand.len()).combinations(count));
-        }
-        crate::profile::subsets_enumerated(selections.len() as u64);
+        let count = subset_count(hand.len(), max_cards);
+        crate::profile::subsets_enumerated(count as u64);
 
-        let candidates: Vec<Candidate> = if self.can_parallelize(selections.len()) {
+        let candidates: Vec<Candidate> = if self.can_parallelize(count) {
+            // Top-level work: let Rayon spread the prefix. The parallel path
+            // keeps the materialized selection list; it is once per decision,
+            // and independent tasks cannot share a signature cache.
+            let mut selections: Vec<Vec<usize>> = Vec::with_capacity(count);
+            for_each_subset(hand.len(), max_cards, |selection| {
+                selections.push(selection.to_vec());
+            });
             selections
                 .par_iter()
                 .map(|selection| self.score_selection(game, hand, selection, worlds))
@@ -171,14 +276,74 @@ impl CandidateGenerator {
                 .into_iter()
                 .flatten()
                 .collect()
+        } else if worlds.is_none() && subset_dedupe_allowed(game) {
+            let mut cache = HashMap::new();
+            let mut candidates = Vec::with_capacity(count);
+            for_each_subset(hand.len(), max_cards, |selection| {
+                if let Some(candidate) =
+                    self.score_selection_deduped(game, hand, selection, &mut cache)
+                {
+                    candidates.push(candidate);
+                }
+            });
+            candidates
         } else {
-            selections
-                .iter()
-                .filter_map(|selection| self.score_selection(game, hand, selection, worlds))
-                .collect()
+            let mut candidates = Vec::with_capacity(count);
+            for_each_subset(hand.len(), max_cards, |selection| {
+                if let Some(candidate) = self.score_selection(game, hand, selection, worlds) {
+                    candidates.push(candidate);
+                }
+            });
+            candidates
         };
 
         CandidateSet { candidates }
+    }
+
+    /// Score one selection, reusing the score of an earlier selection with the
+    /// same [`ScoreSignature`]. Used only when [`subset_dedupe_allowed`] holds.
+    fn score_selection_deduped(
+        &self,
+        game: &Game,
+        hand: &[Card],
+        selection: &[usize],
+        cache: &mut HashMap<ScoreSignature, ScoreEvaluation>,
+    ) -> Option<Candidate> {
+        // Cerulean Bell's forced card cannot be left out of a played hand.
+        if let Some(forced) = game.forced_card_id
+            && let Some(position) = hand.iter().position(|card| card.id == forced)
+            && !selection.contains(&position)
+        {
+            return None;
+        }
+        let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
+        let made = SelectHand::new(cards)
+            .best_hand_with_rules(game.hand_rules())
+            .ok()?;
+        if game.hand_debuffs(made.rank) {
+            return None;
+        }
+        let rank = made.rank;
+        let signature = ScoreSignature::new(&made, selection.len());
+        let evaluation = if let Some(evaluation) = cache.get(&signature) {
+            evaluation.clone()
+        } else {
+            crate::profile::score_calls();
+            let evaluation = game.calc_score_pure_made_only(made)?;
+            // A >12-trigger fallback samples with thread RNG; never reuse a
+            // sampled score for a different subset.
+            if evaluation.triggers <= 12 || evaluation.exact {
+                cache.insert(signature, evaluation.clone());
+            }
+            evaluation
+        };
+        Some(Candidate {
+            indices: selection.to_vec(),
+            evaluation,
+            joker_order: None,
+            rank: Some(rank),
+            joint: None,
+        })
     }
 
     pub(crate) fn score_selection(
@@ -201,7 +366,7 @@ impl CandidateGenerator {
                 let cards: Vec<Card> = selection.iter().map(|index| hand[*index]).collect();
                 // The Mouth zeroes any hand type other than the one locked in
                 // for the round. Do not spend search budget on them.
-                let made = SelectHand::new(cards.clone())
+                let made = SelectHand::new(cards)
                     .best_hand_with_rules(game.hand_rules())
                     .ok()?;
                 if game.hand_debuffs(made.rank) {
@@ -209,7 +374,7 @@ impl CandidateGenerator {
                 }
                 let rank = made.rank;
                 crate::profile::score_calls();
-                let evaluation = game.calc_score_pure_made_summary(&cards, made)?;
+                let evaluation = game.calc_score_pure_made_only(made)?;
                 (evaluation, Some(rank))
             }
         };
