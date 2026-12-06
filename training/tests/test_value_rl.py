@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -24,9 +25,11 @@ if _HAS_TORCH:
     )
     from jimbo_rl.train_entity import collect_samples  # noqa: E402
     from jimbo_rl.value_rl import (  # noqa: E402
+        EpisodeCollection,
         ValueLearner,
         ValueReplay,
         ValueSample,
+        collect_value_batch,
         improves_on_best,
         set_train_scope,
         value_samples_for_episode,
@@ -93,6 +96,49 @@ class ValueRLTests(unittest.TestCase):
             {"valid": False, "wins": 2, "mean_final_ante": 9.0},
             {"valid": True, "wins": 1, "mean_final_ante": 2.0},
         ))
+
+    def test_parallel_episode_batch_preserves_order_and_errors(self) -> None:
+        seen: list[int] = []
+
+        def fake_collector(**kwargs) -> EpisodeCollection:
+            seen.append(int(kwargs["seed"]))
+            time.sleep(0.01)
+            if kwargs["seed"] == 30002:
+                raise RuntimeError("synthetic episode failure")
+            return EpisodeCollection(
+                result={
+                    "win": False,
+                    "final_ante": 2,
+                    "end_reason": "lose",
+                    "steps": 1,
+                },
+                states=(),
+            )
+
+        results = collect_value_batch(
+            model=object(),
+            vocab=object(),
+            device=torch.device("cpu"),
+            env_bin=Path("jimbo-env"),
+            config=Path("bench.yaml"),
+            start_episode=0,
+            count=6,
+            seed_base=30000,
+            ante_cap=8,
+            max_steps=None,
+            deck="Red",
+            stake="White",
+            risk_epsilon=0.05,
+            explore_epsilon=0.0,
+            workers=4,
+            collector=fake_collector,
+        )
+        self.assertEqual(sorted(seen), list(range(30000, 30006)))
+        self.assertEqual([item[0] for item in results], list(range(6)))
+        self.assertEqual(sum(1 for item in results if item[3] is not None), 1)
+        self.assertEqual(
+            str(results[2][3]), "synthetic episode failure"
+        )
 
     def test_train_step_and_frozen_trunk(self) -> None:
         build = load_runs([FIXTURE])

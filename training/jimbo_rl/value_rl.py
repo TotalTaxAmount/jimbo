@@ -43,9 +43,10 @@ import statistics
 import sys
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -266,6 +267,74 @@ def collect_value_episode(
     return EpisodeCollection(result=result, states=tuple(states))
 
 
+EpisodeCollector = Callable[..., EpisodeCollection]
+
+
+def collect_value_batch(
+    *,
+    model: EntityTransformer,
+    vocab: EntityVocab,
+    device: torch.device,
+    env_bin: Path,
+    config: Path,
+    start_episode: int,
+    count: int,
+    seed_base: int,
+    ante_cap: int,
+    max_steps: int | None,
+    deck: str,
+    stake: str,
+    risk_epsilon: float,
+    explore_epsilon: float,
+    workers: int,
+    collector: EpisodeCollector = collect_value_episode,
+) -> list[tuple[int, int, EpisodeCollection | None, Exception | None]]:
+    """Collect ``count`` independent episodes, optionally in parallel.
+
+    Each episode gets its own environment process, seed, and exploration RNG.
+    The model is shared in eval mode; collection must not overlap training.
+    Results are returned in episode-index order so logging and metrics remain
+    deterministic.
+    """
+
+    if count < 1:
+        raise ValueError("episode batch count must be positive")
+    if workers < 1:
+        raise ValueError("episode workers must be positive")
+
+    def collect_one(
+        index: int,
+    ) -> tuple[int, int, EpisodeCollection | None, Exception | None]:
+        seed = seed_base + index
+        try:
+            collection = collector(
+                model=model,
+                vocab=vocab,
+                device=device,
+                env_bin=env_bin,
+                config=config,
+                seed=seed,
+                ante_cap=ante_cap,
+                max_steps=max_steps,
+                deck=deck,
+                stake=stake,
+                risk_epsilon=risk_epsilon,
+                explore_epsilon=explore_epsilon,
+                rng=random.Random(seed),
+            )
+            return index, seed, collection, None
+        except Exception as error:  # noqa: BLE001 - per-episode failure
+            return index, seed, None, error
+
+    indices = list(range(start_episode, start_episode + count))
+    if workers == 1 or count == 1:
+        return [collect_one(index) for index in indices]
+
+    with ThreadPoolExecutor(max_workers=min(workers, count)) as pool:
+        futures = [pool.submit(collect_one, index) for index in indices]
+        return [future.result() for future in futures]
+
+
 def set_train_scope(model: EntityTransformer, scope: str) -> None:
     """Freeze everything except the value heads, or unfreeze all parameters."""
 
@@ -434,9 +503,12 @@ def evaluate_value_policy(
     risk_epsilon: float,
     completed_episodes: int,
     trigger: str,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Run greedy value-lookahead evaluation and aggregate terminal metrics."""
 
+    if workers < 1:
+        raise ValueError("evaluation workers must be positive")
     selector = _make_value_selector(
         model,
         device,
@@ -447,33 +519,51 @@ def evaluate_value_policy(
     model.eval()
     episodes: list[Mapping[str, Any]] = []
     failures: list[dict[str, Any]] = []
-    try:
-        for seed in seeds:
-            try:
-                result = run_episode(
-                    env_bin=env_bin,
-                    config=config,
-                    seed=seed,
-                    ante_cap=ante_cap,
-                    max_steps=max_steps,
-                    fixture=None,
-                    deck=deck,
-                    stake=stake,
-                    select_action=selector,
-                    supports_probes=True,
-                )
-            except EpisodeFailure as error:
-                failures.append({"seed": seed, "error": str(error)[:500]})
-                continue
-            episodes.append(
-                {
-                    "seed": seed,
-                    "win": bool(result["win"]),
-                    "final_ante": int(result["final_ante"]),
-                    "end_reason": str(result.get("end_reason", "unknown")),
-                    "steps": int(result.get("steps", 0)),
-                }
+
+    def evaluate_seed(
+        seed: int,
+    ) -> tuple[int, Mapping[str, Any] | None, str | None]:
+        try:
+            result = run_episode(
+                env_bin=env_bin,
+                config=config,
+                seed=seed,
+                ante_cap=ante_cap,
+                max_steps=max_steps,
+                fixture=None,
+                deck=deck,
+                stake=stake,
+                select_action=selector,
+                supports_probes=True,
             )
+        except (EpisodeFailure, ClosedLoopError) as error:
+            return seed, None, str(error)[:500]
+        return (
+            seed,
+            {
+                "seed": seed,
+                "win": bool(result["win"]),
+                "final_ante": int(result["final_ante"]),
+                "end_reason": str(result.get("end_reason", "unknown")),
+                "steps": int(result.get("steps", 0)),
+            },
+            None,
+        )
+
+    try:
+        if workers == 1 or len(seeds) == 1:
+            outcomes = [evaluate_seed(seed) for seed in seeds]
+        else:
+            with ThreadPoolExecutor(
+                max_workers=min(workers, len(seeds))
+            ) as pool:
+                futures = [pool.submit(evaluate_seed, seed) for seed in seeds]
+                outcomes = [future.result() for future in futures]
+        for seed, episode, error in outcomes:
+            if error is not None:
+                failures.append({"seed": seed, "error": error})
+            elif episode is not None:
+                episodes.append(episode)
     finally:
         model.train(was_training)
 
@@ -563,6 +653,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=200,
         help="number of training episodes this invocation",
+    )
+    parser.add_argument(
+        "--episode-workers",
+        type=int,
+        default=1,
+        help=(
+            "collect this many independent episodes concurrently "
+            "(default: 1; a batch trains after all workers join)"
+        ),
+    )
+    parser.add_argument(
+        "--env-threads",
+        type=int,
+        default=0,
+        help=(
+            "RAYON_NUM_THREADS for each jimbo-env process; 0 leaves it "
+            "untouched when serial and uses cores/workers when parallel"
+        ),
     )
     parser.add_argument(
         "--seed",
@@ -678,6 +786,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueRLError("--checkpoint and --resume are mutually exclusive")
     if args.episodes < 0:
         raise ValueRLError("--episodes must be non-negative")
+    if args.episode_workers < 1:
+        raise ValueRLError("--episode-workers must be at least 1")
+    if args.env_threads < 0:
+        raise ValueRLError("--env-threads must be non-negative")
     if args.eval_seed_count < 0:
         raise ValueRLError("--eval-seed-count must be non-negative")
     if args.eval_every < 1:
@@ -800,6 +912,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     config = _resolve_input_path(args.config)
     output_dir = Path(args.output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
+    env_threads = args.env_threads
+    if env_threads == 0 and args.episode_workers > 1:
+        env_threads = max(
+            1,
+            min(8, (os.cpu_count() or 1) // args.episode_workers),
+        )
+    if env_threads > 0:
+        os.environ["RAYON_NUM_THREADS"] = str(env_threads)
+    args.env_threads = env_threads
     checkpoint_path = output_dir / "checkpoint.pt"
     best_path = output_dir / "best.pt"
     metrics_path = output_dir / "metrics.jsonl"
@@ -900,6 +1021,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             risk_epsilon=args.risk_epsilon,
             completed_episodes=start_episode,
             trigger=trigger,
+            workers=args.episode_workers,
         )
         eval_history.append(entry)
         improved = improves_on_best(entry, best_eval)
@@ -920,89 +1042,111 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             save_current(best_path, with_optimizer=False)
 
     rng = random.Random(args.seed)
-    for local_index in range(args.episodes):
-        episode = start_episode
-        seed = args.seed + episode
+    processed = 0
+    while processed < args.episodes:
+        batch_count = min(args.episode_workers, args.episodes - processed)
+        previous_eval_bucket = start_episode // args.eval_every
         model.eval()
-        try:
-            collection = collect_value_episode(
-                model=model,
-                vocab=vocab,
-                device=device,
-                env_bin=env_bin,
-                config=config,
-                seed=seed,
-                ante_cap=args.ante_cap,
-                max_steps=args.max_steps,
-                deck=args.deck,
-                stake=args.stake,
-                risk_epsilon=args.risk_epsilon,
-                explore_epsilon=args.explore_epsilon,
-                rng=rng,
+        results = collect_value_batch(
+            model=model,
+            vocab=vocab,
+            device=device,
+            env_bin=env_bin,
+            config=config,
+            start_episode=start_episode,
+            count=batch_count,
+            seed_base=args.seed,
+            ante_cap=args.ante_cap,
+            max_steps=args.max_steps,
+            deck=args.deck,
+            stake=args.stake,
+            risk_epsilon=args.risk_epsilon,
+            explore_epsilon=args.explore_epsilon,
+            workers=args.episode_workers,
+        )
+
+        pending_rows: list[
+            tuple[int, int, EpisodeCollection, tuple[ValueSample, ...]] | None
+        ] = []
+        batch_successes = 0
+        for episode, seed, collection, error in results:
+            if error is not None:
+                failures += 1
+                _append_metrics(
+                    metrics_path,
+                    {
+                        "episode": episode,
+                        "seed": seed,
+                        "failure": str(error)[:500],
+                    },
+                )
+                print(
+                    f"episode {episode} seed {seed} FAILED: {error}",
+                    file=sys.stderr,
+                )
+                pending_rows.append(None)
+                continue
+            assert collection is not None
+            samples = value_samples_for_episode(
+                collection.states, collection.result
             )
-        except (EpisodeFailure, ClosedLoopError) as error:
-            failures += 1
+            replay.add_many(samples)
+            states_collected += len(samples)
+            batch_successes += 1
+            if collection.result["win"]:
+                wins += 1
+            final_antes.append(int(collection.result["final_ante"]))
+            pending_rows.append((episode, seed, collection, samples))
+
+        loss: float | None = None
+        if batch_successes and len(replay) >= args.warmup:
+            losses: list[float] = []
+            for _ in range(args.gradient_steps * batch_successes):
+                metrics = learner.train_step(
+                    replay.sample(args.batch_size, rng=rng)
+                )
+                training_steps += 1
+                losses.append(metrics["loss"])
+            if losses:
+                loss = sum(losses) / len(losses)
+
+        for row in pending_rows:
+            if row is None:
+                continue
+            episode, seed, collection, samples = row
             _append_metrics(
                 metrics_path,
                 {
+                    **_episode_from_result(
+                        collection.result,
+                        seed=seed,
+                        states=collection.states,
+                    ),
                     "episode": episode,
-                    "seed": seed,
-                    "failure": str(error)[:500],
+                    "replay": len(replay),
+                    "training_steps": training_steps,
+                    "loss": loss,
                 },
             )
-            print(
-                f"episode {episode} seed {seed} FAILED: {error}",
-                file=sys.stderr,
-            )
-            start_episode = episode + 1
-            save_current(checkpoint_path, with_optimizer=True)
-            continue
+            if args.log_every and (
+                (episode + 1) % args.log_every == 0
+                or processed + batch_count >= args.episodes
+            ):
+                print(
+                    f"episode {episode} seed {seed} "
+                    f"win={collection.result['win']} "
+                    f"final_ante={collection.result['final_ante']} "
+                    f"states={len(samples)} replay={len(replay)} "
+                    f"training_steps={training_steps} "
+                    f"loss={'none' if loss is None else f'{loss:.6f}'}",
+                    file=sys.stderr,
+                )
 
-        samples = value_samples_for_episode(collection.states, collection.result)
-        replay.add_many(samples)
-        states_collected += len(samples)
-        if collection.result["win"]:
-            wins += 1
-        final_antes.append(int(collection.result["final_ante"]))
-
-        loss: float | None = None
-        if len(replay) >= args.warmup and (episode + 1) % args.train_every == 0:
-            for _ in range(args.gradient_steps):
-                metrics = learner.train_step(replay.sample(args.batch_size, rng=rng))
-                training_steps += 1
-                loss = metrics["loss"]
-
-        episode_result = _episode_from_result(
-            collection.result,
-            seed=seed,
-            states=collection.states,
-        )
-        _append_metrics(
-            metrics_path,
-            {
-                **episode_result,
-                "episode": episode,
-                "replay": len(replay),
-                "training_steps": training_steps,
-                "loss": loss,
-            },
-        )
-        if args.log_every and (
-            (local_index + 1) % args.log_every == 0 or local_index == args.episodes - 1
-        ):
-            print(
-                f"episode {episode} seed {seed} "
-                f"win={collection.result['win']} "
-                f"final_ante={collection.result['final_ante']} "
-                f"states={len(samples)} replay={len(replay)} "
-                f"training_steps={training_steps} "
-                f"loss={'none' if loss is None else f'{loss:.6f}'}",
-                file=sys.stderr,
-            )
-
-        start_episode = episode + 1
+        start_episode += batch_count
+        processed += batch_count
         save_current(checkpoint_path, with_optimizer=True)
-        if eval_seeds and start_episode % args.eval_every == 0:
+        current_eval_bucket = start_episode // args.eval_every
+        if eval_seeds and current_eval_bucket > previous_eval_bucket:
             if run_eval("periodic"):
                 save_current(best_path, with_optimizer=False)
         _write_json_atomic(
@@ -1010,7 +1154,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             _summary_payload(
                 args=args,
                 start_episode=start_episode,
-                episodes_run=local_index + 1,
+                episodes_run=processed,
                 states_collected=states_collected,
                 training_steps=training_steps,
                 replay_size=len(replay),

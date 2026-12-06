@@ -493,6 +493,10 @@ Default stability settings:
   terminal transition.
 - Evaluation uses value lookahead, not a q_win-only proxy.
 - `best.pt` is selected lexicographically by wins then mean final ante.
+- `--episode-workers N` collects N independent episodes concurrently, joins
+  them, then performs the gradient updates against frozen weights for that
+  batch. `--env-threads` bounds Rayon inside each `jimbo-env` process; when
+  omitted with parallel workers it uses `cpu_count / workers` (capped at 8).
 
 ```sh
 cd training
@@ -502,6 +506,7 @@ python -m jimbo_rl.value_rl \
   --env-bin ../target/release/jimbo-env \
   --output-dir ../datasets/runs/value_rl_t5_5k \
   --episodes 200 --seed 20000 --ante-cap 8 \
+  --episode-workers 4 \
   --risk-epsilon 0.05 \
   --warmup 256 --train-every 1 --gradient-steps 4 \
   --batch-size 64 --lr 1e-4 --train-scope heads \
