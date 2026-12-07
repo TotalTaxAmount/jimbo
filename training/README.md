@@ -503,8 +503,10 @@ Default stability settings:
   seconds and records it as a failure, so one pathological seed cannot block a
   whole parallel batch. The default is 600; 0 disables it.
 - `--fixture-dir` and `--fixture-ratio` mix saved deep-start fixtures into
-  rollout collection. Use the existing winning ante-8 fixtures under
-  `tests/fixtures` for a win-focused curriculum without new data collection.
+  rollout collection. Generate a diverse ante-4/5/6 set from existing winning
+  seeds with:
+  `python3 ops/generate_deepstart_fixtures.py --count 30 --workers 4 --antes 4 5 6`
+  (default output: `datasets/m3/deepstart_fixtures`). No new data collection.
 
 ```sh
 cd training
@@ -516,7 +518,7 @@ python -m jimbo_rl.value_rl \
   --episodes 200 --seed 20000 --ante-cap 8 \
   --episode-workers 4 \
   --episode-timeout 600 \
-  --fixture-dir ../tests/fixtures \
+  --fixture-dir ../datasets/m3/deepstart_fixtures \
   --fixture-ratio 0.15 \
   --offline-corpus ../datasets/m3/t5_5k_mixed_corpus \
   --offline-ratio 0.5 \
