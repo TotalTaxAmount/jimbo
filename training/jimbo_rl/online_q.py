@@ -537,6 +537,48 @@ def q_return_values(
     return [float(value) for value in values]
 
 
+def q_win_values(
+    model: EntityTransformer,
+    observation: EntityTokens,
+    action_features: Sequence[Sequence[float]],
+    *,
+    device: torch.device,
+) -> list[float]:
+    """Score every legal action with the legacy q_win logits."""
+
+    rows = tuple(tuple(row) for row in action_features)
+    if not rows:
+        raise ValueError("at least one action feature row is required")
+    for row in rows:
+        if len(row) != ACTION_FEATURE_DIM:
+            raise ValueError(
+                f"action feature dim {len(row)} != {ACTION_FEATURE_DIM}"
+            )
+
+    tensors = entity_batch_to_tensors(
+        collate_entity_tokens([observation]), device=device
+    )
+    actions = torch.tensor([rows], dtype=torch.float32, device=device)
+    action_mask = torch.ones(
+        (1, len(rows)), dtype=torch.bool, device=device
+    )
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            output = model(
+                **tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+    finally:
+        model.train(was_training)
+    values = output.q_win_logits[0].detach().cpu().tolist()
+    if not isinstance(values, list) or len(values) != len(rows):
+        raise OnlineQError("q_win head returned an unexpected shape")
+    return [float(value) for value in values]
+
+
 def _action_kind(key: Any) -> str:
     if not isinstance(key, str) or not key:
         return "unknown"
@@ -746,6 +788,7 @@ def _depth_index(final_ante: int) -> int:
 def _head_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
     result: list[torch.nn.Parameter] = []
     for module in (
+        model.action_feature_proj,
         model.action_norm,
         model.q_win_head,
         model.q_depth_head,
@@ -1008,6 +1051,7 @@ def pretrain_q(
     q_depth_weight: float,
     gradient_clip: float,
     seed: int,
+    scope: str = "last_block",
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Pretrain Q heads on existing prepared-corpus search-Q samples."""
@@ -1020,9 +1064,11 @@ def pretrain_q(
     if progress is not None:
         progress(f"offline Q samples: {len(indices)}")
 
-    set_q_train_scope(model, "heads")
+    set_q_train_scope(model, scope)
     model.eval()
-    parameters = [parameter for parameter in _head_parameters(model) if parameter.requires_grad]
+    parameters = [
+        parameter for parameter in model.parameters() if parameter.requires_grad
+    ]
     optimizer = torch.optim.AdamW(parameters, lr=lr, weight_decay=weight_decay)
     rng = random.Random(seed)
     metrics: list[dict[str, float]] = []
@@ -1090,6 +1136,7 @@ def pretrain_q(
         "epochs": epochs,
         "samples": len(indices),
         "steps": len(metrics),
+        "scope": scope,
         "final": metrics[-1] if metrics else None,
     }
 
@@ -1123,13 +1170,19 @@ def evaluate_policy(
     episode_timeout: float | None,
     completed_episodes: int,
     trigger: str,
+    q_head: str = "return",
 ) -> dict[str, Any]:
-    """Evaluate greedy Q-return episodes and measure sell preference at bosses."""
+    """Evaluate greedy Q episodes and measure head agreement/sell preference."""
 
+    if q_head not in ("win", "return"):
+        raise ValueError(f"q_head must be 'win' or 'return', got {q_head!r}")
     seed_list = tuple(int(seed) for seed in seeds)
     sell_checks = 0
     sell_preferred = 0
-    sell_lock = threading.Lock()
+    eval_counts: dict[tuple[str, str], int] = {}
+    agreement_total = 0
+    agreement_matches = 0
+    eval_lock = threading.Lock()
 
     def select_builder(seed: int | None, rng: random.Random) -> SelectAction:
         del seed, rng
@@ -1140,17 +1193,37 @@ def evaluate_policy(
             rows: tuple[tuple[float, ...], ...],
             positions: tuple[int, ...],
         ) -> int:
-            nonlocal sell_checks, sell_preferred
-            values = q_return_values(model, tokens, rows, device=device)
+            nonlocal sell_checks, sell_preferred, agreement_total, agreement_matches
+            return_values = q_return_values(model, tokens, rows, device=device)
+            win_values = q_win_values(model, tokens, rows, device=device)
+            return_choice = epsilon_greedy_action(
+                return_values, positions, epsilon=0.0
+            )
+            win_choice = epsilon_greedy_action(
+                win_values, positions, epsilon=0.0
+            )
+            with eval_lock:
+                agreement_total += 1
+                if return_choice == win_choice:
+                    agreement_matches += 1
+
             observation = decision.get("observation")
             stage = decision.get("stage")
+            legal = _legal_actions(decision)
+            kinds = [_action_kind(entry.get("key")) for entry in legal]
+            primary_values = return_values if q_head == "return" else win_values
+            chosen = return_choice if q_head == "return" else win_choice
+            if 0 <= chosen < len(kinds):
+                stage_key = stage if isinstance(stage, str) else "unknown"
+                with eval_lock:
+                    key = (stage_key, kinds[chosen])
+                    eval_counts[key] = eval_counts.get(key, 0) + 1
+
             if (
                 isinstance(observation, Mapping)
                 and stage == "shop"
                 and _is_boss_next(observation)
             ):
-                legal = _legal_actions(decision)
-                kinds = [_action_kind(entry.get("key")) for entry in legal]
                 sell_positions = [
                     position
                     for position in positions
@@ -1162,13 +1235,17 @@ def evaluate_policy(
                     if position not in sell_positions
                 ]
                 if sell_positions and keep_positions:
-                    sell_best = max(values[position] for position in sell_positions)
-                    keep_best = max(values[position] for position in keep_positions)
-                    with sell_lock:
+                    sell_best = max(
+                        primary_values[position] for position in sell_positions
+                    )
+                    keep_best = max(
+                        primary_values[position] for position in keep_positions
+                    )
+                    with eval_lock:
                         sell_checks += 1
                         if sell_best > keep_best:
                             sell_preferred += 1
-            return epsilon_greedy_action(values, positions, epsilon=0.0)
+            return chosen
 
         return select
 
@@ -1227,6 +1304,15 @@ def evaluate_policy(
         "sell_checks": sell_checks,
         "sell_preferred": sell_preferred,
         "sell_preference_rate": (sell_preferred / sell_checks) if sell_checks else None,
+        "q_head": q_head,
+        "q_return_win_agreement": (
+            agreement_matches / agreement_total if agreement_total else None
+        ),
+        "q_return_win_checks": agreement_total,
+        "eval_action_counts": {
+            f"{stage}/{kind}": count
+            for (stage, kind), count in sorted(eval_counts.items())
+        },
         "valid": bool(seed_list) and not failures,
     }
 
@@ -1284,9 +1370,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fixture-dir", type=Path, default=None)
     parser.add_argument("--fixture-ratio", type=float, default=0.0)
     parser.add_argument("--offline-q-corpus", type=Path, default=None)
-    parser.add_argument("--offline-q-epochs", type=int, default=5)
+    parser.add_argument("--offline-q-epochs", type=int, default=10)
     parser.add_argument("--offline-q-batch-size", type=int, default=64)
     parser.add_argument("--offline-q-lr", type=float, default=1e-4)
+    parser.add_argument(
+        "--offline-q-scope",
+        choices=("heads", "last_block", "all"),
+        default="last_block",
+        help="parameter scope for offline Q pretraining (default: last_block)",
+    )
     parser.add_argument("--replay-capacity", type=int, default=DEFAULT_REPLAY_CAPACITY)
     parser.add_argument("--shop-replay-fraction", type=float, default=0.35)
     parser.add_argument("--batch-size", type=int, default=64)
@@ -1299,7 +1391,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--train-every", type=int, default=1)
     parser.add_argument("--gradient-steps", type=int, default=1)
     parser.add_argument("--target-update", type=int, default=1000)
-    parser.add_argument("--freeze-trunk-episodes", type=int, default=500)
+    parser.add_argument("--freeze-trunk-episodes", type=int, default=100)
     parser.add_argument(
         "--train-scope-after",
         choices=("heads", "last_block", "all"),
@@ -1314,9 +1406,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--money-reward", type=float, default=0.02)
     parser.add_argument("--score-reward", type=float, default=0.5)
     parser.add_argument("--win-reward", type=float, default=10.0)
-    parser.add_argument("--epsilon-start", type=float, default=0.4)
+    parser.add_argument("--epsilon-start", type=float, default=0.30)
     parser.add_argument("--epsilon-end", type=float, default=0.05)
-    parser.add_argument("--epsilon-decay-decisions", type=int, default=100_000)
+    parser.add_argument("--epsilon-decay-decisions", type=int, default=20_000)
     parser.add_argument("--shop-explore", type=float, default=0.15)
     parser.add_argument("--blind-explore", type=float, default=0.10)
     parser.add_argument("--count-bonus", type=float, default=0.1)
@@ -1324,6 +1416,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-seed-count", type=int, default=20)
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--eval-workers", type=int, default=4)
+    parser.add_argument(
+        "--eval-q-head",
+        choices=("return", "win"),
+        default="return",
+        help="head used for eval action selection (default: return)",
+    )
     parser.add_argument("--eval-max-steps", type=int, default=None)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--torch-threads", type=int, default=None)
@@ -1443,6 +1541,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             q_depth_weight=args.q_depth_weight,
             gradient_clip=args.gradient_clip,
             seed=args.seed,
+            scope=args.offline_q_scope,
             progress=lambda message: print(message, file=sys.stderr, flush=True),
         )
         save_checkpoint(
@@ -1593,11 +1692,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             episode_timeout=args.episode_timeout,
             completed_episodes=episodes_run,
             trigger=trigger,
+            q_head=args.eval_q_head,
         )
         eval_history.append(evaluation)
+        agreement = evaluation.get("q_return_win_agreement")
+        agreement_text = (
+            f"{float(agreement):.3f}" if agreement is not None else "n/a"
+        )
         print(
             f"eval {trigger} episode={episodes_run} wins={evaluation['wins']}/"
             f"{evaluation['episodes']} mean_ante={evaluation['mean_final_ante']} "
+            f"head={evaluation['q_head']} agree={agreement_text} "
             f"sell_pref={evaluation['sell_preferred']}/{evaluation['sell_checks']} "
             f"failures={evaluation['failures']}",
             file=sys.stderr,
@@ -1656,7 +1761,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     handle.write(
                         json.dumps(
                             {
-                                "episode": start_episode + index,
+                                "episode": index,
                                 "seed": seed,
                                 "failed": True,
                                 "error": str(error)[:500],
@@ -1688,7 +1793,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             learner.sync_target()
 
             row = {
-                "episode": start_episode + index,
+                "episode": index,
                 "seed": seed,
                 "win": won,
                 "final_ante": final_ante,

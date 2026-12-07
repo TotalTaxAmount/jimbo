@@ -559,12 +559,19 @@ The shaped reward is:
 - `+10.0` on a win, `0.0` on a loss,
 - discount `gamma = 0.99`.
 
-Exploration is epsilon-greedy (`0.4 -> 0.05` over ~100k decisions) plus
+Exploration is epsilon-greedy (`0.3 -> 0.05` over ~20k decisions) plus
 targeted shop sell/use and blind-skip sampling and a count-based bonus.
 Parallel collection uses four environment workers. The existing prepared
 corpus Q samples are used for offline Q-head pretraining; no new data corpus is
 needed. The existing deep-start fixtures can be mixed in with
 `--fixture-dir`/`--fixture-ratio`.
+
+Offline pretraining defaults to `last_block` scope so the action-feature
+projection and the last encoder block learn action semantics; the value
+checkpoint never trained action tokens. Online training freezes the trunk for
+the first 100 episodes, then unfreezes the last block. `--eval-q-head win` runs
+the legacy `q_win` selector for comparison; eval always logs q_return/q_win
+agreement and action counts.
 
 ```sh
 cd training
@@ -576,15 +583,16 @@ python -m jimbo_rl.online_q \
   --episodes 1000 --seed 50000 --ante-cap 8 \
   --episode-workers 4 --episode-timeout 600 \
   --offline-q-corpus ../datasets/m3/t5_5k_mixed_corpus \
-  --offline-q-epochs 5 --offline-q-batch-size 128 \
+  --offline-q-epochs 10 --offline-q-batch-size 128 \
+  --offline-q-scope last_block \
   --fixture-dir ../datasets/m3/deepstart_fixtures \
   --fixture-ratio 0.10 \
   --replay-capacity 200000 --batch-size 64 \
   --gamma 0.99 \
   --lr 1e-4 --encoder-lr 3e-5 \
-  --freeze-trunk-episodes 500 --train-scope-after last_block \
-  --epsilon-start 0.4 --epsilon-end 0.05 \
-  --epsilon-decay-decisions 100000 \
+  --freeze-trunk-episodes 100 --train-scope-after last_block \
+  --epsilon-start 0.30 --epsilon-end 0.05 \
+  --epsilon-decay-decisions 20000 \
   --shop-explore 0.15 --blind-explore 0.10 --count-bonus 0.1 \
   --eval-seed-start 4000 --eval-seed-count 20 --eval-every 100 \
   --device cuda

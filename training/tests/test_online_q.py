@@ -11,12 +11,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.closed_loop import QActionScore, choose_q_action  # noqa: E402
+from jimbo_rl.entity_transformer import EntityTransformer  # noqa: E402
 from jimbo_rl.online_q import (  # noqa: E402
     RewardConfig,
     StepMetrics,
     _EpisodeReward,
     _eval_improves,
     _resolve_fixtures,
+    set_q_train_scope,
 )
 
 
@@ -138,6 +140,31 @@ class FixtureSelectionTest(unittest.TestCase):
             (root / "seed_1_ante4.json").write_text("{}", encoding="utf-8")
             fixtures = _resolve_fixtures(root)
         self.assertEqual([path.name for path in fixtures], ["seed_1_ante4.json"])
+
+
+class TrainScopeTest(unittest.TestCase):
+    def test_action_feature_projection_is_trainable_in_heads_scope(self) -> None:
+        model = EntityTransformer()
+        set_q_train_scope(model, "heads")
+        projection = model.action_feature_proj[0]
+        self.assertTrue(projection.weight.requires_grad)
+        self.assertTrue(model.action_norm.weight.requires_grad)
+        self.assertTrue(model.q_return_head.weight.requires_grad)
+        self.assertFalse(
+            next(model.encoder.layers[0].parameters()).requires_grad
+        )
+        self.assertFalse(model.value_win_head.weight.requires_grad)
+
+    def test_last_block_scope_includes_the_last_encoder_layer(self) -> None:
+        model = EntityTransformer()
+        set_q_train_scope(model, "last_block")
+        self.assertTrue(model.action_feature_proj[0].weight.requires_grad)
+        self.assertTrue(
+            next(model.encoder.layers[-1].parameters()).requires_grad
+        )
+        self.assertFalse(
+            next(model.encoder.layers[0].parameters()).requires_grad
+        )
 
 
 if __name__ == "__main__":
