@@ -13,6 +13,26 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Generic card-property bias a macro hint can ask Micro to prefer.
+///
+/// The bias is advisory: Micro uses it to order discard candidates and never
+/// hardcodes a Joker name. Macro chooses a generic bias from the current build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CardBias {
+    /// Keep face cards (Jack/Queen/King).
+    Face,
+    /// Keep the suit most represented in the current hand.
+    MajoritySuit,
+    /// Keep ranks with neighbours within two steps, for straight builds.
+    ConnectedRanks,
+    /// Keep ranks that already have duplicates, for pair/trips/full-house builds.
+    Pairs,
+    /// Keep enhanced, sealed, or editioned cards.
+    Enhanced,
+    /// Keep high-chip cards.
+    HighRank,
+}
+
 /// What the current blind decision should optimise for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum BlindIntent {
@@ -55,6 +75,18 @@ pub enum BlindIntent {
         /// Maximum number of remaining hands that may be spent digging. Micro
         /// keeps at least one hand to clear with.
         max_hands: usize,
+    },
+    /// Prefer playing over discarding unless a discard is clearly necessary.
+    Conserve {
+        /// Minimum acceptable probability of clearing the blind.
+        risk_floor: f64,
+    },
+    /// Bias discard/keep ordering toward a generic card property.
+    Bias {
+        /// Card property to keep.
+        bias: CardBias,
+        /// Minimum acceptable probability of clearing the blind.
+        risk_floor: f64,
     },
 }
 

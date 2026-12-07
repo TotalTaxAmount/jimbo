@@ -49,7 +49,7 @@ use jimbo::engine::{
         MacroObservation, MicroContext, POLICY_ID, legal_action_records, legal_macro_actions,
         legal_mask, policy_config_hash,
     },
-    micro::Micro,
+    micro::{BlindIntent, Micro},
     run::{RunConfig, RunEnd, new_run_with_setup},
 };
 use serde_json::json;
@@ -152,6 +152,7 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
             writer,
             steps: 0,
             blind_macro_decided: false,
+            blind_intent: None,
             micro_context: MicroContext::default(),
         };
         let end = env.run()?;
@@ -187,6 +188,9 @@ struct Env<'a, R: BufRead, W: Write> {
     /// Whether the one blind-level macro decision has already been offered for
     /// the current blind. Reset when the run leaves `Stage::Blind`.
     blind_macro_decided: bool,
+    /// Macro-selected hint for the current blind. External mode never reads
+    /// the hand-written teacher intent.
+    blind_intent: Option<BlindIntent>,
     micro_context: MicroContext,
 }
 
@@ -199,6 +203,7 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
             if !matches!(self.game.stage, Stage::Blind(_)) {
                 self.micro_context.current_blind = None;
                 self.blind_macro_decided = false;
+                self.blind_intent = None;
             }
 
             // A terminal game wins over a step cap that happened to land on
@@ -243,11 +248,15 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
 
                     // Micro owns the rest of the blind; the helper also
                     // enforces the blind and harness step caps.
+                    let intent = match self.policy {
+                        Policy::Heuristic => self.macros.blind_intent(self.game),
+                        Policy::External => self.blind_intent,
+                    };
                     if let Some(end) = advance_blind_until_macro(
                         self.game,
                         &mut self.micro_context,
                         self.micro,
-                        self.macros,
+                        intent,
                         self.run_config,
                         self.ante_cap,
                         &mut self.steps,
@@ -326,7 +335,8 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
 
         loop {
             match read_request(self.reader)? {
-                Request::Action(index) => {
+                Request::Action { index, intent } => {
+                    self.blind_intent = intent;
                     return legal.get(index).cloned().ok_or_else(|| {
                         format!(
                             "action_index {index} is out of range: {} legal action(s) at step \
@@ -358,7 +368,7 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
                             index,
                             action,
                             self.micro,
-                            self.macros,
+                            self.blind_intent,
                             self.run_config,
                             self.ante_cap,
                             self.steps,

@@ -5,5 +5,5 @@ pub mod cards;
 pub mod micro_config;
 pub mod rng;
 
-pub use blind_intent::BlindIntent;
+pub use blind_intent::{BlindIntent, CardBias};
 pub use micro_config::MicroConfig;

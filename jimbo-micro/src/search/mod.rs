@@ -198,7 +198,7 @@ fn next_actions(game: &Game, generator: &CandidateGenerator) -> Vec<RootAction> 
     if let Some(base) = base
         && game.discards_remaining > 0
         && !game.deck.cards().is_empty()
-        && let Some(discard) = discard_candidates(&hand, &base).into_iter().next()
+        && let Some(discard) = discard_candidates(&hand, &base, None).into_iter().next()
     {
         let mut key = discard.clone();
         key.sort_unstable();

@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, Write};
 
+use jimbo_types::BlindIntent;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
@@ -13,12 +14,17 @@ struct ClientResponse {
     action_index: Option<usize>,
     #[serde(default)]
     probe: Option<Vec<usize>>,
+    #[serde(default)]
+    intent: Option<BlindIntent>,
 }
 
 /// A validated client response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    Action(usize),
+    Action {
+        index: usize,
+        intent: Option<BlindIntent>,
+    },
     Probe(Vec<usize>),
 }
 
@@ -39,8 +45,16 @@ pub fn parse_request(line: &str) -> Result<Request, String> {
     let response: ClientResponse = serde_json::from_str(text)
         .map_err(|error| format!("invalid action response {text:?}: {error}"))?;
     match (response.action_index, response.probe) {
-        (Some(index), None) => Ok(Request::Action(index)),
-        (None, Some(indices)) => Ok(Request::Probe(indices)),
+        (Some(index), None) => Ok(Request::Action {
+            index,
+            intent: response.intent,
+        }),
+        (None, Some(indices)) if response.intent.is_none() => {
+            Ok(Request::Probe(indices))
+        }
+        (None, Some(_)) => Err(format!(
+            "invalid action response {text:?}: intent is only valid with action_index"
+        )),
         (Some(_), Some(_)) => Err(format!(
             "invalid action response {text:?}: include either action_index or probe, not both"
         )),

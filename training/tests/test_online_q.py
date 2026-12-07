@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.closed_loop import QActionScore, choose_q_action  # noqa: E402
 from jimbo_rl.entity_transformer import EntityTransformer  # noqa: E402
+from jimbo_rl.hints import HINT_COUNT, HINT_NAMES, hint_payload  # noqa: E402
 from jimbo_rl.online_q import (  # noqa: E402
     ActionCounts,
     RewardConfig,
@@ -162,6 +163,19 @@ class ActionCountsTest(unittest.TestCase):
         restored = ActionCounts()
         restored.load(snapshot)
         self.assertEqual(restored.snapshot(), snapshot)
+
+
+class HintPresetTest(unittest.TestCase):
+    def test_hint_count_and_payloads_match_the_model_head(self) -> None:
+        self.assertEqual(HINT_COUNT, 12)
+        self.assertEqual(len(HINT_NAMES), HINT_COUNT)
+        self.assertEqual(hint_payload(0), "Clear")
+        self.assertEqual(
+            hint_payload(HINT_NAMES.index("bias_face")),
+            {"Bias": {"bias": "Face", "risk_floor": 0.5}},
+        )
+        with self.assertRaises(ValueError):
+            hint_payload(HINT_COUNT)
 
 
 class TrainScopeTest(unittest.TestCase):

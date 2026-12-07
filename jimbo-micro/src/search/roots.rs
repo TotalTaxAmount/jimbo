@@ -1,13 +1,13 @@
 //! Root actions: play/discard roots, clear/cash helpers, and the
 //! root-to-plan conversion.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use balatro_rs::{
     action::Action as EngineAction,
     available::Available as EngineAvailable,
-    card::{Card, Enhancement},
+    card::{Card, Edition, Enhancement},
     game::{Game, ScoreEvaluation},
     stage::Stage as EngineStage,
 };
@@ -17,6 +17,7 @@ use crate::order::{JointStats, OrderGoal, reordered_game};
 use crate::rollout::RootAction;
 use crate::search::evaluate::Stats;
 use crate::{Action, Candidate, Micro, Plan, ScoringWorlds};
+use jimbo_types::{BlindIntent, CardBias};
 
 pub(crate) struct RootCandidate {
     pub(crate) label: String,
@@ -46,13 +47,19 @@ impl Micro {
         joint_deadline: Option<Instant>,
         joint_evals: Option<usize>,
         worlds: Option<&ScoringWorlds>,
+        intent: Option<BlindIntent>,
     ) -> Vec<RootCandidate> {
         let mut roots = Vec::new();
         let mut seen: HashSet<(u8, Vec<usize>)> = HashSet::new();
 
+        let (conserve, bias) = match intent {
+            Some(BlindIntent::Conserve { .. }) => (true, None),
+            Some(BlindIntent::Bias { bias, .. }) => (false, Some(bias)),
+            _ => (false, None),
+        };
         let base = &top[0];
         let to_clear = game.score + base.evaluation.score >= game.required_score();
-        let discard_slots = if to_clear { 1 } else { 3 };
+        let discard_slots = if conserve { 1 } else if to_clear { 1 } else { 3 };
 
         // Discards preserve the hand (and therefore the unused-hand bonus), so
         // give the larger kicker discards real root slots when the current
@@ -60,7 +67,7 @@ impl Micro {
         // the simulator rejects the action, which would otherwise turn a
         // rollout into a blind-step failure.
         if game.discards_remaining > 0 {
-            for (index, indices) in discard_candidates(hand, &base.indices)
+            for (index, indices) in discard_candidates(hand, &base.indices, bias)
                 .into_iter()
                 .take(discard_slots)
                 .enumerate()
@@ -386,7 +393,11 @@ pub(crate) fn mouth_fallback_discard(hand: &[Card]) -> Option<Vec<usize>> {
     Some(singles)
 }
 
-pub(crate) fn discard_candidates(hand: &[Card], best_indices: &[usize]) -> Vec<Vec<usize>> {
+pub(crate) fn discard_candidates(
+    hand: &[Card],
+    best_indices: &[usize],
+    bias: Option<CardBias>,
+) -> Vec<Vec<usize>> {
     let used: HashSet<usize> = best_indices.iter().copied().collect();
     let mut pool: Vec<usize> = (0..hand.len())
         .filter(|index| !used.contains(index))
@@ -398,7 +409,25 @@ pub(crate) fn discard_candidates(hand: &[Card], best_indices: &[usize]) -> Vec<V
         pool = by_rank.into_iter().take(2).collect();
     }
 
-    pool.sort_by_key(|index| hand[*index].value);
+    let majority_suit = if matches!(bias, Some(CardBias::MajoritySuit)) {
+        let mut counts: HashMap<_, usize> = HashMap::new();
+        for card in hand {
+            *counts.entry(card.suit).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(suit, count)| (*count, std::cmp::Reverse(*suit)))
+            .map(|(suit, _)| suit)
+    } else {
+        None
+    };
+    pool.sort_by_key(|index| {
+        (
+            bias_keep_score(hand, *index, bias, majority_suit),
+            hand[*index].value,
+            *index,
+        )
+    });
     pool.truncate(6);
 
     let mut candidates = Vec::new();
@@ -411,4 +440,87 @@ pub(crate) fn discard_candidates(hand: &[Card], best_indices: &[usize]) -> Vec<V
         }
     }
     candidates
+}
+
+fn bias_keep_score(
+    hand: &[Card],
+    index: usize,
+    bias: Option<CardBias>,
+    majority_suit: Option<balatro_rs::card::Suit>,
+) -> i32 {
+    let card = &hand[index];
+    match bias {
+        None => 0,
+        Some(CardBias::Face) => {
+            if card.is_face_card() {
+                100
+            } else {
+                0
+            }
+        }
+        Some(CardBias::MajoritySuit) => {
+            if majority_suit == Some(card.suit) {
+                100
+            } else {
+                0
+            }
+        }
+        Some(CardBias::ConnectedRanks) => {
+            let value = card.value as i32;
+            hand.iter()
+                .filter(|other| {
+                    other.id != card.id && ((other.value as i32) - value).abs() <= 2
+                })
+                .count() as i32
+                * 20
+        }
+        Some(CardBias::Pairs) => {
+            hand.iter()
+                .filter(|other| other.id != card.id && other.value == card.value)
+                .count() as i32
+                * 30
+        }
+        Some(CardBias::Enhanced) => {
+            if card.enhancement.is_some()
+                || card.seal.is_some()
+                || card.edition != Edition::Base
+            {
+                100
+            } else {
+                0
+            }
+        }
+        Some(CardBias::HighRank) => card.chips() as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use balatro_rs::card::{Card, Suit, Value};
+
+    #[test]
+    fn face_bias_keeps_face_cards_over_low_cards() {
+        let hand = [
+            Card::new(Value::Jack, Suit::Heart),
+            Card::new(Value::Two, Suit::Club),
+        ];
+        assert!(
+            bias_keep_score(&hand, 0, Some(CardBias::Face), None)
+                > bias_keep_score(&hand, 1, Some(CardBias::Face), None)
+        );
+    }
+
+    #[test]
+    fn pair_bias_keeps_duplicate_ranks() {
+        let hand = [
+            Card::new(Value::Nine, Suit::Heart),
+            Card::new(Value::Nine, Suit::Club),
+            Card::new(Value::Two, Suit::Spade),
+        ];
+        assert!(
+            bias_keep_score(&hand, 0, Some(CardBias::Pairs), None)
+                > bias_keep_score(&hand, 2, Some(CardBias::Pairs), None)
+        );
+    }
 }

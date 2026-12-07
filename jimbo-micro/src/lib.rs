@@ -22,7 +22,7 @@ pub use apply::{AppliedMicroPlan, MicroPlanError, apply_micro_plan};
 
 pub mod belief;
 
-pub use jimbo_types::BlindIntent;
+pub use jimbo_types::{BlindIntent, CardBias};
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -547,9 +547,13 @@ impl Micro {
                 Some(BlindIntent::Farm { risk_floor }) => {
                     (true, Some(BlindIntent::clamp_probability(risk_floor)))
                 }
-                Some(BlindIntent::Clear | BlindIntent::Setup { .. } | BlindIntent::Dig { .. }) => {
-                    (false, None)
-                }
+                Some(
+                    BlindIntent::Clear
+                    | BlindIntent::Setup { .. }
+                    | BlindIntent::Dig { .. }
+                    | BlindIntent::Conserve { .. }
+                    | BlindIntent::Bias { .. },
+                ) => (false, None),
             };
             if allow_economy
                 && let Some(economy) = self.blind_economy(
@@ -578,6 +582,7 @@ impl Micro {
             joint_deadline,
             joint_evals,
             scoring_worlds,
+            intent,
         );
         if roots.is_empty() {
             let mut plan = self.plan_from_root(

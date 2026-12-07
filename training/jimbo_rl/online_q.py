@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from collections import Counter, deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -60,6 +61,7 @@ from .entity_transformer import (
     load_checkpoint,
     save_checkpoint,
 )
+from .hints import HINT_COUNT, HINT_NAMES, hint_payload
 from .online_rl import epsilon_greedy_action, improves_on_best
 from .policy import ACTION_FEATURE_DIM, encode_action
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET
@@ -261,8 +263,28 @@ class _PendingTransition:
 class CollectedEpisode:
     result: Mapping[str, Any]
     transitions: tuple[Transition, ...]
+    hint_samples: tuple["HintSample", ...] = ()
     fixture: Path | None = None
     start_ante: int | None = None
+
+
+@dataclass(frozen=True)
+class HintChoice:
+    index: int
+    observation: EntityTokens
+
+
+@dataclass(frozen=True)
+class HintSample:
+    observation: EntityTokens
+    hint_index: int
+    win_target: bool | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.hint_index, bool) or not isinstance(self.hint_index, int):
+            raise ValueError(f"invalid hint index {self.hint_index!r}")
+        if not 0 <= self.hint_index < HINT_COUNT:
+            raise ValueError(f"hint index {self.hint_index} out of range")
 
 
 def _as_int(value: Any, default: int) -> int:
@@ -330,6 +352,8 @@ def collect_episode(
     stake: str,
     reward_config: RewardConfig,
     select_action: SelectAction,
+    hint_selector: Callable[[Mapping[str, Any]], HintChoice | None]
+    | None = None,
     episode_timeout: float | None = None,
     fixture: Path | None = None,
 ) -> CollectedEpisode:
@@ -337,10 +361,27 @@ def collect_episode(
 
     pending: _PendingTransition | None = None
     transitions: list[Transition] = []
+    hint_samples: list[HintSample] = []
     reward_state = _EpisodeReward(reward_config)
 
     def record(transition: Transition) -> None:
         transitions.append(transition)
+
+    def choose_intent(
+        decision: Mapping[str, Any],
+    ) -> Mapping[str, Any] | str | None:
+        if hint_selector is None:
+            return None
+        choice = hint_selector(decision)
+        if choice is None:
+            return None
+        hint_samples.append(
+            HintSample(
+                observation=choice.observation,
+                hint_index=choice.index,
+            )
+        )
+        return hint_payload(choice.index)
 
     def choose(decision: Mapping[str, Any]) -> int:
         nonlocal pending
@@ -408,6 +449,7 @@ def collect_episode(
         stake=stake,
         select_action=choose,
         supports_probes=False,
+        select_intent=choose_intent,
         episode_timeout=episode_timeout,
     )
 
@@ -435,9 +477,13 @@ def collect_episode(
         replace(transition, win_target=win, final_ante=final_ante)
         for transition in transitions
     )
+    completed_hints = tuple(
+        replace(sample, win_target=win) for sample in hint_samples
+    )
     return CollectedEpisode(
         result=result,
         transitions=completed,
+        hint_samples=completed_hints,
         fixture=fixture,
         start_ante=_fixture_start_ante(fixture),
     )
@@ -461,6 +507,11 @@ def collect_batch(
     episode_timeout: float | None,
     fixtures: Sequence[Path] | None = None,
     fixture_ratio: float = 0.0,
+    hint_builder: Callable[
+        [int | None, random.Random],
+        Callable[[Mapping[str, Any]], HintChoice | None],
+    ]
+    | None = None,
 ) -> list[tuple[int, int, CollectedEpisode | None, Exception | None]]:
     """Collect independent episodes, optionally in parallel."""
 
@@ -485,6 +536,9 @@ def collect_batch(
                 seed = None
         try:
             select_action = select_builder(seed, rng)
+            select_hint = (
+                hint_builder(seed, rng) if hint_builder is not None else None
+            )
             episode = collect_episode(
                 vocab=vocab,
                 env_bin=env_bin,
@@ -496,6 +550,7 @@ def collect_batch(
                 stake=stake,
                 reward_config=reward_config,
                 select_action=select_action,
+                hint_selector=select_hint,
                 episode_timeout=episode_timeout,
                 fixture=fixture,
             )
@@ -602,6 +657,30 @@ def q_win_values(
     values = output.q_win_logits[0].detach().cpu().tolist()
     if not isinstance(values, list) or len(values) != len(rows):
         raise OnlineQError("q_win head returned an unexpected shape")
+    return [float(value) for value in values]
+
+
+def hint_win_scores(
+    model: EntityTransformer,
+    observation: EntityTokens,
+    *,
+    device: torch.device,
+) -> list[float]:
+    """Return the state-level q_hint_win scores for every preset."""
+
+    tensors = entity_batch_to_tensors(
+        collate_entity_tokens([observation]), device=device
+    )
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            output = model(**tensors)
+    finally:
+        model.train(was_training)
+    values = output.hint_win_logits[0].detach().cpu().tolist()
+    if not isinstance(values, list) or len(values) != HINT_COUNT:
+        raise OnlineQError("hint_win head returned an unexpected shape")
     return [float(value) for value in values]
 
 
@@ -726,6 +805,33 @@ def make_select_action(
     return select
 
 
+def make_hint_selector(
+    *,
+    model: EntityTransformer,
+    device: torch.device,
+    epsilon: float,
+    rng: random.Random,
+) -> Callable[[Mapping[str, Any]], HintChoice | None]:
+    """Build one episode's q_hint selector (blind decisions only)."""
+
+    def select(decision: Mapping[str, Any]) -> HintChoice | None:
+        stage = decision.get("stage")
+        if stage != "blind":
+            return None
+        observation = decision.get("observation")
+        if not isinstance(observation, Mapping):
+            raise EpisodeFailure("blind decision observation is not an object")
+        tokens = tokenize_observation(observation, model.entity_vocab)
+        scores = hint_win_scores(model, tokens, device=device)
+        if epsilon > 0.0 and rng.random() < epsilon:
+            index = rng.randrange(HINT_COUNT)
+        else:
+            index = max(range(HINT_COUNT), key=lambda item: scores[item])
+        return HintChoice(index=index, observation=tokens)
+
+    return select
+
+
 # --- replay -----------------------------------------------------------------
 
 
@@ -754,7 +860,6 @@ class _Ring:
 
 class QReplay:
     """Replay with a stage-stratified share of shop transitions."""
-
     def __init__(self, capacity: int, *, shop_fraction: float = 0.35) -> None:
         if capacity < 1:
             raise ValueError("replay capacity must be positive")
@@ -797,6 +902,31 @@ class QReplay:
 
     def __len__(self) -> int:
         return self.shop.size + self.other.size
+
+
+class HintReplay:
+    """FIFO replay of (state, hint, win) samples."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity < 1:
+            raise ValueError("hint replay capacity must be positive")
+        self.capacity = capacity
+        self._items: deque[HintSample] = deque(maxlen=capacity)
+
+    def add_many(self, samples: Sequence[HintSample]) -> None:
+        self._items.extend(samples)
+
+    def sample(
+        self, batch_size: int, rng: random.Random
+    ) -> list[HintSample]:
+        if batch_size < 1:
+            raise ValueError("hint batch size must be positive")
+        if not self._items:
+            raise ValueError("cannot sample from an empty hint replay")
+        return rng.choices(list(self._items), k=batch_size)
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 # --- learning ---------------------------------------------------------------
@@ -844,6 +974,7 @@ def _head_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
         model.q_win_head,
         model.q_depth_head,
         model.q_return_head,
+        model.hint_win_head,
     ):
         result.extend(module.parameters())
     return result
@@ -927,6 +1058,53 @@ class QLearner:
 
     def sync_target(self) -> None:
         self.target_model.load_state_dict(self.model.state_dict())
+
+    def train_hint_step(
+        self, samples: Sequence[HintSample], *, weight: float = 1.0
+    ) -> dict[str, float]:
+        if not samples:
+            raise ValueError("cannot train on an empty hint batch")
+        state_tensors = entity_batch_to_tensors(
+            collate_entity_tokens([sample.observation for sample in samples]),
+            device=self.device,
+        )
+        chosen = torch.tensor(
+            [sample.hint_index for sample in samples],
+            dtype=torch.long,
+            device=self.device,
+        )
+        targets = torch.tensor(
+            [bool(sample.win_target) for sample in samples],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.model.eval()
+        output = self.model(**state_tensors)
+        logits = output.hint_win_logits.gather(
+            1, chosen.unsqueeze(1)
+        ).squeeze(1)
+        loss = F.binary_cross_entropy_with_logits(
+            logits,
+            targets,
+            pos_weight=torch.tensor(
+                [self.positive_class_weight],
+                dtype=torch.float32,
+                device=self.device,
+            ),
+        )
+        self.optimizer.zero_grad(set_to_none=True)
+        (weight * loss).backward()
+        if self.gradient_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(
+                [parameter for parameter in self.model.parameters() if parameter.requires_grad],
+                self.gradient_clip,
+            )
+        self.optimizer.step()
+        self.optimizer.zero_grad(set_to_none=True)
+        return {
+            "hint_loss": float(loss.detach()),
+            "hint_mean": float(torch.sigmoid(logits.detach()).mean()),
+        }
 
     def train_step(self, batch: Sequence[Transition]) -> dict[str, float]:
         if not batch:
@@ -1226,6 +1404,11 @@ def evaluate_policy(
     fixture_ratio: float = 0.0,
     kind: str = "fresh",
     skip_min_ante: int = 0,
+    hint_builder: Callable[
+        [int | None, random.Random],
+        Callable[[Mapping[str, Any]], HintChoice | None],
+    ]
+    | None = None,
 ) -> dict[str, Any]:
     """Evaluate greedy Q episodes and measure head agreement/sell preference."""
 
@@ -1237,6 +1420,7 @@ def evaluate_policy(
     eval_counts: dict[tuple[str, str], int] = {}
     agreement_total = 0
     agreement_matches = 0
+    hint_counts: Counter[int] = Counter()
     eval_lock = threading.Lock()
 
     def select_builder(seed: int | None, rng: random.Random) -> SelectAction:
@@ -1320,6 +1504,22 @@ def evaluate_policy(
 
         return select
 
+    counted_hint_builder = None
+    if hint_builder is not None:
+        def counted_hint_builder(
+            seed: int | None, rng: random.Random
+        ) -> Callable[[Mapping[str, Any]], HintChoice | None]:
+            base = hint_builder(seed, rng)
+
+            def select(decision: Mapping[str, Any]) -> HintChoice | None:
+                choice = base(decision)
+                if choice is not None:
+                    with eval_lock:
+                        hint_counts[choice.index] += 1
+                return choice
+
+            return select
+
     results = collect_batch(
         vocab=vocab,
         env_bin=env_bin,
@@ -1337,6 +1537,7 @@ def evaluate_policy(
         episode_timeout=episode_timeout,
         fixtures=fixtures,
         fixture_ratio=fixture_ratio,
+        hint_builder=counted_hint_builder,
     )
 
     wins = 0
@@ -1402,6 +1603,10 @@ def evaluate_policy(
         "eval_action_counts": {
             f"{stage}/{kind}": count
             for (stage, kind), count in sorted(eval_counts.items())
+        },
+        "hint_counts": {
+            HINT_NAMES[index]: hint_counts.get(index, 0)
+            for index in range(HINT_COUNT)
         },
         "valid": bool(seed_list) and not failures,
     }
@@ -1499,6 +1704,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--replay-capacity", type=int, default=DEFAULT_REPLAY_CAPACITY)
     parser.add_argument("--shop-replay-fraction", type=float, default=0.35)
+    parser.add_argument("--hint-replay-capacity", type=int, default=50_000)
+    parser.add_argument("--hint-epsilon", type=float, default=0.2)
+    parser.add_argument("--hint-loss-weight", type=float, default=0.5)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--gamma", type=float, default=DEFAULT_GAMMA)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -1593,6 +1801,12 @@ def _validate_args(args: argparse.Namespace) -> None:
             raise OnlineQError(f"--{name.replace('_', '-')} must be in [0, 1]")
     if args.replay_capacity < 1:
         raise OnlineQError("--replay-capacity must be positive")
+    if args.hint_replay_capacity < 1:
+        raise OnlineQError("--hint-replay-capacity must be positive")
+    if not 0.0 <= args.hint_epsilon <= 1.0:
+        raise OnlineQError("--hint-epsilon must be in [0, 1]")
+    if not math.isfinite(args.hint_loss_weight) or args.hint_loss_weight < 0.0:
+        raise OnlineQError("--hint-loss-weight must be finite and non-negative")
     if not 0.0 <= args.shop_replay_fraction <= 1.0:
         raise OnlineQError("--shop-replay-fraction must be in [0, 1]")
     if args.episode_timeout <= 0.0:
@@ -1647,6 +1861,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     vocab = loaded["vocab"]
     if not isinstance(model, EntityTransformer) or not isinstance(vocab, EntityVocab):
         raise OnlineQError("checkpoint did not rebuild an entity model and vocab")
+    if model.config.hint_count != HINT_COUNT:
+        raise OnlineQError(
+            f"checkpoint hint_count {model.config.hint_count} does not match "
+            f"the {HINT_COUNT} hint presets"
+        )
     model.entity_vocab = vocab
     resume_extra = (
         loaded.get("extra")
@@ -1756,6 +1975,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     replay = QReplay(
         args.replay_capacity, shop_fraction=args.shop_replay_fraction
     )
+    hint_replay = HintReplay(args.hint_replay_capacity)
+    hint_counts: Counter[int] = Counter()
     counts = ActionCounts()
     fixtures = _resolve_fixtures(args.fixture_dir)
     eval_fixtures = _resolve_fixtures(args.eval_fixture_dir)
@@ -1782,6 +2003,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     episodes_run = 0
     decisions = 0
     training_steps = 0
+    hint_steps = 0
     if resume_path is not None:
         restored_counts = resume_extra.get("action_counts")
         if isinstance(restored_counts, Mapping):
@@ -1807,6 +2029,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         episodes_run = _restore_int(resume_extra, "episodes_run", 0)
         decisions = _restore_int(resume_extra, "decisions", 0)
         training_steps = _restore_int(resume_extra, "training_steps", 0)
+        hint_steps = _restore_int(resume_extra, "hint_steps", 0)
+        restored_hint_counts = resume_extra.get("hint_counts")
+        if isinstance(restored_hint_counts, Mapping):
+            for key, value in restored_hint_counts.items():
+                if isinstance(key, str) and isinstance(value, int) and not isinstance(value, bool):
+                    try:
+                        hint_counts[int(key)] += value
+                    except ValueError:
+                        continue
     replay_rng = random.Random(args.seed + decisions)
     trunk_unfrozen = args.freeze_trunk_episodes <= 0
     freeze_limit = args.freeze_trunk_episodes
@@ -1837,6 +2068,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "episodes_run": episodes_run,
                 "decisions": decisions,
                 "training_steps": training_steps,
+                "hint_steps": hint_steps,
+                "hint_counts": {
+                    str(index): hint_counts.get(index, 0)
+                    for index in range(HINT_COUNT)
+                },
                 "wins": wins,
                 "failures": failures,
                 "final_antes": final_antes,
@@ -1886,6 +2122,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "next_episode": args.episodes,
             "decisions": decisions,
             "training_steps": training_steps,
+            "hint_steps": hint_steps,
+            "hint_counts": {
+                HINT_NAMES[index]: hint_counts.get(index, 0)
+                for index in range(HINT_COUNT)
+            },
             "wins": wins,
             "failures": failures,
             "mean_final_ante": mean_ante,
@@ -1927,6 +2168,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             trigger=trigger,
             q_head=args.eval_q_head,
             skip_min_ante=args.skip_min_ante,
+            hint_builder=lambda _seed, rng: make_hint_selector(
+                model=model,
+                device=device,
+                epsilon=0.0,
+                rng=rng,
+            ),
         )
         eval_history.append(evaluation)
         agreement = evaluation.get("q_return_win_agreement")
@@ -1966,6 +2213,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             trigger="fixture_final",
             q_head=args.eval_q_head,
             skip_min_ante=args.skip_min_ante,
+            hint_builder=lambda _seed, rng: make_hint_selector(
+                model=model,
+                device=device,
+                epsilon=0.0,
+                rng=rng,
+            ),
             fixtures=eval_fixtures,
             fixture_ratio=1.0,
             kind="fixture",
@@ -2019,6 +2272,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             episode_timeout=args.episode_timeout,
             fixtures=fixtures,
             fixture_ratio=args.fixture_ratio,
+            hint_builder=lambda _seed, rng: make_hint_selector(
+                model=model,
+                device=device,
+                epsilon=args.hint_epsilon,
+                rng=rng,
+            ),
         )
         batch_metrics: list[dict[str, float]] = []
 
@@ -2043,6 +2302,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
             transitions = episode.transitions
             replay.add_many(transitions)
+            hint_replay.add_many(episode.hint_samples)
+            for sample in episode.hint_samples:
+                hint_counts[sample.hint_index] += 1
             result = episode.result
             won = bool(result.get("win"))
             final_ante = int(result["final_ante"])
@@ -2072,6 +2334,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if training_steps % args.target_update == 0:
                             learner.sync_target()
 
+            if len(hint_replay) >= args.warmup and episode.hint_samples:
+                hint_metrics = learner.train_hint_step(
+                    hint_replay.sample(args.batch_size, replay_rng),
+                    weight=args.hint_loss_weight,
+                )
+                hint_steps += 1
+            else:
+                hint_metrics = None
+
             row = {
                 "episode": index,
                 "seed": seed,
@@ -2095,6 +2366,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if batch_metrics:
                 row["loss"] = batch_metrics[-1]["loss"]
                 row["q_return_loss"] = batch_metrics[-1]["q_return_loss"]
+            if hint_metrics is not None:
+                row["hint_loss"] = hint_metrics["hint_loss"]
+                row["hint_mean"] = hint_metrics["hint_mean"]
             with metrics_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, sort_keys=True) + "\n")
             summary_path.write_text(

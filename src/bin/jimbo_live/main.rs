@@ -42,7 +42,7 @@ use jimbo::{
             legal_action_records, legal_macro_actions, legal_mask, observation::blind_key,
             policy_config_hash,
         },
-        micro::{Action as MicroAction, Micro, Plan},
+        micro::{Action as MicroAction, BlindIntent, Micro, Plan},
         run::RunConfig,
     },
     protocol::{Request, read_request_skipping_blank, write_json},
@@ -185,7 +185,16 @@ async fn run_bridge<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
 
         match game.stage {
             Stage::Blind(_) => {
-                game = blind_step(&bot, &mut micro_context, &micro, &macros, &game, steps).await?;
+                game = blind_step(
+                    &bot,
+                    &mut micro_context,
+                    &micro,
+                    &macros,
+                    cli.policy,
+                    &game,
+                    steps,
+                )
+                .await?;
             }
             Stage::PreBlind() | Stage::PostBlind() | Stage::Shop() | Stage::PackOpen() => {
                 game = macro_step(
@@ -221,10 +230,12 @@ async fn blind_step(
     micro_context: &mut MicroContext,
     micro: &Micro,
     macros: &Macro,
+    policy: Policy,
     game: &Game,
     step: usize,
 ) -> Result<Game, String> {
-    if let Some(action) = macros.blind_action(game)
+    if policy == Policy::T5
+        && let Some(action) = macros.blind_action(game)
         && !matches!(action, MacroAction::ContinueBlind)
     {
         let after = live_timeout(
@@ -240,7 +251,11 @@ async fn blind_step(
     let blind = game.blind.map(blind_key);
     let score_before = game.score;
     let required_score = game.required_score();
-    let plan = match macros.blind_intent(game) {
+    let intent: Option<BlindIntent> = match policy {
+        Policy::T5 => macros.blind_intent(game),
+        Policy::External => None,
+    };
+    let plan = match intent {
         Some(intent) => micro.decide_with_intent_and_belief(game, None, intent),
         None => micro.decide_with_belief(game, None),
     };
@@ -416,7 +431,7 @@ async fn macro_step<R: BufRead, W: Write>(
 
             let action = loop {
                 match read_request_skipping_blank(reader)? {
-                    Request::Action(index) => {
+                    Request::Action { index, .. } => {
                         break legal.get(index).cloned().ok_or_else(|| {
                             format!(
                                 "action_index {index} is out of range: {} legal action(s) at \
@@ -441,7 +456,6 @@ async fn macro_step<R: BufRead, W: Write>(
                                 index,
                                 probe_action,
                                 micro,
-                                macros,
                                 &run_config,
                                 ante_cap,
                                 step,
@@ -717,7 +731,20 @@ mod tests {
     fn request_parser_distinguishes_actions_and_probes() {
         assert_eq!(
             parse_request("{\"action_index\": 3}\n").expect("action"),
-            Request::Action(3)
+            Request::Action {
+                index: 3,
+                intent: None,
+            }
+        );
+        assert_eq!(
+            parse_request(
+                "{\"action_index\": 3, \"intent\": \"Clear\"}\n"
+            )
+            .expect("action with intent"),
+            Request::Action {
+                index: 3,
+                intent: Some(jimbo::engine::micro::BlindIntent::Clear),
+            }
         );
         assert_eq!(
             parse_request("{\"probe\": [0, 2]}").expect("probe"),

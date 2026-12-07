@@ -15,7 +15,8 @@ Heads
 -----
 * value heads from the CLS output: ``win_logit`` and 38-bin ``depth_logits``;
 * Q heads from every action token output: per-action ``q_win_logits``,
-  38-bin ``q_depth_logits``, and a scalar discounted ``q_return``.
+  38-bin ``q_depth_logits``, and a scalar discounted ``q_return``;
+* a state-level ``hint_win_logits`` head for Macro→Micro blind intents.
 
 There is deliberately no policy / behavior-cloning head. The per-action Q
 interface is the training target for search labels now and the action-value
@@ -80,10 +81,13 @@ class EntityTransformerConfig:
     global_feature_dim: int = FEATURE_DIM
     category_sizes: tuple[int, ...] = field(default_factory=_default_category_sizes)
     num_token_types: int = NUM_TOKEN_TYPES
+    hint_count: int = 12
 
     def __post_init__(self) -> None:
         if self.d_model <= 0:
             raise ValueError("d_model must be positive")
+        if self.hint_count <= 0:
+            raise ValueError("hint_count must be positive")
         if self.nhead <= 0 or self.d_model % self.nhead != 0:
             raise ValueError("nhead must be positive and divide d_model")
         if self.layers <= 0:
@@ -150,6 +154,7 @@ class EntityTransformerConfig:
             "global_feature_dim": self.global_feature_dim,
             "category_sizes": list(self.category_sizes),
             "num_token_types": self.num_token_types,
+            "hint_count": self.hint_count,
         }
 
     @classmethod
@@ -169,6 +174,7 @@ class EntityTransformerConfig:
             "global_feature_dim",
             "category_sizes",
             "num_token_types",
+            "hint_count",
         }
         values = {key: value for key, value in data.items() if key in known}
         if "category_sizes" in values and values["category_sizes"] is not None:
@@ -187,6 +193,7 @@ class EntityTransformerOutput:
     q_win_logits: Tensor  # [B, A]
     q_depth_logits: Tensor  # [B, A, depth_bins]
     q_return: Tensor  # [B, A] discounted shaped return
+    hint_win_logits: Tensor  # [B, hint_count]
 
 
 @dataclass(frozen=True)
@@ -371,6 +378,11 @@ class EntityTransformer(nn.Module):
         self.q_return_head = nn.Linear(self.config.d_model, 1)
         nn.init.normal_(self.q_return_head.weight, std=0.02)
         nn.init.zeros_(self.q_return_head.bias)
+        self.hint_win_head = nn.Linear(
+            self.config.d_model, self.config.hint_count
+        )
+        nn.init.normal_(self.hint_win_head.weight, std=0.02)
+        nn.init.zeros_(self.hint_win_head.bias)
 
         self.register_buffer(
             "ante_values",
@@ -654,6 +666,7 @@ class EntityTransformer(nn.Module):
         cls_output = encoded[:, 0]
         win_logits = self.value_win_head(cls_output).squeeze(-1)
         depth_logits = self.value_depth_head(cls_output)
+        hint_win_logits = self.hint_win_head(cls_output)
 
         if action_count == 0:
             q_win_logits = win_logits.new_zeros((batch_size, 0))
@@ -676,6 +689,7 @@ class EntityTransformer(nn.Module):
             q_win_logits=q_win_logits,
             q_depth_logits=q_depth_logits,
             q_return=q_return,
+            hint_win_logits=hint_win_logits,
         )
 
     def win_probability(self, win_logits: Tensor) -> Tensor:
@@ -772,7 +786,12 @@ def load_checkpoint(
     if not isinstance(state, Mapping):
         raise ValueError("checkpoint model_state is not a mapping")
     missing, unexpected = model.load_state_dict(state, strict=False)
-    allowed_missing = {"q_return_head.weight", "q_return_head.bias"}
+    allowed_missing = {
+        "q_return_head.weight",
+        "q_return_head.bias",
+        "hint_win_head.weight",
+        "hint_win_head.bias",
+    }
     unexpected = [key for key in unexpected]
     missing = [key for key in missing if key not in allowed_missing]
     if unexpected or missing:

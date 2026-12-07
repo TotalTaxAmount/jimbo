@@ -161,6 +161,7 @@ fn run_env_once(
             writer: &mut output,
             steps: 0,
             blind_macro_decided: false,
+            blind_intent: None,
             micro_context: MicroContext::default(),
         };
         env.run().expect("env run")
@@ -239,7 +240,6 @@ fn probing_a_blind_sale_advances_through_micro() {
         .position(|action| *action == MacroAction::SellJoker(0))
         .expect("blind decision exposes the Joker sale");
     let micro = Micro::default();
-    let macros = Macro::default();
     let run_config = RunConfig {
         max_steps: 3,
         ..RunConfig::new(1)
@@ -251,7 +251,7 @@ fn probing_a_blind_sale_advances_through_micro() {
         sell_index,
         &legal[sell_index],
         &micro,
-        &macros,
+        None,
         &run_config,
         8,
         0,

@@ -45,7 +45,10 @@ impl Micro {
         start: Instant,
     ) -> Option<Plan> {
         match intent {
-            BlindIntent::Clear | BlindIntent::Farm { .. } => None,
+            BlindIntent::Clear
+            | BlindIntent::Farm { .. }
+            | BlindIntent::Conserve { .. }
+            | BlindIntent::Bias { .. } => None,
             BlindIntent::Setup {
                 play_count,
                 discard_count,

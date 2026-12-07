@@ -5,9 +5,9 @@ use balatro_rs::{
     stage::{End, Stage},
 };
 use jimbo::engine::{
-    Macro, MacroAction,
+    MacroAction,
     macros::{MacroObservation, MicroContext},
-    micro::Micro,
+    micro::{BlindIntent, Micro},
     run::{RunConfig, RunEnd},
 };
 use serde_json::{Value as JsonValue, json};
@@ -32,7 +32,7 @@ pub(crate) fn probe_action(
     action_index: usize,
     action: &MacroAction,
     micro: &Micro,
-    macros: &Macro,
+    intent: Option<BlindIntent>,
     run_config: &RunConfig,
     ante_cap: usize,
     steps: usize,
@@ -50,7 +50,7 @@ pub(crate) fn probe_action(
             &mut simulated,
             &mut context,
             micro,
-            macros,
+            intent,
             run_config,
             ante_cap,
             &mut probe_steps,

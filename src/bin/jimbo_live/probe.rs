@@ -9,7 +9,6 @@ use balatro_rs::{
     stage::{End, Stage},
 };
 use jimbo::engine::{
-    Macro,
     macros::{LastBlindFeedback, MicroContext, MicroEstimate, observation::blind_key},
     micro::{Micro, Plan},
     run::{AppliedMicroPlan, RunConfig, RunEnd, apply_micro_plan},
@@ -24,7 +23,6 @@ pub(crate) fn probe_action(
     action_index: usize,
     action: &jimbo::engine::MacroAction,
     micro: &Micro,
-    macros: &Macro,
     run_config: &RunConfig,
     ante_cap: usize,
     steps: usize,
@@ -42,7 +40,6 @@ pub(crate) fn probe_action(
             &mut simulated,
             &mut context,
             micro,
-            macros,
             run_config,
             ante_cap,
             &mut probe_steps,
@@ -108,7 +105,6 @@ fn advance_blind_until_macro(
     game: &mut Game,
     micro_context: &mut MicroContext,
     micro: &Micro,
-    macros: &Macro,
     run_config: &RunConfig,
     ante_cap: usize,
     steps: &mut usize,
@@ -134,7 +130,7 @@ fn advance_blind_until_macro(
                 game.blind, run_config.max_blind_steps
             ));
         }
-        blind_step(game, micro_context, micro, macros, *steps)?;
+        blind_step(game, micro_context, micro, *steps)?;
         *steps += 1;
 
         if game.ante_current.as_usize() > ante_cap {
@@ -151,18 +147,13 @@ fn blind_step(
     game: &mut Game,
     micro_context: &mut MicroContext,
     micro: &Micro,
-    macros: &Macro,
     step: usize,
 ) -> Result<(), String> {
     let blind_ante = game.ante_current.as_usize();
     let blind_name = game.blind.map(blind_key);
     let score_before = game.score;
     let required_score = game.required_score();
-    let intent = macros.blind_intent(game);
-    let plan = match intent {
-        Some(intent) => micro.decide_with_intent_and_belief(game, None, intent),
-        None => micro.decide_with_belief(game, None),
-    };
+    let plan = micro.decide_with_belief(game, None);
     let applied = apply_micro_plan(game, &plan)
         .map_err(|error| format!("apply micro plan at step {step}: {error}"))?;
 
@@ -268,7 +259,6 @@ mod tests {
             .position(|action| *action == MacroAction::SellJoker(0))
             .expect("blind decision exposes the Joker sale");
         let micro = Micro::default();
-        let macros = Macro::default();
         let run_config = RunConfig {
             max_steps: 3,
             ..RunConfig::new(1)
@@ -280,7 +270,6 @@ mod tests {
             sell_index,
             &legal[sell_index],
             &micro,
-            &macros,
             &run_config,
             8,
             0,

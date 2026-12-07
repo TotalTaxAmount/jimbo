@@ -1137,6 +1137,10 @@ def _drive_episode(
     select_action: Callable[..., int] | None,
     requested_seed: int | None,
     supports_probes: bool = False,
+    select_intent: Callable[
+        [Mapping[str, Any]], Mapping[str, Any] | str | None
+    ]
+    | None = None,
 ) -> dict[str, Any]:
     if process.stdout is None:
         raise EpisodeFailure("jimbo-env stdout is not piped")
@@ -1209,10 +1213,28 @@ def _drive_episode(
                 )
             if process.stdin is None:
                 raise EpisodeFailure("jimbo-env stdin is not piped")
+            intent: Mapping[str, Any] | None = None
+            if select_intent is not None:
+                try:
+                    selected_intent = select_intent(message)
+                except EpisodeFailure:
+                    raise
+                except Exception as error:  # noqa: BLE001 - reported per episode
+                    raise EpisodeFailure(
+                        f"intent policy failed at step {message.get('step')}: {error}"
+                    ) from error
+                if selected_intent is not None and not isinstance(
+                    selected_intent, (Mapping, str)
+                ):
+                    raise EpisodeFailure(
+                        "intent policy returned a non-object, non-string intent"
+                    )
+                intent = selected_intent
+            response: dict[str, Any] = {"action_index": index}
+            if intent is not None:
+                response["intent"] = intent if isinstance(intent, str) else dict(intent)
             try:
-                process.stdin.write(
-                    json.dumps({"action_index": index}) + "\n"
-                )
+                process.stdin.write(json.dumps(response) + "\n")
                 process.stdin.flush()
             except (BrokenPipeError, OSError) as error:
                 raise EpisodeFailure(
@@ -1264,6 +1286,10 @@ def run_episode(
     stake: str = DEFAULT_STAKE,
     select_action: Callable[..., int] | None,
     supports_probes: bool = False,
+    select_intent: Callable[
+        [Mapping[str, Any]], Mapping[str, Any] | str | None
+    ]
+    | None = None,
     episode_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run one ``jimbo-env`` process and return its terminal metrics.
@@ -1356,6 +1382,7 @@ def run_episode(
                 select_action=select_action,
                 requested_seed=seed,
                 supports_probes=supports_probes,
+                select_intent=select_intent,
             )
         finally:
             if watchdog is not None:

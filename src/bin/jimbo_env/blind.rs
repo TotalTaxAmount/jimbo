@@ -5,9 +5,8 @@ use balatro_rs::{
     stage::{End, Stage},
 };
 use jimbo::engine::{
-    Macro,
     macros::{LastBlindFeedback, MicroContext, MicroEstimate, observation::blind_key},
-    micro::{Micro, Plan},
+    micro::{BlindIntent, Micro, Plan},
     run::{AppliedMicroPlan, RunConfig, RunEnd, apply_micro_plan},
 };
 
@@ -16,15 +15,15 @@ use jimbo::engine::{
 ///
 /// This is the single blind-advancement path shared by the main env loop and
 /// speculative probes, so a probe predicts exactly what the main run would do.
-/// The caller owns Macro's one in-blind sale/consumable decision before this
-/// helper runs. `steps` is the caller's main-run step count; a probe passes
-/// its speculative counter.
+/// The caller owns Macro's one in-blind sale/consumable decision and the
+/// optional macro hint before this helper runs. `steps` is the caller's
+/// main-run step count; a probe passes its speculative counter.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn advance_blind_until_macro(
     game: &mut Game,
     micro_context: &mut MicroContext,
     micro: &Micro,
-    macros: &Macro,
+    intent: Option<BlindIntent>,
     run_config: &RunConfig,
     ante_cap: usize,
     steps: &mut usize,
@@ -52,7 +51,7 @@ pub(crate) fn advance_blind_until_macro(
                 game.blind, run_config.max_blind_steps
             ));
         }
-        blind_step(game, micro_context, micro, macros, *steps)?;
+        blind_step(game, micro_context, micro, intent, *steps)?;
         *steps += 1;
 
         if game.ante_current.as_usize() > ante_cap {
@@ -66,20 +65,19 @@ pub(crate) fn advance_blind_until_macro(
     }
 }
 
-/// Micro owns one blind hand decision. Macro's in-blind sale/use has already
-/// run in the caller.
+/// Micro owns one blind hand decision. Macro's in-blind sale/use and optional
+/// hint have already been applied by the caller.
 fn blind_step(
     game: &mut Game,
     micro_context: &mut MicroContext,
     micro: &Micro,
-    macros: &Macro,
+    intent: Option<BlindIntent>,
     step: usize,
 ) -> Result<(), String> {
     let blind_ante = game.ante_current.as_usize();
     let blind_name = game.blind.map(blind_key);
     let score_before = game.score;
     let required_score = game.required_score();
-    let intent = macros.blind_intent(game);
     let plan = match intent {
         Some(intent) => micro.decide_with_intent(game, intent),
         None => micro.decide(game),
