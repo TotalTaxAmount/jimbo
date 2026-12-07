@@ -2,7 +2,9 @@
 
 ``jimbo-live --policy external`` attaches to the already-running game and
 blocks once per non-blind macro decision. The Q policy scores the decision's
-own legal actions and sends one positional ``{"action_index": N}`` response.
+own legal actions with either the scalar discounted ``q_return`` head or the
+legacy ``q_win`` head and sends one positional ``{"action_index": N}``
+response.
 The value policy asks the bridge to probe legal actions with
 ``{"probe": [indices]}``, scores the returned next states with ``V_win`` and
 ``V_depth``, then sends the chosen action. Blind stages stay in Rust Micro and
@@ -14,7 +16,8 @@ Run from ``training/``::
 
     python -m jimbo_rl.live_loop \
       --policy q \
-      --checkpoint ../datasets/runs/entity_opt_full8/best.pt \
+      --q-head return \
+      --checkpoint ../datasets/runs/online_q_return_t5_5k/best.pt \
       --host 127.0.0.1 --port 12346 --device cuda
 
     python -m jimbo_rl.live_loop \
@@ -148,6 +151,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_RISK_EPSILON})"
         ),
     )
+    parser.add_argument(
+        "--q-head",
+        choices=("win", "return"),
+        default="win",
+        help=(
+            "Q policy head: q_win with risk-epsilon, or the scalar "
+            "discounted q_return head (default: win)"
+        ),
+    )
     return parser
 
 
@@ -203,12 +215,15 @@ def select_q_action(
     *,
     device: torch.device,
     risk_epsilon: float,
+    q_head: str = "win",
     vocab: Any | None = None,
 ) -> int:
     """Score one decision's legal actions with the Q heads and pick one."""
 
     scores = _score_q_decision(model, decision, device, vocab=vocab)
-    return choose_q_action(scores, risk_epsilon=risk_epsilon)
+    return choose_q_action(
+        scores, risk_epsilon=risk_epsilon, q_head=q_head
+    )
 
 
 def _read_message(stream: Any) -> Mapping[str, Any] | None:
@@ -473,6 +488,7 @@ def _run(args: argparse.Namespace) -> int:
                 decision,
                 device=device,
                 risk_epsilon=args.risk_epsilon,
+                q_head=args.q_head,
                 vocab=vocab,
             )
 

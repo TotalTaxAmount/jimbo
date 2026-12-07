@@ -133,6 +133,23 @@ class EntityTransformerTests(unittest.TestCase):
         self.assertEqual(output.q_win_logits.shape, (batch_size, 0))
         self.assertEqual(output.q_depth_logits.shape, (batch_size, 0, 38))
 
+    def test_q_return_head_shape(self) -> None:
+        model = self._model()
+        batch_size = len(self.tokens)
+        action_count = 3
+        actions = torch.randn(batch_size, action_count, ACTION_FEATURE_DIM)
+        mask = torch.ones(batch_size, action_count, dtype=torch.bool)
+        with torch.no_grad():
+            output = model(
+                **self.tensors,
+                action_features=actions,
+                action_mask=mask,
+            )
+            empty = model(**self.tensors)
+        self.assertEqual(output.q_return.shape, (batch_size, action_count))
+        self.assertEqual(empty.q_return.shape, (batch_size, 0))
+        self.assertTrue(bool(torch.isfinite(output.q_return).all()))
+
     def test_action_padding_invariance(self) -> None:
         model = self._model()
         batch_size = len(self.tokens)

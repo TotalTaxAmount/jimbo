@@ -14,8 +14,8 @@ on the Joker before it".
 Heads
 -----
 * value heads from the CLS output: ``win_logit`` and 38-bin ``depth_logits``;
-* Q heads from every action token output: per-action ``q_win_logits`` and
-  38-bin ``q_depth_logits``.
+* Q heads from every action token output: per-action ``q_win_logits``,
+  38-bin ``q_depth_logits``, and a scalar discounted ``q_return``.
 
 There is deliberately no policy / behavior-cloning head. The per-action Q
 interface is the training target for search labels now and the action-value
@@ -186,6 +186,7 @@ class EntityTransformerOutput:
     depth_logits: Tensor  # [B, depth_bins]
     q_win_logits: Tensor  # [B, A]
     q_depth_logits: Tensor  # [B, A, depth_bins]
+    q_return: Tensor  # [B, A] discounted shaped return
 
 
 @dataclass(frozen=True)
@@ -367,6 +368,9 @@ class EntityTransformer(nn.Module):
         self.action_norm = nn.LayerNorm(self.config.d_model)
         self.q_win_head = nn.Linear(self.config.d_model, 1)
         self.q_depth_head = nn.Linear(self.config.d_model, self.config.depth_bins)
+        self.q_return_head = nn.Linear(self.config.d_model, 1)
+        nn.init.normal_(self.q_return_head.weight, std=0.02)
+        nn.init.zeros_(self.q_return_head.bias)
 
         self.register_buffer(
             "ante_values",
@@ -656,6 +660,7 @@ class EntityTransformer(nn.Module):
             q_depth_logits = win_logits.new_zeros(
                 (batch_size, 0, self.config.depth_bins)
             )
+            q_return = win_logits.new_zeros((batch_size, 0))
         else:
             action_output = encoded[
                 :, 1 + state_token_count : 1 + state_token_count + action_count
@@ -663,12 +668,14 @@ class EntityTransformer(nn.Module):
             action_output = self.action_norm(action_output)
             q_win_logits = self.q_win_head(action_output).squeeze(-1)
             q_depth_logits = self.q_depth_head(action_output)
+            q_return = self.q_return_head(action_output).squeeze(-1)
 
         return EntityTransformerOutput(
             win_logits=win_logits,
             depth_logits=depth_logits,
             q_win_logits=q_win_logits,
             q_depth_logits=q_depth_logits,
+            q_return=q_return,
         )
 
     def win_probability(self, win_logits: Tensor) -> Tensor:
@@ -761,7 +768,18 @@ def load_checkpoint(
         raise ValueError("checkpoint model config and vocab category sizes disagree")
 
     model = EntityTransformer(config)
-    model.load_state_dict(checkpoint["model_state"])
+    state = checkpoint["model_state"]
+    if not isinstance(state, Mapping):
+        raise ValueError("checkpoint model_state is not a mapping")
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    allowed_missing = {"q_return_head.weight", "q_return_head.bias"}
+    unexpected = [key for key in unexpected]
+    missing = [key for key in missing if key not in allowed_missing]
+    if unexpected or missing:
+        raise ValueError(
+            "checkpoint model_state does not match the model: "
+            f"missing={missing} unexpected={unexpected}"
+        )
     model.to(device)
     model.eval()
 

@@ -542,6 +542,62 @@ Use `--eval-seed-count 100` for a decision-grade comparison. Resume from
 lookahead selector is slower than direct Q scoring because it probes every
 legal action.
 
+## Online Q-return RL
+
+`jimbo_rl.online_q` is the pure-RL Q-return trainer. It scores every legal
+action directly with the scalar `q_return` head, trains with Double-DQN
+targets, and keeps `q_win`/`q_depth` as auxiliary heads. No teacher actions and
+no chosen-action policy loss are used.
+
+The shaped reward is:
+
+- `+2.0` per ante cleared,
+- `+0.25` per blind cleared,
+- `+0.02` per dollar of positive cash-out money (shop purchases are not
+  penalized),
+- `+0.5 * delta(log1p(max single-hand score))` for new best hands,
+- `+10.0` on a win, `0.0` on a loss,
+- discount `gamma = 0.99`.
+
+Exploration is epsilon-greedy (`0.4 -> 0.05` over ~100k decisions) plus
+targeted shop sell/use and blind-skip sampling and a count-based bonus.
+Parallel collection uses four environment workers. The existing prepared
+corpus Q samples are used for offline Q-head pretraining; no new data corpus is
+needed. The existing deep-start fixtures can be mixed in with
+`--fixture-dir`/`--fixture-ratio`.
+
+```sh
+cd training
+python -m jimbo_rl.online_q \
+  --checkpoint ../datasets/runs/value_rl_t5_5k/best.pt \
+  --config ../datasets/m3/bench.yaml \
+  --env-bin ../target/release/jimbo-env \
+  --output-dir ../datasets/runs/online_q_return_t5_5k \
+  --episodes 1000 --seed 50000 --ante-cap 8 \
+  --episode-workers 4 --episode-timeout 600 \
+  --offline-q-corpus ../datasets/m3/t5_5k_mixed_corpus \
+  --offline-q-epochs 5 --offline-q-batch-size 128 \
+  --fixture-dir ../datasets/m3/deepstart_fixtures \
+  --fixture-ratio 0.10 \
+  --replay-capacity 200000 --batch-size 64 \
+  --gamma 0.99 \
+  --lr 1e-4 --encoder-lr 3e-5 \
+  --freeze-trunk-episodes 500 --train-scope-after last_block \
+  --epsilon-start 0.4 --epsilon-end 0.05 \
+  --epsilon-decay-decisions 100000 \
+  --shop-explore 0.15 --blind-explore 0.10 --count-bonus 0.1 \
+  --eval-seed-start 4000 --eval-seed-count 20 --eval-every 100 \
+  --device cuda
+```
+
+The trainer saves `pretrained.pt` after offline Q pretraining,
+`checkpoint.pt` after every episode batch, and `best.pt` when a held-out
+evaluation improves. `summary.json` includes eval history and the
+`sell_preferred/sell_checks` diagnostic at boss shops. Use
+`--eval-seed-count 100` for the final gate. For live serving, pass
+`--policy q --q-head return` so the scalar Q-return head is used instead of the
+legacy `q_win` selector.
+
 ## Live serving
 
 `jimbo_rl.live_loop` serves a Q or value checkpoint against a live
@@ -553,7 +609,8 @@ in Rust Micro.
 cd training
 python -m jimbo_rl.live_loop \
   --policy q \
-  --checkpoint runs/entity_transformer/best.pt \
+  --q-head return \
+  --checkpoint ../datasets/runs/online_q_return_t5_5k/best.pt \
   --host 127.0.0.1 --port 12346 --device cuda
 
 python -m jimbo_rl.live_loop \

@@ -1228,6 +1228,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if not fixture_dir.is_dir():
             raise ValueRLError(f"fixture directory not found: {fixture_dir}")
         fixtures = sorted(fixture_dir.glob("*.json"))
+        fixtures = [path for path in fixtures if path.name != "summary.json"]
         if not fixtures:
             raise ValueRLError(f"no *.json fixtures in {fixture_dir}")
     checkpoint_path = output_dir / "checkpoint.pt"

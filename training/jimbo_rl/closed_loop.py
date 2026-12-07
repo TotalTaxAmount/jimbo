@@ -500,8 +500,10 @@ def load_q_model(
 ) -> EntityTransformer:
     """Load an entity-transformer checkpoint once for Q lookahead.
 
-    Q mode uses the per-action ``q_win_head``/``q_depth_head`` weights that are
-    stored in every entity checkpoint.
+    Q mode can use the per-action ``q_win_head``/``q_depth_head`` weights or the
+    scalar discounted ``q_return_head``. Older checkpoints without the return
+    head still load; the missing head is initialized and only used when
+    ``q_head="return"`` is requested.
     """
 
     model, _vocab = load_entity_model(checkpoint_path, device)
@@ -519,6 +521,7 @@ class QActionScore:
     key: str | None
     p_win: float
     expected_ante: float
+    return_value: float | None = None
 
 
 def _sigmoid(value: float) -> float:
@@ -548,28 +551,49 @@ def _check_q_score(score: QActionScore) -> None:
             "Q score expected_ante must be finite, got "
             f"{score.expected_ante!r}"
         )
+    if score.return_value is not None and not math.isfinite(
+        score.return_value
+    ):
+        raise ValueError(
+            "Q score return_value must be finite, got "
+            f"{score.return_value!r}"
+        )
 
 
 def choose_q_action(
     scores: Sequence[QActionScore],
     *,
     risk_epsilon: float = 0.05,
+    q_head: str = "win",
 ) -> int:
     """Pick one action from per-action Q scores.
 
-    The highest ``p_win`` is the target. Candidates whose ``p_win`` is within
-    ``risk_epsilon`` of that target may trade a little win probability for a
-    higher ``expected_ante``. Exact score ties resolve to the lower action
-    index.
+    ``q_head="return"`` picks the highest scalar discounted return. The legacy
+    ``q_head="win"`` mode picks the highest ``p_win`` and lets candidates within
+    ``risk_epsilon`` trade a little win probability for a higher expected ante.
+    Exact score ties resolve to the lower action index.
     """
 
     if not math.isfinite(risk_epsilon) or risk_epsilon < 0.0:
         raise ValueError("risk_epsilon must be a non-negative finite number")
+    if q_head not in ("win", "return"):
+        raise ValueError(f"q_head must be 'win' or 'return', got {q_head!r}")
     if not scores:
         raise ValueError("at least one Q action score is required")
 
     for score in scores:
         _check_q_score(score)
+
+    if q_head == "return":
+        if any(score.return_value is None for score in scores):
+            raise ValueError("q_head='return' requires return_value scores")
+        return min(
+            scores,
+            key=lambda score: (
+                -float(score.return_value),
+                score.action_index,
+            ),
+        ).action_index
 
     best_p_win = max(score.p_win for score in scores)
     risk_floor = best_p_win - risk_epsilon
@@ -593,6 +617,8 @@ def _q_scores_from_values(
     depth_values: Sequence[Any],
     legal: Sequence[Mapping[str, Any]],
     positions: Sequence[int],
+    *,
+    return_values: Sequence[Any] | None = None,
 ) -> list[QActionScore]:
     """Convert raw Q-head rows into validated per-legal-action scores."""
 
@@ -604,6 +630,11 @@ def _q_scores_from_values(
     if len(depth_values) != len(legal):
         raise ClosedLoopError(
             f"Q depth head returned {len(depth_values)} rows for "
+            f"{len(legal)} legal action(s)"
+        )
+    if return_values is not None and len(return_values) != len(legal):
+        raise ClosedLoopError(
+            f"Q return head returned {len(return_values)} scores for "
             f"{len(legal)} legal action(s)"
         )
 
@@ -637,6 +668,22 @@ def _q_scores_from_values(
             )
         )
 
+        return_value: float | None = None
+        if return_values is not None:
+            raw_return = return_values[position]
+            if isinstance(raw_return, bool) or not isinstance(
+                raw_return, (int, float)
+            ):
+                raise ClosedLoopError(
+                    f"Q return value {position} is not a real number: "
+                    f"{raw_return!r}"
+                )
+            return_value = float(raw_return)
+            if not math.isfinite(return_value):
+                raise ClosedLoopError(
+                    f"Q return value {position} is not finite"
+                )
+
         key = legal[position].get("key")
         scores.append(
             QActionScore(
@@ -644,6 +691,7 @@ def _q_scores_from_values(
                 key=key if isinstance(key, str) else None,
                 p_win=_sigmoid(win_logit),
                 expected_ante=float(expected_ante),
+                return_value=return_value,
             )
         )
 
@@ -662,8 +710,9 @@ def _score_q_decision(
     """Score every legal action of one decision with the entity Q heads.
 
     Only positions marked legal by ``legal_mask`` are returned. ``p_win`` is
-    ``sigmoid(q_win_logit)`` and ``expected_ante`` is
-    ``sum(softmax(q_depth_logits) * ante)`` over terminal antes 1..38.
+    ``sigmoid(q_win_logit)``, ``expected_ante`` is
+    ``sum(softmax(q_depth_logits) * ante)`` over terminal antes 1..38, and
+    ``return_value`` is the scalar discounted Q-return head.
     """
 
     legal = _legal_actions(decision)
@@ -711,6 +760,12 @@ def _score_q_decision(
 
     win_rows = output.q_win_logits.detach().cpu().tolist()
     depth_rows = output.q_depth_logits.detach().cpu().tolist()
+    return_output = getattr(output, "q_return", None)
+    return_rows = (
+        return_output.detach().cpu().tolist()
+        if return_output is not None
+        else None
+    )
     if (
         not isinstance(win_rows, list)
         or len(win_rows) != 1
@@ -723,8 +778,20 @@ def _score_q_decision(
         or not isinstance(depth_rows[0], list)
     ):
         raise ClosedLoopError("entity Q depth logits have an unexpected shape")
+    if return_rows is not None and (
+        not isinstance(return_rows, list)
+        or len(return_rows) != 1
+        or not isinstance(return_rows[0], list)
+    ):
+        raise ClosedLoopError("entity Q return values have an unexpected shape")
 
-    return _q_scores_from_values(win_rows[0], depth_rows[0], legal, positions)
+    return _q_scores_from_values(
+        win_rows[0],
+        depth_rows[0],
+        legal,
+        positions,
+        return_values=return_rows[0] if return_rows is not None else None,
+    )
 
 
 def _log_q_decision(
@@ -745,6 +812,11 @@ def _log_q_decision(
     details = " ".join(
         f"{score.action_index}:{score.key} "
         f"p_win={score.p_win:.4f} ante={score.expected_ante:.3f}"
+        + (
+            f" ret={score.return_value:.3f}"
+            if score.return_value is not None
+            else ""
+        )
         for score in ordered
     )
     print(
@@ -760,6 +832,7 @@ def _make_q_selector(
     device: torch.device,
     *,
     risk_epsilon: float,
+    q_head: str = "win",
     verbose: bool = False,
     vocab: EntityVocab | None = None,
 ) -> Callable[[Mapping[str, Any]], int]:
@@ -770,7 +843,9 @@ def _make_q_selector(
     def select_action(decision: Mapping[str, Any]) -> int:
         legal = _legal_actions(decision)
         scores = _score_q_decision(model, decision, device, vocab=vocab)
-        chosen = choose_q_action(scores, risk_epsilon=risk_epsilon)
+        chosen = choose_q_action(
+            scores, risk_epsilon=risk_epsilon, q_head=q_head
+        )
         if verbose:
             _log_q_decision(decision, legal, scores, chosen)
         return chosen
@@ -1596,6 +1671,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--q-head",
+        choices=("win", "return"),
+        default="win",
+        help=(
+            "q mode: score legal actions by q_win (legacy) or by the scalar "
+            "discounted q_return head (default: win)"
+        ),
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="log per-decision probe/Q scores to stderr",
@@ -1761,6 +1845,7 @@ def _run(args: argparse.Namespace) -> int:
                     model,
                     device,
                     risk_epsilon=args.risk_epsilon,
+                    q_head=args.q_head,
                     verbose=args.verbose,
                     vocab=vocab,
                 )

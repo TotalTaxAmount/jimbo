@@ -1,0 +1,1767 @@
+"""Online RL for the entity transformer's scalar per-action Q-return head.
+
+This trainer is a pure-RL loop:
+
+* one legal macro action per decision, chosen by epsilon-greedy Q-return
+  maximisation with targeted shop/skip exploration;
+* a discounted scalar return reward built from ante progress, blind clears,
+  positive cash-out money, new best single-hand scores, and a win bonus;
+* Double-DQN targets for ``q_return`` with ``q_win``/``q_depth`` auxiliary
+  losses;
+* optional offline pretraining on the existing prepared-corpus Q samples;
+* parallel environment collection, per-episode timeouts, held-out evaluation,
+  and a 100-seed final gate.
+
+No teacher action labels and no chosen-action policy loss are used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import statistics
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from .closed_loop import (
+    DEFAULT_CONFIG,
+    DEFAULT_DECK,
+    DEFAULT_ENV_BIN,
+    DEFAULT_STAKE,
+    EpisodeFailure,
+    _legal_actions,
+    _legal_positions,
+    _resolve_input_path,
+    percentile,
+    run_episode,
+)
+from .corpus import ShardDataset
+from .entities import (
+    EntityTokens,
+    EntityVocab,
+    collate_entity_tokens,
+    tokenize_observation,
+)
+from .entity_transformer import (
+    EntityTransformer,
+    entity_batch_to_tensors,
+    load_checkpoint,
+    save_checkpoint,
+)
+from .online_rl import epsilon_greedy_action, improves_on_best
+from .policy import ACTION_FEATURE_DIM, encode_action
+from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET
+from .train_entity import TrainingBatch, resolve_device, set_seed
+
+DEFAULT_OUTPUT_DIR = Path("datasets/runs/online_q_return")
+DEFAULT_REPLAY_CAPACITY = 200_000
+DEFAULT_GAMMA = 0.99
+
+
+class OnlineQError(RuntimeError):
+    """A configuration or checkpoint error detected before online training."""
+
+
+# --- rewards and transitions -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RewardConfig:
+    """Shaped macro reward weights for the Q-return objective."""
+
+    ante: float = 2.0
+    blind: float = 0.25
+    money: float = 0.02
+    score: float = 0.5
+    win: float = 10.0
+
+    def __post_init__(self) -> None:
+        for name in ("ante", "blind", "money", "score", "win"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"reward weight {name} must be finite and non-negative")
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "ante": self.ante,
+            "blind": self.blind,
+            "money": self.money,
+            "score": self.score,
+            "win": self.win,
+        }
+
+
+@dataclass(frozen=True)
+class StepMetrics:
+    """Raw observation fields needed by the shaped reward."""
+
+    ante: int
+    money: float
+    score: float
+    stage: str
+
+
+class _EpisodeReward:
+    """Compute one episode's shaped rewards and track its best hand score."""
+
+    def __init__(self, config: RewardConfig) -> None:
+        self.config = config
+        self.max_hand_score = 0.0
+
+    def compute(
+        self,
+        previous: StepMetrics,
+        following: StepMetrics | None,
+        *,
+        done: bool,
+        win: bool,
+        final_ante: int | None,
+    ) -> float:
+        if done:
+            reward = self.config.win if win else 0.0
+            if win and final_ante is not None and final_ante > previous.ante:
+                reward += self.config.ante * (final_ante - previous.ante)
+            return float(reward)
+        if following is None:
+            raise ValueError("a non-terminal transition needs a following state")
+
+        reward = 0.0
+        if following.ante > previous.ante:
+            reward += self.config.ante * (following.ante - previous.ante)
+
+        # A blind ends when the observation switches from blind to post_blind.
+        if previous.stage == "blind" and following.stage == "post_blind":
+            reward += self.config.blind
+
+        # Cash out is the post_blind -> shop transition; shop purchases are
+        # negative money and deliberately do not subtract from the reward.
+        if previous.stage == "post_blind" and following.stage == "shop":
+            gained = following.money - previous.money
+            if gained > 0.0:
+                reward += self.config.money * gained
+
+        hand_score = max(0.0, following.score - previous.score)
+        if hand_score > 0.0:
+            new_max = max(self.max_hand_score, hand_score)
+            if new_max > self.max_hand_score:
+                reward += self.config.score * (
+                    math.log1p(new_max) - math.log1p(self.max_hand_score)
+                )
+                self.max_hand_score = new_max
+
+        return float(reward)
+
+
+@dataclass(frozen=True)
+class Transition:
+    """One macro decision, its successor, and the shaped reward."""
+
+    observation: EntityTokens
+    action_features: tuple[tuple[float, ...], ...]
+    action_mask: tuple[bool, ...]
+    action_index: int
+    reward: float
+    next_observation: EntityTokens | None
+    next_action_features: tuple[tuple[float, ...], ...]
+    next_action_mask: tuple[bool, ...]
+    done: bool
+    step: int | None = None
+    stage: str | None = None
+    seed: int | None = None
+    win_target: bool | None = None
+    final_ante: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.action_features:
+            raise ValueError("transition has no action feature rows")
+        if len(self.action_features) != len(self.action_mask):
+            raise ValueError("action feature rows and mask disagree")
+        if (
+            isinstance(self.action_index, bool)
+            or not isinstance(self.action_index, int)
+            or not 0 <= self.action_index < len(self.action_features)
+        ):
+            raise ValueError(f"invalid chosen action index {self.action_index!r}")
+        if not self.action_mask[self.action_index]:
+            raise ValueError("the chosen action is masked illegal")
+        if not math.isfinite(self.reward):
+            raise ValueError("transition reward must be finite")
+        if len(self.next_action_features) != len(self.next_action_mask):
+            raise ValueError("next action feature rows and mask disagree")
+        if self.done:
+            if self.next_observation is not None:
+                raise ValueError("terminal transition must not have a next state")
+            if self.next_action_features:
+                raise ValueError("terminal transition must not have next actions")
+        else:
+            if self.next_observation is None:
+                raise ValueError("non-terminal transition needs a next state")
+            if not self.next_action_features:
+                raise ValueError("non-terminal transition needs next actions")
+            if not any(self.next_action_mask):
+                raise ValueError("non-terminal transition has no legal next action")
+        if self.final_ante is not None:
+            if (
+                isinstance(self.final_ante, bool)
+                or not isinstance(self.final_ante, int)
+                or self.final_ante < 0
+            ):
+                raise ValueError(f"invalid final ante {self.final_ante!r}")
+
+
+@dataclass(frozen=True)
+class _PendingTransition:
+    observation: EntityTokens
+    metrics: StepMetrics
+    action_features: tuple[tuple[float, ...], ...]
+    action_mask: tuple[bool, ...]
+    action_index: int
+    step: int | None
+    stage: str | None
+    seed: int | None
+
+    def finalize(
+        self,
+        *,
+        reward: float,
+        next_observation: EntityTokens | None,
+        next_action_features: tuple[tuple[float, ...], ...],
+        next_action_mask: tuple[bool, ...],
+        done: bool,
+    ) -> Transition:
+        return Transition(
+            observation=self.observation,
+            action_features=self.action_features,
+            action_mask=self.action_mask,
+            action_index=self.action_index,
+            reward=reward,
+            next_observation=next_observation,
+            next_action_features=next_action_features,
+            next_action_mask=next_action_mask,
+            done=done,
+            step=self.step,
+            stage=self.stage,
+            seed=self.seed,
+        )
+
+
+@dataclass(frozen=True)
+class CollectedEpisode:
+    result: Mapping[str, Any]
+    transitions: tuple[Transition, ...]
+
+
+def _as_int(value: Any, default: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _as_float(value: Any, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    result = float(value)
+    return result if math.isfinite(result) else default
+
+
+def _step_metrics(observation: Mapping[str, Any]) -> StepMetrics:
+    stage = observation.get("stage")
+    return StepMetrics(
+        ante=_as_int(observation.get("ante"), 1),
+        money=_as_float(observation.get("money"), 0.0),
+        score=_as_float(observation.get("score"), 0.0),
+        stage=stage if isinstance(stage, str) else "unknown",
+    )
+
+
+def _legal_mask(count: int, positions: Sequence[int]) -> tuple[bool, ...]:
+    mask = [False] * count
+    for position in positions:
+        if 0 <= position < count:
+            mask[position] = True
+    return tuple(mask)
+
+
+SelectAction = Callable[
+    [Mapping[str, Any], EntityTokens, tuple[tuple[float, ...], ...], tuple[int, ...]],
+    int,
+]
+SelectBuilder = Callable[[int | None, random.Random], SelectAction]
+
+
+def collect_episode(
+    *,
+    vocab: EntityVocab,
+    env_bin: Path,
+    config: Path,
+    seed: int | None,
+    ante_cap: int,
+    max_steps: int | None,
+    deck: str,
+    stake: str,
+    reward_config: RewardConfig,
+    select_action: SelectAction,
+    episode_timeout: float | None = None,
+    fixture: Path | None = None,
+) -> CollectedEpisode:
+    """Run one shaped-reward episode and capture every visited decision."""
+
+    pending: _PendingTransition | None = None
+    transitions: list[Transition] = []
+    reward_state = _EpisodeReward(reward_config)
+
+    def record(transition: Transition) -> None:
+        transitions.append(transition)
+
+    def choose(decision: Mapping[str, Any]) -> int:
+        nonlocal pending
+
+        legal = _legal_actions(decision)
+        positions = tuple(_legal_positions(decision, len(legal)))
+        observation = decision.get("observation")
+        if not isinstance(observation, Mapping):
+            raise EpisodeFailure("decision observation is not an object")
+        metrics = _step_metrics(observation)
+        tokens = tokenize_observation(observation, vocab)
+        rows = tuple(encode_action(entry) for entry in legal)
+        mask = _legal_mask(len(legal), positions)
+
+        chosen = select_action(decision, tokens, rows, positions)
+        if (
+            isinstance(chosen, bool)
+            or not isinstance(chosen, int)
+            or chosen not in positions
+        ):
+            raise EpisodeFailure(
+                f"policy returned illegal action index {chosen!r}"
+            )
+
+        if pending is not None:
+            reward = reward_state.compute(
+                pending.metrics,
+                metrics,
+                done=False,
+                win=False,
+                final_ante=None,
+            )
+            record(
+                pending.finalize(
+                    reward=reward,
+                    next_observation=tokens,
+                    next_action_features=rows,
+                    next_action_mask=mask,
+                    done=False,
+                )
+            )
+
+        step = decision.get("step")
+        stage = decision.get("stage")
+        pending = _PendingTransition(
+            observation=tokens,
+            metrics=metrics,
+            action_features=rows,
+            action_mask=mask,
+            action_index=chosen,
+            step=step if isinstance(step, int) and not isinstance(step, bool) else None,
+            stage=stage if isinstance(stage, str) else metrics.stage,
+            seed=seed,
+        )
+        return chosen
+
+    result = run_episode(
+        env_bin=env_bin,
+        config=config,
+        seed=seed,
+        ante_cap=ante_cap,
+        max_steps=max_steps,
+        fixture=fixture,
+        deck=deck,
+        stake=stake,
+        select_action=choose,
+        supports_probes=False,
+        episode_timeout=episode_timeout,
+    )
+
+    win = bool(result["win"])
+    final_ante = int(result["final_ante"])
+    if pending is not None:
+        reward = reward_state.compute(
+            pending.metrics,
+            None,
+            done=True,
+            win=win,
+            final_ante=final_ante,
+        )
+        record(
+            pending.finalize(
+                reward=reward,
+                next_observation=None,
+                next_action_features=(),
+                next_action_mask=(),
+                done=True,
+            )
+        )
+
+    completed = tuple(
+        replace(transition, win_target=win, final_ante=final_ante)
+        for transition in transitions
+    )
+    return CollectedEpisode(result=result, transitions=completed)
+
+
+def collect_batch(
+    *,
+    vocab: EntityVocab,
+    env_bin: Path,
+    config: Path,
+    start_episode: int,
+    count: int,
+    seed_base: int,
+    ante_cap: int,
+    max_steps: int | None,
+    deck: str,
+    stake: str,
+    reward_config: RewardConfig,
+    select_builder: SelectBuilder,
+    workers: int,
+    episode_timeout: float | None,
+    fixtures: Sequence[Path] | None = None,
+    fixture_ratio: float = 0.0,
+) -> list[tuple[int, int, CollectedEpisode | None, Exception | None]]:
+    """Collect independent episodes, optionally in parallel."""
+
+    if count < 1 or workers < 1:
+        raise ValueError("count and workers must be positive")
+    if not 0.0 <= fixture_ratio <= 1.0:
+        raise ValueError("fixture_ratio must be in [0, 1]")
+    fixture_list = tuple(fixtures) if fixtures else ()
+
+    def collect_one(
+        index: int,
+    ) -> tuple[int, int, CollectedEpisode | None, Exception | None]:
+        seed = seed_base + index
+        rng = random.Random(seed)
+        fixture: Path | None = None
+        if fixture_list and fixture_ratio > 0.0 and rng.random() < fixture_ratio:
+            fixture = rng.choice(fixture_list)
+            seed = None
+        try:
+            select_action = select_builder(seed, rng)
+            episode = collect_episode(
+                vocab=vocab,
+                env_bin=env_bin,
+                config=config,
+                seed=seed,
+                ante_cap=ante_cap,
+                max_steps=max_steps,
+                deck=deck,
+                stake=stake,
+                reward_config=reward_config,
+                select_action=select_action,
+                episode_timeout=episode_timeout,
+                fixture=fixture,
+            )
+            recorded_seed = int(
+                episode.result.get(
+                    "seed",
+                    seed if seed is not None else index,
+                )
+            )
+            return index, recorded_seed, episode, None
+        except Exception as error:  # noqa: BLE001 - per-episode failure
+            return index, seed if seed is not None else index, None, error
+
+    indices = list(range(start_episode, start_episode + count))
+    if workers == 1 or count == 1:
+        return [collect_one(index) for index in indices]
+
+    with ThreadPoolExecutor(max_workers=min(workers, count)) as pool:
+        futures = [pool.submit(collect_one, index) for index in indices]
+        return [future.result() for future in futures]
+
+
+# --- Q-return inference ------------------------------------------------------
+
+
+def q_return_values(
+    model: EntityTransformer,
+    observation: EntityTokens,
+    action_features: Sequence[Sequence[float]],
+    *,
+    device: torch.device,
+) -> list[float]:
+    """Score every legal action of one tokenized observation."""
+
+    rows = tuple(tuple(row) for row in action_features)
+    if not rows:
+        raise ValueError("at least one action feature row is required")
+    for row in rows:
+        if len(row) != ACTION_FEATURE_DIM:
+            raise ValueError(
+                f"action feature dim {len(row)} != {ACTION_FEATURE_DIM}"
+            )
+
+    tensors = entity_batch_to_tensors(
+        collate_entity_tokens([observation]), device=device
+    )
+    actions = torch.tensor([rows], dtype=torch.float32, device=device)
+    action_mask = torch.ones(
+        (1, len(rows)), dtype=torch.bool, device=device
+    )
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            output = model(
+                **tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+    finally:
+        model.train(was_training)
+    values = output.q_return[0].detach().cpu().tolist()
+    if not isinstance(values, list) or len(values) != len(rows):
+        raise OnlineQError("q_return head returned an unexpected shape")
+    return [float(value) for value in values]
+
+
+def _action_kind(key: Any) -> str:
+    if not isinstance(key, str) or not key:
+        return "unknown"
+    return key.split(":", 1)[0].lower()
+
+
+class ActionCounts:
+    """Thread-safe stage/action-type counts for the training exploration bonus."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[tuple[str, str], int] = {}
+
+    def bonus(self, stage: str, kind: str) -> int:
+        with self._lock:
+            return self._counts.get((stage, kind), 0)
+
+    def add(self, stage: str, kind: str) -> None:
+        with self._lock:
+            key = (stage, kind)
+            self._counts[key] = self._counts.get(key, 0) + 1
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                f"{stage}/{kind}": count
+                for (stage, kind), count in sorted(self._counts.items())
+            }
+
+
+def make_select_action(
+    *,
+    model: EntityTransformer,
+    device: torch.device,
+    epsilon: float,
+    rng: random.Random,
+    counts: ActionCounts,
+    shop_explore: float,
+    blind_explore: float,
+    count_bonus: float,
+) -> SelectAction:
+    """Build one episode's exploration-aware Q-return selector."""
+
+    def select(
+        decision: Mapping[str, Any],
+        tokens: EntityTokens,
+        rows: tuple[tuple[float, ...], ...],
+        positions: tuple[int, ...],
+    ) -> int:
+        legal = _legal_actions(decision)
+        if len(legal) != len(rows):
+            raise EpisodeFailure("legal actions and encoded rows disagree")
+        stage = decision.get("stage")
+        stage_key = stage if isinstance(stage, str) else "unknown"
+        kinds = [_action_kind(entry.get("key")) for entry in legal]
+
+        active_positions = [position for position in positions if 0 <= position < len(legal)]
+        if shop_explore > 0.0 and stage_key == "shop" and rng.random() < shop_explore:
+            candidates = [
+                position
+                for position in active_positions
+                if kinds[position] in ("sell_joker", "sell_consumable", "use_consumable")
+            ]
+            if candidates:
+                chosen = rng.choice(candidates)
+                counts.add(stage_key, kinds[chosen])
+                return chosen
+
+        if blind_explore > 0.0 and stage_key == "pre_blind" and rng.random() < blind_explore:
+            candidates = [
+                position
+                for position in active_positions
+                if kinds[position] == "skip_blind"
+            ]
+            if candidates:
+                chosen = rng.choice(candidates)
+                counts.add(stage_key, kinds[chosen])
+                return chosen
+
+        values = q_return_values(model, tokens, rows, device=device)
+        if count_bonus > 0.0:
+            values = list(values)
+            for position in active_positions:
+                bonus = count_bonus / math.sqrt(1.0 + counts.bonus(stage_key, kinds[position]))
+                values[position] += bonus
+
+        chosen = epsilon_greedy_action(
+            values, active_positions, epsilon=epsilon, rng=rng
+        )
+        if 0 <= chosen < len(kinds):
+            counts.add(stage_key, kinds[chosen])
+        return chosen
+
+    return select
+
+
+# --- replay -----------------------------------------------------------------
+
+
+class _Ring:
+    """Fixed-size FIFO ring with O(1) append and sample access."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity < 1:
+            raise ValueError("ring capacity must be positive")
+        self.capacity = capacity
+        self._items: list[Transition | None] = [None] * capacity
+        self._next = 0
+        self.size = 0
+
+    def add(self, item: Transition) -> None:
+        self._items[self._next] = item
+        self._next = (self._next + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
+
+    def sample(self, count: int, rng: random.Random) -> list[Transition]:
+        if count <= 0 or self.size == 0:
+            return []
+        indices = rng.choices(range(self.size), k=count)
+        return [self._items[index] for index in indices if self._items[index] is not None]
+
+
+class QReplay:
+    """Replay with a stage-stratified share of shop transitions."""
+
+    def __init__(self, capacity: int, *, shop_fraction: float = 0.35) -> None:
+        if capacity < 1:
+            raise ValueError("replay capacity must be positive")
+        if not 0.0 <= shop_fraction <= 1.0:
+            raise ValueError("shop fraction must be in [0, 1]")
+        shop_capacity = max(1, int(capacity * shop_fraction))
+        self.shop = _Ring(shop_capacity)
+        self.other = _Ring(capacity - shop_capacity)
+        self.shop_fraction = shop_fraction
+
+    def add_many(self, transitions: Sequence[Transition]) -> None:
+        for transition in transitions:
+            if transition.stage == "shop":
+                self.shop.add(transition)
+            else:
+                self.other.add(transition)
+
+    def sample(self, batch_size: int, rng: random.Random) -> list[Transition]:
+        if batch_size < 1:
+            raise ValueError("batch size must be positive")
+        total = self.shop.size + self.other.size
+        if total == 0:
+            raise ValueError("cannot sample from an empty replay buffer")
+        if self.shop.size == 0:
+            return self.other.sample(batch_size, rng)
+        if self.other.size == 0:
+            return self.shop.sample(batch_size, rng)
+
+        shop_count = min(
+            self.shop.size,
+            max(1, int(batch_size * self.shop_fraction)),
+        )
+        other_count = batch_size - shop_count
+        items = self.shop.sample(shop_count, rng) + self.other.sample(other_count, rng)
+        if len(items) < batch_size:
+            items += self.shop.sample(batch_size - len(items), rng)
+        if len(items) < batch_size:
+            items += self.other.sample(batch_size - len(items), rng)
+        return items
+
+    def __len__(self) -> int:
+        return self.shop.size + self.other.size
+
+
+# --- learning ---------------------------------------------------------------
+
+
+def _pad_action_features(
+    rows: Sequence[tuple[tuple[float, ...], ...]],
+    masks: Sequence[tuple[bool, ...]],
+    *,
+    device: torch.device,
+) -> tuple[Tensor, Tensor]:
+    if len(rows) != len(masks):
+        raise ValueError("action row and mask batches disagree")
+    count = len(rows)
+    max_actions = max((len(item) for item in rows), default=0)
+    features = torch.zeros(
+        (count, max_actions, ACTION_FEATURE_DIM), dtype=torch.float32
+    )
+    action_mask = torch.zeros((count, max_actions), dtype=torch.bool)
+    for index, (item, mask) in enumerate(zip(rows, masks)):
+        if len(item) != len(mask):
+            raise ValueError(f"action rows/mask disagree for batch item {index}")
+        if item:
+            features[index, : len(item)] = torch.tensor(
+                item, dtype=torch.float32
+            )
+            action_mask[index, : len(mask)] = torch.tensor(
+                mask, dtype=torch.bool
+            )
+    return features.to(device), action_mask.to(device)
+
+
+def _depth_index(final_ante: int) -> int:
+    if isinstance(final_ante, bool) or not isinstance(final_ante, int):
+        raise ValueError(f"final ante must be an integer, got {final_ante!r}")
+    clamped = min(max(final_ante, 1), DEPTH_BINS + DEPTH_INDEX_OFFSET - 1)
+    return clamped - DEPTH_INDEX_OFFSET
+
+
+def _head_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
+    result: list[torch.nn.Parameter] = []
+    for module in (
+        model.action_norm,
+        model.q_win_head,
+        model.q_depth_head,
+        model.q_return_head,
+    ):
+        result.extend(module.parameters())
+    return result
+
+
+def _trunk_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
+    head_ids = {id(parameter) for parameter in _head_parameters(model)}
+    return [
+        parameter
+        for parameter in model.parameters()
+        if id(parameter) not in head_ids
+    ]
+
+
+def set_q_train_scope(model: EntityTransformer, scope: str) -> None:
+    """Freeze everything except the requested Q-training scope."""
+
+    if scope not in ("heads", "last_block", "all"):
+        raise ValueError("scope must be 'heads', 'last_block', or 'all'")
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    for parameter in _head_parameters(model):
+        parameter.requires_grad_(True)
+    if scope == "heads":
+        return
+    if scope in ("last_block", "all"):
+        if scope == "last_block":
+            modules = [model.encoder.layers[-1], model.final_norm]
+        else:
+            modules = [model]
+        for module in modules:
+            for parameter in module.parameters():
+                parameter.requires_grad_(True)
+
+
+class QLearner:
+    """Double-DQN Q-return learner with auxiliary win/ante heads."""
+
+    def __init__(
+        self,
+        *,
+        model: EntityTransformer,
+        target_model: EntityTransformer,
+        vocab: EntityVocab,
+        optimizer: torch.optim.Optimizer,
+        device: torch.device,
+        gamma: float,
+        q_return_weight: float,
+        q_win_weight: float,
+        q_depth_weight: float,
+        positive_class_weight: float,
+        gradient_clip: float,
+    ) -> None:
+        if not math.isfinite(gamma) or not 0.0 <= gamma <= 1.0:
+            raise ValueError("gamma must be in [0, 1]")
+        for name, value in (
+            ("q_return_weight", q_return_weight),
+            ("q_win_weight", q_win_weight),
+            ("q_depth_weight", q_depth_weight),
+        ):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if not math.isfinite(positive_class_weight) or positive_class_weight <= 0.0:
+            raise ValueError("positive_class_weight must be positive")
+        self.model = model
+        self.target_model = target_model
+        self.vocab = vocab
+        self.optimizer = optimizer
+        self.device = device
+        self.gamma = gamma
+        self.q_return_weight = q_return_weight
+        self.q_win_weight = q_win_weight
+        self.q_depth_weight = q_depth_weight
+        self.positive_class_weight = positive_class_weight
+        self.gradient_clip = gradient_clip
+        self.model.entity_vocab = vocab
+        self.target_model.entity_vocab = vocab
+        for parameter in self.target_model.parameters():
+            parameter.requires_grad_(False)
+        self.target_model.eval()
+
+    def sync_target(self) -> None:
+        self.target_model.load_state_dict(self.model.state_dict())
+
+    def train_step(self, batch: Sequence[Transition]) -> dict[str, float]:
+        if not batch:
+            raise ValueError("cannot train on an empty batch")
+
+        state_tensors = entity_batch_to_tensors(
+            collate_entity_tokens([transition.observation for transition in batch]),
+            device=self.device,
+        )
+        current_actions, current_mask = _pad_action_features(
+            [transition.action_features for transition in batch],
+            [transition.action_mask for transition in batch],
+            device=self.device,
+        )
+        chosen = torch.tensor(
+            [transition.action_index for transition in batch],
+            dtype=torch.long,
+            device=self.device,
+        )
+        rewards = torch.tensor(
+            [transition.reward for transition in batch],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        dones = torch.tensor(
+            [transition.done for transition in batch],
+            dtype=torch.bool,
+            device=self.device,
+        )
+        win_targets = torch.tensor(
+            [bool(transition.win_target) for transition in batch],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        final_antes = [
+            transition.final_ante
+            if transition.final_ante is not None
+            else 1
+            for transition in batch
+        ]
+        depth_targets = torch.tensor(
+            [_depth_index(int(ante)) for ante in final_antes],
+            dtype=torch.long,
+            device=self.device,
+        )
+
+        self.model.eval()
+        output = self.model(
+            **state_tensors,
+            action_features=current_actions,
+            action_mask=current_mask,
+        )
+        q_return_chosen = output.q_return.gather(
+            1, chosen.unsqueeze(1)
+        ).squeeze(1)
+        q_win_chosen = output.q_win_logits.gather(
+            1, chosen.unsqueeze(1)
+        ).squeeze(1)
+        q_depth_chosen = output.q_depth_logits.gather(
+            1,
+            chosen.unsqueeze(1)
+            .unsqueeze(2)
+            .expand(-1, -1, output.q_depth_logits.shape[-1]),
+        ).squeeze(1)
+
+        targets = rewards.clone()
+        next_indices = [
+            index for index, transition in enumerate(batch) if not transition.done
+        ]
+        if next_indices:
+            next_tokens = [batch[index].next_observation for index in next_indices]
+            if any(tokens is None for tokens in next_tokens):  # pragma: no cover
+                raise OnlineQError("non-terminal transition is missing its next state")
+            next_state_tensors = entity_batch_to_tensors(
+                collate_entity_tokens(next_tokens), device=self.device
+            )
+            next_actions, next_mask = _pad_action_features(
+                [batch[index].next_action_features for index in next_indices],
+                [batch[index].next_action_mask for index in next_indices],
+                device=self.device,
+            )
+            with torch.no_grad():
+                online_next = self.model(
+                    **next_state_tensors,
+                    action_features=next_actions,
+                    action_mask=next_mask,
+                ).q_return
+                target_next = self.target_model(
+                    **next_state_tensors,
+                    action_features=next_actions,
+                    action_mask=next_mask,
+                ).q_return
+                masked_online = online_next.masked_fill(
+                    ~next_mask, torch.finfo(online_next.dtype).min
+                )
+                best_action = masked_online.argmax(dim=1)
+                next_value = target_next.gather(
+                    1, best_action.unsqueeze(1)
+                ).squeeze(1)
+            targets[next_indices] = (
+                rewards[next_indices] + self.gamma * next_value
+            )
+
+        q_return_loss = F.smooth_l1_loss(q_return_chosen, targets)
+        q_win_loss = F.binary_cross_entropy_with_logits(
+            q_win_chosen,
+            win_targets,
+            pos_weight=torch.tensor(
+                [self.positive_class_weight],
+                dtype=torch.float32,
+                device=self.device,
+            ),
+        )
+        q_depth_loss = F.cross_entropy(q_depth_chosen, depth_targets)
+        loss = (
+            self.q_return_weight * q_return_loss
+            + self.q_win_weight * q_win_loss
+            + self.q_depth_weight * q_depth_loss
+        )
+
+        self.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        if self.gradient_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(
+                [parameter for parameter in self.model.parameters() if parameter.requires_grad],
+                self.gradient_clip,
+            )
+        self.optimizer.step()
+        return {
+            "loss": float(loss.detach()),
+            "q_return_loss": float(q_return_loss.detach()),
+            "q_win_loss": float(q_win_loss.detach()),
+            "q_depth_loss": float(q_depth_loss.detach()),
+            "target_mean": float(targets.detach().mean()),
+            "q_mean": float(q_return_chosen.detach().mean()),
+        }
+
+
+# --- offline Q pretraining --------------------------------------------------
+
+
+def _q_sample_indices(dataset: ShardDataset) -> list[int]:
+    """Collect global sample indices that carry at least one Q target."""
+
+    indices: list[int] = []
+    for shard_id, shard in enumerate(dataset.shards):
+        if shard.q_samples == 0:
+            continue
+        arrays = dataset._load_shard(shard.index)
+        start = int(dataset._shard_starts[shard_id])
+        local_count = len(dataset._shard_locals[shard_id])
+        for local in range(local_count):
+            action_start = int(arrays.action_offsets[local])
+            action_end = int(arrays.action_offsets[local + 1])
+            if action_end <= action_start:
+                continue
+            if bool(arrays.q_loss_mask[action_start:action_end].any()):
+                indices.append(start + local)
+    return indices
+
+
+def pretrain_q(
+    *,
+    model: EntityTransformer,
+    dataset: ShardDataset,
+    device: torch.device,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    weight_decay: float,
+    reward_config: RewardConfig,
+    q_win_weight: float,
+    q_depth_weight: float,
+    gradient_clip: float,
+    seed: int,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Pretrain Q heads on existing prepared-corpus search-Q samples."""
+
+    if epochs <= 0:
+        return {"enabled": False, "epochs": 0, "samples": 0}
+    indices = _q_sample_indices(dataset)
+    if not indices:
+        return {"enabled": False, "epochs": 0, "samples": 0}
+    if progress is not None:
+        progress(f"offline Q samples: {len(indices)}")
+
+    set_q_train_scope(model, "heads")
+    model.eval()
+    parameters = [parameter for parameter in _head_parameters(model) if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(parameters, lr=lr, weight_decay=weight_decay)
+    rng = random.Random(seed)
+    metrics: list[dict[str, float]] = []
+
+    for epoch in range(epochs):
+        order = list(indices)
+        rng.shuffle(order)
+        for offset in range(0, len(order), batch_size):
+            chunk = order[offset : offset + batch_size]
+            batch = dataset.make_training_batch(chunk)
+            tensors = entity_batch_to_tensors(batch.entity, device=device)
+            actions = batch.action_features.to(device)
+            action_mask = batch.action_mask.to(device)
+            output = model(
+                **tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            q_mask = batch.q_loss_mask.to(device).bool()
+            if not bool(q_mask.any()):
+                continue
+            q_win_targets = batch.q_win_targets.to(device)[q_mask]
+            q_depth_targets = batch.q_depth_targets.to(device)[q_mask]
+            q_win_logits = output.q_win_logits[q_mask]
+            q_depth_logits = output.q_depth_logits[q_mask]
+            q_return_values = output.q_return[q_mask]
+
+            win_loss = F.binary_cross_entropy_with_logits(
+                q_win_logits, q_win_targets
+            )
+            depth_loss = -(
+                q_depth_targets
+                * F.log_softmax(q_depth_logits, dim=-1)
+            ).sum(dim=-1).mean()
+            ante_values = model.ante_values.to(q_depth_targets.device)
+            expected_ante = (q_depth_targets * ante_values).sum(dim=-1)
+            pseudo_return = (
+                reward_config.win * q_win_targets
+                + reward_config.ante * (expected_ante - 1.0)
+            ).clamp_min(0.0)
+            return_loss = F.smooth_l1_loss(q_return_values, pseudo_return)
+            loss = return_loss + q_win_weight * win_loss + q_depth_weight * depth_loss
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            if gradient_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(parameters, gradient_clip)
+            optimizer.step()
+            metrics.append(
+                {
+                    "loss": float(loss.detach()),
+                    "return": float(return_loss.detach()),
+                    "win": float(win_loss.detach()),
+                    "depth": float(depth_loss.detach()),
+                }
+            )
+        if progress is not None:
+            progress(
+                f"offline Q epoch {epoch + 1}/{epochs} "
+                f"steps={len(metrics)} loss={metrics[-1]['loss']:.4f}"
+            )
+
+    return {
+        "enabled": True,
+        "epochs": epochs,
+        "samples": len(indices),
+        "steps": len(metrics),
+        "final": metrics[-1] if metrics else None,
+    }
+
+
+# --- evaluation -------------------------------------------------------------
+
+
+def _is_boss_next(observation: Mapping[str, Any]) -> bool:
+    if observation.get("boss") is True:
+        return True
+    next_blind = observation.get("next_blind")
+    if isinstance(next_blind, str) and "boss" in next_blind.lower():
+        return True
+    blind = observation.get("blind")
+    return isinstance(blind, str) and "boss" in blind.lower()
+
+
+def evaluate_policy(
+    *,
+    model: EntityTransformer,
+    vocab: EntityVocab,
+    device: torch.device,
+    env_bin: Path,
+    config: Path,
+    seeds: Sequence[int],
+    ante_cap: int,
+    max_steps: int | None,
+    deck: str,
+    stake: str,
+    workers: int,
+    episode_timeout: float | None,
+    completed_episodes: int,
+    trigger: str,
+) -> dict[str, Any]:
+    """Evaluate greedy Q-return episodes and measure sell preference at bosses."""
+
+    seed_list = tuple(int(seed) for seed in seeds)
+    sell_checks = 0
+    sell_preferred = 0
+    sell_lock = threading.Lock()
+
+    def select_builder(seed: int | None, rng: random.Random) -> SelectAction:
+        del seed, rng
+
+        def select(
+            decision: Mapping[str, Any],
+            tokens: EntityTokens,
+            rows: tuple[tuple[float, ...], ...],
+            positions: tuple[int, ...],
+        ) -> int:
+            nonlocal sell_checks, sell_preferred
+            values = q_return_values(model, tokens, rows, device=device)
+            observation = decision.get("observation")
+            stage = decision.get("stage")
+            if (
+                isinstance(observation, Mapping)
+                and stage == "shop"
+                and _is_boss_next(observation)
+            ):
+                legal = _legal_actions(decision)
+                kinds = [_action_kind(entry.get("key")) for entry in legal]
+                sell_positions = [
+                    position
+                    for position in positions
+                    if 0 <= position < len(kinds) and kinds[position] == "sell_joker"
+                ]
+                keep_positions = [
+                    position
+                    for position in positions
+                    if position not in sell_positions
+                ]
+                if sell_positions and keep_positions:
+                    sell_best = max(values[position] for position in sell_positions)
+                    keep_best = max(values[position] for position in keep_positions)
+                    with sell_lock:
+                        sell_checks += 1
+                        if sell_best > keep_best:
+                            sell_preferred += 1
+            return epsilon_greedy_action(values, positions, epsilon=0.0)
+
+        return select
+
+    results = collect_batch(
+        vocab=vocab,
+        env_bin=env_bin,
+        config=config,
+        start_episode=0,
+        count=len(seed_list),
+        seed_base=seed_list[0] if seed_list else 0,
+        ante_cap=ante_cap,
+        max_steps=max_steps,
+        deck=deck,
+        stake=stake,
+        reward_config=RewardConfig(),
+        select_builder=select_builder,
+        workers=workers,
+        episode_timeout=episode_timeout,
+    )
+
+    wins = 0
+    final_antes: list[int] = []
+    steps: list[int] = []
+    end_reasons: dict[str, int] = {}
+    failures: list[dict[str, Any]] = []
+    for index, seed, episode, error in results:
+        if error is not None or episode is None:
+            failures.append({"seed": seed, "error": str(error)[:500]})
+            continue
+        result = episode.result
+        if result.get("win") is True:
+            wins += 1
+        final_antes.append(int(result["final_ante"]))
+        steps.append(int(result.get("steps", 0)))
+        reason = str(result.get("end_reason", "unknown"))
+        end_reasons[reason] = end_reasons.get(reason, 0) + 1
+
+    valid_count = len(final_antes)
+    return {
+        "episode": int(completed_episodes),
+        "trigger": trigger,
+        "seeds": list(seed_list),
+        "episodes": len(seed_list),
+        "wins": wins,
+        "losses": valid_count - wins,
+        "win_rate": wins / len(seed_list) if seed_list else 0.0,
+        "mean_final_ante": (sum(final_antes) / len(final_antes)) if final_antes else None,
+        "median_final_ante": float(statistics.median(final_antes)) if final_antes else None,
+        "p90_final_ante": percentile(final_antes, 0.9) if final_antes else None,
+        "max_final_ante": max(final_antes) if final_antes else None,
+        "mean_steps": (sum(steps) / len(steps)) if steps else None,
+        "end_reasons": dict(sorted(end_reasons.items())),
+        "failures": len(failures),
+        "failure_seeds": [item["seed"] for item in failures],
+        "failure_examples": failures[:5],
+        "sell_checks": sell_checks,
+        "sell_preferred": sell_preferred,
+        "sell_preference_rate": (sell_preferred / sell_checks) if sell_checks else None,
+        "valid": bool(seed_list) and not failures,
+    }
+
+
+# --- CLI and training -------------------------------------------------------
+
+
+def _eval_improves(
+    candidate: Mapping[str, Any] | None,
+    best: Mapping[str, Any] | None,
+) -> bool:
+    """Win-first selection with a small mean-ante threshold on zero-win ties."""
+
+    if not improves_on_best(candidate, best):
+        return False
+    if best is None or candidate is None:
+        return True
+    candidate_wins = int(candidate.get("wins") or 0)
+    best_wins = int(best.get("wins") or 0)
+    if candidate_wins > best_wins:
+        return True
+    if candidate_wins < best_wins:
+        return False
+    candidate_mean = float(candidate.get("mean_final_ante") or 0.0)
+    best_mean = float(best.get("mean_final_ante") or 0.0)
+    if candidate_wins > 0:
+        return candidate_mean > best_mean
+    return candidate_mean >= best_mean + 0.25
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--env-bin", type=Path, default=DEFAULT_ENV_BIN)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--episodes", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=50000)
+    parser.add_argument("--ante-cap", type=int, default=8)
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--deck", default=DEFAULT_DECK)
+    parser.add_argument("--stake", default=DEFAULT_STAKE)
+    parser.add_argument("--episode-workers", type=int, default=4)
+    parser.add_argument("--episode-timeout", type=float, default=600.0)
+    parser.add_argument("--fixture-dir", type=Path, default=None)
+    parser.add_argument("--fixture-ratio", type=float, default=0.0)
+    parser.add_argument("--offline-q-corpus", type=Path, default=None)
+    parser.add_argument("--offline-q-epochs", type=int, default=5)
+    parser.add_argument("--offline-q-batch-size", type=int, default=64)
+    parser.add_argument("--offline-q-lr", type=float, default=1e-4)
+    parser.add_argument("--replay-capacity", type=int, default=DEFAULT_REPLAY_CAPACITY)
+    parser.add_argument("--shop-replay-fraction", type=float, default=0.35)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--gamma", type=float, default=DEFAULT_GAMMA)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--encoder-lr", type=float, default=3e-5)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--gradient-clip", type=float, default=1.0)
+    parser.add_argument("--warmup", type=int, default=256)
+    parser.add_argument("--train-every", type=int, default=1)
+    parser.add_argument("--gradient-steps", type=int, default=1)
+    parser.add_argument("--target-update", type=int, default=1000)
+    parser.add_argument("--freeze-trunk-episodes", type=int, default=500)
+    parser.add_argument(
+        "--train-scope-after",
+        choices=("heads", "last_block", "all"),
+        default="last_block",
+    )
+    parser.add_argument("--q-return-weight", type=float, default=1.0)
+    parser.add_argument("--q-win-weight", type=float, default=0.25)
+    parser.add_argument("--q-depth-weight", type=float, default=0.1)
+    parser.add_argument("--positive-class-weight", type=float, default=4.0)
+    parser.add_argument("--ante-reward", type=float, default=2.0)
+    parser.add_argument("--blind-reward", type=float, default=0.25)
+    parser.add_argument("--money-reward", type=float, default=0.02)
+    parser.add_argument("--score-reward", type=float, default=0.5)
+    parser.add_argument("--win-reward", type=float, default=10.0)
+    parser.add_argument("--epsilon-start", type=float, default=0.4)
+    parser.add_argument("--epsilon-end", type=float, default=0.05)
+    parser.add_argument("--epsilon-decay-decisions", type=int, default=100_000)
+    parser.add_argument("--shop-explore", type=float, default=0.15)
+    parser.add_argument("--blind-explore", type=float, default=0.10)
+    parser.add_argument("--count-bonus", type=float, default=0.1)
+    parser.add_argument("--eval-seed-start", type=int, default=None)
+    parser.add_argument("--eval-seed-count", type=int, default=20)
+    parser.add_argument("--eval-every", type=int, default=100)
+    parser.add_argument("--eval-workers", type=int, default=4)
+    parser.add_argument("--eval-max-steps", type=int, default=None)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--torch-threads", type=int, default=None)
+    parser.add_argument("--log-every", type=int, default=10)
+    return parser
+
+
+def _validate_args(args: argparse.Namespace) -> None:
+    if args.episodes < 0:
+        raise OnlineQError("--episodes must be non-negative")
+    for name in (
+        "episode_workers",
+        "batch_size",
+        "warmup",
+        "train_every",
+        "gradient_steps",
+        "target_update",
+        "eval_workers",
+    ):
+        if getattr(args, name) < 1:
+            raise OnlineQError(f"--{name.replace('_', '-')} must be at least 1")
+    if not 0.0 <= args.gamma <= 1.0:
+        raise OnlineQError("--gamma must be in [0, 1]")
+    if not 0.0 <= args.epsilon_start <= 1.0:
+        raise OnlineQError("--epsilon-start must be in [0, 1]")
+    if not 0.0 <= args.epsilon_end <= 1.0:
+        raise OnlineQError("--epsilon-end must be in [0, 1]")
+    if args.epsilon_decay_decisions < 1:
+        raise OnlineQError("--epsilon-decay-decisions must be positive")
+    for name in ("shop_explore", "blind_explore", "count_bonus"):
+        if not 0.0 <= getattr(args, name) <= 1.0:
+            raise OnlineQError(f"--{name.replace('_', '-')} must be in [0, 1]")
+    if args.replay_capacity < 1:
+        raise OnlineQError("--replay-capacity must be positive")
+    if not 0.0 <= args.shop_replay_fraction <= 1.0:
+        raise OnlineQError("--shop-replay-fraction must be in [0, 1]")
+    if args.episode_timeout <= 0.0:
+        raise OnlineQError("--episode-timeout must be positive")
+    if args.fixture_dir is not None and not args.fixture_dir.is_dir():
+        raise OnlineQError(f"fixture directory not found: {args.fixture_dir}")
+    if not 0.0 <= args.fixture_ratio <= 1.0:
+        raise OnlineQError("--fixture-ratio must be in [0, 1]")
+    if args.freeze_trunk_episodes < 0:
+        raise OnlineQError("--freeze-trunk-episodes must be non-negative")
+    if args.offline_q_epochs < 0:
+        raise OnlineQError("--offline-q-epochs must be non-negative")
+
+
+def _epsilon_at(args: argparse.Namespace, decisions: int) -> float:
+    frac = min(1.0, max(0.0, decisions / float(args.epsilon_decay_decisions)))
+    return args.epsilon_start + (args.epsilon_end - args.epsilon_start) * frac
+
+
+def _resolve_fixtures(path: Path | None) -> list[Path]:
+    if path is None:
+        return []
+    resolved = _resolve_input_path(path)
+    if not resolved.is_dir():
+        raise OnlineQError(f"fixture path is not a directory: {resolved}")
+    fixtures = sorted(resolved.glob("*.json"))
+    fixtures = [path for path in fixtures if path.name != "summary.json"]
+    if not fixtures:
+        raise OnlineQError(f"fixture directory has no JSON fixtures: {resolved}")
+    return fixtures
+
+
+def train(args: argparse.Namespace) -> dict[str, Any]:
+    _validate_args(args)
+    device = resolve_device(args.device)
+    if args.torch_threads is not None:
+        torch.set_num_threads(args.torch_threads)
+    set_seed(args.seed)
+
+    checkpoint_path = _resolve_input_path(args.checkpoint)
+    if not checkpoint_path.is_file():
+        raise OnlineQError(f"checkpoint not found: {checkpoint_path}")
+    loaded = load_checkpoint(checkpoint_path, device=device)
+    model = loaded["model"]
+    vocab = loaded["vocab"]
+    if not isinstance(model, EntityTransformer) or not isinstance(vocab, EntityVocab):
+        raise OnlineQError("checkpoint did not rebuild an entity model and vocab")
+    model.entity_vocab = vocab
+
+    reward_config = RewardConfig(
+        ante=args.ante_reward,
+        blind=args.blind_reward,
+        money=args.money_reward,
+        score=args.score_reward,
+        win=args.win_reward,
+    )
+    output_dir = Path(args.output_dir).expanduser()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = output_dir / "metrics.jsonl"
+    summary_path = output_dir / "summary.json"
+    checkpoint_out = output_dir / "checkpoint.pt"
+    best_path = output_dir / "best.pt"
+    pretrained_path = output_dir / "pretrained.pt"
+    metrics_path.write_text("", encoding="utf-8")
+
+    offline_metrics: dict[str, Any] = {"enabled": False, "epochs": 0, "samples": 0}
+    if args.offline_q_corpus is not None and args.offline_q_epochs > 0:
+        corpus_path = _resolve_input_path(args.offline_q_corpus)
+        if not corpus_path.is_dir() and corpus_path.name != "manifest.json":
+            raise OnlineQError(f"offline Q corpus not found: {corpus_path}")
+        print("loading offline Q corpus...", file=sys.stderr, flush=True)
+        dataset = ShardDataset(corpus_path, "train")
+        offline_metrics = pretrain_q(
+            model=model,
+            dataset=dataset,
+            device=device,
+            epochs=args.offline_q_epochs,
+            batch_size=args.offline_q_batch_size,
+            lr=args.offline_q_lr,
+            weight_decay=args.weight_decay,
+            reward_config=reward_config,
+            q_win_weight=args.q_win_weight,
+            q_depth_weight=args.q_depth_weight,
+            gradient_clip=args.gradient_clip,
+            seed=args.seed,
+            progress=lambda message: print(message, file=sys.stderr, flush=True),
+        )
+        save_checkpoint(
+            pretrained_path,
+            model=model,
+            vocab=vocab,
+            extra={
+                "stage": "offline_q_pretrain",
+                "offline": offline_metrics,
+                "reward": reward_config.to_dict(),
+            },
+        )
+
+    target_model = EntityTransformer(model.config).to(device)
+    target_model.load_state_dict(model.state_dict())
+    target_model.eval()
+    for parameter in target_model.parameters():
+        parameter.requires_grad_(False)
+
+    head_parameters = _head_parameters(model)
+    trunk_parameters = _trunk_parameters(model)
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": head_parameters, "lr": args.lr},
+            {"params": trunk_parameters, "lr": args.encoder_lr},
+        ],
+        weight_decay=args.weight_decay,
+    )
+    if args.freeze_trunk_episodes > 0:
+        set_q_train_scope(model, "heads")
+    else:
+        set_q_train_scope(model, args.train_scope_after)
+
+    learner = QLearner(
+        model=model,
+        target_model=target_model,
+        vocab=vocab,
+        optimizer=optimizer,
+        device=device,
+        gamma=args.gamma,
+        q_return_weight=args.q_return_weight,
+        q_win_weight=args.q_win_weight,
+        q_depth_weight=args.q_depth_weight,
+        positive_class_weight=args.positive_class_weight,
+        gradient_clip=args.gradient_clip,
+    )
+    replay = QReplay(
+        args.replay_capacity, shop_fraction=args.shop_replay_fraction
+    )
+    counts = ActionCounts()
+    fixtures = _resolve_fixtures(args.fixture_dir)
+
+    eval_seeds: list[int] = []
+    if args.eval_seed_count > 0:
+        first_eval = (
+            args.eval_seed_start
+            if args.eval_seed_start is not None
+            else args.seed + 1_000_000
+        )
+        eval_seeds = [first_eval + index for index in range(args.eval_seed_count)]
+
+    eval_history: list[dict[str, Any]] = []
+    best_eval: dict[str, Any] | None = None
+    wins = 0
+    failures = 0
+    final_antes: list[int] = []
+    episodes_run = 0
+    decisions = 0
+    training_steps = 0
+    replay_rng = random.Random(args.seed)
+    trunk_unfrozen = args.freeze_trunk_episodes <= 0
+    freeze_limit = args.freeze_trunk_episodes
+    next_eval_at = args.eval_every if eval_seeds and args.eval_every > 0 else None
+    session_start = time.perf_counter()
+
+    def save_model(path: Path, *, episode: int, with_optimizer: bool) -> None:
+        save_checkpoint(
+            path,
+            model=model,
+            vocab=vocab,
+            optimizer=optimizer if with_optimizer else None,
+            epoch=episode,
+            extra={
+                "stage": "online_q_return",
+                "episode": episode,
+                "episodes_run": episodes_run,
+                "decisions": decisions,
+                "training_steps": training_steps,
+                "wins": wins,
+                "failures": failures,
+                "final_antes": final_antes,
+                "epsilon": _epsilon_at(args, decisions),
+                "replay_size": len(replay),
+                "action_counts": counts.snapshot(),
+                "reward": reward_config.to_dict(),
+                "offline": offline_metrics,
+                "eval_history": eval_history,
+                "best_eval": best_eval,
+                "args": _jsonable(vars(args)),
+            },
+        )
+
+    save_model(best_path, episode=0, with_optimizer=False)
+    save_model(checkpoint_out, episode=0, with_optimizer=True)
+
+    def summary_payload() -> dict[str, Any]:
+        elapsed = time.perf_counter() - session_start
+        mean_ante = (sum(final_antes) / len(final_antes)) if final_antes else None
+        return {
+            "episodes_run": episodes_run,
+            "next_episode": args.episodes,
+            "decisions": decisions,
+            "training_steps": training_steps,
+            "wins": wins,
+            "failures": failures,
+            "mean_final_ante": mean_ante,
+            "replay_size": len(replay),
+            "epsilon": _epsilon_at(args, decisions),
+            "wall_seconds": elapsed,
+            "checkpoint": str(checkpoint_out),
+            "best_checkpoint": str(best_path),
+            "metrics": str(metrics_path),
+            "summary": str(summary_path),
+            "reward": reward_config.to_dict(),
+            "offline": offline_metrics,
+            "action_counts": counts.snapshot(),
+            "eval_history": eval_history,
+            "best_eval": best_eval,
+            "config": _jsonable(vars(args)),
+        }
+
+    def evaluate(trigger: str) -> None:
+        nonlocal best_eval
+        if not eval_seeds:
+            return
+        evaluation = evaluate_policy(
+            model=model,
+            vocab=vocab,
+            device=device,
+            env_bin=_resolve_input_path(args.env_bin),
+            config=_resolve_input_path(args.config),
+            seeds=eval_seeds,
+            ante_cap=args.ante_cap,
+            max_steps=args.eval_max_steps if args.eval_max_steps is not None else args.max_steps,
+            deck=args.deck,
+            stake=args.stake,
+            workers=args.eval_workers,
+            episode_timeout=args.episode_timeout,
+            completed_episodes=episodes_run,
+            trigger=trigger,
+        )
+        eval_history.append(evaluation)
+        print(
+            f"eval {trigger} episode={episodes_run} wins={evaluation['wins']}/"
+            f"{evaluation['episodes']} mean_ante={evaluation['mean_final_ante']} "
+            f"sell_pref={evaluation['sell_preferred']}/{evaluation['sell_checks']} "
+            f"failures={evaluation['failures']}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if _eval_improves(evaluation, best_eval):
+            best_eval = dict(evaluation)
+            save_model(best_path, episode=episodes_run, with_optimizer=False)
+
+    def run_eval_if_due() -> None:
+        nonlocal next_eval_at
+        while next_eval_at is not None and episodes_run >= next_eval_at:
+            evaluate("periodic")
+            next_eval_at += args.eval_every
+
+    start_episode = 0
+    while start_episode < args.episodes:
+        count = min(args.episode_workers, args.episodes - start_episode)
+        epsilon = _epsilon_at(args, decisions)
+        select_builder = lambda _seed, rng: make_select_action(
+            model=model,
+            device=device,
+            epsilon=epsilon,
+            rng=rng,
+            counts=counts,
+            shop_explore=args.shop_explore,
+            blind_explore=args.blind_explore,
+            count_bonus=args.count_bonus,
+        )
+        batch_start = time.perf_counter()
+        results = collect_batch(
+            vocab=vocab,
+            env_bin=_resolve_input_path(args.env_bin),
+            config=_resolve_input_path(args.config),
+            start_episode=start_episode,
+            count=count,
+            seed_base=args.seed,
+            ante_cap=args.ante_cap,
+            max_steps=args.max_steps,
+            deck=args.deck,
+            stake=args.stake,
+            reward_config=reward_config,
+            select_builder=select_builder,
+            workers=count,
+            episode_timeout=args.episode_timeout,
+            fixtures=fixtures,
+            fixture_ratio=args.fixture_ratio,
+        )
+        batch_metrics: list[dict[str, float]] = []
+
+        for index, seed, episode, error in results:
+            if error is not None or episode is None:
+                failures += 1
+                episodes_run += 1
+                with metrics_path.open("a", encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps(
+                            {
+                                "episode": start_episode + index,
+                                "seed": seed,
+                                "failed": True,
+                                "error": str(error)[:500],
+                            },
+                            sort_keys=True,
+                        )
+                        + "\n"
+                    )
+                continue
+
+            transitions = episode.transitions
+            replay.add_many(transitions)
+            result = episode.result
+            won = bool(result.get("win"))
+            final_ante = int(result["final_ante"])
+            if won:
+                wins += 1
+            final_antes.append(final_ante)
+            episodes_run += 1
+
+            for transition in transitions:
+                decisions += 1
+                if len(replay) >= args.warmup and decisions % args.train_every == 0:
+                    for _ in range(args.gradient_steps):
+                        sample = replay.sample(args.batch_size, replay_rng)
+                        batch_metrics.append(learner.train_step(sample))
+                        training_steps += 1
+                        if training_steps % args.target_update == 0:
+                            learner.sync_target()
+
+            row = {
+                "episode": start_episode + index,
+                "seed": seed,
+                "win": won,
+                "final_ante": final_ante,
+                "steps": int(result.get("steps", 0)),
+                "transitions": len(transitions),
+                "epsilon": epsilon,
+                "replay": len(replay),
+                "training_steps": training_steps,
+                "reward_sum": float(sum(transition.reward for transition in transitions)),
+                "action_counts": counts.snapshot(),
+            }
+            if batch_metrics:
+                row["loss"] = batch_metrics[-1]["loss"]
+                row["q_return_loss"] = batch_metrics[-1]["q_return_loss"]
+            with metrics_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row, sort_keys=True) + "\n")
+            summary_path.write_text(
+                json.dumps(summary_payload(), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        if (
+            not trunk_unfrozen
+            and freeze_limit > 0
+            and episodes_run >= freeze_limit
+        ):
+            if args.train_scope_after != "heads":
+                set_q_train_scope(model, args.train_scope_after)
+                print(
+                    f"unfroze trunk at episode {episodes_run}: "
+                    f"{args.train_scope_after}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            trunk_unfrozen = True
+
+        if args.log_every > 0 and episodes_run % args.log_every == 0:
+            print(
+                f"episode {episodes_run}/{args.episodes} "
+                f"batch={time.perf_counter() - batch_start:.1f}s "
+                f"decisions={decisions} updates={training_steps} "
+                f"replay={len(replay)} epsilon={epsilon:.3f} "
+                f"wins={wins} mean_ante="
+                f"{(sum(final_antes) / len(final_antes)) if final_antes else None}",
+                file=sys.stderr,
+                flush=True,
+            )
+        run_eval_if_due()
+        start_episode += count
+        save_model(checkpoint_out, episode=episodes_run, with_optimizer=True)
+
+    if eval_seeds:
+        evaluate("final")
+    start_episode = args.episodes
+    summary = summary_payload()
+    summary_path.write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    save_model(checkpoint_out, episode=episodes_run, with_optimizer=True)
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return summary
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        train(args)
+    except (OnlineQError, OSError, ValueError) as error:
+        print(f"online Q error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
