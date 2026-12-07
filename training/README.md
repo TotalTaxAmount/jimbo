@@ -571,7 +571,9 @@ projection and the last encoder block learn action semantics; the value
 checkpoint never trained action tokens. Online training freezes the trunk for
 the first 100 episodes, then unfreezes the last block. `--eval-q-head win` runs
 the legacy `q_win` selector for comparison; eval always logs q_return/q_win
-agreement and action counts.
+agreement and action counts. `--eval-fixture-dir` adds a final fixture eval
+with ante-gain metrics; it never influences `best.pt`. `--skip-min-ante N`
+masks `skip_blind` below ante N as an optional early-run experiment.
 
 ```sh
 cd training
@@ -600,9 +602,12 @@ python -m jimbo_rl.online_q \
 
 The trainer saves `pretrained.pt` after offline Q pretraining,
 `checkpoint.pt` after every episode batch, and `best.pt` when a held-out
-evaluation improves. `summary.json` includes eval history and the
-`sell_preferred/sell_checks` diagnostic at boss shops. Use
-`--eval-seed-count 100` for the final gate. For live serving, pass
+evaluation improves. `summary.json` includes eval history, fresh vs fixture
+metrics, and the `sell_preferred/sell_checks` diagnostic at boss shops. Use
+`--eval-seed-count 100` for the final gate. `--eval-fixture-dir` adds a separate
+final fixture eval that reports ante gain and never contributes to `best.pt`
+selection. `--resume checkpoint.pt` restores model/counters/eval history;
+the replay buffer is not persisted. For live serving, pass
 `--policy q --q-head return` so the scalar Q-return head is used instead of the
 legacy `q_win` selector.
 

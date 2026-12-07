@@ -261,6 +261,8 @@ class _PendingTransition:
 class CollectedEpisode:
     result: Mapping[str, Any]
     transitions: tuple[Transition, ...]
+    fixture: Path | None = None
+    start_ante: int | None = None
 
 
 def _as_int(value: Any, default: int) -> int:
@@ -284,6 +286,21 @@ def _step_metrics(observation: Mapping[str, Any]) -> StepMetrics:
         score=_as_float(observation.get("score"), 0.0),
         stage=stage if isinstance(stage, str) else "unknown",
     )
+
+
+def _fixture_start_ante(path: Path | None) -> int | None:
+    if path is None:
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    ante = payload.get("ante")
+    if isinstance(ante, bool) or not isinstance(ante, int) or ante < 1:
+        return None
+    return ante
 
 
 def _legal_mask(count: int, positions: Sequence[int]) -> tuple[bool, ...]:
@@ -418,7 +435,12 @@ def collect_episode(
         replace(transition, win_target=win, final_ante=final_ante)
         for transition in transitions
     )
-    return CollectedEpisode(result=result, transitions=completed)
+    return CollectedEpisode(
+        result=result,
+        transitions=completed,
+        fixture=fixture,
+        start_ante=_fixture_start_ante(fixture),
+    )
 
 
 def collect_batch(
@@ -454,9 +476,13 @@ def collect_batch(
         seed = seed_base + index
         rng = random.Random(seed)
         fixture: Path | None = None
-        if fixture_list and fixture_ratio > 0.0 and rng.random() < fixture_ratio:
-            fixture = rng.choice(fixture_list)
-            seed = None
+        if fixture_list and fixture_ratio > 0.0:
+            if fixture_ratio >= 1.0:
+                fixture = fixture_list[index % len(fixture_list)]
+            elif rng.random() < fixture_ratio:
+                fixture = rng.choice(fixture_list)
+            if fixture is not None:
+                seed = None
         try:
             select_action = select_builder(seed, rng)
             episode = collect_episode(
@@ -601,6 +627,17 @@ class ActionCounts:
             key = (stage, kind)
             self._counts[key] = self._counts.get(key, 0) + 1
 
+    def load(self, snapshot: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._counts.clear()
+            for key, count in snapshot.items():
+                if not isinstance(key, str) or "/" not in key:
+                    continue
+                stage, kind = key.split("/", 1)
+                if isinstance(count, bool) or not isinstance(count, int):
+                    continue
+                self._counts[(stage, kind)] = count
+
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return {
@@ -619,6 +656,7 @@ def make_select_action(
     shop_explore: float,
     blind_explore: float,
     count_bonus: float,
+    skip_min_ante: int = 0,
 ) -> SelectAction:
     """Build one episode's exploration-aware Q-return selector."""
 
@@ -636,6 +674,19 @@ def make_select_action(
         kinds = [_action_kind(entry.get("key")) for entry in legal]
 
         active_positions = [position for position in positions if 0 <= position < len(legal)]
+        ante = _as_int(decision.get("ante"), 1)
+        if (
+            skip_min_ante > 0
+            and stage_key == "pre_blind"
+            and ante < skip_min_ante
+        ):
+            filtered = [
+                position
+                for position in active_positions
+                if kinds[position] != "skip_blind"
+            ]
+            if filtered:
+                active_positions = filtered
         if shop_explore > 0.0 and stage_key == "shop" and rng.random() < shop_explore:
             candidates = [
                 position
@@ -1171,6 +1222,10 @@ def evaluate_policy(
     completed_episodes: int,
     trigger: str,
     q_head: str = "return",
+    fixtures: Sequence[Path] | None = None,
+    fixture_ratio: float = 0.0,
+    kind: str = "fresh",
+    skip_min_ante: int = 0,
 ) -> dict[str, Any]:
     """Evaluate greedy Q episodes and measure head agreement/sell preference."""
 
@@ -1194,13 +1249,33 @@ def evaluate_policy(
             positions: tuple[int, ...],
         ) -> int:
             nonlocal sell_checks, sell_preferred, agreement_total, agreement_matches
+            legal = _legal_actions(decision)
+            kinds = [_action_kind(entry.get("key")) for entry in legal]
+            stage = decision.get("stage")
+            stage_key = stage if isinstance(stage, str) else "unknown"
+            ante = _as_int(decision.get("ante"), 1)
+            active_positions = list(positions)
+            if (
+                skip_min_ante > 0
+                and stage_key == "pre_blind"
+                and ante < skip_min_ante
+            ):
+                filtered = [
+                    position
+                    for position in active_positions
+                    if 0 <= position < len(kinds)
+                    and kinds[position] != "skip_blind"
+                ]
+                if filtered:
+                    active_positions = filtered
+
             return_values = q_return_values(model, tokens, rows, device=device)
             win_values = q_win_values(model, tokens, rows, device=device)
             return_choice = epsilon_greedy_action(
-                return_values, positions, epsilon=0.0
+                return_values, active_positions, epsilon=0.0
             )
             win_choice = epsilon_greedy_action(
-                win_values, positions, epsilon=0.0
+                win_values, active_positions, epsilon=0.0
             )
             with eval_lock:
                 agreement_total += 1
@@ -1208,13 +1283,9 @@ def evaluate_policy(
                     agreement_matches += 1
 
             observation = decision.get("observation")
-            stage = decision.get("stage")
-            legal = _legal_actions(decision)
-            kinds = [_action_kind(entry.get("key")) for entry in legal]
             primary_values = return_values if q_head == "return" else win_values
             chosen = return_choice if q_head == "return" else win_choice
             if 0 <= chosen < len(kinds):
-                stage_key = stage if isinstance(stage, str) else "unknown"
                 with eval_lock:
                     key = (stage_key, kinds[chosen])
                     eval_counts[key] = eval_counts.get(key, 0) + 1
@@ -1264,6 +1335,8 @@ def evaluate_policy(
         select_builder=select_builder,
         workers=workers,
         episode_timeout=episode_timeout,
+        fixtures=fixtures,
+        fixture_ratio=fixture_ratio,
     )
 
     wins = 0
@@ -1271,22 +1344,33 @@ def evaluate_policy(
     steps: list[int] = []
     end_reasons: dict[str, int] = {}
     failures: list[dict[str, Any]] = []
+    fixture_episodes = 0
+    fixture_antes: list[int] = []
+    fixture_gains: list[int] = []
     for index, seed, episode, error in results:
         if error is not None or episode is None:
             failures.append({"seed": seed, "error": str(error)[:500]})
             continue
         result = episode.result
+        final_ante = int(result["final_ante"])
         if result.get("win") is True:
             wins += 1
-        final_antes.append(int(result["final_ante"]))
+        final_antes.append(final_ante)
         steps.append(int(result.get("steps", 0)))
         reason = str(result.get("end_reason", "unknown"))
         end_reasons[reason] = end_reasons.get(reason, 0) + 1
+        if episode.fixture is not None:
+            fixture_episodes += 1
+            fixture_antes.append(final_ante)
+            start_ante = episode.start_ante
+            if start_ante is not None:
+                fixture_gains.append(max(0, final_ante - start_ante))
 
     valid_count = len(final_antes)
     return {
         "episode": int(completed_episodes),
         "trigger": trigger,
+        "kind": kind,
         "seeds": list(seed_list),
         "episodes": len(seed_list),
         "wins": wins,
@@ -1294,13 +1378,19 @@ def evaluate_policy(
         "win_rate": wins / len(seed_list) if seed_list else 0.0,
         "mean_final_ante": (sum(final_antes) / len(final_antes)) if final_antes else None,
         "median_final_ante": float(statistics.median(final_antes)) if final_antes else None,
-        "p90_final_ante": percentile(final_antes, 0.9) if final_antes else None,
+        "p90_final_ante": percentile(final_antes, 90.0) if final_antes else None,
         "max_final_ante": max(final_antes) if final_antes else None,
         "mean_steps": (sum(steps) / len(steps)) if steps else None,
         "end_reasons": dict(sorted(end_reasons.items())),
         "failures": len(failures),
         "failure_seeds": [item["seed"] for item in failures],
         "failure_examples": failures[:5],
+        "fixture_episodes": fixture_episodes,
+        "mean_fixture_ante_gain": (
+            sum(fixture_gains) / len(fixture_gains)
+            if fixture_gains
+            else None
+        ),
         "sell_checks": sell_checks,
         "sell_preferred": sell_preferred,
         "sell_preference_rate": (sell_preferred / sell_checks) if sell_checks else None,
@@ -1343,6 +1433,25 @@ def _eval_improves(
     return candidate_mean >= best_mean + 0.25
 
 
+def _restore_int(extra: Mapping[str, Any], key: str, default: int = 0) -> int:
+    value = extra.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _restore_int_list(extra: Mapping[str, Any], key: str) -> list[int]:
+    value = extra.get(key)
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        return []
+    result: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int):
+            continue
+        result.append(item)
+    return result
+
+
 def _jsonable(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {str(key): _jsonable(item) for key, item in value.items()}
@@ -1355,7 +1464,16 @@ def _jsonable(value: Any) -> Any:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help=(
+            "resume model/counters/eval history from an online_q checkpoint; "
+            "the replay buffer is not persisted"
+        ),
+    )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--env-bin", type=Path, default=DEFAULT_ENV_BIN)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -1412,6 +1530,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shop-explore", type=float, default=0.15)
     parser.add_argument("--blind-explore", type=float, default=0.10)
     parser.add_argument("--count-bonus", type=float, default=0.1)
+    parser.add_argument(
+        "--skip-min-ante",
+        type=int,
+        default=0,
+        help=(
+            "mask skip_blind at antes below this value (0 allows all skips)"
+        ),
+    )
     parser.add_argument("--eval-seed-start", type=int, default=None)
     parser.add_argument("--eval-seed-count", type=int, default=20)
     parser.add_argument("--eval-every", type=int, default=100)
@@ -1422,6 +1548,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="return",
         help="head used for eval action selection (default: return)",
     )
+    parser.add_argument(
+        "--eval-fixture-dir",
+        type=Path,
+        default=None,
+        help=(
+            "optional fixture directory for a separate final eval; fixture "
+            "metrics report ante gain and are not used for best selection"
+        ),
+    )
     parser.add_argument("--eval-max-steps", type=int, default=None)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--torch-threads", type=int, default=None)
@@ -1430,6 +1565,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
+    if (args.checkpoint is None) == (args.resume is None):
+        raise OnlineQError("exactly one of --checkpoint or --resume is required")
     if args.episodes < 0:
         raise OnlineQError("--episodes must be non-negative")
     for name in (
@@ -1466,6 +1603,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--fixture-ratio must be in [0, 1]")
     if args.freeze_trunk_episodes < 0:
         raise OnlineQError("--freeze-trunk-episodes must be non-negative")
+    if args.skip_min_ante < 0:
+        raise OnlineQError("--skip-min-ante must be non-negative")
     if args.offline_q_epochs < 0:
         raise OnlineQError("--offline-q-epochs must be non-negative")
 
@@ -1495,8 +1634,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         torch.set_num_threads(args.torch_threads)
     set_seed(args.seed)
 
-    checkpoint_path = _resolve_input_path(args.checkpoint)
-    if not checkpoint_path.is_file():
+    resume_path = _resolve_input_path(args.resume) if args.resume is not None else None
+    checkpoint_path = (
+        resume_path
+        if resume_path is not None
+        else _resolve_input_path(args.checkpoint)
+    )
+    if checkpoint_path is None or not checkpoint_path.is_file():
         raise OnlineQError(f"checkpoint not found: {checkpoint_path}")
     loaded = load_checkpoint(checkpoint_path, device=device)
     model = loaded["model"]
@@ -1504,6 +1648,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(model, EntityTransformer) or not isinstance(vocab, EntityVocab):
         raise OnlineQError("checkpoint did not rebuild an entity model and vocab")
     model.entity_vocab = vocab
+    resume_extra = (
+        loaded.get("extra")
+        if resume_path is not None and isinstance(loaded.get("extra"), Mapping)
+        else {}
+    )
 
     reward_config = RewardConfig(
         ante=args.ante_reward,
@@ -1519,10 +1668,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     checkpoint_out = output_dir / "checkpoint.pt"
     best_path = output_dir / "best.pt"
     pretrained_path = output_dir / "pretrained.pt"
-    metrics_path.write_text("", encoding="utf-8")
+    if resume_path is None:
+        metrics_path.write_text("", encoding="utf-8")
+    else:
+        metrics_path.touch(exist_ok=True)
 
     offline_metrics: dict[str, Any] = {"enabled": False, "epochs": 0, "samples": 0}
-    if args.offline_q_corpus is not None and args.offline_q_epochs > 0:
+    if resume_path is not None:
+        restored_offline = resume_extra.get("offline")
+        if isinstance(restored_offline, Mapping):
+            offline_metrics = dict(restored_offline)
+    elif args.offline_q_corpus is not None and args.offline_q_epochs > 0:
         corpus_path = _resolve_input_path(args.offline_q_corpus)
         if not corpus_path.is_dir() and corpus_path.name != "manifest.json":
             raise OnlineQError(f"offline Q corpus not found: {corpus_path}")
@@ -1570,6 +1726,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         ],
         weight_decay=args.weight_decay,
     )
+    if resume_path is not None and loaded.get("optimizer_state"):
+        try:
+            optimizer.load_state_dict(loaded["optimizer_state"])
+        except (ValueError, KeyError) as error:
+            print(
+                f"resume: optimizer state not restored: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
     if args.freeze_trunk_episodes > 0:
         set_q_train_scope(model, "heads")
     else:
@@ -1593,6 +1758,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
     counts = ActionCounts()
     fixtures = _resolve_fixtures(args.fixture_dir)
+    eval_fixtures = _resolve_fixtures(args.eval_fixture_dir)
 
     eval_seeds: list[int] = []
     if args.eval_seed_count > 0:
@@ -1608,13 +1774,54 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     wins = 0
     failures = 0
     final_antes: list[int] = []
+    fresh_wins = 0
+    fixture_wins = 0
+    fresh_antes: list[int] = []
+    fixture_antes: list[int] = []
+    fixture_gains: list[int] = []
     episodes_run = 0
     decisions = 0
     training_steps = 0
-    replay_rng = random.Random(args.seed)
+    if resume_path is not None:
+        restored_counts = resume_extra.get("action_counts")
+        if isinstance(restored_counts, Mapping):
+            counts.load(restored_counts)
+        restored_history = resume_extra.get("eval_history")
+        if isinstance(restored_history, Sequence) and not isinstance(
+            restored_history, (str, bytes, bytearray)
+        ):
+            eval_history = [
+                dict(item) for item in restored_history if isinstance(item, Mapping)
+            ]
+        restored_best = resume_extra.get("best_eval")
+        if isinstance(restored_best, Mapping):
+            best_eval = dict(restored_best)
+        wins = _restore_int(resume_extra, "wins", 0)
+        failures = _restore_int(resume_extra, "failures", 0)
+        final_antes = _restore_int_list(resume_extra, "final_antes")
+        fresh_wins = _restore_int(resume_extra, "fresh_wins", 0)
+        fixture_wins = _restore_int(resume_extra, "fixture_wins", 0)
+        fresh_antes = _restore_int_list(resume_extra, "fresh_antes")
+        fixture_antes = _restore_int_list(resume_extra, "fixture_antes")
+        fixture_gains = _restore_int_list(resume_extra, "fixture_gains")
+        episodes_run = _restore_int(resume_extra, "episodes_run", 0)
+        decisions = _restore_int(resume_extra, "decisions", 0)
+        training_steps = _restore_int(resume_extra, "training_steps", 0)
+    replay_rng = random.Random(args.seed + decisions)
     trunk_unfrozen = args.freeze_trunk_episodes <= 0
     freeze_limit = args.freeze_trunk_episodes
-    next_eval_at = args.eval_every if eval_seeds and args.eval_every > 0 else None
+    if (
+        resume_path is not None
+        and freeze_limit > 0
+        and episodes_run >= freeze_limit
+    ):
+        set_q_train_scope(model, args.train_scope_after)
+        trunk_unfrozen = True
+    next_eval_at = (
+        ((episodes_run // args.eval_every) + 1) * args.eval_every
+        if eval_seeds and args.eval_every > 0
+        else None
+    )
     session_start = time.perf_counter()
 
     def save_model(path: Path, *, episode: int, with_optimizer: bool) -> None:
@@ -1633,6 +1840,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "wins": wins,
                 "failures": failures,
                 "final_antes": final_antes,
+                "fresh_wins": fresh_wins,
+                "fixture_wins": fixture_wins,
+                "fresh_antes": fresh_antes,
+                "fixture_antes": fixture_antes,
+                "fixture_gains": fixture_gains,
+                "trunk_unfrozen": trunk_unfrozen,
                 "epsilon": _epsilon_at(args, decisions),
                 "replay_size": len(replay),
                 "action_counts": counts.snapshot(),
@@ -1644,12 +1857,30 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             },
         )
 
-    save_model(best_path, episode=0, with_optimizer=False)
-    save_model(checkpoint_out, episode=0, with_optimizer=True)
+    if resume_path is None or not best_path.is_file():
+        save_model(best_path, episode=episodes_run, with_optimizer=False)
+    save_model(checkpoint_out, episode=episodes_run, with_optimizer=True)
 
     def summary_payload() -> dict[str, Any]:
         elapsed = time.perf_counter() - session_start
         mean_ante = (sum(final_antes) / len(final_antes)) if final_antes else None
+        fresh = {
+            "episodes": len(fresh_antes),
+            "wins": fresh_wins,
+            "mean_final_ante": (
+                sum(fresh_antes) / len(fresh_antes) if fresh_antes else None
+            ),
+        }
+        fixture = {
+            "episodes": len(fixture_antes),
+            "wins": fixture_wins,
+            "mean_final_ante": (
+                sum(fixture_antes) / len(fixture_antes) if fixture_antes else None
+            ),
+            "mean_ante_gain": (
+                sum(fixture_gains) / len(fixture_gains) if fixture_gains else None
+            ),
+        }
         return {
             "episodes_run": episodes_run,
             "next_episode": args.episodes,
@@ -1658,6 +1889,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "wins": wins,
             "failures": failures,
             "mean_final_ante": mean_ante,
+            "fresh": fresh,
+            "fixture": fixture,
             "replay_size": len(replay),
             "epsilon": _epsilon_at(args, decisions),
             "wall_seconds": elapsed,
@@ -1693,6 +1926,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             completed_episodes=episodes_run,
             trigger=trigger,
             q_head=args.eval_q_head,
+            skip_min_ante=args.skip_min_ante,
         )
         eval_history.append(evaluation)
         agreement = evaluation.get("q_return_win_agreement")
@@ -1712,13 +1946,47 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             best_eval = dict(evaluation)
             save_model(best_path, episode=episodes_run, with_optimizer=False)
 
+    def evaluate_fixture_set() -> None:
+        if not eval_fixtures:
+            return
+        evaluation = evaluate_policy(
+            model=model,
+            vocab=vocab,
+            device=device,
+            env_bin=_resolve_input_path(args.env_bin),
+            config=_resolve_input_path(args.config),
+            seeds=list(range(len(eval_fixtures))),
+            ante_cap=args.ante_cap,
+            max_steps=args.eval_max_steps if args.eval_max_steps is not None else args.max_steps,
+            deck=args.deck,
+            stake=args.stake,
+            workers=args.eval_workers,
+            episode_timeout=args.episode_timeout,
+            completed_episodes=episodes_run,
+            trigger="fixture_final",
+            q_head=args.eval_q_head,
+            skip_min_ante=args.skip_min_ante,
+            fixtures=eval_fixtures,
+            fixture_ratio=1.0,
+            kind="fixture",
+        )
+        eval_history.append(evaluation)
+        print(
+            f"eval fixture_final episodes={evaluation['fixture_episodes']} "
+            f"wins={evaluation['wins']} mean_ante={evaluation['mean_final_ante']} "
+            f"mean_gain={evaluation['mean_fixture_ante_gain']} "
+            f"failures={evaluation['failures']}",
+            file=sys.stderr,
+            flush=True,
+        )
+
     def run_eval_if_due() -> None:
         nonlocal next_eval_at
         while next_eval_at is not None and episodes_run >= next_eval_at:
             evaluate("periodic")
             next_eval_at += args.eval_every
 
-    start_episode = 0
+    start_episode = episodes_run
     while start_episode < args.episodes:
         count = min(args.episode_workers, args.episodes - start_episode)
         epsilon = _epsilon_at(args, decisions)
@@ -1731,6 +1999,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             shop_explore=args.shop_explore,
             blind_explore=args.blind_explore,
             count_bonus=args.count_bonus,
+            skip_min_ante=args.skip_min_ante,
         )
         batch_start = time.perf_counter()
         results = collect_batch(
@@ -1780,6 +2049,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if won:
                 wins += 1
             final_antes.append(final_ante)
+            start_ante = episode.start_ante
+            if episode.fixture is None:
+                fresh_antes.append(final_ante)
+                if won:
+                    fresh_wins += 1
+            else:
+                fixture_antes.append(final_ante)
+                if won:
+                    fixture_wins += 1
+                if start_ante is not None:
+                    fixture_gains.append(max(0, final_ante - start_ante))
             episodes_run += 1
 
             for transition in transitions:
@@ -1797,6 +2077,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "seed": seed,
                 "win": won,
                 "final_ante": final_ante,
+                "fixture": str(episode.fixture) if episode.fixture is not None else None,
+                "start_ante": start_ante,
+                "ante_gain": (
+                    max(0, final_ante - start_ante)
+                    if start_ante is not None
+                    else None
+                ),
                 "steps": int(result.get("steps", 0)),
                 "transitions": len(transitions),
                 "epsilon": epsilon,
@@ -1847,6 +2134,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     if eval_seeds:
         evaluate("final")
+    evaluate_fixture_set()
     start_episode = args.episodes
     summary = summary_payload()
     summary_path.write_text(

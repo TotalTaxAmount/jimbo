@@ -13,10 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jimbo_rl.closed_loop import QActionScore, choose_q_action  # noqa: E402
 from jimbo_rl.entity_transformer import EntityTransformer  # noqa: E402
 from jimbo_rl.online_q import (  # noqa: E402
+    ActionCounts,
     RewardConfig,
     StepMetrics,
     _EpisodeReward,
     _eval_improves,
+    _fixture_start_ante,
     _resolve_fixtures,
     set_q_train_scope,
 )
@@ -140,6 +142,26 @@ class FixtureSelectionTest(unittest.TestCase):
             (root / "seed_1_ante4.json").write_text("{}", encoding="utf-8")
             fixtures = _resolve_fixtures(root)
         self.assertEqual([path.name for path in fixtures], ["seed_1_ante4.json"])
+
+    def test_fixture_start_ante_is_read_from_json(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.json"
+            path.write_text('{"ante": 5}', encoding="utf-8")
+            self.assertEqual(_fixture_start_ante(path), 5)
+            path.write_text("{}", encoding="utf-8")
+            self.assertIsNone(_fixture_start_ante(path))
+
+
+class ActionCountsTest(unittest.TestCase):
+    def test_snapshot_round_trip_restores_stage_kind_counts(self) -> None:
+        counts = ActionCounts()
+        counts.add("shop", "sell_joker")
+        counts.add("shop", "sell_joker")
+        counts.add("pre_blind", "skip_blind")
+        snapshot = counts.snapshot()
+        restored = ActionCounts()
+        restored.load(snapshot)
+        self.assertEqual(restored.snapshot(), snapshot)
 
 
 class TrainScopeTest(unittest.TestCase):
