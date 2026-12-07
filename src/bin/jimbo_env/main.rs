@@ -223,7 +223,13 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
                     // through to the shared Micro advance path.
                     if !self.blind_macro_decided {
                         self.blind_macro_decided = true;
-                        let legal = legal_macro_actions(self.game);
+                        let mut legal = legal_macro_actions(self.game);
+                        if legal.is_empty() && self.policy == Policy::External {
+                            // External policies still need one blind decision so
+                            // they can select a Macro hint. ContinueBlind is a
+                            // no-op and preserves the teacher's empty-list path.
+                            legal.push(MacroAction::ContinueBlind);
+                        }
                         if !legal.is_empty() {
                             let action = match self.policy {
                                 Policy::Heuristic => self

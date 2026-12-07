@@ -607,8 +607,10 @@ python -m jimbo_rl.online_q \
   --epsilon-decay-decisions 20000 \
   --hint-epsilon 0.2 --hint-loss-weight 0.5 \
   --hint-clear-weight 0.25 \
+  --hint-warmup 32 --hint-gradient-steps 2 \
   --hint-replay-capacity 50000 \
   --shop-explore 0.15 --blind-explore 0.10 --count-bonus 0.1 \
+  --train-q-head win --eval-q-head win \
   --eval-seed-start 4000 --eval-seed-count 20 --eval-every 100 \
   --device cuda
 ```

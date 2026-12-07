@@ -774,8 +774,12 @@ def make_select_action(
     blind_explore: float,
     count_bonus: float,
     skip_min_ante: int = 0,
+    q_head: str = "return",
 ) -> SelectAction:
-    """Build one episode's exploration-aware Q-return selector."""
+    """Build one episode's exploration-aware macro-Q selector."""
+
+    if q_head not in ("return", "win"):
+        raise ValueError(f"q_head must be 'return' or 'win', got {q_head!r}")
 
     def select(
         decision: Mapping[str, Any],
@@ -826,7 +830,11 @@ def make_select_action(
                 counts.add(stage_key, kinds[chosen])
                 return chosen
 
-        values = q_return_values(model, tokens, rows, device=device)
+        values = (
+            q_win_values(model, tokens, rows, device=device)
+            if q_head == "win"
+            else q_return_values(model, tokens, rows, device=device)
+        )
         if count_bonus > 0.0:
             values = list(values)
             for position in active_positions:
@@ -850,6 +858,7 @@ def make_hint_selector(
     epsilon: float,
     clear_weight: float,
     rng: random.Random,
+    force_random: bool = False,
 ) -> Callable[[Mapping[str, Any]], HintChoice | None]:
     """Build one episode's q_hint selector (blind decisions only)."""
 
@@ -864,7 +873,7 @@ def make_hint_selector(
         scores = hint_choice_scores(
             model, tokens, device=device, clear_weight=clear_weight
         )
-        if epsilon > 0.0 and rng.random() < epsilon:
+        if force_random or (epsilon > 0.0 and rng.random() < epsilon):
             index = rng.randrange(HINT_COUNT)
         else:
             index = max(range(HINT_COUNT), key=lambda item: scores[item])
@@ -1790,6 +1799,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hint-epsilon", type=float, default=0.2)
     parser.add_argument("--hint-clear-weight", type=float, default=0.25)
     parser.add_argument("--hint-loss-weight", type=float, default=0.5)
+    parser.add_argument("--hint-warmup", type=int, default=32)
+    parser.add_argument("--hint-gradient-steps", type=int, default=2)
+    parser.add_argument(
+        "--hint-mode",
+        choices=("learned", "off"),
+        default="learned",
+        help="send learned Macro hints or disable hints entirely (default: learned)",
+    )
+    parser.add_argument(
+        "--train-q-head",
+        choices=("return", "win"),
+        default="return",
+        help="macro action head used during collection (default: return)",
+    )
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--gamma", type=float, default=DEFAULT_GAMMA)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -1890,6 +1913,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--hint-epsilon must be in [0, 1]")
     if not math.isfinite(args.hint_clear_weight) or args.hint_clear_weight < 0.0:
         raise OnlineQError("--hint-clear-weight must be finite and non-negative")
+    if args.hint_warmup < 1:
+        raise OnlineQError("--hint-warmup must be at least 1")
+    if args.hint_gradient_steps < 1:
+        raise OnlineQError("--hint-gradient-steps must be at least 1")
     if not math.isfinite(args.hint_loss_weight) or args.hint_loss_weight < 0.0:
         raise OnlineQError("--hint-loss-weight must be finite and non-negative")
     if not 0.0 <= args.shop_replay_fraction <= 1.0:
@@ -2253,12 +2280,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             trigger=trigger,
             q_head=args.eval_q_head,
             skip_min_ante=args.skip_min_ante,
-            hint_builder=lambda _seed, rng: make_hint_selector(
-                model=model,
-                device=device,
-                epsilon=0.0,
-                clear_weight=args.hint_clear_weight,
-                rng=rng,
+            hint_builder=(
+                None
+                if args.hint_mode == "off"
+                else lambda _seed, rng: make_hint_selector(
+                    model=model,
+                    device=device,
+                    epsilon=0.0,
+                    clear_weight=args.hint_clear_weight,
+                    rng=rng,
+                )
             ),
         )
         eval_history.append(evaluation)
@@ -2299,12 +2330,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             trigger="fixture_final",
             q_head=args.eval_q_head,
             skip_min_ante=args.skip_min_ante,
-            hint_builder=lambda _seed, rng: make_hint_selector(
-                model=model,
-                device=device,
-                epsilon=0.0,
-                clear_weight=args.hint_clear_weight,
-                rng=rng,
+            hint_builder=(
+                None
+                if args.hint_mode == "off"
+                else lambda _seed, rng: make_hint_selector(
+                    model=model,
+                    device=device,
+                    epsilon=0.0,
+                    clear_weight=args.hint_clear_weight,
+                    rng=rng,
+                )
             ),
             fixtures=eval_fixtures,
             fixture_ratio=1.0,
@@ -2340,6 +2375,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             blind_explore=args.blind_explore,
             count_bonus=args.count_bonus,
             skip_min_ante=args.skip_min_ante,
+            q_head=args.train_q_head,
         )
         batch_start = time.perf_counter()
         results = collect_batch(
@@ -2359,12 +2395,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             episode_timeout=args.episode_timeout,
             fixtures=fixtures,
             fixture_ratio=args.fixture_ratio,
-            hint_builder=lambda _seed, rng: make_hint_selector(
-                model=model,
-                device=device,
-                epsilon=args.hint_epsilon,
-                clear_weight=args.hint_clear_weight,
-                rng=rng,
+            hint_builder=(
+                None
+                if args.hint_mode == "off"
+                else lambda _seed, rng: make_hint_selector(
+                    model=model,
+                    device=device,
+                    epsilon=args.hint_epsilon,
+                    clear_weight=args.hint_clear_weight,
+                    rng=rng,
+                    force_random=len(hint_replay) < args.hint_warmup,
+                )
             ),
         )
         batch_metrics: list[dict[str, float]] = []
@@ -2422,13 +2463,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                         if training_steps % args.target_update == 0:
                             learner.sync_target()
 
-            if len(hint_replay) >= args.warmup and episode.hint_samples:
-                hint_metrics = learner.train_hint_step(
-                    hint_replay.sample(args.batch_size, replay_rng),
-                    weight=args.hint_loss_weight,
-                    clear_weight=args.hint_clear_weight,
-                )
-                hint_steps += 1
+            if len(hint_replay) >= args.hint_warmup and episode.hint_samples:
+                hint_metrics = None
+                for _ in range(args.hint_gradient_steps):
+                    hint_metrics = learner.train_hint_step(
+                        hint_replay.sample(args.batch_size, replay_rng),
+                        weight=args.hint_loss_weight,
+                        clear_weight=args.hint_clear_weight,
+                    )
+                    hint_steps += 1
             else:
                 hint_metrics = None
 
