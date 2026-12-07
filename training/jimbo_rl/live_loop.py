@@ -17,7 +17,7 @@ Run from ``training/``::
     python -m jimbo_rl.live_loop \
       --policy q \
       --q-head return \
-      --checkpoint ../datasets/runs/online_q_return_t5_5k/best.pt \
+      --checkpoint ../datasets/runs/online_q_return_v2/best.pt \
       --host 127.0.0.1 --port 12346 --device cuda
 
     python -m jimbo_rl.live_loop \

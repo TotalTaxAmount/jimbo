@@ -579,7 +579,7 @@ python -m jimbo_rl.online_q \
   --checkpoint ../datasets/runs/value_rl_t5_5k/best.pt \
   --config ../datasets/m3/bench.yaml \
   --env-bin ../target/release/jimbo-env \
-  --output-dir ../datasets/runs/online_q_return_t5_5k \
+  --output-dir ../datasets/runs/online_q_return_v2 \
   --episodes 1000 --seed 50000 --ante-cap 8 \
   --episode-workers 4 --episode-timeout 600 \
   --offline-q-corpus ../datasets/m3/t5_5k_mixed_corpus \
@@ -618,7 +618,7 @@ cd training
 python -m jimbo_rl.live_loop \
   --policy q \
   --q-head return \
-  --checkpoint ../datasets/runs/online_q_return_t5_5k/best.pt \
+  --checkpoint ../datasets/runs/online_q_return_v2/best.pt \
   --host 127.0.0.1 --port 12346 --device cuda
 
 python -m jimbo_rl.live_loop \
