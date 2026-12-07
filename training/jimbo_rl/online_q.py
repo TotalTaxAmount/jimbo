@@ -272,12 +272,17 @@ class CollectedEpisode:
 class HintChoice:
     index: int
     observation: EntityTokens
+    ante: int = 1
+    blind: str | None = None
 
 
 @dataclass(frozen=True)
 class HintSample:
     observation: EntityTokens
     hint_index: int
+    blind_clear: bool | None = None
+    blind_ante: int = 1
+    blind_name: str | None = None
     win_target: bool | None = None
 
     def __post_init__(self) -> None:
@@ -285,6 +290,8 @@ class HintSample:
             raise ValueError(f"invalid hint index {self.hint_index!r}")
         if not 0 <= self.hint_index < HINT_COUNT:
             raise ValueError(f"hint index {self.hint_index} out of range")
+        if self.blind_clear is not None and not isinstance(self.blind_clear, bool):
+            raise ValueError("blind_clear must be a bool or None")
 
 
 def _as_int(value: Any, default: int) -> int:
@@ -362,6 +369,7 @@ def collect_episode(
     pending: _PendingTransition | None = None
     transitions: list[Transition] = []
     hint_samples: list[HintSample] = []
+    active_hint_index: int | None = None
     reward_state = _EpisodeReward(reward_config)
 
     def record(transition: Transition) -> None:
@@ -370,6 +378,7 @@ def collect_episode(
     def choose_intent(
         decision: Mapping[str, Any],
     ) -> Mapping[str, Any] | str | None:
+        nonlocal active_hint_index
         if hint_selector is None:
             return None
         choice = hint_selector(decision)
@@ -379,12 +388,15 @@ def collect_episode(
             HintSample(
                 observation=choice.observation,
                 hint_index=choice.index,
+                blind_ante=choice.ante,
+                blind_name=choice.blind,
             )
         )
+        active_hint_index = len(hint_samples) - 1
         return hint_payload(choice.index)
 
     def choose(decision: Mapping[str, Any]) -> int:
-        nonlocal pending
+        nonlocal pending, active_hint_index
 
         legal = _legal_actions(decision)
         positions = tuple(_legal_positions(decision, len(legal)))
@@ -395,6 +407,20 @@ def collect_episode(
         tokens = tokenize_observation(observation, vocab)
         rows = tuple(encode_action(entry) for entry in legal)
         mask = _legal_mask(len(legal), positions)
+
+        if active_hint_index is not None:
+            sample = hint_samples[active_hint_index]
+            current_blind = observation.get("blind")
+            same_blind = (
+                metrics.stage == "blind"
+                and metrics.ante == sample.blind_ante
+                and (sample.blind_name is None or current_blind == sample.blind_name)
+            )
+            if not same_blind:
+                hint_samples[active_hint_index] = replace(
+                    sample, blind_clear=True
+                )
+                active_hint_index = None
 
         chosen = select_action(decision, tokens, rows, positions)
         if (
@@ -455,6 +481,12 @@ def collect_episode(
 
     win = bool(result["win"])
     final_ante = int(result["final_ante"])
+    if active_hint_index is not None:
+        sample = hint_samples[active_hint_index]
+        hint_samples[active_hint_index] = replace(
+            sample, blind_clear=bool(win)
+        )
+        active_hint_index = None
     if pending is not None:
         reward = reward_state.compute(
             pending.metrics,
@@ -660,14 +692,17 @@ def q_win_values(
     return [float(value) for value in values]
 
 
-def hint_win_scores(
+def hint_choice_scores(
     model: EntityTransformer,
     observation: EntityTokens,
     *,
     device: torch.device,
+    clear_weight: float,
 ) -> list[float]:
-    """Return the state-level q_hint_win scores for every preset."""
+    """Return win probability plus a low-weight blind-clear auxiliary."""
 
+    if not math.isfinite(clear_weight) or clear_weight < 0.0:
+        raise ValueError("clear_weight must be finite and non-negative")
     tensors = entity_batch_to_tensors(
         collate_entity_tokens([observation]), device=device
     )
@@ -676,11 +711,14 @@ def hint_win_scores(
     try:
         with torch.no_grad():
             output = model(**tensors)
+            win = torch.sigmoid(output.hint_win_logits[0])
+            clear = torch.sigmoid(output.hint_clear_logits[0])
+            combined = win + clear_weight * clear
     finally:
         model.train(was_training)
-    values = output.hint_win_logits[0].detach().cpu().tolist()
+    values = combined.detach().cpu().tolist()
     if not isinstance(values, list) or len(values) != HINT_COUNT:
-        raise OnlineQError("hint_win head returned an unexpected shape")
+        raise OnlineQError("hint heads returned an unexpected shape")
     return [float(value) for value in values]
 
 
@@ -810,6 +848,7 @@ def make_hint_selector(
     model: EntityTransformer,
     device: torch.device,
     epsilon: float,
+    clear_weight: float,
     rng: random.Random,
 ) -> Callable[[Mapping[str, Any]], HintChoice | None]:
     """Build one episode's q_hint selector (blind decisions only)."""
@@ -822,12 +861,20 @@ def make_hint_selector(
         if not isinstance(observation, Mapping):
             raise EpisodeFailure("blind decision observation is not an object")
         tokens = tokenize_observation(observation, model.entity_vocab)
-        scores = hint_win_scores(model, tokens, device=device)
+        scores = hint_choice_scores(
+            model, tokens, device=device, clear_weight=clear_weight
+        )
         if epsilon > 0.0 and rng.random() < epsilon:
             index = rng.randrange(HINT_COUNT)
         else:
             index = max(range(HINT_COUNT), key=lambda item: scores[item])
-        return HintChoice(index=index, observation=tokens)
+        blind = observation.get("blind")
+        return HintChoice(
+            index=index,
+            observation=tokens,
+            ante=_as_int(observation.get("ante"), 1),
+            blind=blind if isinstance(blind, str) else None,
+        )
 
     return select
 
@@ -975,6 +1022,7 @@ def _head_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
         model.q_depth_head,
         model.q_return_head,
         model.hint_win_head,
+        model.hint_clear_head,
     ):
         result.extend(module.parameters())
     return result
@@ -1060,10 +1108,16 @@ class QLearner:
         self.target_model.load_state_dict(self.model.state_dict())
 
     def train_hint_step(
-        self, samples: Sequence[HintSample], *, weight: float = 1.0
+        self,
+        samples: Sequence[HintSample],
+        *,
+        weight: float = 1.0,
+        clear_weight: float = 0.25,
     ) -> dict[str, float]:
         if not samples:
             raise ValueError("cannot train on an empty hint batch")
+        if not math.isfinite(clear_weight) or clear_weight < 0.0:
+            raise ValueError("clear_weight must be finite and non-negative")
         state_tensors = entity_batch_to_tensors(
             collate_entity_tokens([sample.observation for sample in samples]),
             device=self.device,
@@ -1078,12 +1132,26 @@ class QLearner:
             dtype=torch.float32,
             device=self.device,
         )
+        clear_targets = torch.tensor(
+            [
+                bool(sample.blind_clear)
+                for sample in samples
+                if sample.blind_clear is not None
+            ],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        clear_indices = [
+            index
+            for index, sample in enumerate(samples)
+            if sample.blind_clear is not None
+        ]
         self.model.eval()
         output = self.model(**state_tensors)
         logits = output.hint_win_logits.gather(
             1, chosen.unsqueeze(1)
         ).squeeze(1)
-        loss = F.binary_cross_entropy_with_logits(
+        win_loss = F.binary_cross_entropy_with_logits(
             logits,
             targets,
             pos_weight=torch.tensor(
@@ -1092,6 +1160,18 @@ class QLearner:
                 device=self.device,
             ),
         )
+        clear_loss = logits.new_zeros(())
+        if clear_indices:
+            clear_rows = torch.tensor(
+                clear_indices, dtype=torch.long, device=self.device
+            )
+            clear_logits = output.hint_clear_logits.gather(
+                1, chosen[clear_rows].unsqueeze(1)
+            ).squeeze(1)
+            clear_loss = F.binary_cross_entropy_with_logits(
+                clear_logits, clear_targets
+            )
+        loss = win_loss + clear_weight * clear_loss
         self.optimizer.zero_grad(set_to_none=True)
         (weight * loss).backward()
         if self.gradient_clip > 0.0:
@@ -1103,6 +1183,8 @@ class QLearner:
         self.optimizer.zero_grad(set_to_none=True)
         return {
             "hint_loss": float(loss.detach()),
+            "hint_win_loss": float(win_loss.detach()),
+            "hint_clear_loss": float(clear_loss.detach()),
             "hint_mean": float(torch.sigmoid(logits.detach()).mean()),
         }
 
@@ -1706,6 +1788,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shop-replay-fraction", type=float, default=0.35)
     parser.add_argument("--hint-replay-capacity", type=int, default=50_000)
     parser.add_argument("--hint-epsilon", type=float, default=0.2)
+    parser.add_argument("--hint-clear-weight", type=float, default=0.25)
     parser.add_argument("--hint-loss-weight", type=float, default=0.5)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--gamma", type=float, default=DEFAULT_GAMMA)
@@ -1805,6 +1888,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--hint-replay-capacity must be positive")
     if not 0.0 <= args.hint_epsilon <= 1.0:
         raise OnlineQError("--hint-epsilon must be in [0, 1]")
+    if not math.isfinite(args.hint_clear_weight) or args.hint_clear_weight < 0.0:
+        raise OnlineQError("--hint-clear-weight must be finite and non-negative")
     if not math.isfinite(args.hint_loss_weight) or args.hint_loss_weight < 0.0:
         raise OnlineQError("--hint-loss-weight must be finite and non-negative")
     if not 0.0 <= args.shop_replay_fraction <= 1.0:
@@ -2172,6 +2257,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 model=model,
                 device=device,
                 epsilon=0.0,
+                clear_weight=args.hint_clear_weight,
                 rng=rng,
             ),
         )
@@ -2217,6 +2303,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 model=model,
                 device=device,
                 epsilon=0.0,
+                clear_weight=args.hint_clear_weight,
                 rng=rng,
             ),
             fixtures=eval_fixtures,
@@ -2276,6 +2363,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 model=model,
                 device=device,
                 epsilon=args.hint_epsilon,
+                clear_weight=args.hint_clear_weight,
                 rng=rng,
             ),
         )
@@ -2338,6 +2426,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 hint_metrics = learner.train_hint_step(
                     hint_replay.sample(args.batch_size, replay_rng),
                     weight=args.hint_loss_weight,
+                    clear_weight=args.hint_clear_weight,
                 )
                 hint_steps += 1
             else:
@@ -2368,6 +2457,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 row["q_return_loss"] = batch_metrics[-1]["q_return_loss"]
             if hint_metrics is not None:
                 row["hint_loss"] = hint_metrics["hint_loss"]
+                row["hint_win_loss"] = hint_metrics["hint_win_loss"]
+                row["hint_clear_loss"] = hint_metrics["hint_clear_loss"]
                 row["hint_mean"] = hint_metrics["hint_mean"]
             with metrics_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, sort_keys=True) + "\n")

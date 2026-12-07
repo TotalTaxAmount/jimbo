@@ -194,6 +194,7 @@ class EntityTransformerOutput:
     q_depth_logits: Tensor  # [B, A, depth_bins]
     q_return: Tensor  # [B, A] discounted shaped return
     hint_win_logits: Tensor  # [B, hint_count]
+    hint_clear_logits: Tensor  # [B, hint_count]
 
 
 @dataclass(frozen=True)
@@ -383,6 +384,11 @@ class EntityTransformer(nn.Module):
         )
         nn.init.normal_(self.hint_win_head.weight, std=0.02)
         nn.init.zeros_(self.hint_win_head.bias)
+        self.hint_clear_head = nn.Linear(
+            self.config.d_model, self.config.hint_count
+        )
+        nn.init.normal_(self.hint_clear_head.weight, std=0.02)
+        nn.init.zeros_(self.hint_clear_head.bias)
 
         self.register_buffer(
             "ante_values",
@@ -667,6 +673,7 @@ class EntityTransformer(nn.Module):
         win_logits = self.value_win_head(cls_output).squeeze(-1)
         depth_logits = self.value_depth_head(cls_output)
         hint_win_logits = self.hint_win_head(cls_output)
+        hint_clear_logits = self.hint_clear_head(cls_output)
 
         if action_count == 0:
             q_win_logits = win_logits.new_zeros((batch_size, 0))
@@ -690,6 +697,7 @@ class EntityTransformer(nn.Module):
             q_depth_logits=q_depth_logits,
             q_return=q_return,
             hint_win_logits=hint_win_logits,
+            hint_clear_logits=hint_clear_logits,
         )
 
     def win_probability(self, win_logits: Tensor) -> Tensor:
@@ -791,6 +799,8 @@ def load_checkpoint(
         "q_return_head.bias",
         "hint_win_head.weight",
         "hint_win_head.bias",
+        "hint_clear_head.weight",
+        "hint_clear_head.bias",
     }
     unexpected = [key for key in unexpected]
     missing = [key for key in missing if key not in allowed_missing]

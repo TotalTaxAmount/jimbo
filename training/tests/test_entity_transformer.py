@@ -148,8 +148,10 @@ class EntityTransformerTests(unittest.TestCase):
             empty = model(**self.tensors)
         self.assertEqual(output.q_return.shape, (batch_size, action_count))
         self.assertEqual(output.hint_win_logits.shape, (batch_size, 12))
+        self.assertEqual(output.hint_clear_logits.shape, (batch_size, 12))
         self.assertEqual(empty.q_return.shape, (batch_size, 0))
         self.assertEqual(empty.hint_win_logits.shape, (batch_size, 12))
+        self.assertEqual(empty.hint_clear_logits.shape, (batch_size, 12))
         self.assertTrue(bool(torch.isfinite(output.q_return).all()))
 
     def test_action_padding_invariance(self) -> None:

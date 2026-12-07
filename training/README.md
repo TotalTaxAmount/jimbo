@@ -552,10 +552,12 @@ no chosen-action policy loss are used.
 A state-level `q_hint_win` head selects Macro→Micro `BlindIntent` hints at each
 blind decision: Clear, ConserveDiscards, Farm, Dig, SetupPlay1/Discard1, and
 generic CardBias variants (Face, MajoritySuit, ConnectedRanks, Pairs, Enhanced,
-HighRank). External `jimbo-env` runs never read the teacher `blind_intent`;
-Micro applies only the learned hint and falls back to Clear when it is invalid.
-Hints are currently re-evaluated at blind/macro boundaries; per-Micro refresh is
-a later option.
+HighRank). A low-weight `q_hint_clear` auxiliary is trained on whether the
+blind cleared, so hints get a dense signal before the first full-run wins.
+Selection uses `p_win + hint_clear_weight * p_clear`. External `jimbo-env` runs
+never read the teacher `blind_intent`; Micro applies only the learned hint and
+falls back to Clear when it is invalid. Hints are currently re-evaluated at
+blind/macro boundaries; per-Micro refresh is a later option.
 
 The shaped reward is:
 
@@ -604,6 +606,7 @@ python -m jimbo_rl.online_q \
   --epsilon-start 0.30 --epsilon-end 0.05 \
   --epsilon-decay-decisions 20000 \
   --hint-epsilon 0.2 --hint-loss-weight 0.5 \
+  --hint-clear-weight 0.25 \
   --hint-replay-capacity 50000 \
   --shop-explore 0.15 --blind-explore 0.10 --count-bonus 0.1 \
   --eval-seed-start 4000 --eval-seed-count 20 --eval-every 100 \
