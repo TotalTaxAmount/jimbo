@@ -64,6 +64,7 @@ from .closed_loop import (
     _make_value_selector,
     _resolve_input_path,
     aggregate_episodes,
+    percentile,
     run_episode,
 )
 from .entities import (
@@ -288,7 +289,7 @@ def collect_value_episode(
     device: torch.device,
     env_bin: Path,
     config: Path,
-    seed: int,
+    seed: int | None,
     ante_cap: int,
     max_steps: int | None,
     deck: str,
@@ -297,8 +298,13 @@ def collect_value_episode(
     explore_epsilon: float,
     rng: random.Random,
     episode_timeout: float | None = None,
+    fixture: Path | None = None,
 ) -> EpisodeCollection:
-    """Run one value-lookahead episode and capture every visited macro state."""
+    """Run one value-lookahead episode and capture every visited macro state.
+
+    A fixture starts from a saved deep state and ignores ``seed``/setup; a
+    normal episode starts from ``seed`` at ante 1.
+    """
 
     selector = _make_value_selector(
         model,
@@ -326,7 +332,7 @@ def collect_value_episode(
         seed=seed,
         ante_cap=ante_cap,
         max_steps=max_steps,
-        fixture=None,
+        fixture=fixture,
         deck=deck,
         stake=stake,
         select_action=choose,
@@ -357,6 +363,8 @@ def collect_value_batch(
     explore_epsilon: float,
     workers: int,
     episode_timeout: float | None = None,
+    fixtures: Sequence[Path] | None = None,
+    fixture_ratio: float = 0.0,
     collector: EpisodeCollector = collect_value_episode,
 ) -> list[tuple[int, int, EpisodeCollection | None, Exception | None]]:
     """Collect ``count`` independent episodes, optionally in parallel.
@@ -371,11 +379,19 @@ def collect_value_batch(
         raise ValueError("episode batch count must be positive")
     if workers < 1:
         raise ValueError("episode workers must be positive")
+    if not 0.0 <= fixture_ratio <= 1.0:
+        raise ValueError("fixture ratio must be in [0, 1]")
+    fixture_list = tuple(fixtures) if fixtures else ()
 
     def collect_one(
         index: int,
     ) -> tuple[int, int, EpisodeCollection | None, Exception | None]:
-        seed = seed_base + index
+        seed: int | None = seed_base + index
+        rng = random.Random(seed)
+        fixture: Path | None = None
+        if fixture_list and fixture_ratio > 0.0 and rng.random() < fixture_ratio:
+            fixture = rng.choice(fixture_list)
+            seed = None
         try:
             collection = collector(
                 model=model,
@@ -390,12 +406,19 @@ def collect_value_batch(
                 stake=stake,
                 risk_epsilon=risk_epsilon,
                 explore_epsilon=explore_epsilon,
-                rng=random.Random(seed),
+                rng=rng,
                 episode_timeout=episode_timeout,
+                fixture=fixture,
             )
-            return index, seed, collection, None
+            recorded_seed = int(
+                collection.result.get(
+                    "seed",
+                    seed if seed is not None else index,
+                )
+            )
+            return index, recorded_seed, collection, None
         except Exception as error:  # noqa: BLE001 - per-episode failure
-            return index, seed, None, error
+            return index, seed if seed is not None else index, None, error
 
     indices = list(range(start_episode, start_episode + count))
     if workers == 1 or count == 1:
@@ -732,24 +755,43 @@ def evaluate_value_policy(
 
     summary = aggregate_episodes(episodes)
     wins = int(summary["wins"])
-    mean_ante = summary["final_ante"]["mean"]
+    attempts = len(seeds)
+    completed_antes = [
+        int(episode["final_ante"]) for episode in episodes
+    ]
+    # A timeout is a failed episode. Count it as an ante-1 loss for selection
+    # rather than invalidating the entire evaluation.
+    ante_values = completed_antes + [1] * len(failures)
+    mean_ante = (
+        sum(ante_values) / len(ante_values) if ante_values else None
+    )
+    end_reasons = dict(summary["end_reasons"])
+    if failures:
+        end_reasons["timeout"] = len(failures)
     entry = {
         "episode": completed_episodes,
         "trigger": trigger,
         "seeds": [int(seed) for seed in seeds],
-        "episodes": int(summary["episodes"]),
+        "episodes": attempts,
+        "completed": int(summary["episodes"]),
         "wins": wins,
-        "losses": int(summary["episodes"]) - wins,
-        "win_rate": summary["win_rate"],
+        "losses": attempts - wins,
+        "win_rate": wins / attempts if attempts else None,
         "mean_final_ante": mean_ante,
-        "median_final_ante": summary["final_ante"]["median"],
-        "p90_final_ante": summary["final_ante"]["p90"],
-        "max_final_ante": summary["final_ante"]["max"],
+        "median_final_ante": (
+            float(statistics.median(ante_values)) if ante_values else None
+        ),
+        "p90_final_ante": (
+            percentile([float(value) for value in ante_values], 90.0)
+            if ante_values
+            else None
+        ),
+        "max_final_ante": max(ante_values) if ante_values else None,
         "mean_steps": summary["mean_steps"],
-        "end_reasons": summary["end_reasons"],
+        "end_reasons": end_reasons,
         "failures": len(failures),
         "failure_examples": failures,
-        "valid": bool(episodes) and not failures,
+        "valid": bool(episodes),
     }
     return entry
 
@@ -857,6 +899,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "wall-clock seconds per environment episode before it is killed "
             "and counted as a failure; 0 disables (default: 600)"
+        ),
+    )
+    parser.add_argument(
+        "--fixture-dir",
+        type=Path,
+        default=None,
+        help=(
+            "directory of saved RunFixture JSON files for deep-start episodes "
+            "(for example tests/fixtures)"
+        ),
+    )
+    parser.add_argument(
+        "--fixture-ratio",
+        type=float,
+        default=0.0,
+        help=(
+            "probability that an episode starts from a random fixture instead "
+            "of a seed (default: 0.0)"
         ),
     )
     parser.add_argument(
@@ -1012,6 +1072,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueRLError("--env-threads must be non-negative")
     if not math.isfinite(args.episode_timeout) or args.episode_timeout < 0.0:
         raise ValueRLError("--episode-timeout must be non-negative and finite")
+    if not 0.0 <= args.fixture_ratio <= 1.0:
+        raise ValueRLError("--fixture-ratio must be in [0, 1]")
+    if args.fixture_dir is not None and args.fixture_ratio <= 0.0:
+        raise ValueRLError("--fixture-dir requires --fixture-ratio > 0")
     if args.eval_seed_count < 0:
         raise ValueRLError("--eval-seed-count must be non-negative")
     if args.eval_every < 1:
@@ -1158,6 +1222,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         os.environ["RAYON_NUM_THREADS"] = str(env_threads)
     args.env_threads = env_threads
     episode_timeout = args.episode_timeout if args.episode_timeout > 0 else None
+    fixtures: list[Path] = []
+    if args.fixture_dir is not None:
+        fixture_dir = _resolve_input_path(args.fixture_dir)
+        if not fixture_dir.is_dir():
+            raise ValueRLError(f"fixture directory not found: {fixture_dir}")
+        fixtures = sorted(fixture_dir.glob("*.json"))
+        if not fixtures:
+            raise ValueRLError(f"no *.json fixtures in {fixture_dir}")
     checkpoint_path = output_dir / "checkpoint.pt"
     best_path = output_dir / "best.pt"
     metrics_path = output_dir / "metrics.jsonl"
@@ -1316,6 +1388,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             explore_epsilon=args.explore_epsilon,
             workers=args.episode_workers,
             episode_timeout=episode_timeout,
+            fixtures=fixtures,
+            fixture_ratio=args.fixture_ratio,
         )
 
         pending_rows: list[

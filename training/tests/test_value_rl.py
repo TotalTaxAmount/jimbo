@@ -191,6 +191,46 @@ class ValueRLTests(unittest.TestCase):
         self.assertEqual(entry["wins"], 0)
         self.assertAlmostEqual(entry["mean_final_ante"], 2.0)
 
+    def test_fixture_batch_uses_deep_start(self) -> None:
+        seen: list[tuple[Path | None, int | None]] = []
+
+        def fake_collector(**kwargs) -> EpisodeCollection:
+            seen.append((kwargs["fixture"], kwargs["seed"]))
+            return EpisodeCollection(
+                result={
+                    "seed": 777,
+                    "win": True,
+                    "final_ante": 8,
+                    "end_reason": "win",
+                    "steps": 10,
+                },
+                states=(),
+            )
+
+        results = collect_value_batch(
+            model=object(),
+            vocab=object(),
+            device=torch.device("cpu"),
+            env_bin=Path("jimbo-env"),
+            config=Path("bench.yaml"),
+            start_episode=0,
+            count=3,
+            seed_base=30000,
+            ante_cap=8,
+            max_steps=None,
+            deck="Red",
+            stake="White",
+            risk_epsilon=0.05,
+            explore_epsilon=0.0,
+            workers=1,
+            fixtures=[Path("ante8_win.json")],
+            fixture_ratio=1.0,
+            collector=fake_collector,
+        )
+        self.assertTrue(all(fixture is not None for fixture, _ in seen))
+        self.assertTrue(all(seed is None for _, seed in seen))
+        self.assertEqual([item[1] for item in results], [777, 777, 777])
+
     def test_run_episode_timeout_kills_hung_env(self) -> None:
         script = r'''#!/usr/bin/env python3
 import json
@@ -238,6 +278,48 @@ time.sleep(60)
                     episode_timeout=0.5,
                 )
         self.assertIn("timed out", str(raised.exception))
+
+    def test_eval_counts_timeouts_as_ante_one_losses(self) -> None:
+        result = {
+            "win": False,
+            "final_ante": 2,
+            "end_reason": "lose",
+            "steps": 1,
+        }
+        with (
+            mock.patch(
+                "jimbo_rl.value_rl._make_value_selector",
+                return_value=lambda decision, probe: 0,
+            ),
+            mock.patch(
+                "jimbo_rl.value_rl.run_episode",
+                side_effect=[result, EpisodeFailure("timed out")],
+            ),
+        ):
+            entry = evaluate_value_policy(
+                model=torch.nn.Module(),
+                vocab=object(),
+                device=torch.device("cpu"),
+                env_bin=Path("jimbo-env"),
+                config=Path("bench.yaml"),
+                seeds=[1, 2],
+                ante_cap=8,
+                max_steps=None,
+                deck="Red",
+                stake="White",
+                risk_epsilon=0.05,
+                completed_episodes=0,
+                trigger="periodic",
+                workers=1,
+                log_every=0,
+            )
+        self.assertEqual(entry["episodes"], 2)
+        self.assertEqual(entry["completed"], 1)
+        self.assertEqual(entry["wins"], 0)
+        self.assertEqual(entry["failures"], 1)
+        self.assertAlmostEqual(entry["mean_final_ante"], 1.5)
+        self.assertEqual(entry["end_reasons"]["timeout"], 1)
+        self.assertTrue(entry["valid"])
 
     def test_train_step_and_frozen_trunk(self) -> None:
         build = load_runs([FIXTURE])
