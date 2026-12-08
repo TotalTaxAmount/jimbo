@@ -1833,6 +1833,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--q-win-weight", type=float, default=0.25)
     parser.add_argument("--q-depth-weight", type=float, default=0.1)
     parser.add_argument("--positive-class-weight", type=float, default=4.0)
+    parser.add_argument(
+        "--win-replay-extra",
+        type=int,
+        default=0,
+        help=(
+            "extra copies of winning-episode transitions and hint samples in "
+            "replay (0 keeps one copy)"
+        ),
+    )
     parser.add_argument("--ante-reward", type=float, default=2.0)
     parser.add_argument("--blind-reward", type=float, default=0.25)
     parser.add_argument("--money-reward", type=float, default=0.02)
@@ -1917,6 +1926,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--hint-warmup must be at least 1")
     if args.hint_gradient_steps < 1:
         raise OnlineQError("--hint-gradient-steps must be at least 1")
+    if args.win_replay_extra < 0:
+        raise OnlineQError("--win-replay-extra must be non-negative")
     if not math.isfinite(args.hint_loss_weight) or args.hint_loss_weight < 0.0:
         raise OnlineQError("--hint-loss-weight must be finite and non-negative")
     if not 0.0 <= args.shop_replay_fraction <= 1.0:
@@ -2452,6 +2463,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if start_ante is not None:
                     fixture_gains.append(max(0, final_ante - start_ante))
             episodes_run += 1
+            if won and args.win_replay_extra > 0:
+                replay.add_many(transitions * args.win_replay_extra)
+                hint_replay.add_many(
+                    episode.hint_samples * args.win_replay_extra
+                )
 
             for transition in transitions:
                 decisions += 1
@@ -2492,6 +2508,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "epsilon": epsilon,
                 "replay": len(replay),
                 "training_steps": training_steps,
+                "win_replay_extra": args.win_replay_extra,
                 "reward_sum": float(sum(transition.reward for transition in transitions)),
                 "action_counts": counts.snapshot(),
             }
