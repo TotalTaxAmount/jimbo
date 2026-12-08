@@ -1001,6 +1001,50 @@ def _validate_probes(
                     raise EpisodeFailure(
                         f"non-terminal probe {position} must not set {key}"
                     )
+            legal = entry.get("legal_actions")
+            if legal is not None:
+                if (
+                    not isinstance(legal, Sequence)
+                    or isinstance(legal, (str, bytes, bytearray))
+                ):
+                    raise EpisodeFailure(
+                        f"non-terminal probe {position} legal_actions is not "
+                        "a list"
+                    )
+                for action_position, action in enumerate(legal):
+                    if not isinstance(action, Mapping):
+                        raise EpisodeFailure(
+                            f"non-terminal probe {position} legal action "
+                            f"{action_position} is not an object"
+                        )
+                    declared_action = action.get("index")
+                    if declared_action is not None and (
+                        isinstance(declared_action, bool)
+                        or not isinstance(declared_action, int)
+                        or declared_action != action_position
+                    ):
+                        raise EpisodeFailure(
+                            f"non-terminal probe {position} legal action "
+                            f"{action_position} declares index "
+                            f"{declared_action!r}"
+                        )
+                mask = entry.get("legal_mask")
+                if mask is not None:
+                    if (
+                        not isinstance(mask, Sequence)
+                        or isinstance(mask, (str, bytes, bytearray))
+                        or len(mask) != len(legal)
+                    ):
+                        raise EpisodeFailure(
+                            f"non-terminal probe {position} legal_mask does "
+                            "not match legal_actions"
+                        )
+                    for mask_position, value in enumerate(mask):
+                        if value not in (0, 1, True, False):
+                            raise EpisodeFailure(
+                                f"non-terminal probe {position} "
+                                f"legal_mask[{mask_position}] is not 0 or 1"
+                            )
 
         probes.append(dict(entry))
     return probes

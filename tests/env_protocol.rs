@@ -323,6 +323,14 @@ fn a_probe_of_all_legal_actions_predicts_each_next_state_without_consuming_the_d
         assert!(probe.get("win").is_some());
         assert!(probe.get("final_ante").is_some());
         assert!(probe.get("end_reason").is_some());
+        let legal = probe["legal_actions"]
+            .as_array()
+            .expect("probe legal actions");
+        let mask = probe["legal_mask"]
+            .as_array()
+            .expect("probe legal mask");
+        assert_eq!(mask.len(), legal.len());
+        assert!(mask.iter().all(|value| value == 1));
     }
 
     // SelectBlind enters the blind; the probe must run the same Micro loop and
@@ -406,19 +414,20 @@ fn a_probe_that_ends_the_run_reports_terminal_fields() {
             .into_iter()
             .filter(|probe| probe["done"] == true)
             .collect();
-        assert_eq!(
-            terminal.len(),
-            1,
-            "seed {seed} should produce exactly one terminal probe"
+        assert!(
+            !terminal.is_empty(),
+            "seed {seed} should produce at least one terminal probe"
         );
-        let probe = terminal[0];
-        assert_eq!(probe["action_index"], 0);
-        assert_eq!(probe["stage"], "end");
-        assert_eq!(probe["win"], win);
-        assert_eq!(probe["final_ante"], 1);
-        assert_eq!(probe["end_reason"], reason);
-        assert!(probe["observation"].is_null());
-        assert!(probe["micro_context"].is_null());
+        for probe in terminal {
+            assert_eq!(probe["action_index"], 0);
+            assert_eq!(probe["stage"], "end");
+            assert_eq!(probe["win"], win);
+            assert_eq!(probe["final_ante"], 1);
+            assert_eq!(probe["end_reason"], reason);
+            assert!(probe["observation"].is_null());
+            assert!(probe["micro_context"].is_null());
+            assert!(probe["legal_actions"].as_array().unwrap().is_empty());
+        }
     }
 
     fs::remove_dir_all(dir).ok();
@@ -655,16 +664,27 @@ fn blind_without_macro_actions_goes_straight_to_micro() {
         .iter()
         .filter(|message| message["type"] == "decision")
         .collect();
-    assert!(
-        decisions.iter().all(|message| message["stage"] != "blind"),
-        "this blind has no sellable Joker or usable consumable, so it emits no \
-         blind macro decision"
+    let blind_decisions: Vec<&Value> = decisions
+        .iter()
+        .copied()
+        .filter(|message| message["stage"] == "blind")
+        .collect();
+    assert_eq!(
+        blind_decisions.len(),
+        1,
+        "a blind with no sell/use still offers one ContinueBlind decision"
     );
+    let legal = blind_decisions[0]["legal_actions"]
+        .as_array()
+        .expect("legal actions");
+    assert_eq!(legal.len(), 1);
+    assert_eq!(legal[0]["key"], "continue_blind");
+    assert_eq!(blind_decisions[0]["step"], 0);
+    assert!(decisions.len() > 1, "Micro should advance past the blind");
+    assert_eq!(decisions[1]["stage"], "post_blind");
     assert!(
-        decisions
-            .iter()
-            .all(|message| message["step"].as_u64().unwrap_or(0) > 0),
-        "the starting blind is consumed internally before any decision is emitted"
+        decisions[1]["step"].as_u64().unwrap_or(0) > 0,
+        "Micro owns the blind after ContinueBlind"
     );
     let done = done(&messages);
     assert_eq!(done["end_reason"], "step_cap");

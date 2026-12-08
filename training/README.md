@@ -627,6 +627,54 @@ the replay buffer is not persisted. For live serving, pass
 `--policy q --q-head return` so the scalar Q-return head is used instead of the
 legacy `q_win` selector.
 
+### Probe-based q_win curriculum
+
+`--q-win-target probe-q` removes the Monte-Carlo outcome label from q_win.
+At every collected decision, `jimbo-env` probes every legal action. A probe
+that reaches a terminal win/loss contributes `1`/`0`; a step-cap probe is
+masked; a non-terminal probe contributes
+`max_a q_win_target(next_state, a)` over its next legal actions. The q_win loss
+then trains every legal action with a target mask instead of only the chosen
+action. `probe-v` uses the state value head `V_win(s')` instead and is kept as a
+cheaper comparison.
+
+Cap-4 curriculum from the cap-3 checkpoint (eval scores 9/50 at cap 4 before
+training):
+
+```sh
+cd training
+python -m jimbo_rl.online_q \
+  --checkpoint ../datasets/runs/online_q_cap3/best.pt \
+  --config ../datasets/m3/bench.yaml \
+  --env-bin ../target/release/jimbo-env \
+  --output-dir ../datasets/runs/online_q_cap4_probeq \
+  --episodes 600 --seed 72021 --ante-cap 4 \
+  --episode-workers 4 --episode-timeout 600 \
+  --fixture-ratio 0 \
+  --replay-capacity 200000 --batch-size 64 \
+  --gradient-steps 1 --target-update 1000 --gamma 0.99 \
+  --lr 1.5e-5 --encoder-lr 1.5e-5 \
+  --freeze-trunk-episodes 100 --train-scope-after last_block \
+  --epsilon-start 0.10 --epsilon-end 0.05 \
+  --epsilon-decay-decisions 40000 \
+  --skip-min-ante 9 --shop-explore 0.0 --blind-explore 0.0 \
+  --count-bonus 0.05 \
+  --train-q-head win --eval-q-head win \
+  --hint-mode off \
+  --q-win-target probe-q \
+  --q-win-weight 1.0 --q-return-weight 0.1 --q-depth-weight 0.15 \
+  --positive-class-weight 1.0 --win-replay-extra 0 \
+  --warmup 1000 --train-every 1 \
+  --eval-seed-start 4000 --eval-seed-count 50 --eval-every 100 \
+  --eval-workers 4 --money-reward 0 \
+  --device cuda
+```
+
+`metrics.jsonl` now records `q_win_target_mean`, `q_win_positive_rate`,
+`q_win_labels`, `q_win_prob_spread`, and `q_win_chosen_rank` alongside the
+losses. Cap wins are cap-relative; the final gate remains 100 fresh seeds at
+ante cap 8.
+
 ## Live serving
 
 `jimbo_rl.live_loop` serves a Q or value checkpoint against a live

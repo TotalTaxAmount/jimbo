@@ -6,7 +6,9 @@ use balatro_rs::{
 };
 use jimbo::engine::{
     MacroAction,
-    macros::{MacroObservation, MicroContext},
+    macros::{
+        MacroObservation, MicroContext, legal_action_records, legal_macro_actions, legal_mask,
+    },
     micro::{BlindIntent, Micro},
     run::{RunConfig, RunEnd},
 };
@@ -81,6 +83,16 @@ pub(crate) fn probe_action(
         ));
     }
 
+    // Mirror the external policy's artificial blind decision: a blind with no
+    // sale/consumable still offers `ContinueBlind` so the next state has at
+    // least one legal action for a probe-Q target.
+    let mut next_legal = legal_macro_actions(&simulated);
+    if next_legal.is_empty() && end.is_none() && matches!(simulated.stage, Stage::Blind(_)) {
+        next_legal.push(MacroAction::ContinueBlind);
+    }
+    let next_legal_records = legal_action_records(&next_legal);
+    let next_legal_mask = legal_mask(&next_legal);
+
     let observation = MacroObservation::from_game_with_context(&simulated, Some(&context));
     let stage = observation.stage.clone();
     let ante = observation.ante;
@@ -95,6 +107,8 @@ pub(crate) fn probe_action(
             "ante": ante,
             "observation": JsonValue::Null,
             "micro_context": JsonValue::Null,
+            "legal_actions": next_legal_records,
+            "legal_mask": next_legal_mask,
             "win": end == RunEnd::Win,
             "final_ante": simulated.ante_current.as_usize(),
             "end_reason": end_reason(end),
@@ -106,6 +120,8 @@ pub(crate) fn probe_action(
             "ante": ante,
             "observation": observation,
             "micro_context": micro_context,
+            "legal_actions": next_legal_records,
+            "legal_mask": next_legal_mask,
             "win": JsonValue::Null,
             "final_ante": JsonValue::Null,
             "end_reason": JsonValue::Null,

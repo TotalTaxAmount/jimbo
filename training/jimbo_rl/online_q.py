@@ -183,7 +183,10 @@ class Transition:
     stage: str | None = None
     seed: int | None = None
     win_target: bool | None = None
+    win_mask: bool = True
     final_ante: int | None = None
+    q_win_targets: tuple[float, ...] | None = None
+    q_win_target_mask: tuple[bool, ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.action_features:
@@ -221,6 +224,31 @@ class Transition:
                 or self.final_ante < 0
             ):
                 raise ValueError(f"invalid final ante {self.final_ante!r}")
+        if (self.q_win_targets is None) != (self.q_win_target_mask is None):
+            raise ValueError(
+                "q_win_targets and q_win_target_mask must be set together"
+            )
+        if self.q_win_targets is not None:
+            if len(self.q_win_targets) != len(self.action_features):
+                raise ValueError("q_win targets and action rows disagree")
+            if len(self.q_win_target_mask) != len(self.action_features):
+                raise ValueError("q_win target mask and action rows disagree")
+            for index, (target, valid) in enumerate(
+                zip(self.q_win_targets, self.q_win_target_mask)
+            ):
+                if not isinstance(valid, bool):
+                    raise ValueError(
+                        f"q_win target mask entry {index} is not a bool"
+                    )
+                if valid and not self.action_mask[index]:
+                    raise ValueError(
+                        f"q_win target entry {index} marks an illegal action"
+                    )
+                if not math.isfinite(target) or not 0.0 <= target <= 1.0:
+                    raise ValueError(
+                        f"q_win target entry {index} must be in [0, 1], "
+                        f"got {target!r}"
+                    )
 
 
 @dataclass(frozen=True)
@@ -233,6 +261,8 @@ class _PendingTransition:
     step: int | None
     stage: str | None
     seed: int | None
+    q_win_targets: tuple[float, ...] | None = None
+    q_win_target_mask: tuple[bool, ...] | None = None
 
     def finalize(
         self,
@@ -256,6 +286,8 @@ class _PendingTransition:
             step=self.step,
             stage=self.stage,
             seed=self.seed,
+            q_win_targets=self.q_win_targets,
+            q_win_target_mask=self.q_win_target_mask,
         )
 
 
@@ -340,6 +372,163 @@ def _legal_mask(count: int, positions: Sequence[int]) -> tuple[bool, ...]:
     return tuple(mask)
 
 
+ProbeWinScorer = Callable[
+    [Sequence[Mapping[str, Any]]],
+    tuple[tuple[float, ...], tuple[bool, ...]],
+]
+
+
+def _probe_legal_rows(
+    probe: Mapping[str, Any],
+) -> tuple[tuple[tuple[float, ...], ...], tuple[bool, ...]]:
+    legal = probe.get("legal_actions")
+    if (
+        not isinstance(legal, Sequence)
+        or isinstance(legal, (str, bytes, bytearray))
+        or not legal
+    ):
+        raise OnlineQError("probe-q needs a non-empty next legal_actions list")
+    for entry in legal:
+        if not isinstance(entry, Mapping):
+            raise OnlineQError("probe legal action is not an object")
+    mask = probe.get("legal_mask")
+    if mask is None:
+        positions = tuple(range(len(legal)))
+    else:
+        if (
+            not isinstance(mask, Sequence)
+            or isinstance(mask, (str, bytes, bytearray))
+            or len(mask) != len(legal)
+        ):
+            raise OnlineQError("probe legal_mask does not match legal_actions")
+        positions = tuple(
+            index for index, value in enumerate(mask) if bool(value)
+        )
+        if not positions:
+            raise OnlineQError("probe marks every next action illegal")
+    rows = tuple(encode_action(entry) for entry in legal)
+    action_mask = _legal_mask(len(rows), positions)
+    return rows, action_mask
+
+
+def score_probe_win_targets(
+    model: EntityTransformer,
+    probes: Sequence[Mapping[str, Any]],
+    *,
+    vocab: EntityVocab,
+    device: torch.device,
+    mode: str = "v",
+) -> tuple[tuple[float, ...], tuple[bool, ...]]:
+    """Turn one-step probes into per-action q_win targets.
+
+    A terminal win/loss scores ``1``/``0``. A probe that only hit the harness
+    step cap is masked out instead of being mislabeled as a loss.
+
+    ``mode="v"`` scores a non-terminal probe with the state win head
+    ``V_win(s')``. ``mode="q"`` scores it with ``max_a q_win_target(s', a)``
+    over the probe's next legal actions, which keeps the target on the same
+    cap-relative scale as q_win.
+    """
+
+    if mode not in ("v", "q"):
+        raise ValueError(f"unsupported probe target mode {mode!r}")
+    count = len(probes)
+    if count == 0:
+        return (), ()
+    targets = [0.0] * count
+    valid = [False] * count
+    live_positions: list[int] = []
+    live_observations: list[EntityTokens] = []
+    live_rows: list[tuple[tuple[float, ...], ...]] = []
+    live_masks: list[tuple[bool, ...]] = []
+
+    for position, probe in enumerate(probes):
+        done = probe.get("done")
+        if not isinstance(done, bool):
+            raise OnlineQError("probe entry has no boolean done field")
+        if done:
+            if probe.get("end_reason") == "step_cap":
+                continue
+            win = probe.get("win")
+            if not isinstance(win, bool):
+                raise OnlineQError("terminal probe has no boolean win field")
+            targets[position] = 1.0 if win else 0.0
+            valid[position] = True
+            continue
+
+        observation = probe.get("observation")
+        if not isinstance(observation, Mapping):
+            raise OnlineQError("non-terminal probe has no observation object")
+        live_positions.append(position)
+        live_observations.append(tokenize_observation(observation, vocab))
+        if mode == "q":
+            rows, action_mask = _probe_legal_rows(probe)
+            live_rows.append(rows)
+            live_masks.append(action_mask)
+
+    if live_observations:
+        tensors = entity_batch_to_tensors(
+            collate_entity_tokens(live_observations), device=device
+        )
+        was_training = model.training
+        model.eval()
+        try:
+            with torch.no_grad():
+                if mode == "v":
+                    output = model(**tensors)
+                    values = model.win_probability(output.win_logits)
+                else:
+                    actions, action_mask = _pad_action_features(
+                        live_rows, live_masks, device=device
+                    )
+                    output = model(
+                        **tensors,
+                        action_features=actions,
+                        action_mask=action_mask,
+                    )
+                    probabilities = torch.sigmoid(output.q_win_logits)
+                    values = probabilities.masked_fill(
+                        ~action_mask, -1.0
+                    ).max(dim=1).values
+            values = values.reshape(-1).detach().cpu().tolist()
+        finally:
+            model.train(was_training)
+        if len(values) != len(live_observations):
+            raise OnlineQError("value head returned an unexpected probe shape")
+        for position, value in zip(live_positions, values):
+            number = float(value)
+            if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+                raise OnlineQError(
+                    f"probe value target must be in [0, 1], got {number!r}"
+                )
+            targets[position] = number
+            valid[position] = True
+
+    return tuple(targets), tuple(valid)
+
+
+def make_probe_win_scorer(
+    model: EntityTransformer,
+    vocab: EntityVocab,
+    device: torch.device,
+    *,
+    mode: str = "v",
+) -> ProbeWinScorer:
+    """Build a thread-safe probe target scorer over one frozen model."""
+
+    lock = threading.Lock()
+
+    def score(
+        probes: Sequence[Mapping[str, Any]],
+    ) -> tuple[tuple[float, ...], tuple[bool, ...]]:
+        with lock:
+            return score_probe_win_targets(
+                model, probes, vocab=vocab, device=device, mode=mode
+            )
+
+    return score
+
+
 SelectAction = Callable[
     [Mapping[str, Any], EntityTokens, tuple[tuple[float, ...], ...], tuple[int, ...]],
     int,
@@ -363,8 +552,15 @@ def collect_episode(
     | None = None,
     episode_timeout: float | None = None,
     fixture: Path | None = None,
+    q_win_target_mode: str = "mc",
+    probe_win_scorer: ProbeWinScorer | None = None,
 ) -> CollectedEpisode:
     """Run one shaped-reward episode and capture every visited decision."""
+
+    if q_win_target_mode not in ("mc", "probe-v", "probe-q"):
+        raise ValueError(f"unsupported q_win target mode {q_win_target_mode!r}")
+    if q_win_target_mode != "mc" and probe_win_scorer is None:
+        raise ValueError("probe q_win targets need a probe win scorer")
 
     pending: _PendingTransition | None = None
     transitions: list[Transition] = []
@@ -395,7 +591,10 @@ def collect_episode(
         active_hint_index = len(hint_samples) - 1
         return hint_payload(choice.index)
 
-    def choose(decision: Mapping[str, Any]) -> int:
+    def choose(
+        decision: Mapping[str, Any],
+        probe: Callable[[Sequence[int]], Sequence[Mapping[str, Any]]] | None = None,
+    ) -> int:
         nonlocal pending, active_hint_index
 
         legal = _legal_actions(decision)
@@ -421,6 +620,39 @@ def collect_episode(
                     sample, blind_clear=True
                 )
                 active_hint_index = None
+
+        q_win_targets: tuple[float, ...] | None = None
+        q_win_target_mask: tuple[bool, ...] | None = None
+        if q_win_target_mode != "mc":
+            if probe is None:
+                raise EpisodeFailure(
+                    f"{q_win_target_mode} q_win targets need env probe support"
+                )
+            probes = probe(positions)
+            if len(probes) != len(positions):
+                raise EpisodeFailure(
+                    f"probe response has {len(probes)} entries for "
+                    f"{len(positions)} legal action(s)"
+                )
+            values, valid = probe_win_scorer(probes)
+            if len(values) != len(positions) or len(valid) != len(positions):
+                raise EpisodeFailure(  # pragma: no cover - scorer invariant
+                    "probe win scorer returned the wrong number of targets"
+                )
+            full_targets = [0.0] * len(rows)
+            full_mask = [False] * len(rows)
+            for slot, position in enumerate(positions):
+                entry = probes[slot]
+                declared = entry.get("action_index")
+                if declared != position:
+                    raise EpisodeFailure(
+                        f"probe {slot} declares action_index {declared!r}; "
+                        f"expected {position}"
+                    )
+                full_targets[position] = float(values[slot])
+                full_mask[position] = bool(valid[slot])
+            q_win_targets = tuple(full_targets)
+            q_win_target_mask = tuple(full_mask)
 
         chosen = select_action(decision, tokens, rows, positions)
         if (
@@ -461,6 +693,8 @@ def collect_episode(
             step=step if isinstance(step, int) and not isinstance(step, bool) else None,
             stage=stage if isinstance(stage, str) else metrics.stage,
             seed=seed,
+            q_win_targets=q_win_targets,
+            q_win_target_mask=q_win_target_mask,
         )
         return chosen
 
@@ -474,13 +708,14 @@ def collect_episode(
         deck=deck,
         stake=stake,
         select_action=choose,
-        supports_probes=False,
+        supports_probes=q_win_target_mode != "mc",
         select_intent=choose_intent,
         episode_timeout=episode_timeout,
     )
 
     win = bool(result["win"])
     final_ante = int(result["final_ante"])
+    win_mask = result.get("end_reason") != "step_cap"
     if active_hint_index is not None:
         sample = hint_samples[active_hint_index]
         hint_samples[active_hint_index] = replace(
@@ -506,7 +741,12 @@ def collect_episode(
         )
 
     completed = tuple(
-        replace(transition, win_target=win, final_ante=final_ante)
+        replace(
+            transition,
+            win_target=win,
+            win_mask=win_mask,
+            final_ante=final_ante,
+        )
         for transition in transitions
     )
     completed_hints = tuple(
@@ -544,6 +784,8 @@ def collect_batch(
         Callable[[Mapping[str, Any]], HintChoice | None],
     ]
     | None = None,
+    q_win_target_mode: str = "mc",
+    probe_win_scorer: ProbeWinScorer | None = None,
 ) -> list[tuple[int, int, CollectedEpisode | None, Exception | None]]:
     """Collect independent episodes, optionally in parallel."""
 
@@ -585,6 +827,8 @@ def collect_batch(
                 hint_selector=select_hint,
                 episode_timeout=episode_timeout,
                 fixture=fixture,
+                q_win_target_mode=q_win_target_mode,
+                probe_win_scorer=probe_win_scorer,
             )
             recorded_seed = int(
                 episode.result.get(
@@ -1300,15 +1544,80 @@ class QLearner:
             )
 
         q_return_loss = F.smooth_l1_loss(q_return_chosen, targets)
-        q_win_loss = F.binary_cross_entropy_with_logits(
-            q_win_chosen,
-            win_targets,
-            pos_weight=torch.tensor(
-                [self.positive_class_weight],
-                dtype=torch.float32,
-                device=self.device,
-            ),
-        )
+
+        probe_rows = [
+            index
+            for index, transition in enumerate(batch)
+            if transition.q_win_targets is not None
+        ]
+        mc_rows = [
+            index
+            for index, transition in enumerate(batch)
+            if transition.q_win_targets is None and transition.win_mask
+        ]
+        q_win_loss = q_win_chosen.new_zeros(())
+        q_win_label_count = 0
+        q_win_target_total = 0.0
+        q_win_positive_total = 0.0
+        if probe_rows:
+            probe_targets = torch.zeros_like(output.q_win_logits)
+            probe_mask = torch.zeros_like(
+                output.q_win_logits, dtype=torch.bool
+            )
+            for index in probe_rows:
+                transition = batch[index]
+                targets_row = transition.q_win_targets
+                mask_row = transition.q_win_target_mask
+                if targets_row is None or mask_row is None:  # pragma: no cover
+                    raise OnlineQError("probe transition is missing its targets")
+                count = len(targets_row)
+                probe_targets[index, :count] = torch.tensor(
+                    targets_row,
+                    dtype=probe_targets.dtype,
+                    device=self.device,
+                )
+                target_mask = torch.tensor(
+                    mask_row, dtype=torch.bool, device=self.device
+                )
+                probe_mask[index, :count] = (
+                    target_mask & current_mask[index, :count]
+                )
+            if probe_mask.any():
+                selected_targets = probe_targets[probe_mask]
+                selected_logits = output.q_win_logits[probe_mask]
+                probe_loss = F.binary_cross_entropy_with_logits(
+                    selected_logits, selected_targets
+                )
+                count = int(probe_mask.sum())
+                q_win_label_count += count
+                q_win_target_total += float(selected_targets.sum())
+                q_win_positive_total += float(
+                    (selected_targets >= 0.5).sum()
+                )
+                q_win_loss = q_win_loss + probe_loss * count
+        if mc_rows:
+            mc_index = torch.tensor(
+                mc_rows, dtype=torch.long, device=self.device
+            )
+            mc_loss = F.binary_cross_entropy_with_logits(
+                q_win_chosen[mc_index],
+                win_targets[mc_index],
+                pos_weight=torch.tensor(
+                    [self.positive_class_weight],
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+            )
+            count = len(mc_rows)
+            q_win_label_count += count
+            q_win_target_total += float(win_targets[mc_index].sum())
+            q_win_positive_total += float(
+                (win_targets[mc_index] >= 0.5).sum()
+            )
+            q_win_loss = q_win_loss + mc_loss * count
+        if q_win_label_count:
+            q_win_loss = q_win_loss / q_win_label_count
+
         q_depth_loss = F.cross_entropy(q_depth_chosen, depth_targets)
         loss = (
             self.q_return_weight * q_return_loss
@@ -1324,6 +1633,21 @@ class QLearner:
                 self.gradient_clip,
             )
         self.optimizer.step()
+        with torch.no_grad():
+            q_win_probs = torch.sigmoid(output.q_win_logits)
+            chosen_q_win_prob = q_win_probs.gather(
+                1, chosen.unsqueeze(1)
+            ).squeeze(1)
+            legal_max = q_win_probs.masked_fill(
+                ~current_mask, -1.0
+            ).max(dim=1).values
+            legal_min = q_win_probs.masked_fill(
+                ~current_mask, 2.0
+            ).min(dim=1).values
+            chosen_rank = (
+                (output.q_win_logits > q_win_chosen.unsqueeze(1))
+                & current_mask
+            ).sum(dim=1) + 1
         return {
             "loss": float(loss.detach()),
             "q_return_loss": float(q_return_loss.detach()),
@@ -1331,6 +1655,21 @@ class QLearner:
             "q_depth_loss": float(q_depth_loss.detach()),
             "target_mean": float(targets.detach().mean()),
             "q_mean": float(q_return_chosen.detach().mean()),
+            "q_win_prob": float(chosen_q_win_prob.mean()),
+            "q_win_prob_legal_mean": float(q_win_probs[current_mask].mean()),
+            "q_win_prob_spread": float((legal_max - legal_min).mean()),
+            "q_win_chosen_rank": float(chosen_rank.float().mean()),
+            "q_win_labels": float(q_win_label_count),
+            "q_win_target_mean": (
+                q_win_target_total / q_win_label_count
+                if q_win_label_count
+                else 0.0
+            ),
+            "q_win_positive_rate": (
+                q_win_positive_total / q_win_label_count
+                if q_win_label_count
+                else 0.0
+            ),
         }
 
 
@@ -1832,6 +2171,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--q-return-weight", type=float, default=1.0)
     parser.add_argument("--q-win-weight", type=float, default=0.25)
     parser.add_argument("--q-depth-weight", type=float, default=0.1)
+    parser.add_argument(
+        "--q-win-target",
+        choices=("mc", "probe-v", "probe-q"),
+        default="mc",
+        help=(
+            "q_win label source: 'mc' copies the episode outcome onto the "
+            "chosen action; 'probe-v' regresses every legal action on the "
+            "terminal result or V_win(next state); 'probe-q' uses "
+            "max q_win_target(next state, next legal action)"
+        ),
+    )
     parser.add_argument("--positive-class-weight", type=float, default=4.0)
     parser.add_argument(
         "--win-replay-extra",
@@ -2058,6 +2408,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     target_model.eval()
     for parameter in target_model.parameters():
         parameter.requires_grad_(False)
+    probe_win_scorer = (
+        make_probe_win_scorer(
+            target_model,
+            vocab,
+            device,
+            mode="v" if args.q_win_target == "probe-v" else "q",
+        )
+        if args.q_win_target != "mc"
+        else None
+    )
 
     head_parameters = _head_parameters(model)
     trunk_parameters = _trunk_parameters(model)
@@ -2418,6 +2778,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     force_random=len(hint_replay) < args.hint_warmup,
                 )
             ),
+            q_win_target_mode=args.q_win_target,
+            probe_win_scorer=probe_win_scorer,
         )
         batch_metrics: list[dict[str, float]] = []
 
@@ -2513,8 +2875,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "action_counts": counts.snapshot(),
             }
             if batch_metrics:
-                row["loss"] = batch_metrics[-1]["loss"]
-                row["q_return_loss"] = batch_metrics[-1]["q_return_loss"]
+                latest = batch_metrics[-1]
+                for key in (
+                    "loss",
+                    "q_return_loss",
+                    "q_win_loss",
+                    "q_win_prob",
+                    "q_win_prob_legal_mean",
+                    "q_win_prob_spread",
+                    "q_win_chosen_rank",
+                    "q_win_labels",
+                    "q_win_target_mean",
+                    "q_win_positive_rate",
+                ):
+                    if key in latest:
+                        row[key] = latest[key]
             if hint_metrics is not None:
                 row["hint_loss"] = hint_metrics["hint_loss"]
                 row["hint_win_loss"] = hint_metrics["hint_win_loss"]

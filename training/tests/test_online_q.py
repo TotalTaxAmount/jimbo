@@ -11,18 +11,29 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.closed_loop import QActionScore, choose_q_action  # noqa: E402
-from jimbo_rl.entity_transformer import EntityTransformer  # noqa: E402
+from jimbo_rl.dataset import load_runs  # noqa: E402
+from jimbo_rl.entities import EntityVocab, tokenize_observation  # noqa: E402
+from jimbo_rl.entity_transformer import (  # noqa: E402
+    EntityTransformer,
+    EntityTransformerConfig,
+)
 from jimbo_rl.hints import HINT_COUNT, HINT_NAMES, hint_payload  # noqa: E402
 from jimbo_rl.online_q import (  # noqa: E402
     ActionCounts,
     RewardConfig,
     StepMetrics,
+    Transition,
     _EpisodeReward,
     _eval_improves,
     _fixture_start_ante,
     _resolve_fixtures,
+    score_probe_win_targets,
     set_q_train_scope,
 )
+from jimbo_rl.policy import ACTION_FEATURE_DIM  # noqa: E402
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v5_sample.jsonl"
 
 
 class EpisodeRewardTest(unittest.TestCase):
@@ -201,6 +212,144 @@ class TrainScopeTest(unittest.TestCase):
         self.assertFalse(
             next(model.encoder.layers[0].parameters()).requires_grad
         )
+
+
+class ProbeWinTargetTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.shop_record = next(
+            record
+            for record in build.runs[0].records
+            if record.observation.stage == "shop"
+        )
+        cls.observation = cls.shop_record.raw["observation"]
+        cls.legal_actions = cls.shop_record.raw["legal_actions"]
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        config = EntityTransformerConfig(
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            category_sizes=cls.vocab.category_sizes,
+        )
+        cls.model = EntityTransformer(config).eval()
+
+    def test_terminal_targets_and_step_cap_mask(self) -> None:
+        probes = [
+            {
+                "action_index": 0,
+                "done": True,
+                "win": True,
+                "final_ante": 3,
+                "end_reason": "win",
+            },
+            {
+                "action_index": 1,
+                "done": True,
+                "win": False,
+                "final_ante": 2,
+                "end_reason": "lose",
+            },
+            {
+                "action_index": 2,
+                "done": True,
+                "win": False,
+                "final_ante": 3,
+                "end_reason": "step_cap",
+            },
+        ]
+        targets, valid = score_probe_win_targets(
+            self.model,
+            probes,
+            vocab=self.vocab,
+            device=next(self.model.parameters()).device,
+        )
+        self.assertEqual(targets, (1.0, 0.0, 0.0))
+        self.assertEqual(valid, (True, True, False))
+
+    def test_nonterminal_target_uses_the_value_head(self) -> None:
+        targets, valid = score_probe_win_targets(
+            self.model,
+            [
+                {
+                    "action_index": 0,
+                    "done": False,
+                    "observation": self.observation,
+                    "win": None,
+                    "final_ante": None,
+                    "end_reason": None,
+                }
+            ],
+            vocab=self.vocab,
+            device=next(self.model.parameters()).device,
+        )
+        self.assertTrue(valid[0])
+        self.assertGreaterEqual(targets[0], 0.0)
+        self.assertLessEqual(targets[0], 1.0)
+
+    def test_probe_q_bootstraps_from_next_legal_actions(self) -> None:
+        targets, valid = score_probe_win_targets(
+            self.model,
+            [
+                {
+                    "action_index": 0,
+                    "done": False,
+                    "observation": self.observation,
+                    "legal_actions": self.legal_actions,
+                    "legal_mask": [1] * len(self.legal_actions),
+                    "win": None,
+                    "final_ante": None,
+                    "end_reason": None,
+                }
+            ],
+            vocab=self.vocab,
+            device=next(self.model.parameters()).device,
+            mode="q",
+        )
+        self.assertTrue(valid[0])
+        self.assertGreaterEqual(targets[0], 0.0)
+        self.assertLessEqual(targets[0], 1.0)
+
+    def test_probe_q_rejects_missing_next_legal_actions(self) -> None:
+        with self.assertRaises(Exception):
+            score_probe_win_targets(
+                self.model,
+                [
+                    {
+                        "action_index": 0,
+                        "done": False,
+                        "observation": self.observation,
+                        "win": None,
+                        "final_ante": None,
+                        "end_reason": None,
+                    }
+                ],
+                vocab=self.vocab,
+                device=next(self.model.parameters()).device,
+                mode="q",
+            )
+
+    def test_transition_rejects_probe_targets_on_illegal_actions(self) -> None:
+        tokens = tokenize_observation(self.observation, self.vocab)
+        with self.assertRaises(ValueError):
+            Transition(
+                observation=tokens,
+                action_features=(
+                    (0.0,) * ACTION_FEATURE_DIM,
+                    (0.0,) * ACTION_FEATURE_DIM,
+                ),
+                action_mask=(True, False),
+                action_index=0,
+                reward=0.0,
+                next_observation=None,
+                next_action_features=(),
+                next_action_mask=(),
+                done=True,
+                q_win_targets=(0.5, 0.5),
+                q_win_target_mask=(False, True),
+            )
 
 
 if __name__ == "__main__":
