@@ -26,6 +26,7 @@ from jimbo_rl.entity_transformer import (  # noqa: E402
 from jimbo_rl.hints import HINT_COUNT, HINT_NAMES, hint_payload  # noqa: E402
 from jimbo_rl.online_q import (  # noqa: E402
     ActionCounts,
+    EpisodeReplay,
     OnlineQError,
     QLearner,
     RewardConfig,
@@ -42,12 +43,14 @@ from jimbo_rl.online_q import (  # noqa: E402
     ante_histogram,
     build_arg_parser,
     collect_episode,
+    compute_win_td_targets,
     cumulative_episode_stats,
     effective_legal_positions,
     evaluate_policy,
     flatten_numeric_metrics,
     load_metrics_history,
     make_select_action,
+    q_win_episode_diagnostics,
     q_win_ranking_metrics,
     q_win_values,
     reward_statistics,
@@ -903,8 +906,10 @@ class _StaticQModel:
         mask = kwargs["action_mask"].detach().cpu().tolist()
         self.action_masks.append(mask)
         count = int(kwargs["action_features"].shape[1])
+        batch_size = int(kwargs["action_features"].shape[0])
+        row = self.win_values[:count]
         values = torch.tensor(
-            [self.win_values[:count]], dtype=torch.float32
+            [row for _ in range(batch_size)], dtype=torch.float32
         )
         return SimpleNamespace(q_win_logits=values, q_return=values)
 
@@ -1336,6 +1341,22 @@ class QLearnerTruncationAndTargetTest(unittest.TestCase):
             final_ante=3,
         )
 
+    def _loss(self) -> Transition:
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=0,
+            reward=0.0,
+            next_observation=None,
+            next_action_features=(),
+            next_action_mask=(),
+            done=True,
+            win_target=False,
+            win_mask=True,
+            final_ante=1,
+        )
+
     def _truncated(self) -> Transition:
         return Transition(
             observation=self.tokens,
@@ -1372,6 +1393,29 @@ class QLearnerTruncationAndTargetTest(unittest.TestCase):
         self.assertEqual(metrics["q_win_positive_rate"], 1.0)
         self.assertGreater(metrics["q_win_loss"], 0.0)
         self.assertTrue(math.isfinite(metrics["loss"]))
+
+    def test_win_td_accepts_supplied_n_step_targets(self) -> None:
+        learner, _, _ = self._learner(q_win_target_mode="win-td")
+        metrics = learner.train_step(
+            [self._terminal(), self._loss()],
+            win_td_targets=(1.0, 0.0),
+            win_td_mask=(True, True),
+        )
+        self.assertEqual(metrics["q_win_labels"], 2.0)
+        self.assertAlmostEqual(metrics["q_win_target_mean"], 0.5)
+        self.assertGreaterEqual(metrics["q_win_td_error_abs_mean"], 0.0)
+        self.assertGreaterEqual(metrics["q_win_td_error_p90"], 0.0)
+        self.assertTrue(math.isfinite(metrics["q_win_td_error_abs_mean"]))
+        self.assertTrue(math.isfinite(metrics["q_win_td_error_p90"]))
+        self.assertAlmostEqual(metrics["q_win_mc_outcome_mean"], 0.5)
+
+    def test_mc_outcome_mean_counts_only_non_truncated_rows(self) -> None:
+        learner, _, _ = self._learner(q_win_target_mode="mc")
+        metrics = learner.train_step(
+            [self._terminal(), self._loss(), self._truncated()]
+        )
+        self.assertAlmostEqual(metrics["q_win_mc_outcome_mean"], 0.5)
+        self.assertEqual(metrics["q_win_labels"], 2.0)
 
     def test_win_td_bootstraps_from_an_observed_successor(self) -> None:
         learner, _, _ = self._learner(q_win_target_mode="win-td")
@@ -1545,6 +1589,310 @@ class ProbeSafetyGateTest(unittest.TestCase):
         )
 
 
+class WinTDReplayTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _transition(
+        self,
+        position: int,
+        *,
+        done: bool = False,
+        truncated: bool = False,
+        win: bool | None = None,
+        episode_id: int = 1,
+    ) -> Transition:
+        if done:
+            return Transition(
+                observation=self.tokens,
+                action_features=(self.row, self.row),
+                action_mask=(True, True),
+                action_index=0,
+                reward=0.0,
+                next_observation=None,
+                next_action_features=(),
+                next_action_mask=(),
+                done=True,
+                truncated=truncated,
+                win_target=None if truncated else win,
+                win_mask=not truncated,
+                final_ante=None if truncated else (3 if win is not None else None),
+                episode_id=episode_id,
+                episode_position=position,
+            )
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=0,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            win_target=win,
+            win_mask=True,
+            episode_id=episode_id,
+            episode_position=position,
+        )
+
+    def test_episode_replay_round_trip_and_eviction(self) -> None:
+        replay = EpisodeReplay(max_episodes=10, max_transitions=3)
+        replay.add(1, [self._transition(0), self._transition(1)])
+        self.assertEqual(len(replay), 2)
+        self.assertEqual(len(replay.episode(1)), 2)
+        replay.add(2, [self._transition(0), self._transition(1)])
+        self.assertIsNone(replay.episode(1))
+        self.assertIsNotNone(replay.episode(2))
+        self.assertLessEqual(len(replay), 3)
+
+    def test_terminal_within_window_uses_outcome(self) -> None:
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        episode = [
+            self._transition(0),
+            self._transition(1),
+            self._transition(2, done=True, win=True),
+        ]
+        replay.add(1, episode)
+        online = _StaticQModel([0.0, 10.0])
+        target = _StaticQModel([0.0, 10.0])
+        targets, mask, missing = compute_win_td_targets(
+            online,  # type: ignore[arg-type]
+            target,  # type: ignore[arg-type]
+            [episode[0], episode[1]],
+            replay,
+            steps=5,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(targets, (1.0, 1.0))
+        self.assertEqual(mask, (True, True))
+        self.assertEqual(missing, 0)
+
+    def test_terminal_at_exact_five_steps_bootstraps(self) -> None:
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        episode = [
+            self._transition(0),
+            self._transition(1),
+            self._transition(2),
+            self._transition(3),
+            self._transition(4),
+            self._transition(5, done=True, win=True),
+        ]
+        replay.add(1, episode)
+        online = _StaticQModel([0.0, 10.0])
+        target = _StaticQModel([0.0, 10.0])
+        targets, mask, missing = compute_win_td_targets(
+            online,  # type: ignore[arg-type]
+            target,  # type: ignore[arg-type]
+            [episode[0], episode[1]],
+            replay,
+            steps=5,
+            device=torch.device("cpu"),
+        )
+        self.assertTrue(mask[0])
+        self.assertGreater(targets[0], 0.9)
+        self.assertEqual(targets[1], 1.0)
+        self.assertEqual(mask, (True, True))
+        self.assertEqual(missing, 0)
+
+    def test_truncation_in_window_masks_sample(self) -> None:
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        episode = [
+            self._transition(0),
+            self._transition(1),
+            self._transition(2, done=True, truncated=True),
+        ]
+        replay.add(1, episode)
+        online = _StaticQModel([0.0, 10.0])
+        target = _StaticQModel([0.0, 10.0])
+        targets, mask, missing = compute_win_td_targets(
+            online,  # type: ignore[arg-type]
+            target,  # type: ignore[arg-type]
+            [episode[0], episode[2]],
+            replay,
+            steps=5,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(mask, (False, False))
+        self.assertEqual(targets, (0.0, 0.0))
+        self.assertEqual(missing, 0)
+
+    def test_missing_episode_reference_masks(self) -> None:
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        transition = self._transition(0, episode_id=99)
+        targets, mask, missing = compute_win_td_targets(
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            [transition],
+            replay,
+            steps=5,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(mask, (False,))
+        self.assertEqual(targets, (0.0,))
+        self.assertEqual(missing, 1)
+
+    def test_one_step_bootstrap_matches_observed_successor(self) -> None:
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        episode = [
+            self._transition(0),
+            self._transition(1, done=True, win=True),
+        ]
+        replay.add(1, episode)
+        targets, mask, _ = compute_win_td_targets(
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            [episode[0]],
+            replay,
+            steps=1,
+            device=torch.device("cpu"),
+        )
+        self.assertTrue(mask[0])
+        self.assertGreater(targets[0], 0.9)
+
+
+class QWinEpisodeDiagnosticsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _transition(
+        self,
+        *,
+        stage: str,
+        done: bool = False,
+        truncated: bool = False,
+        win: bool | None = None,
+        win_mask: bool = True,
+        mask: tuple[bool, ...] = (True, True),
+    ) -> Transition:
+        if done:
+            return Transition(
+                observation=self.tokens,
+                action_features=tuple(
+                    self.row for _ in range(len(mask))
+                ),
+                action_mask=mask,
+                action_index=0,
+                reward=0.0,
+                next_observation=None,
+                next_action_features=(),
+                next_action_mask=(),
+                done=True,
+                truncated=truncated,
+                stage=stage,
+                win_target=None if truncated else win,
+                win_mask=not truncated,
+                final_ante=None if truncated else (3 if win_mask else None),
+            )
+        return Transition(
+            observation=self.tokens,
+            action_features=tuple(
+                self.row for _ in range(len(mask))
+            ),
+            action_mask=mask,
+            action_index=0,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            stage=stage,
+            win_target=win,
+            win_mask=win_mask,
+        )
+
+    def test_initial_terminal_shop_and_disagreement_metrics(self) -> None:
+        transitions = [
+            self._transition(
+                stage="pre_blind", win=True, mask=(True, True)
+            ),
+            self._transition(stage="shop", win=True, mask=(True, True)),
+            self._transition(
+                stage="blind", done=True, win=True, mask=(True, True)
+            ),
+        ]
+        online = _StaticQModel([0.0, 10.0])
+        target = _StaticQModel([10.0, 0.0])
+        metrics = q_win_episode_diagnostics(
+            online,  # type: ignore[arg-type]
+            target,  # type: ignore[arg-type]
+            transitions,
+            device=torch.device("cpu"),
+        )
+        self.assertAlmostEqual(metrics["q_win_initial_state_mean"], 0.99995, places=4)
+        self.assertEqual(metrics["q_win_initial_state_actual"], 1.0)
+        self.assertAlmostEqual(metrics["q_win_initial_state_abs_error"], 0.00005, places=4)
+        self.assertAlmostEqual(metrics["q_win_terminal_win_prob"], 0.5)
+        self.assertAlmostEqual(metrics["q_win_shop_prob_spread"], 0.49995, places=4)
+        self.assertAlmostEqual(metrics["q_win_shop_best_minus_second"], 0.49995, places=4)
+        self.assertEqual(metrics["q_win_shop_states"], 1.0)
+        self.assertAlmostEqual(
+            metrics["q_win_online_target_disagreement"], 1.0
+        )
+        self.assertAlmostEqual(
+            metrics["q_win_online_target_prob_mae"], 0.49995, places=4
+        )
+        self.assertEqual(metrics["q_win_online_target_states"], 3.0)
+
+    def test_terminal_loss_and_truncation_are_distinguished(self) -> None:
+        loss = self._transition(
+            stage="blind", done=True, win=False, mask=(True, True)
+        )
+        metrics = q_win_episode_diagnostics(
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            [self._transition(stage="pre_blind", win=False), loss],
+            device=torch.device("cpu"),
+        )
+        self.assertAlmostEqual(metrics["q_win_terminal_loss_prob"], 0.5)
+        self.assertNotIn("q_win_terminal_win_prob", metrics)
+
+        truncated = [
+            self._transition(
+                stage="shop", win=None, win_mask=False
+            ),
+            self._transition(
+                stage="blind",
+                done=True,
+                truncated=True,
+                win=None,
+                win_mask=False,
+            ),
+        ]
+        metrics = q_win_episode_diagnostics(
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            truncated,
+            device=torch.device("cpu"),
+        )
+        self.assertNotIn("q_win_initial_state_mean", metrics)
+        self.assertNotIn("q_win_terminal_win_prob", metrics)
+        self.assertNotIn("q_win_terminal_loss_prob", metrics)
+
+    def test_single_action_shop_is_excluded(self) -> None:
+        shop = self._transition(
+            stage="shop", win=True, mask=(True, False)
+        )
+        metrics = q_win_episode_diagnostics(
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            [shop],
+            device=torch.device("cpu"),
+        )
+        self.assertNotIn("q_win_shop_prob_spread", metrics)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

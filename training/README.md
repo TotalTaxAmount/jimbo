@@ -631,12 +631,12 @@ legacy `q_win` selector.
 
 `--q-win-target` supports four modes:
 
-- `mc`: the episode outcome is copied onto the chosen action. This is the
-  legacy Monte-Carlo regression target.
-- `win-td`: the safe overnight mode. Observed successor states are used; the
-  online network selects the best effective successor action and the target
-  network evaluates it. Genuine terminal wins/losses give `1`/`0`, and the
-  bootstrap is undiscounted so q_win estimates cap-relative win probability.
+- `mc`: the episode outcome is copied onto the chosen action.
+- `win-td`: the safe mode. Targets are n-step by default
+  (`--win-td-steps 5`). A genuine terminal within the window contributes
+  `1`/`0`; truncation within the window masks the sample; otherwise the target
+  bootstraps from the state after the window, with online action selection and
+  target-network evaluation. The bootstrap is undiscounted.
 - `probe-v`: one-step probes every effective legal action and regresses on
   `V_win(s')`.
 - `probe-q`: one-step probes use
@@ -645,22 +645,23 @@ legacy `q_win` selector.
 `probe-v`/`probe-q` currently require `--allow-unsafe-probes`. The Rust probe
 path advances Micro with `Micro::decide`, which derives a simulation belief
 from the true hidden hand; it is not a public-information rollout. Probe modes
-are therefore offline diagnostics only until a public-belief probe path exists.
-`mc` and `win-td` never request probes. Probe-q stores collection-time scalar
-targets, so its labels become stale after target-network synchronization; it
-is not an independent rollout estimate and is kept for offline comparison
-only. Win-TD recomputes its targets at training time from the stored observed
-successor observation/action/mask data.
+are offline diagnostics only until a public-belief probe path exists. `mc` and
+`win-td` never request probes.
 
-`--skip-min-ante` is now applied consistently to behavior, evaluation, replay
+Win-TD keeps a bounded episode-reference cache
+(`--win-td-episode-capacity 4000`) so n-step targets can be recomputed at
+training time from stored successor observations/actions/masks. Missing or
+evicted episode references are masked, not filled with invented targets.
+
+`--skip-min-ante` is applied consistently to behavior, evaluation, replay
 masks, probe requests, and probe successor maximization. Filtering preserves
 full action rows and original indices; if it would remove every action, the
 original legal set is kept. Step-cap endings are stored as truncated
 transitions: they are excluded from q_return TD, q_depth, and hint win/clear
 labels, and never invent a terminal loss or final ante.
 
-Cap-4 curriculum from the cap-3 checkpoint (eval scores 8/50 at cap 4 before
-training):
+Cap-4 curriculum from the cap-3 checkpoint (post-fix eval: 8/50 at cap 4,
+24/50 at cap 3):
 
 ```sh
 cd training
@@ -683,6 +684,7 @@ python -m jimbo_rl.online_q \
   --train-q-head win --eval-q-head win \
   --hint-mode off \
   --q-win-target win-td \
+  --win-td-steps 5 --win-td-episode-capacity 4000 \
   --q-win-weight 1.0 --q-return-weight 0.1 --q-depth-weight 0.15 \
   --positive-class-weight 1.0 --win-replay-extra 0 \
   --warmup 1000 --train-every 1 \
@@ -691,15 +693,19 @@ python -m jimbo_rl.online_q \
   --device cuda
 ```
 
-`metrics.jsonl` now records `q_win_target_mean`, `q_win_positive_rate`,
-`q_win_labels`, `q_win_prob_spread`, and `q_win_chosen_rank` alongside the
-losses. In probe modes it also records per-episode probe ranking diagnostics:
-`q_win_predicted_best_minus_second`, `q_win_target_best_minus_second`,
-`q_win_target_spread`, `q_win_action_rank_correlation`,
-`q_win_top1_accuracy`, `q_win_action_regret`, `q_win_rank_states`, and
-`q_win_rank_corr_states`. These compare the online q_win action ranking with
-the probe target ranking and are omitted in `mc`/`win-td` mode. Cap wins are
-cap-relative; the final gate remains 100 fresh seeds at ante cap 8.
+`metrics.jsonl` records `q_win_target_mean`, `q_win_positive_rate`,
+`q_win_labels`, `q_win_prob_spread`, `q_win_chosen_rank`, and, in win-TD,
+`q_win_td_error_abs_mean`, `q_win_td_error_p90`, and
+`q_win_td_missing_episode`. Per-episode pre-update diagnostics include
+`q_win_initial_state_mean`, `q_win_initial_state_actual`,
+`q_win_initial_state_abs_error`, `q_win_terminal_win_prob`,
+`q_win_terminal_loss_prob`, `q_win_shop_prob_spread`,
+`q_win_shop_best_minus_second`, `q_win_shop_states`,
+`q_win_online_target_disagreement`, `q_win_online_target_prob_mae`, and
+`q_win_online_target_states`. `q_win_mc_outcome_mean` is the win-transition
+fraction in the sampled replay batch. Probe ranking diagnostics remain
+probe-mode only. Cap wins are cap-relative; the final gate remains 100 fresh
+seeds at ante cap 8.
 
 ## Live serving
 

@@ -34,6 +34,13 @@ def write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
     )
 
 
+def fetch_json(port: int, path: str) -> object:
+    with urllib.request.urlopen(
+        f"http://127.0.0.1:{port}{path}", timeout=5
+    ) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
 class JsonlReadingTest(unittest.TestCase):
     def test_missing_files_are_empty(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -401,6 +408,96 @@ class BlindResultsTest(unittest.TestCase):
             {"event": "episode", "seed": 1, "episode": 0, "micro_context": {}, "ts": 2.0},
         ]
         self.assertEqual(blind_results(events), [])
+
+
+class SqliteApiTest(unittest.TestCase):
+    def test_bootstrap_pages_series_and_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_jsonl(
+                root / "metrics.jsonl",
+                [
+                    {
+                        "episode": 0,
+                        "seed": 11,
+                        "win": True,
+                        "final_ante": 4,
+                        "training_steps": 10,
+                        "train_loss": 0.4,
+                    },
+                    {
+                        "episode": 1,
+                        "seed": 12,
+                        "win": False,
+                        "final_ante": 2,
+                        "training_steps": 20,
+                        "train_loss": 0.3,
+                    },
+                ],
+            )
+            (root / "summary.json").write_text(
+                json.dumps({"episodes_run": 2, "next_episode": 2}),
+                encoding="utf-8",
+            )
+            write_jsonl(
+                root / "events.jsonl",
+                [
+                    {"event": "run_start", "ts": 1.0, "seed": 11},
+                    {
+                        "event": "decision",
+                        "ts": 2.0,
+                        "episode": 0,
+                        "seed": 11,
+                        "stage": "shop",
+                        "chosen_key": "shop/leave_shop",
+                        "micro_context": {
+                            "last_blind": {
+                                "ante": 1,
+                                "blind": "small",
+                                "cleared": True,
+                                "p_clear": 1.0,
+                                "expected_cash": 4.0,
+                                "margin": 12.0,
+                            }
+                        },
+                    },
+                ],
+            )
+            server = create_server(root, host="127.0.0.1", port=0)
+            self.assertIsNotNone(server.db_path)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                state = fetch_json(port, "/api/bootstrap")
+                self.assertEqual(state["counts"]["episodes"], 2)
+                self.assertEqual(state["counts"]["wins"], 1)
+                self.assertEqual(state["episodes"]["total"], 2)
+                self.assertEqual(len(state["episodes"]["episodes"]), 2)
+                self.assertIn(
+                    "train_loss",
+                    [item["key"] for item in state["metric_catalog"]],
+                )
+                self.assertEqual(len(state["blind_summary"]), 1)
+                self.assertEqual(state["blind_summary"][0]["cleared"], 1)
+
+                page = fetch_json(port, "/api/episodes?offset=1&limit=1")
+                self.assertEqual(page["total"], 2)
+                self.assertEqual(page["episodes"][0]["episode"], 0)
+
+                series = fetch_json(port, "/api/series?key=final_ante")
+                self.assertEqual(series["points"], [[0, 4.0], [1, 2.0]])
+
+                decisions = fetch_json(port, "/api/decisions?episode=0")
+                self.assertEqual(decisions[0]["chosen_key"], "shop/leave_shop")
+
+                update = fetch_json(port, "/api/update?after_episode=-1")
+                self.assertEqual(len(update["episodes"]), 2)
+                self.assertEqual(update["max_ids"]["episode"], 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
 
 
 class HttpServerTest(unittest.TestCase):

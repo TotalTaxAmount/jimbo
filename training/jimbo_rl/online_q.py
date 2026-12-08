@@ -18,6 +18,7 @@ No teacher action labels and no chosen-action policy loss are used.
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import math
 import os
@@ -67,6 +68,7 @@ from .hints import HINT_COUNT, HINT_NAMES, hint_payload
 from .online_rl import epsilon_greedy_action, improves_on_best
 from .policy import ACTION_FEATURE_DIM, encode_action
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET
+from .run_store import DEFAULT_RETENTION, DB_FILENAME, RunStore
 from .telemetry import EventWriter
 from .train_entity import TrainingBatch, resolve_device, set_seed
 
@@ -191,6 +193,8 @@ class Transition:
     final_ante: int | None = None
     q_win_targets: tuple[float, ...] | None = None
     q_win_target_mask: tuple[bool, ...] | None = None
+    episode_id: int | None = None
+    episode_position: int | None = None
 
     def __post_init__(self) -> None:
         if not self.action_features:
@@ -232,6 +236,26 @@ class Transition:
                 or self.final_ante < 0
             ):
                 raise ValueError(f"invalid final ante {self.final_ante!r}")
+        if (self.episode_id is None) != (self.episode_position is None):
+            raise ValueError(
+                "episode_id and episode_position must be set together"
+            )
+        if self.episode_id is not None:
+            if (
+                isinstance(self.episode_id, bool)
+                or not isinstance(self.episode_id, int)
+            ):
+                raise ValueError(
+                    f"invalid episode id {self.episode_id!r}"
+                )
+            if (
+                isinstance(self.episode_position, bool)
+                or not isinstance(self.episode_position, int)
+                or self.episode_position < 0
+            ):
+                raise ValueError(
+                    f"invalid episode position {self.episode_position!r}"
+                )
         if (self.q_win_targets is None) != (self.q_win_target_mask is None):
             raise ValueError(
                 "q_win_targets and q_win_target_mask must be set together"
@@ -1543,6 +1567,65 @@ class QReplay:
         return self.shop.size + self.other.size
 
 
+class EpisodeReplay:
+    """Bounded episode-reference cache for n-step win-TD targets.
+
+    Episodes hold references to the same ``Transition`` objects stored in the
+    single-step replay. Eviction keeps both the episode count and the total
+    referenced transition count bounded.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_episodes: int,
+        max_transitions: int,
+    ) -> None:
+        if max_episodes < 1 or max_transitions < 1:
+            raise ValueError("episode replay capacities must be positive")
+        self.max_episodes = max_episodes
+        self.max_transitions = max_transitions
+        self._episodes: deque[tuple[int, tuple[Transition, ...]]] = deque()
+        self._by_id: dict[int, tuple[Transition, ...]] = {}
+        self._transitions = 0
+
+    def add(
+        self,
+        episode_id: int,
+        transitions: Sequence[Transition],
+    ) -> None:
+        if not transitions:
+            return
+        episode = tuple(transitions)
+        existing = self._by_id.pop(episode_id, None)
+        if existing is not None:
+            self._transitions -= len(existing)
+            self._episodes = deque(
+                item for item in self._episodes if item[0] != episode_id
+            )
+        self._episodes.append((episode_id, episode))
+        self._by_id[episode_id] = episode
+        self._transitions += len(episode)
+        while self._episodes and (
+            self._transitions > self.max_transitions
+            or len(self._episodes) > self.max_episodes
+        ):
+            old_id, old_episode = self._episodes.popleft()
+            if self._by_id.get(old_id) is old_episode:
+                self._by_id.pop(old_id, None)
+            self._transitions -= len(old_episode)
+
+    def episode(self, episode_id: int) -> tuple[Transition, ...] | None:
+        return self._by_id.get(episode_id)
+
+    def __len__(self) -> int:
+        return self._transitions
+
+    @property
+    def episode_count(self) -> int:
+        return len(self._episodes)
+
+
 class HintReplay:
     """FIFO replay of (state, hint, win) samples."""
 
@@ -1800,6 +1883,285 @@ def q_win_ranking_diagnostics(
     return q_win_ranking_metrics(predicted_rows, target_rows, mask_rows)
 
 
+def compute_win_td_targets(
+    model: EntityTransformer,
+    target_model: EntityTransformer,
+    batch: Sequence[Transition],
+    episodes: EpisodeReplay,
+    *,
+    steps: int,
+    device: torch.device,
+) -> tuple[tuple[float, ...], tuple[bool, ...], int]:
+    """Compute n-step win-TD targets for sampled transitions.
+
+    A genuine terminal within the window contributes ``1``/``0``. A truncated
+    transition anywhere in the window masks the sample. Otherwise the target
+    bootstraps from the state after the window, with online action selection
+    and target-network evaluation. Missing episode references are masked.
+    """
+
+    if steps < 1:
+        raise ValueError("win-TD steps must be at least 1")
+    count = len(batch)
+    targets = [0.0] * count
+    valid = [False] * count
+    missing_episodes = 0
+    bootstrap_indices: list[int] = []
+    bootstrap_observations: list[EntityTokens] = []
+    bootstrap_rows: list[tuple[tuple[float, ...], ...]] = []
+    bootstrap_masks: list[tuple[bool, ...]] = []
+
+    for index, transition in enumerate(batch):
+        if (
+            transition.episode_id is None
+            or transition.episode_position is None
+        ):
+            missing_episodes += 1
+            continue
+        episode = episodes.episode(transition.episode_id)
+        if episode is None:
+            missing_episodes += 1
+            continue
+        position = transition.episode_position
+        if position < 0 or position >= len(episode):
+            missing_episodes += 1
+            continue
+
+        window_end = min(position + steps, len(episode))
+        terminal_seen = False
+        for window_position in range(position, window_end):
+            candidate = episode[window_position]
+            if candidate.truncated:
+                terminal_seen = True
+                break
+            if candidate.done:
+                if candidate.win_target is True:
+                    targets[index] = 1.0
+                    valid[index] = True
+                elif candidate.win_target is False:
+                    targets[index] = 0.0
+                    valid[index] = True
+                terminal_seen = True
+                break
+        if terminal_seen:
+            continue
+
+        bootstrap_position = position + steps - 1
+        if bootstrap_position >= len(episode):
+            continue
+        bootstrap_transition = episode[bootstrap_position]
+        if (
+            bootstrap_transition.done
+            or bootstrap_transition.truncated
+            or bootstrap_transition.next_observation is None
+            or not bootstrap_transition.next_action_features
+        ):
+            continue
+        bootstrap_indices.append(index)
+        bootstrap_observations.append(
+            bootstrap_transition.next_observation
+        )
+        bootstrap_rows.append(bootstrap_transition.next_action_features)
+        bootstrap_masks.append(bootstrap_transition.next_action_mask)
+
+    if bootstrap_indices:
+        state_tensors = entity_batch_to_tensors(
+            collate_entity_tokens(bootstrap_observations),
+            device=device,
+        )
+        actions, action_mask = _pad_action_features(
+            bootstrap_rows, bootstrap_masks, device=device
+        )
+        was_training = model.training
+        model.eval()
+        was_target_training = target_model.training
+        target_model.eval()
+        try:
+            with torch.no_grad():
+                online_next = model(
+                    **state_tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                ).q_win_logits
+                target_next = target_model(
+                    **state_tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                ).q_win_logits
+                masked_online = online_next.masked_fill(
+                    ~action_mask, torch.finfo(online_next.dtype).min
+                )
+                best_action = masked_online.argmax(dim=1)
+                next_probability = torch.sigmoid(
+                    target_next.gather(
+                        1, best_action.unsqueeze(1)
+                    ).squeeze(1)
+                )
+            probabilities = next_probability.detach().cpu().tolist()
+        finally:
+            model.train(was_training)
+            target_model.train(was_target_training)
+        if len(probabilities) != len(bootstrap_indices):
+            raise OnlineQError(
+                "win-TD bootstrap returned an unexpected shape"
+            )
+        for sample_index, probability in zip(
+            bootstrap_indices, probabilities
+        ):
+            number = float(probability)
+            if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+                raise OnlineQError(
+                    f"win-TD bootstrap target must be in [0, 1], "
+                    f"got {number!r}"
+                )
+            targets[sample_index] = number
+            valid[sample_index] = True
+
+    return tuple(targets), tuple(valid), missing_episodes
+
+
+def q_win_episode_diagnostics(
+    model: EntityTransformer,
+    target_model: EntityTransformer,
+    transitions: Sequence[Transition],
+    *,
+    device: torch.device,
+) -> dict[str, float]:
+    """Pre-update episode diagnostics for q_win predictions and stability."""
+
+    if not transitions:
+        return {}
+    state_tensors = entity_batch_to_tensors(
+        collate_entity_tokens(
+            [transition.observation for transition in transitions]
+        ),
+        device=device,
+    )
+    actions, action_mask = _pad_action_features(
+        [transition.action_features for transition in transitions],
+        [transition.action_mask for transition in transitions],
+        device=device,
+    )
+    was_training = model.training
+    model.eval()
+    was_target_training = target_model.training
+    target_model.eval()
+    try:
+        with torch.no_grad():
+            online_logits = model(
+                **state_tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            ).q_win_logits
+            target_logits = target_model(
+                **state_tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            ).q_win_logits
+        online_probabilities = torch.sigmoid(
+            online_logits
+        ).detach().cpu().tolist()
+        target_probabilities = torch.sigmoid(
+            target_logits
+        ).detach().cpu().tolist()
+    finally:
+        model.train(was_training)
+        target_model.train(was_target_training)
+
+    metrics: dict[str, float] = {}
+    first = transitions[0]
+    first_valid = [
+        index
+        for index in range(len(first.action_features))
+        if first.action_mask[index]
+    ]
+    if first_valid and first.win_mask:
+        initial_probability = max(
+            float(online_probabilities[0][index])
+            for index in first_valid
+        )
+        actual = 1.0 if first.win_target is True else 0.0
+        metrics["q_win_initial_state_mean"] = initial_probability
+        metrics["q_win_initial_state_actual"] = actual
+        metrics["q_win_initial_state_abs_error"] = abs(
+            initial_probability - actual
+        )
+
+    for index, transition in enumerate(transitions):
+        if not transition.done or transition.truncated:
+            continue
+        probability = float(
+            online_probabilities[index][transition.action_index]
+        )
+        if transition.win_target is True:
+            metrics["q_win_terminal_win_prob"] = probability
+        elif transition.win_target is False:
+            metrics["q_win_terminal_loss_prob"] = probability
+
+    shop_spreads: list[float] = []
+    shop_margins: list[float] = []
+    disagreement_matches = 0
+    disagreement_states = 0
+    probability_mae_total = 0.0
+    for index, transition in enumerate(transitions):
+        valid = [
+            action_index
+            for action_index in range(len(transition.action_features))
+            if transition.action_mask[action_index]
+        ]
+        if transition.stage == "shop" and len(valid) >= 2:
+            values = [
+                float(online_probabilities[index][action_index])
+                for action_index in valid
+            ]
+            ordered = sorted(values, reverse=True)
+            shop_spreads.append(ordered[0] - ordered[-1])
+            shop_margins.append(ordered[0] - ordered[1])
+        if len(valid) >= 2:
+            online_best = max(
+                valid,
+                key=lambda action_index: online_probabilities[index][
+                    action_index
+                ],
+            )
+            target_best = max(
+                valid,
+                key=lambda action_index: target_probabilities[index][
+                    action_index
+                ],
+            )
+            disagreement_states += 1
+            if online_best != target_best:
+                disagreement_matches += 1
+            probability_mae_total += sum(
+                abs(
+                    float(online_probabilities[index][action_index])
+                    - float(target_probabilities[index][action_index])
+                )
+                for action_index in valid
+            ) / len(valid)
+
+    if shop_spreads:
+        metrics["q_win_shop_prob_spread"] = (
+            sum(shop_spreads) / len(shop_spreads)
+        )
+        metrics["q_win_shop_best_minus_second"] = (
+            sum(shop_margins) / len(shop_margins)
+        )
+        metrics["q_win_shop_states"] = float(len(shop_spreads))
+    if disagreement_states:
+        metrics["q_win_online_target_disagreement"] = (
+            disagreement_matches / disagreement_states
+        )
+        metrics["q_win_online_target_prob_mae"] = (
+            probability_mae_total / disagreement_states
+        )
+        metrics["q_win_online_target_states"] = float(
+            disagreement_states
+        )
+    return metrics
+
+
 def _depth_index(final_ante: int) -> int:
     if isinstance(final_ante, bool) or not isinstance(final_ante, int):
         raise ValueError(f"final ante must be an integer, got {final_ante!r}")
@@ -2002,9 +2364,35 @@ class QLearner:
             "hint_mean": hint_mean,
         }
 
-    def train_step(self, batch: Sequence[Transition]) -> dict[str, float]:
+    def train_step(
+        self,
+        batch: Sequence[Transition],
+        *,
+        win_td_targets: Sequence[float] | None = None,
+        win_td_mask: Sequence[bool] | None = None,
+    ) -> dict[str, float]:
         if not batch:
             raise ValueError("cannot train on an empty batch")
+        if (win_td_targets is None) != (win_td_mask is None):
+            raise ValueError(
+                "win_td_targets and win_td_mask must be set together"
+            )
+        if win_td_targets is not None:
+            if (
+                len(win_td_targets) != len(batch)
+                or len(win_td_mask) != len(batch)
+            ):
+                raise ValueError(
+                    "win-TD targets/mask must match the batch size"
+                )
+            for target in win_td_targets:
+                if not math.isfinite(target) or not 0.0 <= target <= 1.0:
+                    raise ValueError(
+                        f"win-TD target must be in [0, 1], got {target!r}"
+                    )
+            for keep in win_td_mask:
+                if not isinstance(keep, bool):
+                    raise ValueError("win-TD mask entries must be bool")
 
         state_tensors = entity_batch_to_tensors(
             collate_entity_tokens([transition.observation for transition in batch]),
@@ -2039,6 +2427,11 @@ class QLearner:
         win_targets = torch.tensor(
             [bool(transition.win_target) for transition in batch],
             dtype=torch.float32,
+            device=self.device,
+        )
+        win_mask_tensor = torch.tensor(
+            [transition.win_mask for transition in batch],
+            dtype=torch.bool,
             device=self.device,
         )
         final_antes = [
@@ -2217,6 +2610,8 @@ class QLearner:
                 (win_targets[mc_index] >= 0.5).sum()
             )
             q_win_loss = q_win_loss + mc_loss * count
+        q_win_td_error_abs_mean = 0.0
+        q_win_td_error_p90 = 0.0
         if self.q_win_target_mode == "win-td":
             if any(
                 transition.q_win_targets is not None
@@ -2225,38 +2620,69 @@ class QLearner:
                 raise OnlineQError(
                     "win-td batches must not contain probe q_win targets"
                 )
-            win_td_targets = torch.zeros_like(q_win_chosen)
-            terminal_rows = [
-                index
-                for index, transition in enumerate(batch)
-                if transition.done and not transition.truncated
-            ]
-            if terminal_rows:
-                terminal_index = torch.tensor(
-                    terminal_rows, dtype=torch.long, device=self.device
+            if win_td_targets is not None:
+                win_td_target_tensor = torch.tensor(
+                    win_td_targets,
+                    dtype=torch.float32,
+                    device=self.device,
                 )
-                win_td_targets[terminal_index] = win_targets[
-                    terminal_index
-                ]
-            if next_indices:
-                if next_win_probability is None:  # pragma: no cover
-                    raise OnlineQError(
-                        "win-td next-state probability is missing"
+                win_td_valid = (
+                    torch.tensor(
+                        win_td_mask,
+                        dtype=torch.bool,
+                        device=self.device,
                     )
-                for position, index in enumerate(next_indices):
-                    win_td_targets[index] = next_win_probability[position]
-            if td_mask.any():
-                selected_win_targets = win_td_targets[td_mask]
+                    & td_mask
+                )
+            else:
+                win_td_target_tensor = torch.zeros_like(q_win_chosen)
+                terminal_rows = [
+                    index
+                    for index, transition in enumerate(batch)
+                    if transition.done and not transition.truncated
+                ]
+                if terminal_rows:
+                    terminal_index = torch.tensor(
+                        terminal_rows,
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    win_td_target_tensor[terminal_index] = win_targets[
+                        terminal_index
+                    ]
+                if next_indices:
+                    if next_win_probability is None:  # pragma: no cover
+                        raise OnlineQError(
+                            "win-td next-state probability is missing"
+                        )
+                    for position, index in enumerate(next_indices):
+                        win_td_target_tensor[index] = (
+                            next_win_probability[position]
+                        )
+                win_td_valid = td_mask
+            if win_td_valid.any():
+                selected_win_targets = win_td_target_tensor[win_td_valid]
                 q_win_loss = F.binary_cross_entropy_with_logits(
-                    q_win_chosen[td_mask],
+                    q_win_chosen[win_td_valid],
                     selected_win_targets,
                 )
-                q_win_label_count = int(td_mask.sum())
+                q_win_label_count = int(win_td_valid.sum())
                 q_win_target_total = float(
                     selected_win_targets.sum()
                 )
                 q_win_positive_total = float(
                     (selected_win_targets >= 0.5).sum()
+                )
+                errors = (
+                    torch.sigmoid(q_win_chosen[win_td_valid])
+                    - selected_win_targets
+                ).abs()
+                q_win_td_error_abs_mean = float(errors.detach().mean())
+                q_win_td_error_p90 = float(
+                    percentile(
+                        errors.detach().cpu().tolist(),
+                        90.0,
+                    )
                 )
             else:
                 q_win_loss = q_win_chosen.sum() * 0.0
@@ -2305,7 +2731,12 @@ class QLearner:
                 (output.q_win_logits > q_win_chosen.unsqueeze(1))
                 & current_mask
             ).sum(dim=1) + 1
-        return {
+        q_win_mc_outcome_mean = (
+            float(win_targets[win_mask_tensor].mean())
+            if win_mask_tensor.any()
+            else 0.0
+        )
+        result = {
             "loss": float(loss.detach()),
             "q_return_loss": float(q_return_loss.detach()),
             "q_win_loss": float(q_win_loss.detach()),
@@ -2331,7 +2762,12 @@ class QLearner:
                 if q_win_label_count
                 else 0.0
             ),
+            "q_win_mc_outcome_mean": q_win_mc_outcome_mean,
         }
+        if self.q_win_target_mode == "win-td":
+            result["q_win_td_error_abs_mean"] = q_win_td_error_abs_mean
+            result["q_win_td_error_p90"] = q_win_td_error_p90
+        return result
 
 
 # --- offline Q pretraining --------------------------------------------------
@@ -3081,6 +3517,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--win-td-steps",
+        type=int,
+        default=5,
+        help="n-step horizon for win-td targets (1 reproduces one-step TD)",
+    )
+    parser.add_argument(
+        "--win-td-episode-capacity",
+        type=int,
+        default=4000,
+        help="maximum episodes retained for n-step win-td targets",
+    )
+    parser.add_argument(
         "--allow-unsafe-probes",
         action="store_true",
         help=(
@@ -3145,14 +3593,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "dashboard JSONL path (default: <output-dir>/events.jsonl); "
-            "fresh runs truncate it and resumes append"
+            "optional JSONL event log; SQLite telemetry is the default "
+            "dashboard source, so this is off unless a path is given"
         ),
     )
     parser.add_argument(
         "--no-events",
         action="store_true",
-        help="disable dashboard event logging",
+        help="disable the optional JSONL event log",
+    )
+    parser.add_argument(
+        "--store-path",
+        type=Path,
+        default=None,
+        help=f"SQLite telemetry path (default: <output-dir>/{DB_FILENAME})",
+    )
+    parser.add_argument(
+        "--no-store",
+        action="store_true",
+        help="disable SQLite telemetry",
+    )
+    parser.add_argument(
+        "--decision-retention",
+        type=int,
+        default=DEFAULT_RETENTION,
+        help=(
+            "episodes of per-decision history kept in SQLite; 0 keeps "
+            f"everything (default: {DEFAULT_RETENTION})"
+        ),
     )
     parser.add_argument(
         "--event-train-every",
@@ -3221,6 +3689,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--freeze-trunk-episodes must be non-negative")
     if args.skip_min_ante < 0:
         raise OnlineQError("--skip-min-ante must be non-negative")
+    if args.win_td_steps < 1:
+        raise OnlineQError("--win-td-steps must be at least 1")
+    if args.win_td_episode_capacity < 1:
+        raise OnlineQError("--win-td-episode-capacity must be at least 1")
     if (
         args.q_win_target in ("probe-v", "probe-q")
         and not args.allow_unsafe_probes
@@ -3315,12 +3787,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     events_path: Path | None = None
     event_writer: EventWriter | None = None
-    if not args.no_events:
-        events_path = (
-            Path(args.events_path).expanduser()
-            if args.events_path is not None
-            else output_dir / "events.jsonl"
-        )
+    if not args.no_events and args.events_path is not None:
+        events_path = Path(args.events_path).expanduser()
         try:
             event_writer = EventWriter(
                 events_path,
@@ -3336,8 +3804,34 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             events_path = None
     events_broken = False
 
+    store: RunStore | None = None
+    store_path: Path | None = None
+    if not args.no_store:
+        store_path = (
+            Path(args.store_path).expanduser()
+            if args.store_path is not None
+            else output_dir / DB_FILENAME
+        )
+        try:
+            store = RunStore(
+                store_path,
+                run_id=output_dir.resolve().name or "run",
+                retention=args.decision_retention,
+            )
+            atexit.register(store.close)
+        except Exception as error:  # noqa: BLE001 - telemetry is optional
+            print(
+                f"sqlite telemetry disabled: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            store = None
+            store_path = None
+
     def emit_event(event: Mapping[str, Any]) -> None:
         nonlocal events_broken
+        if store is not None:
+            store.emit(event)
         if event_writer is None or events_broken:
             return
         try:
@@ -3446,6 +3940,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
     replay = QReplay(
         args.replay_capacity, shop_fraction=args.shop_replay_fraction
+    )
+    win_td_episodes = EpisodeReplay(
+        max_episodes=args.win_td_episode_capacity,
+        max_transitions=args.replay_capacity,
     )
     hint_replay = HintReplay(args.hint_replay_capacity)
     hint_counts: Counter[int] = Counter()
@@ -3614,6 +4112,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "metrics": str(metrics_path),
             "summary": str(summary_path),
             "events": str(events_path) if events_path is not None else None,
+            "store": str(store_path) if store_path is not None else None,
             "reward": reward_config.to_dict(),
             "offline": offline_metrics,
             "action_counts": counts.snapshot(),
@@ -3805,6 +4304,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "metrics": str(metrics_path),
                 "summary": str(summary_path),
                 "events": str(events_path) if events_path is not None else None,
+                "store": str(store_path) if store_path is not None else None,
                 "checkpoint": str(checkpoint_out),
                 "best": str(best_path),
                 "pretrained": str(pretrained_path),
@@ -3944,6 +4444,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 continue
 
             transitions = episode.transitions
+            if args.q_win_target == "win-td":
+                transitions = tuple(
+                    replace(
+                        transition,
+                        episode_id=index,
+                        episode_position=position,
+                    )
+                    for position, transition in enumerate(transitions)
+                )
+                win_td_episodes.add(index, transitions)
+            episode_q_win_metrics = q_win_episode_diagnostics(
+                model,
+                target_model,
+                transitions,
+                device=device,
+            )
             replay.add_many(transitions)
             hint_replay.add_many(episode.hint_samples)
             for sample in episode.hint_samples:
@@ -3977,7 +4493,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if len(replay) >= args.warmup and decisions % args.train_every == 0:
                     for _gradient_step in range(args.gradient_steps):
                         sample = replay.sample(args.batch_size, replay_rng)
-                        step_metrics = learner.train_step(sample)
+                        if args.q_win_target == "win-td":
+                            (
+                                win_td_targets,
+                                win_td_mask,
+                                missing_episodes,
+                            ) = compute_win_td_targets(
+                                model,
+                                target_model,
+                                sample,
+                                win_td_episodes,
+                                steps=args.win_td_steps,
+                                device=device,
+                            )
+                            step_metrics = learner.train_step(
+                                sample,
+                                win_td_targets=win_td_targets,
+                                win_td_mask=win_td_mask,
+                            )
+                            step_metrics[
+                                "q_win_td_missing_episode"
+                            ] = float(missing_episodes)
+                        else:
+                            step_metrics = learner.train_step(sample)
                         batch_metrics.append(step_metrics)
                         latest_train_metrics = dict(step_metrics)
                         training_steps += 1
@@ -4188,6 +4726,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "event_logging": events_path is not None,
                 },
             }
+            row.update(episode_q_win_metrics)
             row.update(ranking_metrics)
             row.update(flatten_numeric_metrics(latest_train_metrics))
             row.update(
@@ -4207,6 +4746,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "q_win_labels",
                     "q_win_target_mean",
                     "q_win_positive_rate",
+                    "q_win_mc_outcome_mean",
+                    "q_win_td_error_abs_mean",
+                    "q_win_td_error_p90",
+                    "q_win_td_missing_episode",
                 ):
                     if key in latest_train_metrics:
                         row[key] = latest_train_metrics[key]
@@ -4226,6 +4769,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             )
             emit_event(
                 {
+                    **row,
                     "event": "episode",
                     "episode": index,
                     "seed": seed,
@@ -4300,6 +4844,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
     save_model(checkpoint_out, episode=episodes_run, with_optimizer=True)
     print(json.dumps(summary, indent=2, sort_keys=True))
+    if store is not None:
+        store.close()
     if event_writer is not None:
         event_writer.close()
     return summary

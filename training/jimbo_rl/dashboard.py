@@ -4,18 +4,19 @@ Run from ``training/``::
 
     python -m jimbo_rl.dashboard --run-dir ../datasets/runs/online_q_example
 
-The server reads ``metrics.jsonl``, ``summary.json`` and ``events.jsonl`` from
-the run directory. It never imports PyTorch and never writes to the run. A
-missing file is fine, malformed or partially written JSONL lines are skipped,
-and the page polls ``/api/state`` at the configured refresh interval.
+The server reads ``telemetry.sqlite3`` from the run directory. If the database
+is missing but ``metrics.jsonl`` or ``events.jsonl`` exist, they are imported
+once on first open. The page loads a bounded bootstrap payload, then polls for
+incremental rows; full-history charts are aggregated server-side and episode
+tables are paged, so a 10k-episode run stays fast.
 
 Design notes:
 
-* one bounded state payload for the whole page;
-* embedded HTML/CSS/JS with a tiny SVG chart implementation;
+* SQLite (WAL) is the run store; JSONL remains the portable per-episode log;
+* embedded HTML/CSS/JS with a vendored uPlot build for interactive charts;
 * no external scripts, fonts, frameworks, animations, or glow effects;
-* the metric catalog is discovered from the rows, so new numeric fields appear
-  in the training-metric picker without a dashboard change;
+* the metric catalog is discovered from stored numeric values, so new fields
+  appear in the training-metric picker without a schema change;
 * only public telemetry is displayed. The dashboard never reconstructs hidden
   card or Joker identities from observations.
 """
@@ -33,6 +34,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, urlparse
+
+from . import run_store as run_db
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
@@ -290,7 +293,13 @@ def rolling_series(
 
 def _newest_mtime(run_dir: Path) -> float | None:
     newest: float | None = None
-    for name in (METRICS_FILENAME, SUMMARY_FILENAME, EVENTS_FILENAME):
+    for name in (
+        METRICS_FILENAME,
+        SUMMARY_FILENAME,
+        EVENTS_FILENAME,
+        run_db.DB_FILENAME,
+        f"{run_db.DB_FILENAME}-wal",
+    ):
         path = run_dir / name
         try:
             mtime = path.stat().st_mtime
@@ -576,6 +585,7 @@ class DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     run_dir: Path
+    db_path: Path | None
     refresh_seconds: float
     stale_after: float
     metrics_limit: int
@@ -603,6 +613,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _send_json(self, payload: Any, status: int = 200) -> None:
+        try:
+            body = json.dumps(
+                _json_safe(payload),
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        except Exception as error:  # noqa: BLE001 - never break the server
+            body = json.dumps(
+                {"error": str(error), "run_dir": str(self.server.run_dir)}
+            ).encode("utf-8")
+            status = 500
+        self._send(status, body, "application/json; charset=utf-8")
+
     def do_HEAD(self) -> None:  # noqa: N802 - http.server API
         self._handle_get()
 
@@ -625,6 +650,80 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._send(200, body, content_type)
+            return
+        if parsed.path == "/api/bootstrap":
+            query = parse_qs(parsed.query)
+            self._send_json(
+                build_bootstrap(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    episodes_limit=_query_limit(
+                        query, "episodes_limit", 100, 1000
+                    ),
+                    event_limit=_query_limit(query, "event_limit", 100, 1000),
+                    stale_after=self.server.stale_after,
+                )
+            )
+            return
+        if parsed.path == "/api/update":
+            query = parse_qs(parsed.query)
+            self._send_json(
+                build_update(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    after_episode=_query_int(query, "after_episode", -1) or -1,
+                    after_decision=_query_int(query, "after_decision", 0) or 0,
+                    after_event=_query_int(query, "after_event", 0) or 0,
+                    event_limit=_query_limit(query, "event_limit", 200, 1000),
+                    stale_after=self.server.stale_after,
+                )
+            )
+            return
+        if parsed.path == "/api/episodes":
+            query = parse_qs(parsed.query)
+            self._send_json(
+                build_episodes(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    offset=_query_int(query, "offset", 0) or 0,
+                    limit=_query_limit(query, "limit", 100, 1000),
+                    win=_query_flag(query, "win"),
+                    fixture=_query_flag(query, "fixture"),
+                )
+            )
+            return
+        if parsed.path == "/api/series":
+            query = parse_qs(parsed.query)
+            key = (query.get("key") or [""])[0]
+            if not key:
+                self._send_json({"error": "missing key"}, status=400)
+                return
+            self._send_json(
+                build_series(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    key=key,
+                    rolling=_query_int(query, "rolling", 1) or 1,
+                    start=_query_int(query, "from"),
+                    end=_query_int(query, "to"),
+                    points=_query_limit(query, "points", 2000, 5000),
+                )
+            )
+            return
+        if parsed.path == "/api/decisions":
+            query = parse_qs(parsed.query)
+            episode = _query_int(query, "episode")
+            if episode is None:
+                self._send_json({"error": "missing episode"}, status=400)
+                return
+            self._send_json(
+                build_decisions(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    episode=episode,
+                    limit=_query_limit(query, "limit", 100, 500),
+                )
+            )
             return
         if parsed.path == "/api/state":
             query = parse_qs(parsed.query)
@@ -661,6 +760,300 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._send(404, b"not found\n", "text/plain; charset=utf-8")
 
 
+def _query_int(
+    query: Mapping[str, Sequence[str]],
+    key: str,
+    default: int | None = None,
+) -> int | None:
+    values = query.get(key)
+    if not values:
+        return default
+    try:
+        return int(values[0])
+    except (TypeError, ValueError):
+        return default
+
+
+def _query_flag(
+    query: Mapping[str, Sequence[str]],
+    key: str,
+) -> bool | None:
+    values = query.get(key)
+    if not values:
+        return None
+    text = values[0].lower()
+    if text in ("1", "true", "yes", "win"):
+        return True
+    if text in ("0", "false", "no", "loss"):
+        return False
+    return None
+
+
+def _run_identity(
+    summary: Mapping[str, Any],
+    start: Mapping[str, Any],
+    run_dir: Path,
+) -> str | None:
+    for candidate in (
+        start.get("run_id"),
+        summary.get("run_id"),
+    ):
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    outputs = start.get("outputs")
+    if isinstance(outputs, Mapping):
+        output_dir = outputs.get("output_dir")
+        if isinstance(output_dir, str) and output_dir:
+            return Path(output_dir).name
+    return run_dir.name or None
+
+
+def _empty_state(run_dir: Path, summary: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "schema": "jimbo.dashboard.bootstrap",
+        "version": 1,
+        "generated_at": _iso_utc(),
+        "run_dir": str(run_dir),
+        "run_id": run_dir.name or None,
+        "status": run_status(summary, _newest_mtime(run_dir)),
+        "summary": summary,
+        "counts": {
+            "episodes": 0,
+            "wins": 0,
+            "mean_final_ante": None,
+            "decisions": 0,
+            "last_episode": -1,
+            "trained_episodes": 0,
+        },
+        "episodes": {
+            "episodes": [],
+            "total": 0,
+            "offset": 0,
+            "limit": 100,
+        },
+        "runs": [],
+        "blind_summary": [],
+        "metric_catalog": [],
+        "decisions": [],
+        "events": [],
+        "max_ids": {"episode": -1, "decision": 0, "event": 0},
+        "run_start": {},
+    }
+
+
+def build_bootstrap(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    episodes_limit: int = 100,
+    event_limit: int = 100,
+    stale_after: float = DEFAULT_STALE_AFTER,
+) -> dict[str, Any]:
+    """One bounded payload for the first dashboard load."""
+
+    run_dir = Path(run_dir)
+    summary = read_summary(run_dir / SUMMARY_FILENAME)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return _empty_state(run_dir, summary)
+    conn = run_db.connect_readonly(target)
+    try:
+        state = _empty_state(run_dir, summary)
+        counts_value = run_db.counts(conn)
+        page = run_db.episodes_page(
+            conn, offset=0, limit=max(1, int(episodes_limit))
+        )
+        start = run_db.run_start(conn)
+        state.update(
+            {
+                "run_id": _run_identity(summary, start, run_dir),
+                "status": run_status(
+                    summary, _newest_mtime(run_dir), stale_after=stale_after
+                ),
+                "counts": counts_value,
+                "episodes": page,
+                "runs": run_db.runs(conn),
+                "blind_summary": run_db.blind_summary(conn),
+                "metric_catalog": run_db.catalog(conn),
+                "decisions": run_db.recent_decisions(conn, limit=event_limit),
+                "events": run_db.recent_events(conn, limit=event_limit),
+                "max_ids": run_db.max_ids(conn),
+                "run_start": start,
+            }
+        )
+        return state
+    finally:
+        conn.close()
+
+
+def build_update(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    after_episode: int = -1,
+    after_decision: int = 0,
+    after_event: int = 0,
+    episode_limit: int = 500,
+    event_limit: int = 200,
+    stale_after: float = DEFAULT_STALE_AFTER,
+) -> dict[str, Any]:
+    """Incremental rows written since the client's last ids."""
+
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {
+            "schema": "jimbo.dashboard.update",
+            "version": 1,
+            "episodes": [],
+            "decisions": [],
+            "events": [],
+            "catalog": None,
+            "truncated": False,
+        }
+    conn = run_db.connect_readonly(target)
+    try:
+        rows = conn.execute(
+            "SELECT json FROM episodes WHERE episode > ? ORDER BY episode LIMIT ?",
+            (int(after_episode), max(1, int(episode_limit))),
+        ).fetchall()
+        episodes = []
+        for row in rows:
+            try:
+                episodes.append(json.loads(row["json"]))
+            except (TypeError, json.JSONDecodeError):
+                continue
+        summary = read_summary(run_dir / SUMMARY_FILENAME)
+        decisions = run_db.recent_decisions(
+            conn, after_id=max(0, int(after_decision)), limit=event_limit
+        )
+        events = run_db.recent_events(
+            conn, after_id=max(0, int(after_event)), limit=event_limit
+        )
+        next_episode = (
+            episodes[-1]["episode"] if episodes else int(after_episode)
+        )
+        next_decision = max(
+            [after_decision, *(item.get("_id", 0) for item in decisions)]
+        )
+        next_event = max(
+            [after_event, *(item.get("_id", 0) for item in events)]
+        )
+        return {
+            "schema": "jimbo.dashboard.update",
+            "version": 1,
+            "generated_at": _iso_utc(),
+            "status": run_status(
+                summary, _newest_mtime(run_dir), stale_after=stale_after
+            ),
+            "counts": run_db.counts(conn),
+            "episodes": episodes,
+            "decisions": decisions,
+            "events": events,
+            "catalog": run_db.catalog(conn) if episodes else None,
+            "runs": run_db.runs(conn),
+            "blind_summary": run_db.blind_summary(conn),
+            "max_ids": {
+                "episode": next_episode,
+                "decision": int(next_decision),
+                "event": int(next_event),
+            },
+            "latest_ids": run_db.max_ids(conn),
+            "truncated": len(episodes) >= int(episode_limit),
+        }
+    finally:
+        conn.close()
+
+
+def build_episodes(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    offset: int = 0,
+    limit: int = 100,
+    win: bool | None = None,
+    fixture: bool | None = None,
+) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {"episodes": [], "total": 0, "offset": offset, "limit": limit}
+    conn = run_db.connect_readonly(target)
+    try:
+        return run_db.episodes_page(
+            conn,
+            offset=max(0, int(offset)),
+            limit=max(1, min(1000, int(limit))),
+            win=win,
+            fixture=fixture,
+        )
+    finally:
+        conn.close()
+
+
+def build_series(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    key: str,
+    rolling: int = 1,
+    start: int | None = None,
+    end: int | None = None,
+    points: int = 2000,
+) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {"key": key, "rolling": rolling, "points": [], "total": 0, "bucket": 1}
+    conn = run_db.connect_readonly(target)
+    try:
+        return run_db.series(
+            conn,
+            key,
+            rolling=max(1, min(10_000, int(rolling))),
+            start=start,
+            end=end,
+            points=max(1, min(5000, int(points))),
+        )
+    finally:
+        conn.close()
+
+
+def build_decisions(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    episode: int,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return []
+    conn = run_db.connect_readonly(target)
+    try:
+        return run_db.recent_decisions(
+            conn, limit=max(1, min(500, int(limit))), episode=int(episode)
+        )
+    finally:
+        conn.close()
+
+
+def ensure_db(
+    run_dir: str | Path,
+    *,
+    retention: int = run_db.DEFAULT_RETENTION,
+) -> Path | None:
+    """Ensure the run has a database, importing JSONL on first open."""
+
+    try:
+        path = run_db.ensure_store(run_dir, retention=retention)
+    except Exception as error:  # noqa: BLE001 - surfaced in the HTTP payload
+        print(f"dashboard: store import failed: {error}", file=sys.stderr)
+        return None
+    return path if path.is_file() else None
+
+
 def _query_limit(
     query: Mapping[str, Sequence[str]],
     key: str,
@@ -686,11 +1079,15 @@ def create_server(
     stale_after: float = DEFAULT_STALE_AFTER,
     metrics_limit: int = DEFAULT_METRICS_LIMIT,
     events_limit: int = DEFAULT_EVENTS_LIMIT,
+    decision_retention: int = run_db.DEFAULT_RETENTION,
 ) -> DashboardServer:
     """Create (but do not start) a dashboard server."""
 
     server = DashboardServer((host, port), DashboardHandler)
     server.run_dir = Path(run_dir)
+    server.db_path = ensure_db(
+        server.run_dir, retention=max(0, int(decision_retention))
+    )
     server.refresh_seconds = max(0.2, float(refresh))
     server.stale_after = max(0.0, float(stale_after))
     server.metrics_limit = max(1, int(metrics_limit))
@@ -1035,7 +1432,9 @@ tr.selected td { background: var(--accent-soft); }
       <div id="chart-histogram" class="chart"></div>
     </article>
     <article class="card">
-      <div class="card-head"><h2>Blind clear rate</h2><span class="muted">from Micro feedback</span></div>
+      <div class="card-head" title="Failed blinds end the run before the next macro decision, so only cleared blinds are reported here.">
+        <h2>Blind clear rate</h2><span class="muted">cleared blinds only</span>
+      </div>
       <div id="blind-table" class="table-wrap"></div>
     </article>
   </section>
@@ -1090,7 +1489,20 @@ tr.selected td { background: var(--accent-soft); }
   </section>
 
   <section class="card">
-    <div class="card-head"><h2>Episodes</h2><span class="muted">last 100</span></div>
+    <div class="card-head">
+      <h2>Episodes</h2>
+      <span class="toolbar">
+        <select id="ep-filter" aria-label="Episode filter">
+          <option value="all">all episodes</option>
+          <option value="win">wins only</option>
+          <option value="loss">non-wins</option>
+          <option value="fixture">fixtures only</option>
+        </select>
+        <span id="ep-range" class="muted"></span>
+        <button id="ep-prev" type="button">prev</button>
+        <button id="ep-next" type="button">next</button>
+      </span>
+    </div>
     <div class="table-wrap">
       <table>
         <thead><tr>
@@ -1106,9 +1518,9 @@ tr.selected td { background: var(--accent-soft); }
   </section>
 </main>
 <footer class="footer">
-  Reads <code>metrics.jsonl</code>, <code>summary.json</code> and
-  <code>events.jsonl</code> from the run directory. Public telemetry only; no
-  hidden card or Joker identities.
+  Reads <code>telemetry.sqlite3</code> (imported from <code>metrics.jsonl</code>
+  and <code>events.jsonl</code> when missing), plus <code>summary.json</code>.
+  Public telemetry only; no hidden card or Joker identities.
 </footer>
 
 <script src="/static/uplot.js"></script>
@@ -1129,8 +1541,41 @@ const ui = {
   last: null,
   selectedRun: null,
   eventSelectedOnly: false,
-  dragging: false
+  dragging: false,
+  loaded: false,
+  loading: false,
+  series: {},
+  seriesDirty: false,
+  episodes: [],
+  episodeTotal: 0,
+  episodeOffset: 0,
+  episodeLimit: 100,
+  episodeFilter: "all",
+  decisions: [],
+  events: [],
+  runs: [],
+  blindSummary: [],
+  catalog: [],
+  summary: {},
+  counts: {},
+  status: {},
+  maxIds: {episode: -1, decision: 0, event: 0},
+  latestRow: null,
+  runDecisions: [],
+  runDecisionsLoading: false,
+  runDir: "",
+  runId: null
 };
+const EPISODE_LIMIT = 100;
+const CHART_SPECS = [
+  {tag: "win-20", key: "win", rolling: 20},
+  {tag: "win-50", key: "win", rolling: 50},
+  {tag: "ante-20", key: "final_ante", rolling: 20},
+  {tag: "ante-50", key: "final_ante", rolling: 50},
+  {tag: "reward", key: "reward_sum", rolling: 1},
+  {tag: "reward-20", key: "reward_sum", rolling: 20},
+  {tag: "epsilon", key: "epsilon", rolling: 1}
+];
 const charts = new Map();
 
 function el(tag, className, text) {
@@ -1284,7 +1729,7 @@ function chartTools(host, u, xs) {
   });
   [50, 200].forEach((count) => {
     if (xs.length <= count) return;
-    add("last " + count, () => {
+    add("last " + count + " pts", () => {
       const entry = charts.get(host.id);
       if (entry) entry.range = {min: xs[xs.length - count], max: xs[xs.length - 1]};
       u.setScale("x", {min: xs[xs.length - count], max: xs[xs.length - 1]});
@@ -1319,8 +1764,16 @@ function renderLineChart(host, series, opts) {
   const height = options.height || 180;
   const width = Math.max(host.clientWidth || 520, 280);
   const yScale = {};
-  if (options.yMin !== undefined) yScale.min = options.yMin;
-  if (options.yMax !== undefined) yScale.max = options.yMax;
+  if (options.yMin !== undefined || options.yMax !== undefined) {
+    yScale.range = [
+      options.yMin === undefined ? null : options.yMin,
+      options.yMax === undefined ? null : options.yMax
+    ];
+  }
+  const xScale = {time: false};
+  if (data[0].length === 1) {
+    xScale.range = [data[0][0] - 0.5, data[0][0] + 0.5];
+  }
   const tip = el("div", "chart-tip");
   tip.style.display = "none";
   const wrap = el("div", "uplot-host");
@@ -1328,7 +1781,7 @@ function renderLineChart(host, series, opts) {
   const u = new uPlot({
     width,
     height,
-    scales: {x: {time: false}, y: yScale},
+    scales: {x: xScale, y: yScale},
     legend: {show: false},
     cursor: {
       drag: {x: true, y: false, setScale: true, dist: 0, uni: null},
@@ -1341,7 +1794,7 @@ function renderLineChart(host, series, opts) {
         stroke: item.color || PALETTE[index % PALETTE.length],
         width: 1.8,
         spanGaps: false,
-        points: {show: false}
+        points: {show: data[0].length <= 2, size: 5}
       }))
     ],
     axes: [
@@ -1427,7 +1880,7 @@ function renderColumns(host, items, opts) {
   const plotWidth = width - pad.left - pad.right;
   const plotHeight = height - pad.top - pad.bottom;
   const slot = plotWidth / items.length;
-  const barWidth = Math.max(4, slot * 0.62);
+  const barWidth = Math.min(80, Math.max(4, slot * 0.62));
   const svg = svgNode("svg", {
     viewBox: "0 0 " + width + " " + height,
     role: "img",
@@ -1512,17 +1965,14 @@ function renderKpis(data) {
   const host = byId("kpis");
   host.replaceChildren();
   const summary = data.summary || {};
-  const rows = data.metrics || [];
-  const events = data.events || [];
-  const latest = rows.length ? rows[rows.length - 1] : {};
+  const totals = data.counts || {};
+  const latest = ui.latestRow || {};
   const lastEval = (summary.eval_history && summary.eval_history.length)
     ? summary.eval_history[summary.eval_history.length - 1]
-    : latestEvent(events, "eval");
+    : latestEvent(ui.events, "eval");
   const fresh = summary.fresh || {};
-  const episodes = num(summary.episodes_run) !== null ? summary.episodes_run
-    : (num(latest.episodes_run) !== null ? latest.episodes_run : null);
-  const wins = num(summary.wins) !== null ? summary.wins
-    : (num(latest.cumulative_wins) !== null ? latest.cumulative_wins : null);
+  const episodes = num(totals.episodes) !== null ? totals.episodes : summary.episodes_run;
+  const wins = num(totals.wins) !== null ? totals.wins : summary.wins;
   const winRate = (num(wins) !== null && num(episodes)) ? Number(wins) / Number(episodes) : null;
   const freshRate = num(fresh.episodes) ? Number(fresh.wins || 0) / Number(fresh.episodes) : null;
   const epsilon = num(latest.epsilon) !== null ? latest.epsilon : summary.epsilon;
@@ -1531,7 +1981,7 @@ function renderKpis(data) {
   host.append(
     kpi("Episodes", fmtInt(episodes), "failures " + fmtInt(summary.failures)),
     kpi("Wins", fmtInt(wins), "win rate " + pct(winRate)),
-    kpi("Mean final ante", fmt(summary.mean_final_ante), "cumulative"),
+    kpi("Mean final ante", fmt(totals.mean_final_ante), "cumulative"),
     kpi("Fresh win rate", pct(freshRate), fmtInt(fresh.wins) + " / " + fmtInt(fresh.episodes)),
     kpi("Epsilon", fmt(epsilon, 3), "exploration"),
     kpi("Replay", fmtInt(replay), "transitions"),
@@ -1592,61 +2042,48 @@ function rollingFor(rows, getter, window) {
   return points;
 }
 
+function pointsOf(tag) {
+  const entry = ui.series[tag];
+  if (!entry || !Array.isArray(entry.points)) return [];
+  return entry.points.map((pair) => ({x: pair[0], y: pair[1]}));
+}
 function renderCharts(data) {
-  const rows = data.metrics || [];
   renderLineChart(byId("chart-win"), [
-    {label: "last 20", color: PALETTE[0], points: rollingFor(rows, winValue, 20)},
-    {label: "last 50", color: PALETTE[1], points: rollingFor(rows, winValue, 50)}
+    {label: "last 20", color: PALETTE[0], points: pointsOf("win-20")},
+    {label: "last 50", color: PALETTE[1], points: pointsOf("win-50")}
   ], {percent: true, yMin: 0, yMax: 1, height: 170, label: "rolling win rate"});
 
   renderLineChart(byId("chart-ante"), [
-    {label: "last 20", color: PALETTE[0], points: rollingFor(rows, (row) => metricValue(row, "final_ante"), 20)},
-    {label: "last 50", color: PALETTE[1], points: rollingFor(rows, (row) => metricValue(row, "final_ante"), 50)}
+    {label: "last 20", color: PALETTE[0], points: pointsOf("ante-20")},
+    {label: "last 50", color: PALETTE[1], points: pointsOf("ante-50")}
   ], {yMin: 0, height: 170, label: "rolling mean final ante"});
 
   renderLineChart(byId("chart-reward"), [
-    {label: "episode reward", color: PALETTE[0], points: seriesFor(rows, (row) => metricValue(row, "reward_sum"))},
-    {label: "rolling 20", color: PALETTE[2], points: rollingFor(rows, (row) => metricValue(row, "reward_sum"), 20)}
+    {label: "episode reward", color: PALETTE[0], points: pointsOf("reward")},
+    {label: "rolling 20", color: PALETTE[2], points: pointsOf("reward-20")}
   ], {height: 170, label: "reward"});
 
   renderLineChart(byId("chart-epsilon"), [
-    {label: "epsilon", color: PALETTE[0], points: seriesFor(rows, (row) => metricValue(row, "epsilon"))}
+    {label: "epsilon", color: PALETTE[0], points: pointsOf("epsilon")}
   ], {yMin: 0, yMax: 1, height: 170, label: "epsilon"});
 
-  let counts = null;
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    if (rows[index].action_counts && typeof rows[index].action_counts === "object") {
-      counts = rows[index].action_counts;
-      break;
-    }
-  }
+  const latest = ui.latestRow || {};
+  const counts = latest.action_counts && typeof latest.action_counts === "object"
+    ? latest.action_counts : null;
   const actionItems = counts ? Object.entries(counts)
     .map(([key, value]) => ({label: key, value: Number(value) || 0}))
     .sort((left, right) => right.value - left.value)
     .slice(0, 14) : [];
   renderBars(byId("chart-actions"), actionItems);
 
-  let histogram = null;
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    if (rows[index].ante_histogram && typeof rows[index].ante_histogram === "object") {
-      histogram = rows[index].ante_histogram;
-      break;
-    }
-  }
-  if (!histogram) {
-    histogram = {};
-    rows.forEach((row) => {
-      if (row.win === undefined) return;
-      const ante = Number(row.final_ante);
-      if (Number.isFinite(ante)) histogram[ante] = (histogram[ante] || 0) + 1;
-    });
-  }
+  const histogram = latest.ante_histogram && typeof latest.ante_histogram === "object"
+    ? latest.ante_histogram : {};
   const anteItems = Object.entries(histogram)
     .map(([key, value]) => ({label: key, value: Number(value) || 0}))
     .sort((left, right) => Number(left.label) - Number(right.label));
   renderColumns(byId("chart-histogram"), anteItems, {label: "final ante histogram"});
 
-  renderMetricChart(rows, data.metric_catalog || []);
+  renderMetricChart();
 }
 
 function labelForMetric(catalog, key) {
@@ -1706,16 +2143,15 @@ function renderMetricChips(catalog) {
     remove.title = "Remove " + key;
     remove.addEventListener("click", () => {
       ui.metrics = ui.metrics.filter((item) => item !== key);
-      if (ui.last) {
-        renderMetricChips(ui.last.metric_catalog || []);
-        renderMetricChart(ui.last.metrics || [], ui.last.metric_catalog || []);
-      }
+      renderMetricChips(ui.catalog);
+      renderMetricChart();
     });
     chip.append(swatch, label, remove);
     host.append(chip);
   });
 }
-function renderMetricChart(rows, catalog) {
+function renderMetricChart() {
+  const catalog = ui.catalog || [];
   ensureSelectedMetrics(catalog);
   const host = byId("chart-metrics");
   if (!ui.metrics.length) {
@@ -1730,8 +2166,12 @@ function renderMetricChart(rows, catalog) {
   const series = ui.metrics.map((key, index) => ({
     label: labelForMetric(catalog, key),
     color: PALETTE[index % PALETTE.length],
-    points: seriesFor(rows, (row) => metricValue(row, key))
-  }));
+    points: pointsOf("metric:" + key)
+  })).filter((item) => item.points.length);
+  if (!series.length) {
+    host.replaceChildren(el("div", "empty", "Loading metric series…"));
+    return;
+  }
   renderLineChart(host, series, {height: 220, label: "training metrics"});
 }
 
@@ -1758,8 +2198,8 @@ function statusBadge(run) {
   }
   return badge;
 }
-function renderRuns(data) {
-  const runs = data.runs || [];
+function renderRuns() {
+  const runs = ui.runs || [];
   const body = byId("run-rows");
   body.replaceChildren();
   byId("runs-meta").textContent = runs.length
@@ -1780,10 +2220,14 @@ function renderRuns(data) {
     const row = el("tr", run.key === ui.selectedRun ? "selected" : null);
     row.addEventListener("click", () => {
       ui.selectedRun = run.key;
+      ui.runDecisions = [];
       history.replaceState(null, "", "#run=" + encodeURIComponent(run.key));
-      renderRuns(ui.last);
-      renderSelectedRun(ui.last);
-      renderEvents(ui.last);
+      renderRuns();
+      renderSelectedRun();
+      renderEvents();
+      if (run.episode !== null && run.episode !== undefined) {
+        loadRunDecisions(run.episode);
+      }
     });
     row.append(el("td", "num", run.seed === null ? "–" : run.seed));
     row.append(el("td", "num", run.episode === null ? "–" : run.episode));
@@ -1876,13 +2320,13 @@ function renderDecisionBody(host, decision) {
     host.append(el("div", "muted", "No legal action list in this event."));
   }
 }
-function renderSelectedRun(data) {
+function renderSelectedRun() {
   const body = byId("decision-body");
   const meta = byId("decision-meta");
   const trailHost = byId("run-trail");
   trailHost.replaceChildren();
   const key = ui.selectedRun;
-  const run = (data.runs || []).find((item) => item.key === key);
+  const run = (ui.runs || []).find((item) => item.key === key);
   if (!key || !run) {
     body.className = "decision-body muted";
     body.textContent = "Select a run.";
@@ -1892,13 +2336,13 @@ function renderSelectedRun(data) {
   meta.textContent = "seed " + (run.seed === null ? "–" : run.seed)
     + " · episode " + (run.episode === null ? "–" : run.episode)
     + " · " + run.decisions + " decisions";
-  const decisions = (data.events || []).filter(
-    (event) => event.event === "decision" && eventRunKey(event) === key
-  );
+  const decisions = ui.runDecisions || [];
   const latest = decisions.length ? decisions[decisions.length - 1] : null;
   if (!latest) {
     body.className = "decision-body muted";
-    body.textContent = "No decisions for this run in the current event window.";
+    body.textContent = ui.runDecisionsLoading
+      ? "Loading decisions…"
+      : "No decisions loaded for this run yet.";
   } else {
     renderDecisionBody(body, latest);
   }
@@ -1948,8 +2392,9 @@ function eventDetail(event) {
   return "";
 }
 
-function renderEvents(data) {
-  let events = data.events || [];
+function renderEvents() {
+  let events = [...(ui.decisions || []), ...(ui.events || [])]
+    .sort((left, right) => (num(left.ts) || 0) - (num(right.ts) || 0));
   if (ui.eventSelectedOnly && ui.selectedRun) {
     events = events.filter((event) => eventRunKey(event) === ui.selectedRun);
   }
@@ -1977,10 +2422,10 @@ function trainCell(value, digits, step) {
   }
   return cell;
 }
-function renderEpisodes(data) {
-  const source = (data.metrics || []).filter((row) => row.failed !== true);
+function renderEpisodes() {
+  const source = (ui.episodes || []).filter((row) => row.failed !== true);
   const carry = {loss: null, qret: null, qwin: null, step: null};
-  const decorated = source.map((row) => {
+  const decorated = [...source].reverse().map((row) => {
     const step = num(row.training_steps);
     let loss = metricValue(row, "train_loss");
     if (!Number.isFinite(loss)) loss = metricValue(row, "loss");
@@ -2003,9 +2448,16 @@ function renderEpisodes(data) {
       asOf: carry.step
     };
   });
-  const rows = decorated.slice(-100).reverse();
+  const rows = decorated.slice().reverse();
   const body = byId("episode-rows");
   body.replaceChildren();
+  const total = num(ui.episodeTotal) || 0;
+  const offset = num(ui.episodeOffset) || 0;
+  byId("ep-range").textContent = total
+    ? (offset + 1) + "–" + Math.min(offset + rows.length, total) + " of " + total
+    : "0 episodes";
+  byId("ep-prev").disabled = offset <= 0;
+  byId("ep-next").disabled = offset + ui.episodeLimit >= total;
   rows.forEach((item) => {
     const row = item.row;
     const line = el("tr");
@@ -2047,28 +2499,13 @@ function renderEpisodes(data) {
   }
 }
 
-function renderBlindResults(data) {
+function renderBlindResults() {
   const host = byId("blind-table");
-  const results = data.blind_results || [];
-  if (!results.length) {
+  const rows = ui.blindSummary || [];
+  if (!rows.length) {
     host.replaceChildren(el("div", "empty", "No blind outcomes yet."));
     return;
   }
-  const groups = new Map();
-  results.forEach((item) => {
-    const ante = item.ante === null || item.ante === undefined ? "?" : item.ante;
-    if (!groups.has(ante)) {
-      groups.set(ante, {ante, total: 0, cleared: 0, pClear: [], cash: []});
-    }
-    const group = groups.get(ante);
-    group.total += 1;
-    if (item.cleared === true) group.cleared += 1;
-    if (num(item.p_clear) !== null) group.pClear.push(Number(item.p_clear));
-    if (num(item.expected_cash) !== null) group.cash.push(Number(item.expected_cash));
-  });
-  const mean = (values) => values.length
-    ? values.reduce((total, value) => total + value, 0) / values.length
-    : null;
   const table = el("table");
   const thead = el("thead");
   const head = el("tr");
@@ -2077,46 +2514,212 @@ function renderBlindResults(data) {
   );
   thead.append(head);
   const tbody = el("tbody");
-  [...groups.values()]
-    .sort((left, right) => Number(left.ante) - Number(right.ante))
-    .forEach((group) => {
-      const row = el("tr");
-      row.append(el("td", "num", group.ante));
-      row.append(el("td", "num", group.cleared + "/" + group.total));
-      row.append(el("td", "num", pct(group.cleared / group.total, 0)));
-      row.append(el("td", "num", pct(mean(group.pClear), 0)));
-      row.append(el("td", "num", fmt(mean(group.cash), 1)));
-      tbody.append(row);
-    });
+  rows.forEach((item) => {
+    const total = num(item.total) || 0;
+    const cleared = num(item.cleared) || 0;
+    const row = el("tr");
+    row.append(el("td", "num", item.ante === null ? "?" : item.ante));
+    row.append(el("td", "num", cleared + "/" + total));
+    row.append(el("td", "num", pct(total ? cleared / total : null, 0)));
+    row.append(el("td", "num", pct(item.p_clear, 0)));
+    row.append(el("td", "num", fmt(item.cash, 1)));
+    tbody.append(row);
+  });
   table.append(thead, tbody);
   host.replaceChildren(table);
 }
 
-function render(data) {
-  ui.last = data;
+function render() {
+  const data = {
+    run_dir: ui.runDir,
+    summary: ui.summary || {},
+    status: ui.status || {},
+    counts: ui.counts || {},
+    metric_catalog: ui.catalog || []
+  };
+  ensureSelectedMetrics(data.metric_catalog);
   renderHeader(data);
   renderKpis(data);
-  ensureSelectedMetrics(data.metric_catalog || []);
-  rebuildMetricPicker(data.metric_catalog || []);
-  renderMetricChips(data.metric_catalog || []);
+  rebuildMetricPicker(data.metric_catalog);
+  renderMetricChips(data.metric_catalog);
   renderCharts(data);
-  renderBlindResults(data);
-  renderRuns(data);
-  renderSelectedRun(data);
-  renderEvents(data);
-  renderEpisodes(data);
+  renderBlindResults();
+  renderRuns();
+  renderSelectedRun();
+  renderEvents();
+  renderEpisodes();
+}
+
+function mergeRows(existing, incoming, cap) {
+  const seen = new Set(existing.map((row) => row._id));
+  const merged = existing.slice();
+  incoming.forEach((row) => {
+    if (!seen.has(row._id)) merged.push(row);
+  });
+  merged.sort((left, right) => (num(left._id) || 0) - (num(right._id) || 0));
+  return merged.slice(-cap);
+}
+function ensureSelectedRun() {
+  const wanted = new URLSearchParams(window.location.hash.slice(1)).get("run");
+  if (wanted && ui.runs.some((run) => run.key === wanted)) ui.selectedRun = wanted;
+  if (!ui.selectedRun || !ui.runs.some((run) => run.key === ui.selectedRun)) {
+    ui.selectedRun = ui.runs.length ? ui.runs[0].key : null;
+  }
+}
+async function fetchSeries(spec) {
+  const params = new URLSearchParams({
+    key: spec.key,
+    rolling: String(spec.rolling || 1),
+    points: "2000"
+  });
+  const response = await fetch("/api/series?" + params, {cache: "no-store"});
+  if (!response.ok) throw new Error("series HTTP " + response.status);
+  return response.json();
+}
+async function loadSeries() {
+  const specs = CHART_SPECS.slice();
+  ui.metrics.forEach((key) => {
+    specs.push({tag: "metric:" + key, key, rolling: 1});
+  });
+  const results = await Promise.all(specs.map(async (spec) => {
+    try {
+      return [spec.tag, await fetchSeries(spec)];
+    } catch (error) {
+      return [spec.tag, {key: spec.key, rolling: spec.rolling, points: [], total: 0, bucket: 1}];
+    }
+  }));
+  const next = Object.assign({}, ui.series);
+  results.forEach(([tag, payload]) => { next[tag] = payload; });
+  ui.series = next;
+}
+async function loadMetricSeries(key) {
+  try {
+    ui.series["metric:" + key] = await fetchSeries({key, rolling: 1});
+    renderMetricChart();
+  } catch (error) {
+    /* the chart keeps its empty state */
+  }
+}
+async function loadRunDecisions(episode) {
+  if (episode === null || episode === undefined) return;
+  ui.runDecisionsLoading = true;
+  renderSelectedRun();
+  try {
+    const response = await fetch(
+      "/api/decisions?episode=" + encodeURIComponent(episode) + "&limit=100",
+      {cache: "no-store"}
+    );
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    ui.runDecisions = await response.json();
+  } catch (error) {
+    ui.runDecisions = [];
+  } finally {
+    ui.runDecisionsLoading = false;
+    renderSelectedRun();
+    renderEvents();
+  }
+}
+async function loadBootstrap() {
+  const response = await fetch("/api/bootstrap", {cache: "no-store"});
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  const data = await response.json();
+  ui.runDir = data.run_dir;
+  ui.runId = data.run_id;
+  ui.summary = data.summary || {};
+  ui.status = data.status || {};
+  ui.counts = data.counts || {};
+  ui.catalog = data.metric_catalog || [];
+  ui.runs = data.runs || [];
+  ui.blindSummary = data.blind_summary || [];
+  ui.episodes = (data.episodes && data.episodes.episodes) || [];
+  ui.episodeTotal = (data.episodes && data.episodes.total) || 0;
+  ui.episodeOffset = 0;
+  ui.episodeLimit = (data.episodes && data.episodes.limit) || EPISODE_LIMIT;
+  ui.decisions = data.decisions || [];
+  ui.events = data.events || [];
+  ui.maxIds = data.max_ids || {episode: -1, decision: 0, event: 0};
+  ui.latestRow = ui.episodes.length ? ui.episodes[0] : null;
+  ui.runDecisions = [];
+  ui.loaded = true;
+  ensureSelectedMetrics(ui.catalog);
+  ensureSelectedRun();
+  await loadSeries();
+  if (ui.selectedRun) {
+    const run = ui.runs.find((item) => item.key === ui.selectedRun);
+    if (run && run.episode !== null) await loadRunDecisions(run.episode);
+  }
+}
+async function loadUpdate() {
+  const params = new URLSearchParams({
+    after_episode: String(ui.maxIds.episode),
+    after_decision: String(ui.maxIds.decision),
+    after_event: String(ui.maxIds.event)
+  });
+  const response = await fetch("/api/update?" + params, {cache: "no-store"});
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  const data = await response.json();
+  ui.status = data.status || ui.status;
+  ui.counts = data.counts || ui.counts;
+  ui.runs = data.runs || ui.runs;
+  ui.blindSummary = data.blind_summary || ui.blindSummary;
+  if (data.catalog) ui.catalog = data.catalog;
+  const fresh = data.episodes || [];
+  if (fresh.length) {
+    ui.episodeTotal = (data.counts && data.counts.episodes) || ui.episodeTotal;
+    ui.latestRow = fresh[fresh.length - 1];
+    if (ui.episodeOffset === 0) {
+      const known = new Set(ui.episodes.map((row) => row.episode));
+      const added = fresh.filter((row) => !known.has(row.episode)).reverse();
+      ui.episodes = added.concat(ui.episodes).slice(0, ui.episodeLimit);
+      ui.latestRow = ui.episodes.length ? ui.episodes[0] : ui.latestRow;
+    }
+    ensureSelectedMetrics(ui.catalog);
+    await loadSeries();
+  }
+  ui.decisions = mergeRows(ui.decisions, data.decisions || [], 200);
+  ui.events = mergeRows(ui.events, data.events || [], 200);
+  ui.maxIds = data.max_ids || ui.maxIds;
+  if (ui.selectedRun) {
+    const mine = (data.decisions || []).filter(
+      (event) => eventRunKey(event) === ui.selectedRun
+    );
+    if (mine.length) ui.runDecisions = mergeRows(ui.runDecisions, mine, 200);
+  }
+}
+async function fetchEpisodePage(offset) {
+  const params = new URLSearchParams({
+    offset: String(Math.max(0, offset)),
+    limit: String(ui.episodeLimit)
+  });
+  if (ui.episodeFilter === "win") params.set("win", "1");
+  else if (ui.episodeFilter === "loss") params.set("win", "0");
+  else if (ui.episodeFilter === "fixture") params.set("fixture", "1");
+  try {
+    const response = await fetch("/api/episodes?" + params, {cache: "no-store"});
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.json();
+    ui.episodes = data.episodes || [];
+    ui.episodeTotal = data.total || 0;
+    ui.episodeOffset = data.offset || 0;
+    if (ui.episodeOffset === 0 && ui.episodes.length) ui.latestRow = ui.episodes[0];
+    renderEpisodes();
+  } catch (error) {
+    byId("fetch-status").textContent = "episode page failed";
+  }
 }
 
 async function refresh() {
-  if (ui.dragging) return;
+  if (ui.dragging || ui.loading) return;
+  ui.loading = true;
   try {
-    const response = await fetch("/api/state", {cache: "no-store"});
-    if (!response.ok) throw new Error("HTTP " + response.status);
-    const data = await response.json();
-    render(data);
+    if (!ui.loaded) await loadBootstrap();
+    else await loadUpdate();
+    render();
     byId("fetch-status").textContent = "polled " + new Date().toLocaleTimeString();
   } catch (error) {
-    byId("fetch-status").textContent = "update failed";
+    byId("fetch-status").textContent = "update failed: " + error.message;
+  } finally {
+    ui.loading = false;
   }
 }
 
@@ -2141,20 +2744,25 @@ byId("metric-add").addEventListener("click", () => {
   const key = select.value;
   if (!key || ui.metrics.includes(key) || ui.metrics.length >= 6) return;
   ui.metrics.push(key);
-  if (ui.last) {
-    renderMetricChips(ui.last.metric_catalog || []);
-    renderMetricChart(ui.last.metrics || [], ui.last.metric_catalog || []);
-  }
+  renderMetricChips(ui.catalog);
+  loadMetricSeries(key);
 });
 byId("event-selected-only").addEventListener("change", (event) => {
   ui.eventSelectedOnly = Boolean(event.target.checked);
-  if (ui.last) renderEvents(ui.last);
+  renderEvents();
+});
+byId("ep-prev").addEventListener("click", () => {
+  fetchEpisodePage(Math.max(0, ui.episodeOffset - ui.episodeLimit));
+});
+byId("ep-next").addEventListener("click", () => {
+  fetchEpisodePage(ui.episodeOffset + ui.episodeLimit);
+});
+byId("ep-filter").addEventListener("change", (event) => {
+  ui.episodeFilter = event.target.value;
+  fetchEpisodePage(0);
 });
 window.addEventListener("resize", resizeCharts);
 window.addEventListener("mouseup", () => { ui.dragging = false; });
-
-const hash = new URLSearchParams(window.location.hash.slice(1));
-if (hash.get("run")) ui.selectedRun = hash.get("run");
 
 schedule();
 refresh();
@@ -2177,7 +2785,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Serve a local dashboard for one online_q run directory. "
-            "Reads metrics.jsonl, summary.json and events.jsonl."
+            "Reads telemetry.sqlite3 (imported from JSONL when missing) "
+            "and summary.json."
         )
     )
     parser.add_argument(
@@ -2212,6 +2821,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_EVENTS_LIMIT,
         help="recent events returned by /api/state (default: 400)",
     )
+    parser.add_argument(
+        "--decision-retention",
+        type=int,
+        default=run_db.DEFAULT_RETENTION,
+        help=(
+            "episodes of decision history kept in SQLite; 0 keeps everything "
+            f"(default: {run_db.DEFAULT_RETENTION})"
+        ),
+    )
     return parser
 
 
@@ -2233,6 +2851,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stale_after=args.stale_after,
             metrics_limit=args.metrics_limit,
             events_limit=args.events_limit,
+            decision_retention=args.decision_retention,
         )
     except OSError as error:
         print(f"dashboard error: {error}", file=sys.stderr)
