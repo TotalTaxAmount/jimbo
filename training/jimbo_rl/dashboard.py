@@ -710,6 +710,59 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
             )
             return
+        if parsed.path == "/api/items/summary":
+            self._send_json(
+                build_item_summary(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                )
+            )
+            return
+        if parsed.path == "/api/items":
+            query = parse_qs(parsed.query)
+            kind = (query.get("kind") or [""])[0] or None
+            if kind in ("all", ""):
+                kind = None
+            sort = (query.get("sort") or ["bought"])[0]
+            if sort not in (
+                "bought",
+                "offered",
+                "buy_rate",
+                "win_rate_bought",
+                "win_rate_owned",
+                "win_lift",
+                "sold",
+                "name",
+            ):
+                sort = "bought"
+            self._send_json(
+                build_items(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    kind=kind,
+                    min_offered=_query_int(query, "min_offered", 0) or 0,
+                    sort=sort,
+                    limit=_query_limit(query, "limit", 300, 1000),
+                )
+            )
+            return
+        if parsed.path == "/api/items/detail":
+            query = parse_qs(parsed.query)
+            kind = (query.get("kind") or [""])[0]
+            key = (query.get("key") or [""])[0]
+            if not kind or not key:
+                self._send_json({"error": "missing kind or key"}, status=400)
+                return
+            self._send_json(
+                build_item_detail(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    kind=kind,
+                    key=key,
+                    limit=_query_limit(query, "limit", 300, 1000),
+                )
+            )
+            return
         if parsed.path == "/api/decisions":
             query = parse_qs(parsed.query)
             episode = _query_int(query, "episode")
@@ -1039,6 +1092,84 @@ def build_decisions(
         conn.close()
 
 
+def build_item_summary(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {
+            "offers": 0,
+            "bought": 0,
+            "conversion": None,
+            "spend": 0.0,
+            "sold": 0,
+            "recovered": 0.0,
+            "used": 0,
+            "picked": 0,
+            "baseline_win_rate": None,
+            "baseline_mean_ante": None,
+        }
+    conn = run_db.connect_readonly(target)
+    try:
+        return run_db.item_summary(conn)
+    finally:
+        conn.close()
+
+
+def build_items(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    kind: str | None = None,
+    min_offered: int = 0,
+    sort: str = "bought",
+    limit: int = 300,
+) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {"items": [], "kind": kind, "sort": sort}
+    conn = run_db.connect_readonly(target)
+    try:
+        return {
+            "items": run_db.item_rows(
+                conn,
+                kind=kind,
+                min_offered=max(0, int(min_offered)),
+                sort=sort,
+                limit=max(1, min(1000, int(limit))),
+            ),
+            "kind": kind,
+            "sort": sort,
+        }
+    finally:
+        conn.close()
+
+
+def build_item_detail(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    kind: str,
+    key: str,
+    limit: int = 300,
+) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {"kind": kind, "key": key, "name": key, "events": [], "episodes": []}
+    conn = run_db.connect_readonly(target)
+    try:
+        return run_db.item_detail(
+            conn, kind=kind, key=key, limit=max(1, min(1000, int(limit)))
+        )
+    finally:
+        conn.close()
+
+
 def ensure_db(
     run_dir: str | Path,
     *,
@@ -1255,6 +1386,73 @@ main { padding: 18px 22px 28px; max-width: 1560px; margin: 0 auto; }
   margin-right: 5px;
   vertical-align: middle;
 }
+.tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 22px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.tabs button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 9px 14px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.tabs button:hover { color: var(--text); border-bottom-color: var(--border); }
+.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
+.panel[hidden] { display: none; }
+.toolbar input[type="search"],
+.toolbar input[type="number"] {
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 3px 7px;
+  background: #fff;
+}
+.toolbar input[type="search"] { width: 160px; }
+.toolbar input[type="number"] { width: 64px; }
+.item-bars { display: flex; flex-direction: column; gap: 7px; }
+.item-bar-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 1.4fr) minmax(120px, 3fr) 74px;
+  gap: 8px;
+  align-items: center;
+}
+.item-bar-label {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.item-bar-track { position: relative; height: 12px; background: #eef0f2; border-radius: 2px; overflow: hidden; }
+.item-bar-track .offered { position: absolute; left: 0; top: 0; height: 100%; background: #d7dee7; }
+.item-bar-track .bought { position: absolute; left: 0; top: 0; height: 100%; background: var(--accent); }
+.item-bar-values { color: var(--muted); font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; }
+.lift-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 1.4fr) minmax(120px, 3fr) 58px;
+  gap: 8px;
+  align-items: center;
+}
+.lift-track { position: relative; height: 12px; background: #eef0f2; border-radius: 2px; }
+.lift-zero { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--border-strong); }
+.lift-fill { position: absolute; top: 0; bottom: 0; }
+.lift-fill.positive { background: var(--green); }
+.lift-fill.negative { background: var(--red); }
+.lift-value { font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+.scatter-dot { cursor: default; }
+.scatter-dot:hover { fill-opacity: 1; }
+.item-table td.name { font-weight: 600; }
+.item-table tr.selected td { background: var(--accent-soft); }
+.item-table td.num, .item-table th.num { white-space: nowrap; }
 .picker { display: inline-flex; gap: 6px; align-items: center; }
 select, button {
   font: inherit;
@@ -1400,7 +1598,12 @@ tr.selected td { background: var(--accent-soft); }
     <label class="toggle"><input type="checkbox" id="auto-refresh"> auto-refresh</label>
   </div>
 </header>
+<nav class="tabs" id="tabs" aria-label="Dashboard sections">
+  <button type="button" data-tab="general" class="active">General</button>
+  <button type="button" data-tab="items">Items</button>
+</nav>
 <main>
+  <div id="panel-general" class="panel">
   <section id="kpis" class="kpis" aria-label="Key metrics"></section>
 
   <section class="grid charts">
@@ -1516,6 +1719,69 @@ tr.selected td { background: var(--accent-soft); }
       </table>
     </div>
   </section>
+  </div>
+
+  <div id="panel-items" class="panel" hidden>
+    <section id="items-kpis" class="kpis"></section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Item preferences</h2>
+        <div class="toolbar">
+          <select id="item-kind" aria-label="Item kind">
+            <option value="">all kinds</option>
+            <option value="joker">jokers</option>
+            <option value="consumable">consumables</option>
+            <option value="voucher">vouchers</option>
+            <option value="pack">packs</option>
+            <option value="pack_card">pack cards</option>
+            <option value="playing_card">playing cards</option>
+          </select>
+          <input id="item-search" type="search" placeholder="filter item">
+          <select id="item-sort" aria-label="Sort items">
+            <option value="bought">most bought</option>
+            <option value="buy_rate">highest buy rate</option>
+            <option value="win_rate_bought">best win rate when bought</option>
+            <option value="win_rate_owned">best win rate when owned</option>
+            <option value="win_lift">highest ownership lift</option>
+            <option value="sold">most sold</option>
+            <option value="offered">most offered</option>
+            <option value="name">name</option>
+          </select>
+          <label class="toggle">min offers
+            <input id="item-min" type="number" min="0" value="0">
+          </label>
+        </div>
+      </div>
+      <div id="item-table" class="table-wrap"></div>
+    </section>
+
+    <section class="grid">
+      <article class="card">
+        <div class="card-head"><h2>Offers vs buys</h2><span class="muted">top items</span></div>
+        <div id="chart-item-offers"></div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Buy rate vs win rate</h2><span class="muted">buy rate → · win rate ↑</span></div>
+        <div id="chart-item-scatter" class="chart"></div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Ownership win lift</h2><span class="muted">owned minus baseline</span></div>
+        <div id="chart-item-lift"></div>
+      </article>
+    </section>
+
+    <section class="grid two">
+      <article class="card">
+        <div class="card-head"><h2>Item detail</h2><span id="item-detail-meta" class="muted"></span></div>
+        <div id="item-detail" class="decision-body muted">Select an item.</div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Current items</h2><span id="current-items-meta" class="muted"></span></div>
+        <div id="current-items"></div>
+      </article>
+    </section>
+  </div>
 </main>
 <footer class="footer">
   Reads <code>telemetry.sqlite3</code> (imported from <code>metrics.jsonl</code>
@@ -1564,7 +1830,19 @@ const ui = {
   runDecisions: [],
   runDecisionsLoading: false,
   runDir: "",
-  runId: null
+  runId: null,
+  tab: "general",
+  itemsLoaded: false,
+  itemsLoading: false,
+  itemsDirty: false,
+  itemRows: [],
+  itemSummary: null,
+  itemKind: "",
+  itemSort: "bought",
+  itemMin: 0,
+  itemSearch: "",
+  itemSelection: null,
+  itemDetail: null
 };
 const EPISODE_LIMIT = 100;
 const CHART_SPECS = [
@@ -1617,6 +1895,17 @@ function relativeAge(ts) {
   const value = num(ts);
   if (value === null) return "–";
   return ageText(Math.max(0, Date.now() / 1000 - value));
+}
+function hashState() {
+  return new URLSearchParams(window.location.hash.slice(1));
+}
+function setHash(values) {
+  const params = hashState();
+  Object.entries(values).forEach(([key, value]) => {
+    if (value === null || value === undefined) params.delete(key);
+    else params.set(key, String(value));
+  });
+  history.replaceState(null, "", "#" + params.toString());
 }
 function resolvePath(row, key) {
   if (!row || typeof key !== "string") return undefined;
@@ -2221,7 +2510,7 @@ function renderRuns() {
     row.addEventListener("click", () => {
       ui.selectedRun = run.key;
       ui.runDecisions = [];
-      history.replaceState(null, "", "#run=" + encodeURIComponent(run.key));
+      setHash({run: run.key});
       renderRuns();
       renderSelectedRun();
       renderEvents();
@@ -2529,6 +2818,423 @@ function renderBlindResults() {
   host.replaceChildren(table);
 }
 
+/* --- items tab ----------------------------------------------------------- */
+function titleCase(text) {
+  return String(text || "").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+function packLabel(key) {
+  const parts = String(key || "").split("_").filter(Boolean);
+  if (parts[0] === "p") parts.shift();
+  const size = parts.length > 1 ? parts.pop() : "normal";
+  const kind = titleCase(parts.join(" "));
+  const suffix = size && size !== "normal" ? " · " + size : "";
+  return kind + " Pack" + suffix;
+}
+function itemLabel(item) {
+  if (!item) return "?";
+  if (item.kind === "pack" && item.key) return packLabel(item.key);
+  return item.name || item.key || "?";
+}
+function renderItemKpis() {
+  const host = byId("items-kpis");
+  host.replaceChildren();
+  const summary = ui.itemSummary || {};
+  const spend = num(summary.spend) || 0;
+  const recovered = num(summary.recovered) || 0;
+  host.append(
+    kpi("Offers", fmtInt(summary.offers), "seen in shops and packs"),
+    kpi("Bought", fmtInt(summary.bought), "conversion " + pct(summary.conversion, 0)),
+    kpi("Gold spent", fmt(spend, 1), "purchases"),
+    kpi("Gold recovered", fmt(recovered, 1), "sales"),
+    kpi("Net spend", fmt(spend - recovered, 1), "spent minus recovered"),
+    kpi("Sold", fmtInt(summary.sold), "items sold"),
+    kpi("Used", fmtInt(summary.used), "consumables played"),
+    kpi("Picked", fmtInt(summary.picked), "pack cards")
+  );
+}
+function renderItemTable() {
+  const host = byId("item-table");
+  const search = (ui.itemSearch || "").trim().toLowerCase();
+  const rows = (ui.itemRows || []).filter((item) => {
+    if (!search) return true;
+    return (
+      itemLabel(item).toLowerCase().includes(search) ||
+      String(item.key || "").toLowerCase().includes(search)
+    );
+  });
+  if (!rows.length) {
+    host.replaceChildren(el("div", "empty", "No item data yet."));
+    return;
+  }
+  const table = el("table", "item-table");
+  const thead = el("thead");
+  const head = el("tr");
+  [
+    "item", "kind", "offered", "bought", "buy %", "sold", "sold/bought",
+    "used", "picked", "hold", "owned ep", "win % bought", "win % owned",
+    "lift", "mean ante", "price"
+  ].forEach((label, index) => {
+    head.append(el("th", index > 1 ? "num" : null, label));
+  });
+  thead.append(head);
+  const tbody = el("tbody");
+  rows.slice(0, 300).forEach((item) => {
+    const row = el(
+      "tr",
+      ui.itemSelection &&
+        ui.itemSelection.kind === item.kind &&
+        ui.itemSelection.key === item.key
+        ? "selected"
+        : null
+    );
+    row.addEventListener("click", () => loadItemDetail(item.kind, item.key));
+    const nameCell = el("td", "name", itemLabel(item));
+    nameCell.title = item.key || item.name;
+    row.append(nameCell);
+    row.append(el("td", null, item.kind || "–"));
+    row.append(el("td", "num", fmtInt(item.offered)));
+    row.append(el("td", "num", fmtInt(item.bought)));
+    row.append(el("td", "num", pct(item.buy_rate, 0)));
+    row.append(el("td", "num", fmtInt(item.sold)));
+    row.append(el("td", "num", pct(item.sold_after_buy, 0)));
+    row.append(el("td", "num", fmtInt(item.used)));
+    row.append(el("td", "num", fmtInt(item.picked)));
+    row.append(el("td", "num", fmt(item.median_hold, 0)));
+    row.append(el("td", "num", pct(item.owned_share, 0)));
+    row.append(el("td", "num", pct(item.win_rate_bought, 1)));
+    row.append(el("td", "num", pct(item.win_rate_owned, 1)));
+    row.append(el("td", "num", item.win_lift === null ? "–" : (item.win_lift >= 0 ? "+" : "") + pct(item.win_lift, 1)));
+    row.append(el("td", "num", fmt(item.mean_ante_owned, 2)));
+    row.append(el("td", "num", fmt(item.mean_price, 1)));
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  host.replaceChildren(table);
+}
+function renderItemOfferBars() {
+  const host = byId("chart-item-offers");
+  host.replaceChildren();
+  const rows = (ui.itemRows || [])
+    .filter((item) => item.offered > 0)
+    .slice()
+    .sort((left, right) => right.offered - left.offered)
+    .slice(0, 12);
+  if (!rows.length) {
+    host.append(el("div", "empty", "No offers yet."));
+    return;
+  }
+  const max = Math.max(1, ...rows.map((item) => item.offered));
+  const list = el("div", "item-bars");
+  rows.forEach((item) => {
+    const line = el("div", "item-bar-row");
+    const label = el("span", "item-bar-label", itemLabel(item));
+    label.title = item.key || item.name;
+    const track = el("div", "item-bar-track");
+    const offered = el("span", "offered");
+    offered.style.width = (item.offered / max) * 100 + "%";
+    const bought = el("span", "bought");
+    bought.style.width = (item.bought / max) * 100 + "%";
+    track.append(offered, bought);
+    line.append(label, track, el("span", "item-bar-values", item.bought + "/" + item.offered));
+    list.append(line);
+  });
+  host.append(list);
+}
+function renderItemScatter() {
+  const host = byId("chart-item-scatter");
+  host.replaceChildren();
+  const rows = (ui.itemRows || []).filter(
+    (item) =>
+      item.bought >= 2 &&
+      item.buy_rate !== null &&
+      item.buy_rate !== undefined &&
+      item.win_rate_bought !== null &&
+      item.win_rate_bought !== undefined
+  );
+  if (!rows.length) {
+    host.append(el("div", "empty", "Not enough samples yet."));
+    return;
+  }
+  const width = Math.max(host.clientWidth || 460, 300);
+  const height = 260;
+  const pad = {left: 46, right: 12, top: 12, bottom: 34};
+  const sx = (value) => pad.left + Math.max(0, Math.min(1, value)) * (width - pad.left - pad.right);
+  const sy = (value) => height - pad.bottom - Math.max(0, Math.min(1, value)) * (height - pad.top - pad.bottom);
+  const svg = svgNode("svg", {viewBox: "0 0 " + width + " " + height, role: "img", "aria-label": "buy rate vs win rate"});
+  for (let tick = 0; tick <= 4; tick += 1) {
+    const value = tick / 4;
+    const y = sy(value);
+    const x = sx(value);
+    svg.append(svgNode("line", {x1: pad.left, x2: width - pad.right, y1: y, y2: y, stroke: "#e7eaee"}));
+    svg.append(svgNode("line", {x1: x, x2: x, y1: pad.top, y2: height - pad.bottom, stroke: "#f1f3f5"}));
+    const yLabel = svgNode("text", {x: pad.left - 6, y: y + 3, "text-anchor": "end", "font-size": 10, fill: "#687079"});
+    yLabel.textContent = Math.round(value * 100) + "%";
+    svg.append(yLabel);
+    const xLabel = svgNode("text", {x: x, y: height - 12, "text-anchor": "middle", "font-size": 10, fill: "#687079"});
+    xLabel.textContent = Math.round(value * 100) + "%";
+    svg.append(xLabel);
+  }
+  const xTitle = svgNode("text", {x: width - pad.right, y: height - 2, "text-anchor": "end", "font-size": 10, fill: "#687079"});
+  xTitle.textContent = "buy rate";
+  svg.append(xTitle);
+  const yTitle = svgNode("text", {x: 10, y: pad.top + 8, "font-size": 10, fill: "#687079"});
+  yTitle.textContent = "win rate";
+  svg.append(yTitle);
+  rows.forEach((item) => {
+    const dot = svgNode("circle", {
+      cx: sx(item.buy_rate), cy: sy(item.win_rate_bought), r: 4.2,
+      fill: "#2f64d6", "fill-opacity": 0.65, class: "scatter-dot"
+    });
+    const title = svgNode("title", {});
+    title.textContent = itemLabel(item) + " · buy " + pct(item.buy_rate, 0) + " · win " + pct(item.win_rate_bought, 1) + " · bought " + item.bought;
+    dot.append(title);
+    svg.append(dot);
+  });
+  host.append(svg);
+}
+function renderItemLift() {
+  const host = byId("chart-item-lift");
+  host.replaceChildren();
+  const rows = (ui.itemRows || [])
+    .filter((item) => item.win_lift !== null && item.win_lift !== undefined && item.owned_episodes >= 3)
+    .slice()
+    .sort((left, right) => Math.abs(right.win_lift) - Math.abs(left.win_lift))
+    .slice(0, 12);
+  if (!rows.length) {
+    host.append(el("div", "empty", "Not enough ownership samples yet."));
+    return;
+  }
+  const max = Math.max(0.01, ...rows.map((item) => Math.abs(item.win_lift)));
+  const list = el("div", "item-bars");
+  rows.forEach((item) => {
+    const line = el("div", "lift-row");
+    const label = el("span", "item-bar-label", itemLabel(item));
+    label.title = item.key || item.name;
+    const track = el("div", "lift-track");
+    const zero = el("span", "lift-zero");
+    const fill = el("span", "lift-fill " + (item.win_lift >= 0 ? "positive" : "negative"));
+    const width = (Math.abs(item.win_lift) / max) * 50;
+    if (item.win_lift >= 0) {
+      fill.style.left = "50%";
+      fill.style.width = width + "%";
+    } else {
+      fill.style.left = (50 - width) + "%";
+      fill.style.width = width + "%";
+    }
+    track.append(fill, zero);
+    line.append(label, track, el("span", "lift-value", (item.win_lift >= 0 ? "+" : "") + pct(item.win_lift, 1)));
+    list.append(line);
+  });
+  host.append(list);
+}
+function renderItemCharts() {
+  renderItemOfferBars();
+  renderItemScatter();
+  renderItemLift();
+}
+function renderItems() {
+  renderItemKpis();
+  renderItemTable();
+  renderItemCharts();
+  renderCurrentItems();
+}
+async function loadItems() {
+  if (ui.itemsLoading) {
+    ui.itemsDirty = true;
+    return;
+  }
+  ui.itemsLoading = true;
+  const params = new URLSearchParams({sort: ui.itemSort});
+  if (ui.itemKind) params.set("kind", ui.itemKind);
+  if (ui.itemMin > 0) params.set("min_offered", String(ui.itemMin));
+  try {
+    const [summary, table] = await Promise.all([
+      fetch("/api/items/summary", {cache: "no-store"}).then((response) => {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      }),
+      fetch("/api/items?" + params, {cache: "no-store"}).then((response) => {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      })
+    ]);
+    ui.itemSummary = summary;
+    ui.itemRows = table.items || [];
+    ui.itemsLoaded = true;
+    ui.itemsDirty = false;
+    renderItems();
+    if (ui.itemSelection) {
+      loadItemDetail(ui.itemSelection.kind, ui.itemSelection.key);
+    }
+  } catch (error) {
+    byId("items-kpis").replaceChildren(el("div", "empty", "Item stats failed: " + error.message));
+  } finally {
+    ui.itemsLoading = false;
+    if (ui.itemsDirty) loadItems();
+  }
+}
+async function loadItemDetail(kind, key) {
+  ui.itemSelection = {kind, key};
+  renderItemTable();
+  try {
+    const response = await fetch(
+      "/api/items/detail?kind=" + encodeURIComponent(kind) + "&key=" + encodeURIComponent(key),
+      {cache: "no-store"}
+    );
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    ui.itemDetail = await response.json();
+  } catch (error) {
+    ui.itemDetail = null;
+  }
+  renderItemDetail();
+}
+function renderItemDetail() {
+  const host = byId("item-detail");
+  const meta = byId("item-detail-meta");
+  const data = ui.itemDetail;
+  if (!data) {
+    host.className = "decision-body muted";
+    host.textContent = "Select an item.";
+    meta.textContent = "";
+    return;
+  }
+  host.className = "decision-body";
+  const label = itemLabel({kind: data.kind, key: data.key, name: data.name});
+  meta.textContent = data.kind + " · " + (data.key || data.name || "");
+  const episodes = data.episodes || [];
+  const bought = episodes.filter((item) => item.bought > 0).length;
+  const wins = episodes.filter((item) => item.bought > 0 && item.win === true).length;
+  const facts = el("div", "facts");
+  const addFact = (label, value) => {
+    const node = el("div", "fact");
+    node.append(el("div", "k", label), el("div", "v", value));
+    facts.append(node);
+  };
+  addFact("item", label);
+  addFact("bought episodes", fmtInt(bought));
+  addFact("win rate when bought", pct(bought ? wins / bought : null, 1));
+  addFact("episodes seen", fmtInt(episodes.length));
+  host.append(facts);
+  if (!episodes.length) {
+    host.append(el("div", "muted", "No episode history for this item."));
+    return;
+  }
+  const table = el("table");
+  const thead = el("thead");
+  const head = el("tr");
+  ["episode", "result", "ante", "bought", "sold", "spend", "recovered"].forEach((label, index) => {
+    head.append(el("th", index ? "num" : null, label));
+  });
+  thead.append(head);
+  const tbody = el("tbody");
+  episodes.slice(-25).reverse().forEach((item) => {
+    const row = el("tr");
+    row.append(el("td", "num", item.episode));
+    row.append(el("td", null, item.win === true ? "win" : (item.win === false ? "end" : "–")));
+    row.append(el("td", "num", fmtInt(item.final_ante)));
+    row.append(el("td", "num", fmtInt(item.bought)));
+    row.append(el("td", "num", fmtInt(item.sold)));
+    row.append(el("td", "num", fmt(item.spend, 1)));
+    row.append(el("td", "num", fmt(item.recovered, 1)));
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  host.append(table);
+}
+function renderCurrentItems() {
+  const host = byId("current-items");
+  const meta = byId("current-items-meta");
+  host.replaceChildren();
+  const decisions = ui.runDecisions || [];
+  const withItems = (decision) =>
+    (decision.owned_jokers || []).length +
+      (decision.owned_consumables || []).length +
+      (decision.shop_jokers || []).length +
+      (decision.shop_consumables || []).length +
+      (decision.shop_vouchers || []).length +
+      (decision.shop_packs || []).length +
+      (decision.shop_playing_cards || []).length +
+      (decision.pack_items || []).length >
+    0;
+  const decision = [...decisions].reverse().find(withItems) ||
+    (decisions.length ? decisions[decisions.length - 1] : null);
+  if (!decision) {
+    meta.textContent = "";
+    host.append(el("div", "muted", "Select a run on the General tab."));
+    return;
+  }
+  meta.textContent = "seed " + (decision.seed ?? "–") + " · episode " + (decision.episode ?? "–");
+  const chosen = decision.chosen_item || {};
+  const sections = [
+    ["owned jokers", decision.owned_jokers || [], ["sell_"]],
+    ["owned consumables", decision.owned_consumables || [], ["sell_", "use_"]],
+    [
+      "shop",
+      [
+        ...(decision.shop_jokers || []),
+        ...(decision.shop_consumables || []),
+        ...(decision.shop_vouchers || []),
+        ...(decision.shop_packs || []),
+        ...(decision.shop_playing_cards || [])
+      ],
+      ["buy_"]
+    ],
+    ["open pack", decision.pack_items || [], ["pick_"]]
+  ];
+  const table = el("table");
+  const thead = el("thead");
+  const head = el("tr");
+  ["item", "kind", "cost"].forEach((label, index) => head.append(el("th", index === 2 ? "num" : null, label)));
+  thead.append(head);
+  const tbody = el("tbody");
+  sections.forEach(([title, items, prefixes]) => {
+    if (!items.length) return;
+    const header = el("tr");
+    const cell = el("td", "muted", title);
+    cell.colSpan = 3;
+    header.append(cell);
+    tbody.append(header);
+    items.forEach((item) => {
+      const source = chosen.source || "";
+      const isChosen =
+        chosen.slot === item.slot &&
+        chosen.kind === item.kind &&
+        prefixes.some((prefix) => source.startsWith(prefix));
+      const row = el("tr", isChosen ? "chosen" : null);
+      const name = el("td", null, item.hidden ? "hidden joker" : itemLabel(item));
+      name.title = item.key || "";
+      row.append(name);
+      row.append(el("td", null, item.kind || "–"));
+      row.append(el("td", "num", item.price === null || item.price === undefined ? "–" : fmt(item.price, 0)));
+      tbody.append(row);
+    });
+  });
+  if (!tbody.children.length) {
+    host.append(el("div", "muted", "This decision has no item snapshot."));
+    return;
+  }
+  table.append(thead, tbody);
+  host.append(table);
+}
+function applyTab() {
+  document.querySelectorAll("#tabs button").forEach((button) => {
+    button.classList.toggle("active", button.dataset.tab === ui.tab);
+  });
+  byId("panel-general").hidden = ui.tab !== "general";
+  byId("panel-items").hidden = ui.tab !== "items";
+}
+function showTab(name, options) {
+  ui.tab = name === "items" ? "items" : "general";
+  applyTab();
+  if (!options || options.hash !== false) setHash({tab: ui.tab});
+  if (ui.tab === "items") {
+    renderCurrentItems();
+    if (!ui.itemsLoaded || ui.itemsDirty) loadItems();
+  } else {
+    resizeCharts();
+  }
+}
+
 function render() {
   const data = {
     run_dir: ui.runDir,
@@ -2548,6 +3254,10 @@ function render() {
   renderSelectedRun();
   renderEvents();
   renderEpisodes();
+  if (ui.tab === "items") {
+    renderCurrentItems();
+    if (ui.itemsLoaded) renderItemCharts();
+  }
 }
 
 function mergeRows(existing, incoming, cap) {
@@ -2648,6 +3358,10 @@ async function loadBootstrap() {
     const run = ui.runs.find((item) => item.key === ui.selectedRun);
     if (run && run.episode !== null) await loadRunDecisions(run.episode);
   }
+  if (ui.tab === "items") {
+    applyTab();
+    loadItems();
+  }
 }
 async function loadUpdate() {
   const params = new URLSearchParams({
@@ -2675,6 +3389,10 @@ async function loadUpdate() {
     }
     ensureSelectedMetrics(ui.catalog);
     await loadSeries();
+    if (ui.tab === "items") {
+      ui.itemsDirty = true;
+      loadItems();
+    }
   }
   ui.decisions = mergeRows(ui.decisions, data.decisions || [], 200);
   ui.events = mergeRows(ui.events, data.events || [], 200);
@@ -2761,8 +3479,33 @@ byId("ep-filter").addEventListener("change", (event) => {
   ui.episodeFilter = event.target.value;
   fetchEpisodePage(0);
 });
-window.addEventListener("resize", resizeCharts);
+document.querySelectorAll("#tabs button").forEach((button) => {
+  button.addEventListener("click", () => showTab(button.dataset.tab));
+});
+byId("item-kind").addEventListener("change", (event) => {
+  ui.itemKind = event.target.value;
+  loadItems();
+});
+byId("item-sort").addEventListener("change", (event) => {
+  ui.itemSort = event.target.value;
+  loadItems();
+});
+byId("item-min").addEventListener("change", (event) => {
+  ui.itemMin = Math.max(0, Number(event.target.value) || 0);
+  loadItems();
+});
+byId("item-search").addEventListener("input", (event) => {
+  ui.itemSearch = event.target.value;
+  renderItemTable();
+});
+window.addEventListener("resize", () => {
+  resizeCharts();
+  if (ui.tab === "items" && ui.itemsLoaded) renderItemCharts();
+});
 window.addEventListener("mouseup", () => { ui.dragging = false; });
+
+ui.tab = hashState().get("tab") === "items" ? "items" : "general";
+applyTab();
 
 schedule();
 refresh();

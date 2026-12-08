@@ -18,6 +18,7 @@ import json
 import math
 import queue
 import sqlite3
+import statistics
 import sys
 import threading
 import time
@@ -25,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DB_FILENAME = "telemetry.sqlite3"
 DEFAULT_RETENTION = 10_000
 DEFAULT_BATCH_SECONDS = 0.2
@@ -106,6 +107,66 @@ CREATE TABLE IF NOT EXISTS blinds (
     margin REAL,
     UNIQUE(episode, ante, blind)
 );
+
+CREATE TABLE IF NOT EXISTS shop_offers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id INTEGER NOT NULL,
+    episode INTEGER,
+    ts REAL NOT NULL,
+    ante INTEGER,
+    offer_kind TEXT NOT NULL,
+    slot INTEGER,
+    key TEXT,
+    name TEXT,
+    cost REAL,
+    bought INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(episode, offer_kind, slot, key, name)
+);
+CREATE INDEX IF NOT EXISTS idx_shop_offers_kind
+    ON shop_offers(offer_kind, name);
+CREATE INDEX IF NOT EXISTS idx_shop_offers_episode
+    ON shop_offers(episode);
+CREATE INDEX IF NOT EXISTS idx_shop_offers_agg
+    ON shop_offers(offer_kind, key, name, bought, cost);
+
+CREATE TABLE IF NOT EXISTS owned_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id INTEGER NOT NULL,
+    episode INTEGER,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    slot INTEGER,
+    key TEXT,
+    name TEXT,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(episode, kind, slot, key, name)
+);
+CREATE INDEX IF NOT EXISTS idx_owned_items_kind ON owned_items(kind, name);
+CREATE INDEX IF NOT EXISTS idx_owned_items_episode ON owned_items(episode);
+
+CREATE TABLE IF NOT EXISTS item_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id INTEGER NOT NULL,
+    episode INTEGER,
+    ts REAL NOT NULL,
+    ante INTEGER,
+    action TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    slot INTEGER,
+    key TEXT,
+    name TEXT,
+    price REAL,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    hold INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_item_events_kind
+    ON item_events(kind, name, action);
+CREATE INDEX IF NOT EXISTS idx_item_events_episode
+    ON item_events(episode, id);
+CREATE INDEX IF NOT EXISTS idx_item_events_match
+    ON item_events(episode, kind, key, action, id);
+CREATE INDEX IF NOT EXISTS idx_item_events_agg
+    ON item_events(kind, key, name, action, price);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -223,6 +284,30 @@ def _json(event: Mapping[str, Any]) -> str:
     return json.dumps(event, sort_keys=True, separators=(",", ":"))
 
 
+def ensure_schema(path: str | Path) -> None:
+    """Create missing tables/indexes on an existing run database."""
+
+    conn = sqlite3.connect(str(path), timeout=10.0)
+    try:
+        conn.executescript(SCHEMA)
+        columns = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(item_events)").fetchall()
+        }
+        if "hold" not in columns:
+            conn.execute("ALTER TABLE item_events ADD COLUMN hold INTEGER")
+        conn.execute(
+            """
+            INSERT INTO meta(key, value) VALUES('schema_version', ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            (str(SCHEMA_VERSION),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 # --- writer -----------------------------------------------------------------
 
 
@@ -249,8 +334,21 @@ class RunStore:
             str(self.path), timeout=10.0, check_same_thread=False
         )
         self._conn.executescript(SCHEMA)
+        columns = {
+            row[1]
+            for row in self._conn.execute(
+                "PRAGMA table_info(item_events)"
+            ).fetchall()
+        }
+        if "hold" not in columns:
+            self._conn.execute(
+                "ALTER TABLE item_events ADD COLUMN hold INTEGER"
+            )
         self._conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
+            """
+            INSERT INTO meta(key, value) VALUES('schema_version', ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
             (str(SCHEMA_VERSION),),
         )
         self._conn.execute(
@@ -362,7 +460,7 @@ class RunStore:
     def _write_decision(self, event: Mapping[str, Any], ts: float) -> None:
         episode = _optional_int(event.get("episode"))
         seed = _optional_int(event.get("seed"))
-        self._conn.execute(
+        cursor = self._conn.execute(
             """
             INSERT INTO decisions(
                 ts, episode, seed, step, stage, ante, blind, money, chosen,
@@ -382,6 +480,13 @@ class RunStore:
                 event.get("q_head"),
                 _json(event),
             ),
+        )
+        self._write_items(
+            event,
+            ts,
+            int(cursor.lastrowid),
+            episode,
+            _optional_int(event.get("ante")),
         )
         self._upsert_run_live(event, ts, decisions=1)
         micro = event.get("micro_context")
@@ -407,6 +512,151 @@ class RunStore:
                         _optional_float(last.get("margin")),
                     ),
                 )
+
+    def _write_items(
+        self,
+        event: Mapping[str, Any],
+        ts: float,
+        decision_id: int,
+        episode: int | None,
+        ante: int | None,
+    ) -> None:
+        for field, kind in (
+            ("owned_jokers", "joker"),
+            ("owned_consumables", "consumable"),
+        ):
+            for entry in event.get(field) or []:
+                if not isinstance(entry, Mapping):
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO owned_items(
+                        decision_id, episode, ts, kind, slot, key, name, hidden
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        decision_id,
+                        episode,
+                        ts,
+                        kind,
+                        _optional_int(entry.get("slot")),
+                        entry.get("key") or "",
+                        entry.get("name") or "",
+                        1 if entry.get("hidden") else 0,
+                    ),
+                )
+
+        for field, kind in (
+            ("shop_jokers", "joker"),
+            ("shop_consumables", "consumable"),
+            ("shop_vouchers", "voucher"),
+            ("shop_packs", "pack"),
+            ("shop_playing_cards", "playing_card"),
+            ("pack_items", "pack_card"),
+        ):
+            for entry in event.get(field) or []:
+                if not isinstance(entry, Mapping):
+                    continue
+                self._insert_offer(
+                    decision_id,
+                    ts,
+                    episode,
+                    ante,
+                    kind,
+                    entry,
+                )
+
+        chosen = event.get("chosen_item")
+        if not isinstance(chosen, Mapping):
+            return
+        action = chosen.get("action")
+        kind = chosen.get("kind")
+        if not isinstance(action, str) or not isinstance(kind, str):
+            return
+        if action not in ("buy", "sell", "use", "pick"):
+            return
+        name = chosen.get("name")
+        key = chosen.get("key")
+        if not name and not key:
+            return
+        hold = None
+        if action == "sell" and episode is not None:
+            previous = self._conn.execute(
+                """
+                SELECT decision_id FROM item_events
+                WHERE episode = ? AND kind = ? AND key = ? AND action = 'buy'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (episode, kind, key),
+            ).fetchone()
+            if previous is not None:
+                hold = max(0, decision_id - int(previous[0]))
+        self._conn.execute(
+            """
+            INSERT INTO item_events(
+                decision_id, episode, ts, ante, action, kind, slot, key,
+                name, price, hidden, hold
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                decision_id,
+                episode,
+                ts,
+                ante,
+                action,
+                kind,
+                _optional_int(chosen.get("slot")),
+                key,
+                name,
+                _optional_float(chosen.get("price")),
+                1 if chosen.get("hidden") else 0,
+                hold,
+            ),
+        )
+        if action == "buy":
+            self._conn.execute(
+                """
+                UPDATE shop_offers SET bought = 1
+                WHERE episode IS ? AND offer_kind = ? AND slot IS ?
+                  AND key IS ? AND name IS ?
+                """,
+                (
+                    episode,
+                    kind,
+                    _optional_int(chosen.get("slot")),
+                    key,
+                    name,
+                ),
+            )
+
+    def _insert_offer(
+        self,
+        decision_id: int,
+        ts: float,
+        episode: int | None,
+        ante: int | None,
+        kind: str,
+        entry: Mapping[str, Any],
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO shop_offers(
+                decision_id, episode, ts, ante, offer_kind, slot, key, name,
+                cost
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                decision_id,
+                episode,
+                ts,
+                ante,
+                kind,
+                _optional_int(entry.get("slot")),
+                entry.get("key") or "",
+                entry.get("name") or "",
+                _optional_float(entry.get("price")),
+            ),
+        )
 
     def _write_episode(self, event: Mapping[str, Any], ts: float) -> None:
         episode = _optional_int(event.get("episode"))
@@ -469,10 +719,16 @@ class RunStore:
         )
         self._upsert_run_done(event, ts)
         if self.retention:
-            self._conn.execute(
-                "DELETE FROM decisions WHERE episode < ?",
-                (episode - self.retention,),
-            )
+            cutoff = episode - self.retention
+            for table in (
+                "decisions",
+                "shop_offers",
+                "owned_items",
+                "item_events",
+            ):
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE episode < ?", (cutoff,)
+                )
 
     def _write_generic_event(
         self, event: Mapping[str, Any], ts: float, kind: str
@@ -796,6 +1052,344 @@ def blind_summary(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def _rate(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or not denominator:
+        return None
+    return float(numerator) / float(denominator)
+
+
+def item_summary(conn: sqlite3.Connection) -> dict[str, Any]:
+    offers = conn.execute(
+        """
+        SELECT COUNT(*) AS offered,
+               COALESCE(SUM(bought), 0) AS bought,
+               COALESCE(SUM(CASE WHEN bought = 1 THEN cost ELSE 0 END), 0) AS spend
+        FROM shop_offers
+        """
+    ).fetchone()
+    actions = {
+        row["action"]: row
+        for row in conn.execute(
+            """
+            SELECT action, COUNT(*) AS total,
+                   COALESCE(SUM(price), 0) AS value
+            FROM item_events GROUP BY action
+            """
+        ).fetchall()
+    }
+    baseline = conn.execute(
+        "SELECT AVG(win) AS win, AVG(final_ante) AS ante FROM episodes"
+    ).fetchone()
+    offered = int(offers["offered"] or 0)
+    bought = int(offers["bought"] or 0)
+    return {
+        "offers": offered,
+        "bought": bought,
+        "conversion": _rate(bought, offered),
+        "spend": float(offers["spend"] or 0.0),
+        "sold": int(actions["sell"]["total"]) if "sell" in actions else 0,
+        "recovered": (
+            float(actions["sell"]["value"]) if "sell" in actions else 0.0
+        ),
+        "used": int(actions["use"]["total"]) if "use" in actions else 0,
+        "picked": int(actions["pick"]["total"]) if "pick" in actions else 0,
+        "baseline_win_rate": baseline["win"],
+        "baseline_mean_ante": baseline["ante"],
+    }
+
+
+def item_rows(
+    conn: sqlite3.Connection,
+    *,
+    kind: str | None = None,
+    min_offered: int = 0,
+    sort: str = "bought",
+    limit: int = 300,
+) -> list[dict[str, Any]]:
+    kind_clause = " AND offer_kind = ?" if kind else ""
+    kind_params: list[Any] = [kind] if kind else []
+    rows: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def entry(item_kind: str, key: Any, name: Any) -> dict[str, Any] | None:
+        if not isinstance(item_kind, str) or not item_kind:
+            return None
+        key_text = key if isinstance(key, str) else ""
+        name_text = name if isinstance(name, str) else ""
+        if not key_text and not name_text:
+            return None
+        identity = (item_kind, key_text or name_text)
+        item = rows.get(identity)
+        if item is None:
+            item = rows[identity] = {
+                "kind": item_kind,
+                "key": key_text,
+                "name": name_text or key_text,
+                "offered": 0,
+                "bought": 0,
+                "sold": 0,
+                "used": 0,
+                "picked": 0,
+                "price_sum": 0.0,
+                "price_count": 0,
+                "buy_episodes": set(),
+                "bought_wins": 0,
+                "bought_ante": 0.0,
+                "owned_episodes": set(),
+                "owned_wins": 0,
+                "owned_ante": 0.0,
+                "hold_gaps": [],
+            }
+        return item
+
+    for row in conn.execute(
+        f"""
+        SELECT offer_kind, key, name, COUNT(*) AS offered,
+               COALESCE(SUM(bought), 0) AS bought, AVG(cost) AS price
+        FROM shop_offers WHERE 1 = 1 {kind_clause}
+        GROUP BY offer_kind, key, name
+        """,
+        kind_params,
+    ).fetchall():
+        item = entry(row["offer_kind"], row["key"], row["name"])
+        if item is None:
+            continue
+        item["offered"] = int(row["offered"] or 0)
+        item["bought"] = int(row["bought"] or 0)
+        if row["price"] is not None:
+            item["price_sum"] += float(row["price"])
+            item["price_count"] += 1
+
+    action_kind_clause = " WHERE kind = ?" if kind else ""
+    for row in conn.execute(
+        f"""
+        SELECT kind, key, name, action, COUNT(*) AS total, AVG(price) AS price
+        FROM item_events {action_kind_clause}
+        GROUP BY kind, key, name, action
+        """,
+        kind_params,
+    ).fetchall():
+        item = entry(row["kind"], row["key"], row["name"])
+        if item is None:
+            continue
+        action = row["action"]
+        if action == "buy":
+            item["bought"] = max(item["bought"], int(row["total"] or 0))
+        elif action == "sell":
+            item["sold"] = int(row["total"] or 0)
+        elif action == "use":
+            item["used"] = int(row["total"] or 0)
+        elif action == "pick":
+            item["picked"] = int(row["total"] or 0)
+
+    outcome_kind_clause = " AND e.kind = ?" if kind else ""
+    for row in conn.execute(
+        f"""
+        SELECT e.kind, e.key, e.name, e.episode, ep.win, ep.final_ante
+        FROM item_events e
+        JOIN episodes ep ON ep.episode = e.episode
+        WHERE e.action = 'buy' {outcome_kind_clause}
+        GROUP BY e.kind, e.key, e.name, e.episode
+        """,
+        kind_params,
+    ).fetchall():
+        item = entry(row["kind"], row["key"], row["name"])
+        if item is None:
+            continue
+        item["buy_episodes"].add(int(row["episode"]))
+        if row["win"] is not None:
+            item["bought_wins"] += int(row["win"])
+        if row["final_ante"] is not None:
+            item["bought_ante"] += float(row["final_ante"])
+
+    owned_kind_clause = " AND o.kind = ?" if kind else ""
+    for row in conn.execute(
+        f"""
+        SELECT o.kind, o.key, o.name, o.episode, ep.win, ep.final_ante
+        FROM owned_items o
+        JOIN episodes ep ON ep.episode = o.episode
+        WHERE o.hidden = 0 {owned_kind_clause}
+        GROUP BY o.kind, o.key, o.name, o.episode
+        """,
+        kind_params,
+    ).fetchall():
+        item = entry(row["kind"], row["key"], row["name"])
+        if item is None:
+            continue
+        item["owned_episodes"].add(int(row["episode"]))
+        if row["win"] is not None:
+            item["owned_wins"] += int(row["win"])
+        if row["final_ante"] is not None:
+            item["owned_ante"] += float(row["final_ante"])
+
+    for row in conn.execute(
+        f"""
+        SELECT kind, key, name, hold FROM item_events
+        WHERE action = 'sell' AND hold IS NOT NULL
+        {'AND kind = ?' if kind else ''}
+        """,
+        kind_params,
+    ).fetchall():
+        item = entry(row["kind"], row["key"], row["name"])
+        if item is not None and row["hold"] is not None:
+            item["hold_gaps"].append(int(row["hold"]))
+
+    episodes = int(
+        conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] or 0
+    )
+    baseline_win = conn.execute("SELECT AVG(win) FROM episodes").fetchone()[0]
+    output: list[dict[str, Any]] = []
+    for item in rows.values():
+        offered = item["offered"]
+        bought = item["bought"]
+        buy_episodes = len(item["buy_episodes"])
+        owned_episodes = len(item["owned_episodes"])
+        if (
+            min_offered > 0
+            and offered < min_offered
+            and not bought
+            and not item["sold"]
+            and not owned_episodes
+        ):
+            continue
+        output.append(
+            {
+                "kind": item["kind"],
+                "key": item["key"],
+                "name": item["name"],
+                "offered": offered,
+                "bought": bought,
+                "buy_rate": (
+                    min(1.0, _rate(bought, offered) or 0.0)
+                    if offered
+                    else None
+                ),
+                "sold": item["sold"],
+                "sold_after_buy": (
+                    min(1.0, _rate(item["sold"], bought) or 0.0)
+                    if bought
+                    else None
+                ),
+                "used": item["used"],
+                "picked": item["picked"],
+                "mean_price": (
+                    item["price_sum"] / item["price_count"]
+                    if item["price_count"]
+                    else None
+                ),
+                "buy_episodes": buy_episodes,
+                "win_rate_bought": (
+                    _rate(item["bought_wins"], buy_episodes)
+                    if buy_episodes
+                    else None
+                ),
+                "mean_ante_bought": (
+                    item["bought_ante"] / buy_episodes if buy_episodes else None
+                ),
+                "owned_episodes": owned_episodes,
+                "owned_share": (
+                    owned_episodes / episodes if episodes else None
+                ),
+                "win_rate_owned": (
+                    _rate(item["owned_wins"], owned_episodes)
+                    if owned_episodes
+                    else None
+                ),
+                "mean_ante_owned": (
+                    item["owned_ante"] / owned_episodes
+                    if owned_episodes
+                    else None
+                ),
+                "win_lift": (
+                    (
+                        _rate(item["owned_wins"], owned_episodes)
+                        - float(baseline_win)
+                    )
+                    if owned_episodes and baseline_win is not None
+                    else None
+                ),
+                "median_hold": (
+                    statistics.median(item["hold_gaps"])
+                    if item["hold_gaps"]
+                    else None
+                ),
+            }
+        )
+
+    if sort == "name":
+        output.sort(key=lambda item: item["name"].lower())
+    else:
+        output.sort(
+            key=lambda item: (
+                item.get(sort) is None,
+                -(item.get(sort) or 0),
+                item["name"].lower(),
+            )
+        )
+    return output[: max(1, int(limit))]
+
+
+def item_detail(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    key: str,
+    limit: int = 300,
+) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT e.id, e.action, e.episode, e.ts, e.ante, e.price, e.name,
+               e.hidden, ep.win, ep.final_ante
+        FROM item_events e
+        LEFT JOIN episodes ep ON ep.episode = e.episode
+        WHERE e.kind = ? AND (e.key = ? OR e.name = ?)
+        ORDER BY e.id DESC LIMIT ?
+        """,
+        (kind, key, key, max(1, min(1000, int(limit)))),
+    ).fetchall()
+    events = [dict(row) for row in rows]
+    name = next(
+        (event["name"] for event in events if event.get("name")),
+        key,
+    )
+    episodes: dict[int, dict[str, Any]] = {}
+    for event in reversed(events):
+        episode = event.get("episode")
+        if episode is None:
+            continue
+        item = episodes.setdefault(
+            int(episode),
+            {
+                "episode": int(episode),
+                "win": None if event["win"] is None else bool(event["win"]),
+                "final_ante": event["final_ante"],
+                "bought": 0,
+                "sold": 0,
+                "used": 0,
+                "picked": 0,
+                "spend": 0.0,
+                "recovered": 0.0,
+            },
+        )
+        action = event["action"]
+        if action == "buy":
+            item["bought"] += 1
+            item["spend"] += float(event["price"] or 0.0)
+        elif action == "sell":
+            item["sold"] += 1
+            item["recovered"] += float(event["price"] or 0.0)
+        elif action == "use":
+            item["used"] += 1
+        elif action == "pick":
+            item["picked"] += 1
+    return {
+        "kind": kind,
+        "key": key,
+        "name": name,
+        "events": list(reversed(events)),
+        "episodes": sorted(episodes.values(), key=lambda item: item["episode"]),
+    }
+
+
 def recent_decisions(
     conn: sqlite3.Connection,
     *,
@@ -966,6 +1560,7 @@ def ensure_store(
     run_dir = Path(run_dir)
     target = run_dir / DB_FILENAME
     if target.is_file():
+        ensure_schema(target)
         return target
     metrics = run_dir / "metrics.jsonl"
     events = run_dir / "events.jsonl"

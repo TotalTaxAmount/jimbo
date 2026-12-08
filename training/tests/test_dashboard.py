@@ -449,7 +449,41 @@ class SqliteApiTest(unittest.TestCase):
                         "episode": 0,
                         "seed": 11,
                         "stage": "shop",
-                        "chosen_key": "shop/leave_shop",
+                        "chosen_key": "buy_joker:0",
+                        "owned_jokers": [
+                            {
+                                "slot": 0,
+                                "key": "joker",
+                                "name": "Joker",
+                                "hidden": False,
+                                "price": 2.0,
+                            }
+                        ],
+                        "owned_consumables": [],
+                        "shop_jokers": [
+                            {
+                                "slot": 0,
+                                "key": "blueprint",
+                                "name": "Blueprint",
+                                "hidden": False,
+                                "price": 10.0,
+                            }
+                        ],
+                        "shop_consumables": [],
+                        "shop_vouchers": [],
+                        "shop_packs": [],
+                        "shop_playing_cards": [],
+                        "pack_items": [],
+                        "chosen_item": {
+                            "action": "buy",
+                            "source": "buy_joker",
+                            "kind": "joker",
+                            "slot": 0,
+                            "key": "blueprint",
+                            "name": "Blueprint",
+                            "price": 10.0,
+                            "hidden": False,
+                        },
                         "micro_context": {
                             "last_blind": {
                                 "ante": 1,
@@ -489,7 +523,26 @@ class SqliteApiTest(unittest.TestCase):
                 self.assertEqual(series["points"], [[0, 4.0], [1, 2.0]])
 
                 decisions = fetch_json(port, "/api/decisions?episode=0")
-                self.assertEqual(decisions[0]["chosen_key"], "shop/leave_shop")
+                self.assertEqual(decisions[0]["chosen_key"], "buy_joker:0")
+
+                summary = fetch_json(port, "/api/items/summary")
+                self.assertEqual(summary["offers"], 1)
+                self.assertEqual(summary["bought"], 1)
+                self.assertEqual(summary["conversion"], 1.0)
+                self.assertEqual(summary["spend"], 10.0)
+
+                items = fetch_json(port, "/api/items?kind=joker")
+                row = items["items"][0]
+                self.assertEqual(row["name"], "Blueprint")
+                self.assertEqual(row["offered"], 1)
+                self.assertEqual(row["bought"], 1)
+                self.assertEqual(row["win_rate_bought"], 1.0)
+
+                detail = fetch_json(
+                    port, "/api/items/detail?kind=joker&key=blueprint"
+                )
+                self.assertEqual(detail["name"], "Blueprint")
+                self.assertEqual(detail["events"][0]["action"], "buy")
 
                 update = fetch_json(port, "/api/update?after_episode=-1")
                 self.assertEqual(len(update["episodes"]), 2)
@@ -543,6 +596,8 @@ class HttpServerTest(unittest.TestCase):
                 self.assertIn("Jimbo RL dashboard", html)
                 self.assertIn("Selected run", html)
                 self.assertIn("Runs", html)
+                self.assertIn("panel-items", html)
+                self.assertIn("Items", html)
                 self.assertIn("/static/uplot.js", html)
                 with urllib.request.urlopen(
                     f"http://{host}:{port}/static/uplot.js", timeout=5

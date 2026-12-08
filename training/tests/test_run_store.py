@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.run_store import (  # noqa: E402
     RunStore,
+    ensure_schema,
     blind_summary,
     catalog,
     connect_readonly,
@@ -19,6 +21,9 @@ from jimbo_rl.run_store import (  # noqa: E402
     episodes_page,
     flatten_numeric,
     import_run_dir,
+    item_detail,
+    item_rows,
+    item_summary,
     max_ids,
     recent_decisions,
     recent_events,
@@ -202,6 +207,194 @@ class RunStoreTest(unittest.TestCase):
             self.assertEqual(counts(conn)["episodes"], 2)
         finally:
             conn.close()
+
+
+def item_decision(
+    episode: int,
+    *,
+    action: str,
+    chosen_key: str,
+    item_key: str,
+    item_name: str,
+    price: float | None,
+) -> dict:
+    return {
+        "event": "decision",
+        "ts": 10.0 + episode,
+        "episode": episode,
+        "seed": 7,
+        "stage": "shop",
+        "ante": 2,
+        "chosen_key": chosen_key,
+        "owned_jokers": [
+            {
+                "slot": 0,
+                "kind": "joker",
+                "key": "joker",
+                "name": "Joker",
+                "hidden": False,
+                "price": 2.0,
+            }
+        ],
+        "owned_consumables": [],
+        "shop_jokers": [
+            {
+                "slot": 0,
+                "kind": "joker",
+                "key": "blueprint",
+                "name": "Blueprint",
+                "hidden": False,
+                "price": 10.0,
+            }
+        ],
+        "shop_consumables": [],
+        "shop_vouchers": [],
+        "shop_packs": [],
+        "shop_playing_cards": [],
+        "pack_items": [],
+        "chosen_item": {
+            "action": action,
+            "source": chosen_key.split(":", 1)[0],
+            "kind": "joker",
+            "slot": 0,
+            "key": item_key,
+            "name": item_name,
+            "price": price,
+            "hidden": False,
+        },
+    }
+
+
+class ItemStoreTest(unittest.TestCase):
+    def test_offers_actions_and_ownership_are_queryable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.sqlite3"
+            store = RunStore(path, retention=100, batch_seconds=0.01)
+            store.emit(
+                item_decision(
+                    0,
+                    action="buy",
+                    chosen_key="buy_joker:0",
+                    item_key="blueprint",
+                    item_name="Blueprint",
+                    price=10.0,
+                )
+            )
+            store.emit(episode_event(0, win=True))
+            store.emit(
+                item_decision(
+                    1,
+                    action="sell",
+                    chosen_key="sell_joker:0",
+                    item_key="joker",
+                    item_name="Joker",
+                    price=2.0,
+                )
+            )
+            store.emit(episode_event(1, win=False))
+            store.flush()
+            store.close()
+
+            conn = connect_readonly(path)
+            try:
+                summary = item_summary(conn)
+                self.assertEqual(summary["offers"], 2)
+                self.assertEqual(summary["bought"], 1)
+                self.assertEqual(summary["conversion"], 0.5)
+                self.assertEqual(summary["spend"], 10.0)
+                self.assertEqual(summary["sold"], 1)
+                self.assertEqual(summary["recovered"], 2.0)
+
+                rows = {
+                    (row["kind"], row["key"]): row
+                    for row in item_rows(conn, kind="joker")
+                }
+                blueprint = rows[("joker", "blueprint")]
+                self.assertEqual(blueprint["offered"], 2)
+                self.assertEqual(blueprint["bought"], 1)
+                self.assertEqual(blueprint["buy_rate"], 0.5)
+                self.assertEqual(blueprint["win_rate_bought"], 1.0)
+                joker = rows[("joker", "joker")]
+                self.assertEqual(joker["sold"], 1)
+                self.assertEqual(joker["owned_episodes"], 2)
+                self.assertEqual(joker["win_rate_owned"], 0.5)
+                self.assertAlmostEqual(joker["win_lift"], 0.5 - 0.5)
+
+                detail = item_detail(conn, kind="joker", key="joker")
+                self.assertEqual(detail["name"], "Joker")
+                self.assertEqual(detail["events"][-1]["action"], "sell")
+                self.assertEqual(detail["events"][-1]["episode"], 1)
+            finally:
+                conn.close()
+
+    def test_retention_prunes_item_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.sqlite3"
+            store = RunStore(path, retention=1, batch_seconds=0.01)
+            store.emit(
+                item_decision(
+                    0,
+                    action="buy",
+                    chosen_key="buy_joker:0",
+                    item_key="blueprint",
+                    item_name="Blueprint",
+                    price=10.0,
+                )
+            )
+            store.emit(episode_event(0))
+            store.emit(episode_event(5))
+            store.flush()
+            store.close()
+            conn = connect_readonly(path)
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM shop_offers").fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM item_events").fetchone()[0],
+                    0,
+                )
+            finally:
+                conn.close()
+
+
+class SchemaMigrationTest(unittest.TestCase):
+    def test_missing_item_tables_and_columns_are_added(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.sqlite3"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                """
+                CREATE TABLE item_events (
+                    id INTEGER PRIMARY KEY, decision_id INTEGER, episode INTEGER,
+                    ts REAL, ante INTEGER, action TEXT, kind TEXT, slot INTEGER,
+                    key TEXT, name TEXT, price REAL, hidden INTEGER
+                )
+                """
+            )
+            conn.commit()
+            conn.close()
+            ensure_schema(path)
+            conn = sqlite3.connect(path)
+            try:
+                columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(item_events)"
+                    ).fetchall()
+                }
+                self.assertIn("hold", columns)
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                self.assertIn("shop_offers", tables)
+                self.assertIn("owned_items", tables)
+            finally:
+                conn.close()
 
 
 class ImportTest(unittest.TestCase):

@@ -1212,6 +1212,179 @@ def _public_micro_context(decision: Mapping[str, Any]) -> dict[str, Any] | None:
     return cleaned or None
 
 
+def _item_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _item_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _owned_item(entry: Mapping[str, Any], kind: str) -> dict[str, Any] | None:
+    hidden = bool(entry.get("hidden"))
+    slot = _item_int(entry.get("order" if kind == "joker" else "index"))
+    if slot is None:
+        return None
+    return {
+        "slot": slot,
+        "kind": kind,
+        "key": "hidden" if hidden else entry.get("key"),
+        "name": "hidden" if hidden else entry.get("name"),
+        "hidden": hidden,
+        "price": _item_float(entry.get("sell_value")),
+        "rarity": None if hidden else entry.get("rarity"),
+        "negative": bool(entry.get("negative")),
+    }
+
+
+def _offer_item(entry: Mapping[str, Any], kind: str) -> dict[str, Any] | None:
+    slot = _item_int(entry.get("index"))
+    if slot is None:
+        return None
+    return {
+        "slot": slot,
+        "kind": kind,
+        "key": entry.get("key"),
+        "name": entry.get("name"),
+        "hidden": False,
+        "price": _item_float(entry.get("effective_cost")),
+    }
+
+
+def _public_items(
+    observation: Mapping[str, Any],
+    stage: str,
+) -> dict[str, Any]:
+    """Compact public item snapshot for one macro decision.
+
+    Hidden owned Jokers are already anonymised by the observation layer.
+    Shop and pack contents are face-up, so their names stay visible.
+    """
+
+    owned_jokers = [
+        item
+        for entry in observation.get("jokers") or []
+        if isinstance(entry, Mapping)
+        for item in [_owned_item(entry, "joker")]
+        if item is not None
+    ][:8]
+    consumables = list(observation.get("consumables") or [])
+    consumables.extend(observation.get("negative_consumables") or [])
+    owned_consumables = [
+        item
+        for entry in consumables
+        if isinstance(entry, Mapping)
+        for item in [_owned_item(entry, "consumable")]
+        if item is not None
+    ][:8]
+
+    shop = observation.get("shop")
+    shop_map = shop if isinstance(shop, Mapping) else {}
+    shop_items: dict[str, list[dict[str, Any]]] = {
+        "shop_jokers": [],
+        "shop_consumables": [],
+        "shop_vouchers": [],
+        "shop_packs": [],
+        "shop_playing_cards": [],
+    }
+    if stage == "shop":
+        for field, kind, target in (
+            ("jokers", "joker", "shop_jokers"),
+            ("consumables", "consumable", "shop_consumables"),
+            ("vouchers", "voucher", "shop_vouchers"),
+            ("packs", "pack", "shop_packs"),
+            ("playing_cards", "playing_card", "shop_playing_cards"),
+        ):
+            shop_items[target] = [
+                item
+                for entry in shop_map.get(field) or []
+                if isinstance(entry, Mapping)
+                for item in [_offer_item(entry, kind)]
+                if item is not None
+            ][:8]
+
+    pack_items: list[dict[str, Any]] = []
+    pack = observation.get("open_pack")
+    if isinstance(pack, Mapping):
+        pack_items = [
+            item
+            for entry in pack.get("contents") or []
+            if isinstance(entry, Mapping)
+            for item in [_offer_item(entry, "pack_card")]
+            if item is not None
+        ][:8]
+
+    return {
+        "owned_jokers": owned_jokers,
+        "owned_consumables": owned_consumables,
+        **shop_items,
+        "pack_items": pack_items,
+    }
+
+
+def _resolve_chosen_item(
+    chosen_key: str | None,
+    items: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    if not isinstance(chosen_key, str) or ":" not in chosen_key:
+        return None
+    action, _, rest = chosen_key.partition(":")
+    try:
+        slot = int(rest.split(":", 1)[0])
+    except (TypeError, ValueError):
+        return None
+    sources = {
+        "buy_joker": ("buy", "joker", "shop_jokers"),
+        "buy_consumable": ("buy", "consumable", "shop_consumables"),
+        "buy_voucher": ("buy", "voucher", "shop_vouchers"),
+        "buy_pack": ("buy", "pack", "shop_packs"),
+        "buy_playing_card": ("buy", "playing_card", "shop_playing_cards"),
+        "sell_joker": ("sell", "joker", "owned_jokers"),
+        "sell_consumable": ("sell", "consumable", "owned_consumables"),
+        "use_consumable": ("use", "consumable", "owned_consumables"),
+        "pick_pack_card": ("pick", "pack_card", "pack_items"),
+    }
+    source = sources.get(action)
+    if source is None:
+        return None
+    normalized, kind, field = source
+    entries = items.get(field) or []
+    match = next(
+        (
+            entry
+            for entry in entries
+            if isinstance(entry, Mapping) and entry.get("slot") == slot
+        ),
+        None,
+    )
+    if match is None:
+        return {
+            "action": normalized,
+            "source": action,
+            "kind": kind,
+            "slot": slot,
+            "key": None,
+            "name": None,
+            "price": None,
+            "hidden": False,
+        }
+    return {
+        "action": normalized,
+        "source": action,
+        "kind": kind,
+        "slot": slot,
+        "key": match.get("key"),
+        "name": match.get("name"),
+        "price": match.get("price"),
+        "hidden": bool(match.get("hidden")),
+    }
+
+
 def _decision_event_payload(
     *,
     decision: Mapping[str, Any],
@@ -1295,6 +1468,9 @@ def _decision_event_payload(
         "latency_ms": float(latency_ms),
         "micro_context": _public_micro_context(decision),
     }
+    items = _public_items(obs, stage_key)
+    payload.update(items)
+    payload["chosen_item"] = _resolve_chosen_item(chosen_key, items)
     return payload
 
 
