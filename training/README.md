@@ -672,8 +672,13 @@ python -m jimbo_rl.online_q \
 
 `metrics.jsonl` now records `q_win_target_mean`, `q_win_positive_rate`,
 `q_win_labels`, `q_win_prob_spread`, and `q_win_chosen_rank` alongside the
-losses. Cap wins are cap-relative; the final gate remains 100 fresh seeds at
-ante cap 8.
+losses. It also records per-episode probe ranking diagnostics:
+`q_win_predicted_best_minus_second`, `q_win_target_best_minus_second`,
+`q_win_target_spread`, `q_win_action_rank_correlation`,
+`q_win_top1_accuracy`, `q_win_action_regret`, `q_win_rank_states`, and
+`q_win_rank_corr_states`. These compare the online q_win action ranking with
+the probe target ranking; they are omitted in `mc` mode. Cap wins are
+cap-relative; the final gate remains 100 fresh seeds at ante cap 8.
 
 ## Live serving
 

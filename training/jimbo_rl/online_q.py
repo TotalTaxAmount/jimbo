@@ -1259,6 +1259,208 @@ def _pad_action_features(
     return features.to(device), action_mask.to(device)
 
 
+def _average_ranks(values: Sequence[float]) -> list[float]:
+    """One-based ranks with ties receiving their average rank."""
+
+    order = sorted(range(len(values)), key=lambda index: values[index])
+    ranks = [0.0] * len(values)
+    start = 0
+    while start < len(order):
+        end = start + 1
+        while end < len(order) and values[order[end]] == values[order[start]]:
+            end += 1
+        rank = (start + 1 + end) / 2.0
+        for position in range(start, end):
+            ranks[order[position]] = rank
+        start = end
+    return ranks
+
+
+def _spearman_rank_correlation(
+    predicted: Sequence[float],
+    targets: Sequence[float],
+) -> float | None:
+    """Per-state Spearman rho; constants make the correlation undefined."""
+
+    if len(predicted) != len(targets) or len(predicted) < 2:
+        return None
+    predicted_ranks = _average_ranks(predicted)
+    target_ranks = _average_ranks(targets)
+    count = len(predicted_ranks)
+    predicted_mean = sum(predicted_ranks) / count
+    target_mean = sum(target_ranks) / count
+    predicted_var = sum(
+        (rank - predicted_mean) ** 2 for rank in predicted_ranks
+    )
+    target_var = sum((rank - target_mean) ** 2 for rank in target_ranks)
+    if predicted_var <= 1e-12 or target_var <= 1e-12:
+        return None
+    covariance = sum(
+        (predicted_rank - predicted_mean) * (target_rank - target_mean)
+        for predicted_rank, target_rank in zip(
+            predicted_ranks, target_ranks
+        )
+    )
+    return max(
+        -1.0,
+        min(1.0, covariance / math.sqrt(predicted_var * target_var)),
+    )
+
+
+def q_win_ranking_metrics(
+    predicted_rows: Sequence[Sequence[float]],
+    target_rows: Sequence[Sequence[float]],
+    mask_rows: Sequence[Sequence[bool]],
+) -> dict[str, float]:
+    """Summarise per-state q_win action ranking against probe targets.
+
+    Only states with at least two target-labelled legal actions contribute.
+    Predicted margins and spreads use q_win probabilities; the target margins
+    and spread use probe target probabilities. Top-1 is tie-aware, and the
+    rank correlation uses average ranks, skipping constant rows.
+    """
+
+    if not (
+        len(predicted_rows) == len(target_rows) == len(mask_rows)
+    ):
+        raise ValueError("predicted, target, and mask rows disagree")
+
+    state_count = 0
+    predicted_margin_total = 0.0
+    target_margin_total = 0.0
+    target_spread_total = 0.0
+    top1_total = 0.0
+    regret_total = 0.0
+    rank_corr_total = 0.0
+    rank_corr_count = 0
+
+    for predicted, targets, mask in zip(
+        predicted_rows, target_rows, mask_rows
+    ):
+        if not (
+            len(predicted) == len(targets) == len(mask)
+        ):
+            raise ValueError("predicted, target, and mask entries disagree")
+        valid = [
+            index
+            for index, keep in enumerate(mask)
+            if keep
+        ]
+        if len(valid) < 2:
+            continue
+        predicted_values = [float(predicted[index]) for index in valid]
+        target_values = [float(targets[index]) for index in valid]
+
+        predicted_sorted = sorted(predicted_values, reverse=True)
+        target_sorted = sorted(target_values, reverse=True)
+        predicted_margin_total += (
+            predicted_sorted[0] - predicted_sorted[1]
+        )
+        target_margin_total += target_sorted[0] - target_sorted[1]
+        target_spread_total += target_sorted[0] - target_sorted[-1]
+
+        predicted_best = max(
+            range(len(predicted_values)),
+            key=lambda index: predicted_values[index],
+        )
+        target_best = max(target_values)
+        top1_total += (
+            1.0 if target_values[predicted_best] >= target_best - 1e-6 else 0.0
+        )
+        regret_total += max(
+            0.0, target_best - target_values[predicted_best]
+        )
+
+        correlation = _spearman_rank_correlation(
+            predicted_values, target_values
+        )
+        if correlation is not None:
+            rank_corr_total += correlation
+            rank_corr_count += 1
+        state_count += 1
+
+    if state_count == 0:
+        return {}
+    result = {
+        "q_win_predicted_best_minus_second": (
+            predicted_margin_total / state_count
+        ),
+        "q_win_target_best_minus_second": (
+            target_margin_total / state_count
+        ),
+        "q_win_target_spread": target_spread_total / state_count,
+        "q_win_top1_accuracy": top1_total / state_count,
+        "q_win_action_regret": regret_total / state_count,
+        "q_win_rank_states": float(state_count),
+    }
+    if rank_corr_count:
+        result["q_win_action_rank_correlation"] = (
+            rank_corr_total / rank_corr_count
+        )
+        result["q_win_rank_corr_states"] = float(rank_corr_count)
+    return result
+
+
+def q_win_ranking_diagnostics(
+    model: EntityTransformer,
+    transitions: Sequence[Transition],
+    *,
+    device: torch.device,
+) -> dict[str, float]:
+    """Score one collected episode's probe states for q_win ranking metrics."""
+
+    rows = [
+        transition
+        for transition in transitions
+        if transition.q_win_targets is not None
+        and transition.q_win_target_mask is not None
+    ]
+    if not rows:
+        return {}
+
+    state_tensors = entity_batch_to_tensors(
+        collate_entity_tokens([transition.observation for transition in rows]),
+        device=device,
+    )
+    actions, action_mask = _pad_action_features(
+        [transition.action_features for transition in rows],
+        [transition.action_mask for transition in rows],
+        device=device,
+    )
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            output = model(
+                **state_tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            probabilities = torch.sigmoid(output.q_win_logits)
+        probability_rows = probabilities.detach().cpu().tolist()
+    finally:
+        model.train(was_training)
+
+    predicted_rows: list[Sequence[float]] = []
+    target_rows: list[Sequence[float]] = []
+    mask_rows: list[Sequence[bool]] = []
+    for row, transition in zip(probability_rows, rows):
+        targets = transition.q_win_targets
+        target_mask = transition.q_win_target_mask
+        if targets is None or target_mask is None:  # pragma: no cover
+            continue
+        count = len(targets)
+        predicted_rows.append(row[:count])
+        target_rows.append(targets)
+        mask_rows.append(
+            tuple(
+                bool(target_mask[index]) and bool(transition.action_mask[index])
+                for index in range(count)
+            )
+        )
+    return q_win_ranking_metrics(predicted_rows, target_rows, mask_rows)
+
+
 def _depth_index(final_ante: int) -> int:
     if isinstance(final_ante, bool) or not isinstance(final_ante, int):
         raise ValueError(f"final ante must be an integer, got {final_ante!r}")
@@ -2853,6 +3055,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 hint_metrics = None
 
+            ranking_metrics = q_win_ranking_diagnostics(
+                model, transitions, device=device
+            )
+
             row = {
                 "episode": index,
                 "seed": seed,
@@ -2874,6 +3080,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "reward_sum": float(sum(transition.reward for transition in transitions)),
                 "action_counts": counts.snapshot(),
             }
+            row.update(ranking_metrics)
             if batch_metrics:
                 latest = batch_metrics[-1]
                 for key in (

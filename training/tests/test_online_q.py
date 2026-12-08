@@ -27,6 +27,7 @@ from jimbo_rl.online_q import (  # noqa: E402
     _eval_improves,
     _fixture_start_ante,
     _resolve_fixtures,
+    q_win_ranking_metrics,
     score_probe_win_targets,
     set_q_train_scope,
 )
@@ -350,6 +351,87 @@ class ProbeWinTargetTest(unittest.TestCase):
                 q_win_targets=(0.5, 0.5),
                 q_win_target_mask=(False, True),
             )
+
+
+class QWinRankingMetricsTest(unittest.TestCase):
+    def test_perfect_prediction_ranking(self) -> None:
+        metrics = q_win_ranking_metrics(
+            [[0.9, 0.5, 0.1]],
+            [[1.0, 0.2, 0.0]],
+            [[True, True, True]],
+        )
+        self.assertAlmostEqual(
+            metrics["q_win_predicted_best_minus_second"], 0.4
+        )
+        self.assertAlmostEqual(
+            metrics["q_win_target_best_minus_second"], 0.8
+        )
+        self.assertAlmostEqual(metrics["q_win_target_spread"], 1.0)
+        self.assertAlmostEqual(metrics["q_win_top1_accuracy"], 1.0)
+        self.assertAlmostEqual(metrics["q_win_action_regret"], 0.0)
+        self.assertAlmostEqual(
+            metrics["q_win_action_rank_correlation"], 1.0
+        )
+        self.assertAlmostEqual(metrics["q_win_rank_states"], 1.0)
+        self.assertAlmostEqual(metrics["q_win_rank_corr_states"], 1.0)
+
+    def test_reversed_prediction_ranking_has_full_regret(self) -> None:
+        metrics = q_win_ranking_metrics(
+            [[0.1, 0.9]],
+            [[1.0, 0.0]],
+            [[True, True]],
+        )
+        self.assertAlmostEqual(
+            metrics["q_win_predicted_best_minus_second"], 0.8
+        )
+        self.assertAlmostEqual(
+            metrics["q_win_target_best_minus_second"], 1.0
+        )
+        self.assertAlmostEqual(metrics["q_win_top1_accuracy"], 0.0)
+        self.assertAlmostEqual(metrics["q_win_action_regret"], 1.0)
+        self.assertAlmostEqual(
+            metrics["q_win_action_rank_correlation"], -1.0
+        )
+
+    def test_ties_are_tie_aware_and_constant_correlation_is_skipped(
+        self,
+    ) -> None:
+        metrics = q_win_ranking_metrics(
+            [[0.9, 0.8]],
+            [[0.5, 0.5]],
+            [[True, True]],
+        )
+        self.assertAlmostEqual(
+            metrics["q_win_target_best_minus_second"], 0.0
+        )
+        self.assertAlmostEqual(metrics["q_win_target_spread"], 0.0)
+        self.assertAlmostEqual(metrics["q_win_top1_accuracy"], 1.0)
+        self.assertAlmostEqual(metrics["q_win_action_regret"], 0.0)
+        self.assertNotIn("q_win_action_rank_correlation", metrics)
+        self.assertNotIn("q_win_rank_corr_states", metrics)
+
+    def test_states_with_fewer_than_two_targets_are_skipped(self) -> None:
+        self.assertEqual(
+            q_win_ranking_metrics(
+                [[0.9]],
+                [[1.0]],
+                [[True]],
+            ),
+            {},
+        )
+
+    def test_metrics_aggregate_across_states(self) -> None:
+        metrics = q_win_ranking_metrics(
+            [[0.9, 0.5], [0.2, 0.8], [0.9]],
+            [[1.0, 0.2], [0.0, 1.0], [1.0]],
+            [[True, True], [True, True], [True]],
+        )
+        self.assertAlmostEqual(metrics["q_win_rank_states"], 2.0)
+        self.assertAlmostEqual(metrics["q_win_top1_accuracy"], 1.0)
+        self.assertAlmostEqual(metrics["q_win_action_regret"], 0.0)
+        self.assertAlmostEqual(
+            metrics["q_win_action_rank_correlation"], 1.0
+        )
 
 
 if __name__ == "__main__":
