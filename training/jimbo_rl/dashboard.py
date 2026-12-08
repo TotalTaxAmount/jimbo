@@ -38,12 +38,20 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_REFRESH = 1.0
 DEFAULT_METRICS_LIMIT = 1200
-DEFAULT_EVENTS_LIMIT = 400
+DEFAULT_EVENTS_LIMIT = 1500
 DEFAULT_STALE_AFTER = 60.0
 
 METRICS_FILENAME = "metrics.jsonl"
 SUMMARY_FILENAME = "summary.json"
 EVENTS_FILENAME = "events.jsonl"
+
+# Vendored chart runtime (uPlot, MIT). Only these names are served.
+STATIC_DIR = Path(__file__).with_name("static")
+STATIC_ROUTES = {
+    "/static/uplot.js": ("uplot.min.js", "text/javascript; charset=utf-8"),
+    "/static/uplot.css": ("uplot.min.css", "text/css; charset=utf-8"),
+    "/static/uplot-license": ("uPlot.LICENSE", "text/plain; charset=utf-8"),
+}
 
 # Numeric identifiers are not useful as chart series.
 CATALOG_SKIP_KEYS = frozenset(
@@ -57,6 +65,7 @@ CATALOG_SKIP_KEYS = frozenset(
 CATALOG_SKIP_NESTED = frozenset(
     {
         "action_counts",
+        "episode_action_counts",
         "ante_histogram",
         "eval_history",
         "hint_counts",
@@ -334,6 +343,176 @@ def run_status(
     }
 
 
+def run_key(seed: Any, episode: Any) -> str:
+    """Stable grouping key for one episode across interleaved workers."""
+
+    seed_part = (
+        str(seed)
+        if isinstance(seed, int) and not isinstance(seed, bool)
+        else "-"
+    )
+    episode_part = (
+        str(episode)
+        if isinstance(episode, int) and not isinstance(episode, bool)
+        else "-"
+    )
+    return f"{seed_part}:{episode_part}"
+
+
+def _event_ts(event: Mapping[str, Any]) -> float | None:
+    value = event.get("ts")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def build_runs(
+    events: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Group interleaved decision/episode events by seed and episode.
+
+    Parallel episode workers write into one stream, so a single "latest
+    decision" jumps between seeds. Each returned run keeps the most recent
+    public decision fields plus the terminal result when it exists.
+    """
+
+    runs: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if not isinstance(event, Mapping):
+            continue
+        kind = event.get("event")
+        if kind not in ("decision", "episode"):
+            continue
+        seed = event.get("seed")
+        episode = event.get("episode")
+        key = run_key(seed, episode)
+        run = runs.get(key)
+        if run is None:
+            run = runs[key] = {
+                "key": key,
+                "seed": seed if isinstance(seed, int) and not isinstance(seed, bool) else None,
+                "episode": (
+                    episode
+                    if isinstance(episode, int) and not isinstance(episode, bool)
+                    else None
+                ),
+                "fixture": False,
+                "status": "live",
+                "stage": None,
+                "ante": None,
+                "blind": None,
+                "next_blind": None,
+                "decisions": 0,
+                "last_action": None,
+                "money": None,
+                "epsilon": None,
+                "updated_at": None,
+                "win": None,
+                "final_ante": None,
+                "end_reason": None,
+                "steps": None,
+            }
+        timestamp = _event_ts(event)
+        if timestamp is not None:
+            run["updated_at"] = timestamp
+        if kind == "decision":
+            run["decisions"] += 1
+            for field in ("stage", "blind", "next_blind"):
+                value = event.get(field)
+                if isinstance(value, str):
+                    run[field] = value
+            ante = event.get("ante")
+            if isinstance(ante, int) and not isinstance(ante, bool):
+                run["ante"] = ante
+            money = event.get("money")
+            if isinstance(money, (int, float)) and not isinstance(money, bool):
+                run["money"] = float(money)
+            epsilon = event.get("epsilon")
+            if isinstance(epsilon, (int, float)) and not isinstance(epsilon, bool):
+                run["epsilon"] = float(epsilon)
+            action = event.get("chosen_key")
+            if isinstance(action, str):
+                run["last_action"] = action
+            continue
+        run["status"] = "done"
+        win = event.get("win")
+        if isinstance(win, bool):
+            run["win"] = win
+        final_ante = event.get("final_ante")
+        if isinstance(final_ante, int) and not isinstance(final_ante, bool):
+            run["final_ante"] = final_ante
+        steps = event.get("steps")
+        if isinstance(steps, int) and not isinstance(steps, bool):
+            run["steps"] = steps
+        end_reason = event.get("end_reason")
+        if isinstance(end_reason, str):
+            run["end_reason"] = end_reason
+        fixture = event.get("fixture")
+        if isinstance(fixture, bool):
+            run["fixture"] = fixture
+    return sorted(
+        runs.values(),
+        key=lambda item: (
+            item["status"] != "live",
+            -(item["updated_at"] or 0.0),
+        ),
+    )
+
+
+def blind_results(
+    events: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deduplicate ``micro_context.last_blind`` feedback per blind.
+
+    Macro decisions never carry a live blind score, so the last-blind summary
+    is the only public blind outcome in the event stream. Repeats of the same
+    blind collapse to one row.
+    """
+
+    results: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if not isinstance(event, Mapping) or event.get("event") != "decision":
+            continue
+        micro = event.get("micro_context")
+        if not isinstance(micro, Mapping):
+            continue
+        last = micro.get("last_blind")
+        if not isinstance(last, Mapping):
+            continue
+        cleared = last.get("cleared")
+        if not isinstance(cleared, bool):
+            continue
+        ante = last.get("ante")
+        blind = last.get("blind")
+        key = f"{run_key(event.get('seed'), event.get('episode'))}:{ante}:{blind}"
+        if key in results:
+            continue
+        row: dict[str, Any] = {
+            "seed": event.get("seed")
+            if isinstance(event.get("seed"), int)
+            and not isinstance(event.get("seed"), bool)
+            else None,
+            "episode": event.get("episode")
+            if isinstance(event.get("episode"), int)
+            and not isinstance(event.get("episode"), bool)
+            else None,
+            "ante": ante if isinstance(ante, int) and not isinstance(ante, bool) else None,
+            "blind": blind if isinstance(blind, str) else None,
+            "cleared": cleared,
+            "ts": _event_ts(event),
+        }
+        for field in ("p_clear", "expected_cash", "margin"):
+            value = last.get(field)
+            row[field] = (
+                float(value)
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                else None
+            )
+        results[key] = row
+    return sorted(results.values(), key=lambda item: item.get("ts") or 0.0)
+
+
 def build_state(
     run_dir: str | Path,
     *,
@@ -376,6 +555,8 @@ def build_state(
         "summary": summary,
         "metrics": metrics,
         "events": events,
+        "runs": build_runs(events),
+        "blind_results": blind_results(events),
         "metric_catalog": metric_catalog(metrics),
         "status": status,
         "counts": {
@@ -434,13 +615,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             body = render_index(self.server.refresh_seconds).encode("utf-8")
             self._send(200, body, "text/html; charset=utf-8")
             return
+        if parsed.path in STATIC_ROUTES:
+            filename, content_type = STATIC_ROUTES[parsed.path]
+            try:
+                body = (STATIC_DIR / filename).read_bytes()
+            except OSError:
+                self._send(
+                    404, b"not found\n", "text/plain; charset=utf-8"
+                )
+                return
+            self._send(200, body, content_type)
+            return
         if parsed.path == "/api/state":
             query = parse_qs(parsed.query)
             metrics_limit = _query_limit(
                 query, "metrics_limit", self.server.metrics_limit, 5000
             )
             events_limit = _query_limit(
-                query, "events_limit", self.server.events_limit, 2000
+                query, "events_limit", self.server.events_limit, 6000
             )
             try:
                 state = build_state(
@@ -514,6 +706,8 @@ HTML_PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Jimbo RL dashboard</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/uplot.css">
 <style>
 :root {
   --bg: #f4f5f7;
@@ -624,8 +818,10 @@ main { padding: 18px 22px 28px; max-width: 1560px; margin: 0 auto; }
   margin-bottom: 12px;
 }
 .grid.two { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
+.grid.charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 @media (max-width: 920px) {
   .grid.two { grid-template-columns: minmax(0, 1fr); }
+  .grid.charts { grid-template-columns: minmax(0, 1fr); }
 }
 .card {
   background: var(--panel);
@@ -728,6 +924,7 @@ tr.chosen td { background: var(--accent-soft); font-weight: 650; }
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+  white-space: nowrap;
 }
 .badge.win { color: var(--green); background: var(--green-soft); }
 .badge.loss { color: var(--red); background: var(--red-soft); }
@@ -749,13 +946,46 @@ tr.chosen td { background: var(--accent-soft); font-weight: 650; }
 .legal-table td.q { font-variant-numeric: tabular-nums; }
 .feed-wrap { max-height: 390px; overflow-y: auto; }
 .feed-wrap td { white-space: nowrap; }
-.feed-wrap td.detail { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+.feed-wrap td.detail { max-width: 260px; white-space: normal; overflow-wrap: anywhere; }
 .bars { display: flex; flex-direction: column; gap: 5px; }
 .bar-row { display: grid; grid-template-columns: minmax(90px, 1.2fr) 2fr minmax(44px, auto); align-items: center; gap: 8px; }
 .bar-row .bar-label { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bar-row .bar-track { height: 9px; background: #eceff2; border-radius: 2px; overflow: hidden; }
 .bar-row .bar-fill { height: 100%; background: var(--accent); }
 .bar-row .bar-value { text-align: right; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.chart { position: relative; }
+.chart-tools { display: inline-flex; gap: 4px; }
+.chart-tools button { padding: 1px 6px; font-size: 11px; color: var(--muted); }
+.chart-tip {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 5px 7px;
+  font-size: 11px;
+  box-shadow: 0 2px 6px rgba(20, 30, 40, 0.08);
+  min-width: 128px;
+}
+.chart-tip .tip-x { color: var(--muted); margin-bottom: 2px; }
+.chart-tip .tip-row { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.chart-tip .tip-row b { margin-left: auto; font-variant-numeric: tabular-nums; }
+.chart-tip .swatch { width: 9px; height: 3px; border-radius: 1px; display: inline-block; }
+tr.selected td { background: var(--accent-soft); }
+.badge.live { color: var(--green); background: var(--green-soft); }
+.badge.done { color: var(--muted); background: #f0f2f4; }
+.badge.skip { color: var(--amber); background: var(--amber-soft); }
+.toolbar { display: flex; align-items: center; gap: 8px; }
+.uplot-host { width: 100%; }
+.trail h3 {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.045em;
+}
 .footer { color: var(--muted); font-size: 11px; padding: 12px 22px 22px; max-width: 1560px; margin: 0 auto; }
 .footer code { font-family: var(--mono); }
 </style>
@@ -776,7 +1006,7 @@ tr.chosen td { background: var(--accent-soft); font-weight: 650; }
 <main>
   <section id="kpis" class="kpis" aria-label="Key metrics"></section>
 
-  <section class="grid">
+  <section class="grid charts">
     <article class="card">
       <div class="card-head"><h2>Rolling win rate</h2><span class="muted">20 / 50 episodes</span></div>
       <div id="chart-win" class="chart"></div>
@@ -793,37 +1023,66 @@ tr.chosen td { background: var(--accent-soft); font-weight: 650; }
       <div class="card-head"><h2>Epsilon</h2><span class="muted">exploration rate</span></div>
       <div id="chart-epsilon" class="chart"></div>
     </article>
+  </section>
+
+  <section class="grid">
     <article class="card">
-      <div class="card-head"><h2>Action mix</h2><span class="muted">cumulative counts</span></div>
+      <div class="card-head"><h2>Action mix</h2><span class="muted">cumulative · stage / kind</span></div>
       <div id="chart-actions"></div>
     </article>
     <article class="card">
       <div class="card-head"><h2>Final ante</h2><span class="muted">histogram</span></div>
       <div id="chart-histogram" class="chart"></div>
     </article>
-    <article class="card wide">
-      <div class="card-head">
-        <h2>Training metrics</h2>
-        <div class="picker">
-          <select id="metric-select" aria-label="Metric to add"></select>
-          <button id="metric-add" type="button">Add</button>
-        </div>
-      </div>
-      <div id="metric-chips" class="chips"></div>
-      <div id="chart-metrics" class="chart"></div>
+    <article class="card">
+      <div class="card-head"><h2>Blind clear rate</h2><span class="muted">from Micro feedback</span></div>
+      <div id="blind-table" class="table-wrap"></div>
     </article>
+  </section>
+
+  <section class="card wide">
+    <div class="card-head">
+      <h2>Training metrics</h2>
+      <div class="picker">
+        <select id="metric-select" aria-label="Metric to add"></select>
+        <button id="metric-add" type="button">Add</button>
+      </div>
+    </div>
+    <div id="metric-chips" class="chips"></div>
+    <div id="chart-metrics" class="chart"></div>
+  </section>
+
+  <section class="card wide">
+    <div class="card-head"><h2>Runs</h2><span id="runs-meta" class="muted"></span></div>
+    <div class="table-wrap">
+      <table class="runs-table">
+        <thead><tr>
+          <th class="num">seed</th><th class="num">ep</th><th>status</th><th>stage</th>
+          <th class="num">ante</th><th>blind</th><th class="num">decisions</th>
+          <th>last action</th><th class="num">money</th><th class="num">updated</th>
+        </tr></thead>
+        <tbody id="run-rows"></tbody>
+      </table>
+    </div>
   </section>
 
   <section class="grid two">
     <article class="card">
-      <div class="card-head"><h2>Current decision</h2><span id="decision-meta" class="muted"></span></div>
-      <div id="decision-body" class="decision-body muted">No decision events yet.</div>
+      <div class="card-head"><h2>Selected run</h2><span id="decision-meta" class="muted"></span></div>
+      <div id="decision-body" class="decision-body muted">Select a run.</div>
+      <div id="run-trail" class="trail"></div>
     </article>
     <article class="card">
-      <div class="card-head"><h2>Live events</h2><span id="event-count" class="muted"></span></div>
+      <div class="card-head">
+        <h2>Live events</h2>
+        <span class="toolbar">
+          <label class="toggle"><input type="checkbox" id="event-selected-only"> selected run</label>
+          <span id="event-count" class="muted"></span>
+        </span>
+      </div>
       <div class="table-wrap feed-wrap">
         <table>
-          <thead><tr><th>time</th><th>event</th><th>ep</th><th>stage</th><th>ante</th><th>action</th><th class="num">score</th><th class="num">money</th><th>detail</th></tr></thead>
+          <thead><tr><th>time</th><th>event</th><th>ep</th><th>stage</th><th>detail</th><th class="num">margin</th></tr></thead>
           <tbody id="event-rows"></tbody>
         </table>
       </div>
@@ -837,6 +1096,7 @@ tr.chosen td { background: var(--accent-soft); font-weight: 650; }
         <thead><tr>
           <th class="num">ep</th><th class="num">seed</th><th>result</th>
           <th class="num">ante</th><th class="num">steps</th><th class="num">reward</th>
+          <th class="num">train</th>
           <th class="num">loss</th><th class="num">q_return</th><th class="num">q_win</th>
           <th class="num">epsilon</th><th>fixture</th>
         </tr></thead>
@@ -851,6 +1111,7 @@ tr.chosen td { background: var(--accent-soft); font-weight: 650; }
   hidden card or Joker identities.
 </footer>
 
+<script src="/static/uplot.js"></script>
 <script>
 "use strict";
 const REFRESH_SECONDS = __REFRESH_SECONDS__;
@@ -865,8 +1126,12 @@ const ui = {
   auto: localStorage.getItem("jimbo.auto-refresh") !== "0",
   timer: null,
   metrics: [],
-  last: null
+  last: null,
+  selectedRun: null,
+  eventSelectedOnly: false,
+  dragging: false
 };
+const charts = new Map();
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -903,6 +1168,23 @@ function ageText(seconds) {
   if (value < 5400) return Math.round(value / 60) + "m";
   return Math.round(value / 3600) + "h";
 }
+function relativeAge(ts) {
+  const value = num(ts);
+  if (value === null) return "–";
+  return ageText(Math.max(0, Date.now() / 1000 - value));
+}
+function resolvePath(row, key) {
+  if (!row || typeof key !== "string") return undefined;
+  if (Object.prototype.hasOwnProperty.call(row, key)) return row[key];
+  let current = row;
+  for (const part of key.split(".")) {
+    if (current === null || current === undefined || typeof current !== "object") {
+      return undefined;
+    }
+    current = current[part];
+  }
+  return current;
+}
 function clock(ts) {
   const value = num(ts);
   if (value === null) return "–";
@@ -919,105 +1201,215 @@ function latestEvent(events, name) {
   return null;
 }
 
-/* --- SVG line chart ------------------------------------------------------ */
+/* --- uPlot line charts --------------------------------------------------- */
 const SVG_NS = "http://www.w3.org/2000/svg";
 function svgNode(name, attrs) {
   const node = document.createElementNS(SVG_NS, name);
   Object.entries(attrs || {}).forEach(([key, value]) => node.setAttribute(key, String(value)));
   return node;
 }
+function chartColumns(series) {
+  const xs = [];
+  const seen = new Set();
+  series.forEach((item) => item.points.forEach((point) => {
+    if (!seen.has(point.x)) { seen.add(point.x); xs.push(point.x); }
+  }));
+  xs.sort((left, right) => left - right);
+  const position = new Map();
+  xs.forEach((x, index) => position.set(x, index));
+  const columns = series.map((item) => {
+    const column = new Array(xs.length).fill(null);
+    item.points.forEach((point) => {
+      const index = position.get(point.x);
+      if (index !== undefined && Number.isFinite(point.y)) column[index] = point.y;
+    });
+    return column;
+  });
+  return [xs, ...columns];
+}
+function chartTooltip(host, tip, series, options) {
+  return (u) => {
+    const idx = u.cursor.idx;
+    if (idx === null || idx === undefined || u.cursor.left < 0 || u.cursor.top < 0) {
+      tip.style.display = "none";
+      return;
+    }
+    const head = el("div", "tip-x", "episode " + fmtInt(u.data[0][idx]));
+    const rows = [head];
+    series.forEach((item, index) => {
+      const value = u.data[index + 1][idx];
+      if (value === null || value === undefined || !Number.isFinite(value)) return;
+      const row = el("div", "tip-row");
+      const swatch = el("span", "swatch");
+      swatch.style.background = item.color || PALETTE[index % PALETTE.length];
+      row.append(
+        swatch,
+        el("span", "tip-label", item.label),
+        el("b", null, options.percent ? pct(value, 1) : fmt(value, options.digits))
+      );
+      rows.push(row);
+    });
+    tip.replaceChildren(...rows);
+    tip.style.display = "block";
+    const x = u.cursor.left + u.bbox.left;
+    const y = u.cursor.top + u.bbox.top;
+    let left = x + 14;
+    if (left + tip.offsetWidth > host.clientWidth) left = x - tip.offsetWidth - 14;
+    tip.style.left = Math.max(0, left) + "px";
+    tip.style.top = Math.max(0, y + 10) + "px";
+  };
+}
+function chartTools(host, u, xs) {
+  const card = host.closest(".card");
+  if (!card || !xs.length) return;
+  let tools = card.querySelector('.chart-tools[data-chart="' + host.id + '"]');
+  if (!tools) {
+    const head = card.querySelector(".card-head");
+    if (!head) return;
+    tools = el("div", "chart-tools");
+    tools.dataset.chart = host.id;
+    head.append(tools);
+  }
+  tools.replaceChildren();
+  const add = (label, handler) => {
+    const button = el("button", null, label);
+    button.type = "button";
+    button.addEventListener("click", handler);
+    tools.append(button);
+  };
+  add("reset", () => {
+    const entry = charts.get(host.id);
+    if (entry) entry.range = null;
+    u.setScale("x", {min: xs[0], max: xs[xs.length - 1]});
+  });
+  [50, 200].forEach((count) => {
+    if (xs.length <= count) return;
+    add("last " + count, () => {
+      const entry = charts.get(host.id);
+      if (entry) entry.range = {min: xs[xs.length - count], max: xs[xs.length - 1]};
+      u.setScale("x", {min: xs[xs.length - count], max: xs[xs.length - 1]});
+    });
+  });
+}
 function renderLineChart(host, series, opts) {
   const options = opts || {};
-  host.replaceChildren();
   const usable = series.filter((item) => item.points && item.points.length);
+  let entry = charts.get(host.id);
   if (!usable.length) {
-    host.append(el("div", "empty", "No data yet."));
+    if (entry) {
+      entry.u.destroy();
+      charts.delete(host.id);
+      const card = host.closest(".card");
+      const stale = card && card.querySelector('.chart-tools[data-chart="' + host.id + '"]');
+      if (stale) stale.remove();
+    }
+    host.replaceChildren(el("div", "empty", "No data yet."));
     return;
   }
+  const data = chartColumns(usable);
+  const signature = JSON.stringify(usable.map((item) => [item.label, item.color]));
+  if (entry && entry.signature === signature) {
+    entry.u.setData(data);
+    if (entry.range) entry.u.setScale("x", entry.range);
+    chartTools(host, entry.u, data[0]);
+    return;
+  }
+  if (entry) entry.u.destroy();
+  host.replaceChildren();
+  const height = options.height || 180;
   const width = Math.max(host.clientWidth || 520, 280);
-  const height = options.height || 190;
-  const pad = {left: 46, right: 12, top: 10, bottom: 24};
-  const points = usable.flatMap((item) => item.points);
-  let xMin = Math.min(...points.map((p) => p.x));
-  let xMax = Math.max(...points.map((p) => p.x));
-  if (xMin === xMax) { xMin -= 0.5; xMax += 0.5; }
-  let values = points.map((p) => p.y);
-  let yMin = options.yMin !== undefined ? options.yMin : Math.min(...values);
-  let yMax = options.yMax !== undefined ? options.yMax : Math.max(...values);
-  if (options.yMin === undefined && yMin > 0) yMin = 0;
-  if (options.yMax === undefined && yMax < 0) yMax = 0;
-  if (yMin === yMax) { yMin -= 1; yMax += 1; }
-  if (options.yMin === undefined && options.yMax === undefined) {
-    const span = yMax - yMin;
-    yMin -= span * 0.04;
-    yMax += span * 0.04;
-  }
-  const sx = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * (width - pad.left - pad.right);
-  const sy = (y) => height - pad.bottom - ((y - yMin) / (yMax - yMin)) * (height - pad.top - pad.bottom);
-  const svg = svgNode("svg", {
-    viewBox: "0 0 " + width + " " + height,
-    role: "img",
-    "aria-label": options.label || "line chart"
+  const yScale = {};
+  if (options.yMin !== undefined) yScale.min = options.yMin;
+  if (options.yMax !== undefined) yScale.max = options.yMax;
+  const tip = el("div", "chart-tip");
+  tip.style.display = "none";
+  const wrap = el("div", "uplot-host");
+  host.append(tip, wrap);
+  const u = new uPlot({
+    width,
+    height,
+    scales: {x: {time: false}, y: yScale},
+    legend: {show: false},
+    cursor: {
+      drag: {x: true, y: false, setScale: true, dist: 0, uni: null},
+      focus: {prox: 24}
+    },
+    series: [
+      {},
+      ...usable.map((item, index) => ({
+        label: item.label,
+        stroke: item.color || PALETTE[index % PALETTE.length],
+        width: 1.8,
+        spanGaps: false,
+        points: {show: false}
+      }))
+    ],
+    axes: [
+      {
+        stroke: "#687079", font: "10px system-ui", size: 24,
+        incrs: [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000],
+        grid: {stroke: "#e7eaee", width: 1}, ticks: {stroke: "#dfe3e8", width: 1}
+      },
+      {
+        stroke: "#687079", font: "10px system-ui", size: 46,
+        grid: {stroke: "#e7eaee", width: 1}, ticks: {stroke: "#dfe3e8", width: 1}
+      }
+    ],
+    hooks: {setCursor: [chartTooltip(host, tip, usable, options)]}
+  }, data, wrap);
+  u.over.addEventListener("mousedown", () => { ui.dragging = true; });
+  u.over.addEventListener("mouseup", () => {
+    setTimeout(() => {
+      const current = charts.get(host.id);
+      if (!current) return;
+      const min = u.scales.x.min;
+      const max = u.scales.x.max;
+      if (Number.isFinite(min) && Number.isFinite(max)) {
+        current.range = {min, max};
+      }
+    }, 0);
   });
-  const yTicks = 4;
-  for (let tick = 0; tick <= yTicks; tick += 1) {
-    const value = yMin + ((yMax - yMin) * tick) / yTicks;
-    const y = sy(value);
-    svg.append(svgNode("line", {
-      x1: pad.left, x2: width - pad.right, y1: y, y2: y,
-      stroke: "#e7eaee", "stroke-width": 1
-    }));
-    const label = svgNode("text", {
-      x: pad.left - 6, y: y + 3, "text-anchor": "end",
-      "font-size": 10, fill: "#687079"
-    });
-    label.textContent = options.percent ? Math.round(value * 100) + "%" : fmt(value, 1);
-    svg.append(label);
-  }
-  const xTicks = [xMin, (xMin + xMax) / 2, xMax];
-  xTicks.forEach((value, index) => {
-    const x = sx(value);
-    const label = svgNode("text", {
-      x: x, y: height - 6,
-      "text-anchor": index === 0 ? "start" : index === xTicks.length - 1 ? "end" : "middle",
-      "font-size": 10, fill: "#687079"
-    });
-    label.textContent = fmtInt(value);
-    svg.append(label);
-  });
-  usable.forEach((item, seriesIndex) => {
-    const color = item.color || PALETTE[seriesIndex % PALETTE.length];
-    let path = "";
-    let drawing = false;
-    item.points.forEach((point) => {
-      if (!Number.isFinite(point.y)) { drawing = false; return; }
-      const command = drawing ? "L" : "M";
-      path += command + sx(point.x).toFixed(2) + " " + sy(point.y).toFixed(2) + " ";
-      drawing = true;
-    });
-    if (path) {
-      svg.append(svgNode("path", {
-        d: path.trim(), fill: "none", stroke: color,
-        "stroke-width": 1.8, "stroke-linejoin": "round", "stroke-linecap": "round"
-      }));
-    }
-    const last = item.points[item.points.length - 1];
-    if (last && Number.isFinite(last.y)) {
-      svg.append(svgNode("circle", {
-        cx: sx(last.x), cy: sy(last.y), r: 2.3, fill: color
-      }));
-    }
-  });
-  host.append(svg);
+  u.over.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    const scale = u.scales.x;
+    if (!scale || scale.min === undefined || scale.max === undefined) return;
+    const span = scale.max - scale.min;
+    if (!Number.isFinite(span) || span <= 0) return;
+    const rect = u.over.getBoundingClientRect();
+    const fraction = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
+    const anchor = scale.min + span * fraction;
+    const factor = event.deltaY > 0 ? 1.25 : 0.8;
+    let next = span * factor;
+    let min = anchor - next * fraction;
+    let max = min + next;
+    const dataMin = data[0][0];
+    const dataMax = data[0][data[0].length - 1];
+    if (min < dataMin) { min = dataMin; max = Math.min(dataMax, min + next); }
+    if (max > dataMax) { max = dataMax; min = Math.max(dataMin, max - next); }
+    if (max - min <= 0) return;
+    const entry = charts.get(host.id);
+    if (entry) entry.range = {min, max};
+    u.setScale("x", {min, max});
+  }, {passive: false});
+  charts.set(host.id, {u, signature, height});
+  chartTools(host, u, data[0]);
   const legend = el("div", "legend");
   usable.forEach((item, index) => {
-    const entry = el("span");
+    const line = el("span");
     const swatch = el("span", "swatch");
     swatch.style.background = item.color || PALETTE[index % PALETTE.length];
-    entry.append(swatch, document.createTextNode(item.label));
-    legend.append(entry);
+    line.append(swatch, document.createTextNode(item.label));
+    legend.append(line);
   });
   host.append(legend);
+}
+function resizeCharts() {
+  charts.forEach((entry, id) => {
+    const host = byId(id);
+    if (!host) return;
+    const width = Math.max(host.clientWidth || 520, 280);
+    if (entry.u.width !== width) entry.u.setSize({width, height: entry.height});
+  });
 }
 
 /* --- SVG column chart ---------------------------------------------------- */
@@ -1059,11 +1451,15 @@ function renderColumns(host, items, opts) {
     const value = Number(item.value) || 0;
     const x = pad.left + slot * index + (slot - barWidth) / 2;
     const barHeight = maxValue ? (value / maxValue) * plotHeight : 0;
-    svg.append(svgNode("rect", {
+    const rect = svgNode("rect", {
       x: x, y: pad.top + plotHeight - barHeight,
       width: barWidth, height: Math.max(0, barHeight),
       fill: options.color || "#2f64d6"
-    }));
+    });
+    const title = svgNode("title", {});
+    title.textContent = item.label + ": " + fmtInt(value);
+    rect.append(title);
+    svg.append(rect);
     const label = svgNode("text", {
       x: x + barWidth / 2, y: height - 8,
       "text-anchor": "middle", "font-size": 10, fill: "#687079"
@@ -1092,6 +1488,7 @@ function renderBars(host, items) {
   const list = el("div", "bars");
   items.forEach((item) => {
     const row = el("div", "bar-row");
+    row.title = item.label + ": " + fmtInt(item.value);
     const label = el("span", "bar-label", item.label);
     const track = el("div", "bar-track");
     const fill = el("div", "bar-fill");
@@ -1168,7 +1565,7 @@ function winValue(row) {
   return NaN;
 }
 function metricValue(row, key) {
-  const number = num(row[key]);
+  const number = num(resolvePath(row, key));
   return number === null ? NaN : number;
 }
 function seriesFor(rows, getter) {
@@ -1259,25 +1656,40 @@ function labelForMetric(catalog, key) {
 function ensureSelectedMetrics(catalog) {
   const available = new Set(catalog.map((entry) => entry.key));
   ui.metrics = ui.metrics.filter((key) => available.has(key));
-  if (!ui.metrics.length) {
-    DEFAULT_METRICS.forEach((family) => {
-      if (ui.metrics.length >= 4) return;
-      const key = family.find(
-        (candidate) => available.has(candidate) && !ui.metrics.includes(candidate)
-      );
-      if (key) ui.metrics.push(key);
-    });
-    if (!ui.metrics.length && catalog.length) ui.metrics.push(catalog[0].key);
-  }
+  if (ui.metrics.length) return;
+  DEFAULT_METRICS.forEach((family) => {
+    if (ui.metrics.length >= 4) return;
+    const key = family.find(
+      (candidate) => available.has(candidate) && !ui.metrics.includes(candidate)
+    );
+    if (key) ui.metrics.push(key);
+  });
+}
+function metricFamily(key) {
+  const dot = key.indexOf(".");
+  if (dot === -1) return "other";
+  return key.slice(0, dot);
 }
 function rebuildMetricPicker(catalog) {
   const select = byId("metric-select");
   const previous = select.value;
   select.replaceChildren();
+  const groups = new Map();
   catalog.forEach((entry) => {
-    const option = el("option", null, entry.label + "  (" + entry.key + ")");
-    option.value = entry.key;
-    select.append(option);
+    const family = metricFamily(entry.key);
+    if (!groups.has(family)) groups.set(family, []);
+    groups.get(family).push(entry);
+  });
+  [...groups.keys()].sort().forEach((family) => {
+    const group = document.createElement("optgroup");
+    group.label = family;
+    groups.get(family).sort((left, right) => left.key.localeCompare(right.key)).forEach((entry) => {
+      const option = el("option", null, entry.label);
+      option.value = entry.key;
+      option.title = entry.key;
+      group.append(option);
+    });
+    select.append(group);
   });
   if (previous && catalog.some((entry) => entry.key === previous)) select.value = previous;
 }
@@ -1305,31 +1717,92 @@ function renderMetricChips(catalog) {
 }
 function renderMetricChart(rows, catalog) {
   ensureSelectedMetrics(catalog);
+  const host = byId("chart-metrics");
+  if (!ui.metrics.length) {
+    const entry = charts.get("chart-metrics");
+    if (entry) { entry.u.destroy(); charts.delete("chart-metrics"); }
+    const card = host.closest(".card");
+    const tools = card && card.querySelector('.chart-tools[data-chart="chart-metrics"]');
+    if (tools) tools.remove();
+    host.replaceChildren(el("div", "empty", "No training metrics yet — waiting for the first gradient step."));
+    return;
+  }
   const series = ui.metrics.map((key, index) => ({
     label: labelForMetric(catalog, key),
     color: PALETTE[index % PALETTE.length],
     points: seriesFor(rows, (row) => metricValue(row, key))
   }));
-  renderLineChart(byId("chart-metrics"), series, {height: 220, label: "training metrics"});
+  renderLineChart(host, series, {height: 220, label: "training metrics"});
 }
 
-function renderDecision(data) {
-  const body = byId("decision-body");
-  const meta = byId("decision-meta");
-  const events = data.events || [];
-  const decision = latestEvent(events, "decision");
-  if (!decision) {
-    body.className = "decision-body muted";
-    body.textContent = "No decision events yet.";
-    meta.textContent = "";
+function eventRunKey(event) {
+  const seed = num(event.seed);
+  const episode = num(event.episode);
+  return (seed === null ? "-" : String(seed)) + ":" + (episode === null ? "-" : String(episode));
+}
+function decisionMargin(event) {
+  const micro = event.micro_context;
+  if (!micro || !micro.last_blind) return null;
+  return num(micro.last_blind.margin);
+}
+function statusBadge(run) {
+  if (run.status === "live") return el("span", "badge live", "live");
+  if (run.win === true) return el("span", "badge win", "win");
+  if (run.end_reason === "step_cap" || run.end_reason === "skip") {
+    return el("span", "badge skip", run.end_reason === "skip" ? "skip" : "cap");
+  }
+  const badge = el("span", "badge loss", "end");
+  if (run.final_ante !== null && run.final_ante !== undefined) {
+    badge.textContent = "end · " + run.final_ante;
+    badge.title = "final ante " + run.final_ante;
+  }
+  return badge;
+}
+function renderRuns(data) {
+  const runs = data.runs || [];
+  const body = byId("run-rows");
+  body.replaceChildren();
+  byId("runs-meta").textContent = runs.length
+    ? runs.length + " episodes in the event window"
+    : "no run events yet";
+  if (!runs.length) {
+    const row = el("tr");
+    const cell = el("td", "muted", "No decision or episode events yet.");
+    cell.colSpan = 10;
+    row.append(cell);
+    body.append(row);
     return;
   }
-  body.className = "decision-body";
-  body.replaceChildren();
-  meta.textContent = "episode " + (decision.episode === null || decision.episode === undefined ? "–" : decision.episode)
-    + " · seed " + (decision.seed === null || decision.seed === undefined ? "–" : decision.seed)
-    + " · step " + (decision.step === null || decision.step === undefined ? "–" : decision.step);
-
+  if (!ui.selectedRun || !runs.some((run) => run.key === ui.selectedRun)) {
+    ui.selectedRun = runs[0].key;
+  }
+  runs.forEach((run) => {
+    const row = el("tr", run.key === ui.selectedRun ? "selected" : null);
+    row.addEventListener("click", () => {
+      ui.selectedRun = run.key;
+      history.replaceState(null, "", "#run=" + encodeURIComponent(run.key));
+      renderRuns(ui.last);
+      renderSelectedRun(ui.last);
+      renderEvents(ui.last);
+    });
+    row.append(el("td", "num", run.seed === null ? "–" : run.seed));
+    row.append(el("td", "num", run.episode === null ? "–" : run.episode));
+    const status = el("td");
+    status.append(statusBadge(run));
+    row.append(status);
+    row.append(el("td", null, run.stage || "–"));
+    row.append(el("td", "num", run.ante === null ? "–" : run.ante));
+    row.append(el("td", null, run.blind || run.next_blind || "–"));
+    row.append(el("td", "num", fmtInt(run.decisions)));
+    row.append(el("td", null, run.last_action || "–"));
+    row.append(el("td", "num", fmt(run.money, 0)));
+    row.append(el("td", "num", relativeAge(run.updated_at)));
+    body.append(row);
+  });
+}
+function renderDecisionBody(host, decision) {
+  host.className = "decision-body";
+  host.replaceChildren();
   const facts = el("div", "facts");
   const addFact = (key, value) => {
     const node = el("div", "fact");
@@ -1344,72 +1817,116 @@ function renderDecision(data) {
   addFact("hands / discards", fmt(decision.hands_left, 0) + " / " + fmt(decision.discards_left, 0));
   addFact("q head", String(decision.q_head || "–"));
   addFact("exploration", decision.exploration ? (decision.exploration_branch || "yes") : "greedy");
-  body.append(facts);
-
-  const target = Number(decision.target);
-  const score = Number(decision.score);
-  const ratio = Number(decision.score_ratio);
-  const fraction = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio))
-    : (Number.isFinite(target) && target > 0 && Number.isFinite(score) ? Math.max(0, Math.min(1, score / target)) : 0);
-  const scoreLine = el("div", "score-line");
-  const bar = el("div", "bar");
-  const fill = el("span");
-  fill.style.width = (fraction * 100).toFixed(1) + "%";
-  bar.append(fill);
-  scoreLine.append(
-    bar,
-    el("span", "numbers", "score " + fmt(score, 0) + " / " + fmt(target, 0)
-      + " · " + pct(fraction, 0))
-  );
-  body.append(scoreLine);
+  host.append(facts);
 
   const micro = decision.micro_context || {};
-  const source = micro.current_blind || micro.last_blind;
-  const microParts = [];
-  if (source) {
-    if (num(source.p_clear) !== null) microParts.push("p_clear " + pct(source.p_clear));
-    if (num(source.expected_cash) !== null) microParts.push("expected_cash " + fmt(source.expected_cash, 1));
+  const last = micro.last_blind;
+  if (last) {
+    const line = el("div", "micro-line");
+    const badge = last.cleared === true
+      ? el("span", "badge win", "cleared")
+      : el("span", "badge loss", "failed");
+    line.append(
+      badge,
+      document.createTextNode(
+        " last blind " + (last.blind || "?") + " @ ante " + (last.ante === undefined ? "?" : last.ante)
+        + " · p_clear " + pct(last.p_clear)
+        + " · expected cash " + fmt(last.expected_cash, 1)
+        + " · est. margin " + fmt(last.margin, 0)
+        + " over target " + fmt(decision.target, 0)
+      )
+    );
+    host.append(line);
+  } else {
+    host.append(el("div", "micro-line muted",
+      "No blind completed yet in this run. Macro decisions only fire outside a blind, so live score is not visible here."));
   }
-  if (micro.last_blind && typeof micro.last_blind.cleared === "boolean") {
-    microParts.push(micro.last_blind.cleared ? "last blind cleared" : "last blind failed");
-  }
-  body.append(el("div", "micro-line", "micro_context: " + (microParts.length ? microParts.join(" · ") : "–")));
 
   const keys = Array.isArray(decision.legal_actions) ? decision.legal_actions : [];
   const values = Array.isArray(decision.q_values) ? decision.q_values : [];
   const table = el("table", "legal-table");
   const thead = el("thead");
   const headRow = el("tr");
-  ["#", "legal action", "Q value", ""].forEach((label) => headRow.append(el("th", null, label)));
+  ["#", "legal action", decision.q_head === "win" ? "p(win)" : "Q value", ""].forEach(
+    (label) => headRow.append(el("th", null, label))
+  );
   thead.append(headRow);
   const tbody = el("tbody");
   keys.forEach((key, index) => {
     const row = el("tr", index === decision.chosen ? "chosen" : null);
     row.append(el("td", "num", index));
     row.append(el("td", "key", key === null ? "–" : key));
-    row.append(el("td", "num q", num(values[index]) === null ? "–" : fmt(values[index], 4)));
-    const marker = index === decision.chosen ? el("span", "badge explore", "chosen") : el("td");
-    if (index === decision.chosen) {
-      const cell = el("td");
-      cell.append(marker);
-      row.append(cell);
-    } else {
-      row.append(el("td"));
+    const value = num(values[index]);
+    let text = "–";
+    if (value !== null) {
+      text = decision.q_head === "win"
+        ? pct(1 / (1 + Math.exp(-value)), 1)
+        : fmt(value, 4);
     }
+    row.append(el("td", "num q", text));
+    const cell = el("td");
+    if (index === decision.chosen) cell.append(el("span", "badge explore", "chosen"));
+    row.append(cell);
     tbody.append(row);
   });
   table.append(thead, tbody);
   if (keys.length) {
-    body.append(table);
+    host.append(table);
   } else {
-    body.append(el("div", "muted", "No legal action list in this event."));
+    host.append(el("div", "muted", "No legal action list in this event."));
   }
+}
+function renderSelectedRun(data) {
+  const body = byId("decision-body");
+  const meta = byId("decision-meta");
+  const trailHost = byId("run-trail");
+  trailHost.replaceChildren();
+  const key = ui.selectedRun;
+  const run = (data.runs || []).find((item) => item.key === key);
+  if (!key || !run) {
+    body.className = "decision-body muted";
+    body.textContent = "Select a run.";
+    meta.textContent = "";
+    return;
+  }
+  meta.textContent = "seed " + (run.seed === null ? "–" : run.seed)
+    + " · episode " + (run.episode === null ? "–" : run.episode)
+    + " · " + run.decisions + " decisions";
+  const decisions = (data.events || []).filter(
+    (event) => event.event === "decision" && eventRunKey(event) === key
+  );
+  const latest = decisions.length ? decisions[decisions.length - 1] : null;
+  if (!latest) {
+    body.className = "decision-body muted";
+    body.textContent = "No decisions for this run in the current event window.";
+  } else {
+    renderDecisionBody(body, latest);
+  }
+  const trail = decisions.slice(-10).reverse();
+  if (!trail.length) return;
+  const table = el("table");
+  const head = el("tr");
+  ["time", "stage", "action"].forEach((label) => head.append(el("th", null, label)));
+  const thead = el("thead");
+  thead.append(head);
+  const tbody = el("tbody");
+  trail.forEach((event) => {
+    const row = el("tr");
+    row.append(el("td", "muted", clock(event.ts)));
+    row.append(el("td", null, event.stage || "–"));
+    row.append(el("td", "key", event.chosen_key || "–"));
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  trailHost.append(el("h3", null, "Recent decisions"), table);
 }
 
 function eventDetail(event) {
   if (event.event === "decision") {
     const parts = [];
-    if (event.score !== undefined) parts.push("score " + fmt(event.score, 0));
+    if (event.chosen_key) parts.push(event.chosen_key);
+    const margin = decisionMargin(event);
+    if (margin !== null) parts.push("last margin " + fmt(margin, 0));
     if (event.target !== undefined) parts.push("target " + fmt(event.target, 0));
     if (event.money !== undefined) parts.push("$" + fmt(event.money, 0));
     if (event.exploration) parts.push(event.exploration_branch || "explore");
@@ -1432,7 +1949,11 @@ function eventDetail(event) {
 }
 
 function renderEvents(data) {
-  const events = (data.events || []).slice(-80).reverse();
+  let events = data.events || [];
+  if (ui.eventSelectedOnly && ui.selectedRun) {
+    events = events.filter((event) => eventRunKey(event) === ui.selectedRun);
+  }
+  events = events.slice(-80).reverse();
   const body = byId("event-rows");
   body.replaceChildren();
   byId("event-count").textContent = events.length + " shown";
@@ -1442,35 +1963,77 @@ function renderEvents(data) {
     row.append(el("td", null, String(event.event || "–")));
     row.append(el("td", "num", event.episode === undefined || event.episode === null ? "–" : event.episode));
     row.append(el("td", null, event.stage || "–"));
-    row.append(el("td", "num", event.ante === undefined || event.ante === null ? "–" : event.ante));
-    let action = "–";
-    if (event.event === "decision") action = event.chosen_key || "–";
-    else if (event.event === "episode") action = event.failed ? "failed" : (event.win ? "win" : "loss");
-    row.append(el("td", null, action));
-    row.append(el("td", "num", event.score === undefined || event.score === null ? "–" : fmt(event.score, 0)));
-    row.append(el("td", "num", event.money === undefined || event.money === null ? "–" : fmt(event.money, 0)));
     row.append(el("td", "detail", eventDetail(event)));
+    const margin = decisionMargin(event);
+    row.append(el("td", "num", margin === null ? "–" : fmt(margin, 0)));
     body.append(row);
   });
 }
 
+function trainCell(value, digits, step) {
+  const cell = el("td", "num", value === null ? "–" : fmt(value, digits));
+  if (value !== null && step !== null) {
+    cell.title = "latest training values as of gradient step " + fmtInt(step);
+  }
+  return cell;
+}
 function renderEpisodes(data) {
-  const rows = (data.metrics || []).filter((row) => row.failed !== true).slice(-100).reverse();
+  const source = (data.metrics || []).filter((row) => row.failed !== true);
+  const carry = {loss: null, qret: null, qwin: null, step: null};
+  const decorated = source.map((row) => {
+    const step = num(row.training_steps);
+    let loss = metricValue(row, "train_loss");
+    if (!Number.isFinite(loss)) loss = metricValue(row, "loss");
+    let qret = metricValue(row, "train_q_return_loss");
+    if (!Number.isFinite(qret)) qret = metricValue(row, "q_return_loss");
+    let qwin = metricValue(row, "train_q_win_prob");
+    if (!Number.isFinite(qwin)) qwin = metricValue(row, "q_win_prob");
+    if (Number.isFinite(loss)) carry.loss = loss;
+    if (Number.isFinite(qret)) carry.qret = qret;
+    if (Number.isFinite(qwin)) carry.qwin = qwin;
+    if (step !== null) carry.step = step;
+    const trained = step !== null && step > 0;
+    return {
+      row,
+      step,
+      trained,
+      loss: Number.isFinite(loss) ? loss : (trained ? carry.loss : null),
+      qret: Number.isFinite(qret) ? qret : (trained ? carry.qret : null),
+      qwin: Number.isFinite(qwin) ? qwin : (trained ? carry.qwin : null),
+      asOf: carry.step
+    };
+  });
+  const rows = decorated.slice(-100).reverse();
   const body = byId("episode-rows");
   body.replaceChildren();
-  rows.forEach((row) => {
+  rows.forEach((item) => {
+    const row = item.row;
     const line = el("tr");
     line.append(el("td", "num", row.episode === undefined ? "–" : row.episode));
     line.append(el("td", "num", row.seed === undefined || row.seed === null ? "–" : row.seed));
     const resultCell = el("td");
-    resultCell.append(el("span", "badge " + (row.win ? "win" : "loss"), row.win ? "win" : "loss"));
+    const endReason = resolvePath(row, "extra.end_reason");
+    if (row.win === true) {
+      resultCell.append(el("span", "badge win", "win"));
+    } else if (endReason === "step_cap" || endReason === "skip") {
+      resultCell.append(el("span", "badge skip", endReason === "skip" ? "skip" : "cap"));
+    } else {
+      resultCell.append(el("span", "badge loss", "end"));
+    }
     line.append(resultCell);
     line.append(el("td", "num", fmtInt(row.final_ante)));
     line.append(el("td", "num", fmtInt(row.steps)));
     line.append(el("td", "num", fmt(row.reward_sum)));
-    line.append(el("td", "num", fmt(row.train_loss !== undefined ? row.train_loss : row.loss, 4)));
-    line.append(el("td", "num", fmt(row.train_q_return_loss !== undefined ? row.train_q_return_loss : row.q_return_loss, 4)));
-    line.append(el("td", "num", fmt(row.train_q_win_prob !== undefined ? row.train_q_win_prob : row.q_win_prob, 3)));
+    line.append(el("td", "num", item.step === null ? "–" : (item.step === 0 ? "warmup" : fmtInt(item.step))));
+    if (!item.trained) {
+      const cell = el("td", "muted", "warmup · no gradient steps yet");
+      cell.colSpan = 3;
+      line.append(cell);
+    } else {
+      line.append(trainCell(item.loss, 4, item.asOf));
+      line.append(trainCell(item.qret, 4, item.asOf));
+      line.append(trainCell(item.qwin, 3, item.asOf));
+    }
     line.append(el("td", "num", fmt(row.epsilon, 3)));
     line.append(el("td", null, row.fixture ? "yes" : ""));
     body.append(line);
@@ -1478,10 +2041,55 @@ function renderEpisodes(data) {
   if (!rows.length) {
     const row = el("tr");
     const cell = el("td", "muted", "No episodes yet.");
-    cell.colSpan = 11;
+    cell.colSpan = 12;
     row.append(cell);
     body.append(row);
   }
+}
+
+function renderBlindResults(data) {
+  const host = byId("blind-table");
+  const results = data.blind_results || [];
+  if (!results.length) {
+    host.replaceChildren(el("div", "empty", "No blind outcomes yet."));
+    return;
+  }
+  const groups = new Map();
+  results.forEach((item) => {
+    const ante = item.ante === null || item.ante === undefined ? "?" : item.ante;
+    if (!groups.has(ante)) {
+      groups.set(ante, {ante, total: 0, cleared: 0, pClear: [], cash: []});
+    }
+    const group = groups.get(ante);
+    group.total += 1;
+    if (item.cleared === true) group.cleared += 1;
+    if (num(item.p_clear) !== null) group.pClear.push(Number(item.p_clear));
+    if (num(item.expected_cash) !== null) group.cash.push(Number(item.expected_cash));
+  });
+  const mean = (values) => values.length
+    ? values.reduce((total, value) => total + value, 0) / values.length
+    : null;
+  const table = el("table");
+  const thead = el("thead");
+  const head = el("tr");
+  ["ante", "cleared", "rate", "p_clear", "cash"].forEach(
+    (label, index) => head.append(el("th", index ? "num" : null, label))
+  );
+  thead.append(head);
+  const tbody = el("tbody");
+  [...groups.values()]
+    .sort((left, right) => Number(left.ante) - Number(right.ante))
+    .forEach((group) => {
+      const row = el("tr");
+      row.append(el("td", "num", group.ante));
+      row.append(el("td", "num", group.cleared + "/" + group.total));
+      row.append(el("td", "num", pct(group.cleared / group.total, 0)));
+      row.append(el("td", "num", pct(mean(group.pClear), 0)));
+      row.append(el("td", "num", fmt(mean(group.cash), 1)));
+      tbody.append(row);
+    });
+  table.append(thead, tbody);
+  host.replaceChildren(table);
 }
 
 function render(data) {
@@ -1492,12 +2100,15 @@ function render(data) {
   rebuildMetricPicker(data.metric_catalog || []);
   renderMetricChips(data.metric_catalog || []);
   renderCharts(data);
-  renderDecision(data);
+  renderBlindResults(data);
+  renderRuns(data);
+  renderSelectedRun(data);
   renderEvents(data);
   renderEpisodes(data);
 }
 
 async function refresh() {
+  if (ui.dragging) return;
   try {
     const response = await fetch("/api/state", {cache: "no-store"});
     if (!response.ok) throw new Error("HTTP " + response.status);
@@ -1535,9 +2146,15 @@ byId("metric-add").addEventListener("click", () => {
     renderMetricChart(ui.last.metrics || [], ui.last.metric_catalog || []);
   }
 });
-window.addEventListener("resize", () => {
-  if (ui.last) renderCharts(ui.last);
+byId("event-selected-only").addEventListener("change", (event) => {
+  ui.eventSelectedOnly = Boolean(event.target.checked);
+  if (ui.last) renderEvents(ui.last);
 });
+window.addEventListener("resize", resizeCharts);
+window.addEventListener("mouseup", () => { ui.dragging = false; });
+
+const hash = new URLSearchParams(window.location.hash.slice(1));
+if (hash.get("run")) ui.selectedRun = hash.get("run");
 
 schedule();
 refresh();

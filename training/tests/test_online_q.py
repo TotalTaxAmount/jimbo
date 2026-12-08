@@ -10,6 +10,9 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -23,20 +26,30 @@ from jimbo_rl.entity_transformer import (  # noqa: E402
 from jimbo_rl.hints import HINT_COUNT, HINT_NAMES, hint_payload  # noqa: E402
 from jimbo_rl.online_q import (  # noqa: E402
     ActionCounts,
+    OnlineQError,
+    QLearner,
     RewardConfig,
     StepMetrics,
     Transition,
+    HintSample,
     _EpisodeReward,
     _eval_improves,
     _fixture_start_ante,
+    _probe_legal_rows,
     _resolve_fixtures,
+    _validate_args,
     action_kind_counts,
     ante_histogram,
+    build_arg_parser,
+    collect_episode,
     cumulative_episode_stats,
+    effective_legal_positions,
+    evaluate_policy,
     flatten_numeric_metrics,
     load_metrics_history,
     make_select_action,
     q_win_ranking_metrics,
+    q_win_values,
     reward_statistics,
     rolling_episode_stats,
     score_probe_win_targets,
@@ -721,5 +734,817 @@ class MetricsRowHelpersTest(unittest.TestCase):
             self.assertEqual(history[0]["fixture"], False)
 
 
+_STATIC_Q_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None, "deck": "Red", "stake": "White"})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "pre_blind",
+    "ante": 1,
+    "observation": {"stage": "pre_blind", "ante": 1},
+    "legal_actions": [
+        {"index": 0, "key": "select_blind:small",
+         "action": {"SelectBlind": "Small"}},
+        {"index": 1, "key": "skip_blind:small",
+         "action": {"SkipBlind": "Small"}},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+line = sys.stdin.readline()
+if not line:
+    sys.exit(2)
+emit({"type": "done", "win": False, "final_ante": 1,
+      "end_reason": "lose", "steps": 1})
+'''
+
+_NONCONSECUTIVE_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None, "deck": "Red", "stake": "White"})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 1,
+    "observation": {"stage": "shop", "ante": 1},
+    "legal_actions": [
+        {"index": 0, "key": "cash_out", "action": "CashOut"},
+        {"index": 1, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+        {"index": 2, "key": "leave_shop", "action": "LeaveShop"},
+    ],
+    "legal_mask": [1, 0, 1],
+    "micro_context": {},
+})
+line = sys.stdin.readline()
+if json.loads(line) != {"action_index": 2}:
+    sys.exit(3)
+emit({"type": "done", "win": True, "final_ante": 2,
+      "end_reason": "win", "steps": 1})
+'''
+
+_STEP_CAP_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None, "deck": "Red", "stake": "White"})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 1,
+    "observation": {"stage": "shop", "ante": 1},
+    "legal_actions": [
+        {"index": 0, "key": "cash_out", "action": "CashOut"},
+        {"index": 1, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+line = sys.stdin.readline()
+if not line:
+    sys.exit(2)
+emit({"type": "done", "win": False, "final_ante": 1,
+      "end_reason": "step_cap", "steps": 1})
+'''
+
+_PROBE_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None, "deck": "Red", "stake": "White"})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "pre_blind",
+    "ante": 1,
+    "observation": {"stage": "pre_blind", "ante": 1},
+    "legal_actions": [
+        {"index": 0, "key": "select_blind:small",
+         "action": {"SelectBlind": "Small"}},
+        {"index": 1, "key": "skip_blind:small",
+         "action": {"SkipBlind": "Small"}},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+request = json.loads(sys.stdin.readline())
+if request != {"probe": [0]}:
+    sys.exit(3)
+emit({"type": "probes", "probes": [{
+    "action_index": 0,
+    "done": False,
+    "stage": "pre_blind",
+    "ante": 1,
+    "observation": {"stage": "pre_blind", "ante": 1},
+    "micro_context": {},
+    "legal_actions": [
+        {"index": 0, "key": "select_blind:small",
+         "action": {"SelectBlind": "Small"}},
+    ],
+    "legal_mask": [1],
+    "win": None,
+    "final_ante": None,
+    "end_reason": None,
+}]})
+line = sys.stdin.readline()
+if json.loads(line) != {"action_index": 0}:
+    sys.exit(4)
+emit({"type": "done", "win": False, "final_ante": 1,
+      "end_reason": "lose", "steps": 1})
+'''
+
+
+class _StaticQModel:
+    """Minimal model stub for selector/mask tests."""
+
+    def __init__(self, win_values: list[float]) -> None:
+        self.training = True
+        self.win_values = win_values
+        self.action_masks: list[list[list[bool]]] = []
+
+    def eval(self) -> "_StaticQModel":
+        self.training = False
+        return self
+
+    def train(self, mode: bool = True) -> "_StaticQModel":
+        self.training = mode
+        return self
+
+    def __call__(self, **kwargs):
+        mask = kwargs["action_mask"].detach().cpu().tolist()
+        self.action_masks.append(mask)
+        count = int(kwargs["action_features"].shape[1])
+        values = torch.tensor(
+            [self.win_values[:count]], dtype=torch.float32
+        )
+        return SimpleNamespace(q_win_logits=values, q_return=values)
+
+
+class EffectiveMaskTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.select = {
+            "index": 0,
+            "key": "select_blind:small",
+            "action": {"SelectBlind": "Small"},
+        }
+        cls.skip = {
+            "index": 1,
+            "key": "skip_blind:small",
+            "action": {"SkipBlind": "Small"},
+        }
+
+    def _decision(
+        self,
+        *,
+        ante: int = 1,
+        legal: list[dict] | None = None,
+        mask: list[int] | None = None,
+    ) -> dict:
+        legal = legal or [self.select, self.skip]
+        return {
+            "stage": "pre_blind",
+            "ante": ante,
+            "legal_actions": legal,
+            "legal_mask": mask or [1] * len(legal),
+        }
+
+    def test_skip_filter_and_fallback(self) -> None:
+        decision = self._decision()
+        self.assertEqual(
+            effective_legal_positions(
+                decision, 2, skip_min_ante=9
+            ),
+            (0,),
+        )
+        self.assertEqual(
+            effective_legal_positions(
+                decision, 2, skip_min_ante=0
+            ),
+            (0, 1),
+        )
+        only_skip = self._decision(
+            legal=[dict(self.skip, index=0)], mask=[1]
+        )
+        self.assertEqual(
+            effective_legal_positions(
+                only_skip, 1, skip_min_ante=9
+            ),
+            (0,),
+            "filtering must fall back when it would remove every action",
+        )
+
+    def test_nonconsecutive_positions_keep_full_row_indices(self) -> None:
+        decision = self._decision(
+            legal=[self.select, self.skip, {
+                "index": 2,
+                "key": "skip_blind:big",
+                "action": {"SkipBlind": "Big"},
+            }],
+            mask=[1, 0, 1],
+        )
+        self.assertEqual(
+            effective_legal_positions(
+                decision, 3, skip_min_ante=9
+            ),
+            (0,),
+        )
+        self.assertEqual(
+            effective_legal_positions(
+                decision, 3, skip_min_ante=0
+            ),
+            (0, 2),
+        )
+
+    def test_successor_probe_uses_its_own_stage_and_ante(self) -> None:
+        probe = {
+            "stage": "pre_blind",
+            "ante": 1,
+            "legal_actions": [self.select, self.skip],
+            "legal_mask": [1, 1],
+        }
+        rows, mask = _probe_legal_rows(probe, skip_min_ante=9)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(mask, (True, False))
+        probe_at_nine = dict(probe, ante=9)
+        _, later_mask = _probe_legal_rows(
+            probe_at_nine, skip_min_ante=9
+        )
+        self.assertEqual(later_mask, (True, True))
+
+    def test_behavior_and_inference_use_the_effective_mask(self) -> None:
+        decision = self._decision()
+        rows = tuple(
+            encode_action(entry) for entry in decision["legal_actions"]
+        )
+        model = _StaticQModel([0.0, 10.0])
+        allowed = make_select_action(
+            model=model,
+            device=torch.device("cpu"),
+            epsilon=0.0,
+            rng=random.Random(0),
+            counts=ActionCounts(),
+            shop_explore=0.0,
+            blind_explore=0.0,
+            count_bonus=0.0,
+            skip_min_ante=9,
+            q_head="win",
+        )(decision, self.tokens, rows, (0, 1))
+        self.assertEqual(allowed, 0)
+        self.assertEqual(model.action_masks[-1], [[True, False]])
+
+        model = _StaticQModel([0.0, 10.0])
+        unrestricted = make_select_action(
+            model=model,
+            device=torch.device("cpu"),
+            epsilon=0.0,
+            rng=random.Random(0),
+            counts=ActionCounts(),
+            shop_explore=0.0,
+            blind_explore=0.0,
+            count_bonus=0.0,
+            skip_min_ante=0,
+            q_head="win",
+        )(decision, self.tokens, rows, (0, 1))
+        self.assertEqual(unrestricted, 1)
+        self.assertEqual(model.action_masks[-1], [[True, True]])
+
+    def test_evaluation_uses_the_effective_mask(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "fake_env.py"
+            script.write_text(
+                f"#!{sys.executable}\n{_STATIC_Q_ENV}", encoding="utf-8"
+            )
+            script.chmod(0o755)
+            config = root / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+            model = _StaticQModel([0.0, 10.0])
+            restricted = evaluate_policy(
+                model=model,  # type: ignore[arg-type]
+                vocab=self.vocab,
+                device=torch.device("cpu"),
+                env_bin=script,
+                config=config,
+                seeds=[7],
+                ante_cap=1,
+                max_steps=1,
+                deck="Red",
+                stake="White",
+                workers=1,
+                episode_timeout=None,
+                completed_episodes=0,
+                trigger="test",
+                q_head="win",
+                skip_min_ante=9,
+            )
+            self.assertEqual(
+                restricted["eval_action_counts"].get(
+                    "pre_blind/select_blind"
+                ),
+                1,
+            )
+            self.assertNotIn(
+                "pre_blind/skip_blind", restricted["eval_action_counts"]
+            )
+            self.assertEqual(model.action_masks[-1], [[True, False]])
+
+            model = _StaticQModel([0.0, 10.0])
+            unrestricted = evaluate_policy(
+                model=model,  # type: ignore[arg-type]
+                vocab=self.vocab,
+                device=torch.device("cpu"),
+                env_bin=script,
+                config=config,
+                seeds=[7],
+                ante_cap=1,
+                max_steps=1,
+                deck="Red",
+                stake="White",
+                workers=1,
+                episode_timeout=None,
+                completed_episodes=0,
+                trigger="test",
+                q_head="win",
+                skip_min_ante=0,
+            )
+            self.assertEqual(
+                unrestricted["eval_action_counts"].get(
+                    "pre_blind/skip_blind"
+                ),
+                1,
+            )
+            self.assertEqual(model.action_masks[-1], [[True, True]])
+
+
+class CollectionMaskAndTruncationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+
+    def _env(self, directory: Path, body: str) -> tuple[Path, Path]:
+        script = directory / "fake_env.py"
+        script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        script.chmod(0o755)
+        config = directory / "bench.yaml"
+        config.write_text("micro: {}\n", encoding="utf-8")
+        return script, config
+
+    def test_nonconsecutive_positions_preserve_telemetry_and_mask(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            script, config = self._env(
+                Path(temporary), _NONCONSECUTIVE_ENV
+            )
+            seen_positions: list[tuple[int, ...]] = []
+
+            def select_action(
+                decision, tokens, rows, positions
+            ) -> int:
+                del decision, tokens, rows
+                seen_positions.append(tuple(positions))
+                return 2
+
+            episode = collect_episode(
+                vocab=self.vocab,
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=1,
+                deck="Red",
+                stake="White",
+                reward_config=RewardConfig(),
+                select_action=select_action,
+                q_win_target_mode="mc",
+                skip_min_ante=0,
+            )
+            self.assertEqual(seen_positions, [(0, 2)])
+            self.assertEqual(
+                episode.action_counts, {"shop/leave_shop": 1}
+            )
+            transition = episode.transitions[0]
+            self.assertEqual(transition.action_index, 2)
+            self.assertEqual(
+                transition.action_mask, (True, False, True)
+            )
+            self.assertTrue(transition.done)
+            self.assertFalse(transition.truncated)
+            self.assertTrue(transition.win_mask)
+
+    def test_win_td_collection_does_not_request_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            script, config = self._env(
+                Path(temporary), _NONCONSECUTIVE_ENV
+            )
+
+            def select_action(
+                decision, tokens, rows, positions
+            ) -> int:
+                del decision, tokens, rows, positions
+                return 2
+
+            episode = collect_episode(
+                vocab=self.vocab,
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=1,
+                deck="Red",
+                stake="White",
+                reward_config=RewardConfig(),
+                select_action=select_action,
+                q_win_target_mode="win-td",
+                skip_min_ante=0,
+            )
+            self.assertIsNone(episode.transitions[0].q_win_targets)
+
+    def test_probe_request_and_target_mask_respect_skip_filter(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            script, config = self._env(Path(temporary), _PROBE_ENV)
+            seen_positions: list[tuple[int, ...]] = []
+
+            def select_action(
+                decision, tokens, rows, positions
+            ) -> int:
+                del decision, tokens, rows
+                seen_positions.append(tuple(positions))
+                return 0
+
+            def probe_scorer(probes):
+                self.assertEqual(len(probes), 1)
+                return ((0.25,), (True,))
+
+            episode = collect_episode(
+                vocab=self.vocab,
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=1,
+                deck="Red",
+                stake="White",
+                reward_config=RewardConfig(),
+                select_action=select_action,
+                q_win_target_mode="probe-q",
+                probe_win_scorer=probe_scorer,
+                skip_min_ante=9,
+            )
+            self.assertEqual(seen_positions, [(0,)])
+            transition = episode.transitions[0]
+            self.assertEqual(transition.action_mask, (True, False))
+            self.assertEqual(
+                transition.q_win_targets, (0.25, 0.0)
+            )
+            self.assertEqual(
+                transition.q_win_target_mask, (True, False)
+            )
+
+    def test_step_cap_is_truncation_not_a_terminal_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            script, config = self._env(Path(temporary), _STEP_CAP_ENV)
+
+            def select_action(
+                decision, tokens, rows, positions
+            ) -> int:
+                del decision, tokens, rows, positions
+                return 0
+
+            episode = collect_episode(
+                vocab=self.vocab,
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=1,
+                deck="Red",
+                stake="White",
+                reward_config=RewardConfig(),
+                select_action=select_action,
+                q_win_target_mode="mc",
+                skip_min_ante=0,
+            )
+            transition = episode.transitions[0]
+            self.assertTrue(transition.done)
+            self.assertTrue(transition.truncated)
+            self.assertFalse(transition.win_mask)
+            self.assertIsNone(transition.win_target)
+            self.assertEqual(transition.reward, 0.0)
+            self.assertIsNone(transition.final_ante)
+
+
+class QLearnerTruncationAndTargetTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = next(
+            record.raw["observation"]
+            for record in build.runs[0].records
+            if record.observation.stage == "shop"
+        )
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _learner(
+        self,
+        *,
+        q_return_weight: float = 1.0,
+        q_win_weight: float = 1.0,
+        q_depth_weight: float = 1.0,
+        q_win_target_mode: str = "mc",
+    ) -> tuple[QLearner, EntityTransformer, EntityTransformer]:
+        config = EntityTransformerConfig(
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            category_sizes=self.vocab.category_sizes,
+        )
+        model = EntityTransformer(config)
+        target = EntityTransformer(config)
+        target.load_state_dict(model.state_dict())
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
+        learner = QLearner(
+            model=model,
+            target_model=target,
+            vocab=self.vocab,
+            optimizer=optimizer,
+            device=torch.device("cpu"),
+            gamma=0.99,
+            q_return_weight=q_return_weight,
+            q_win_weight=q_win_weight,
+            q_depth_weight=q_depth_weight,
+            positive_class_weight=1.0,
+            gradient_clip=1.0,
+            q_win_target_mode=q_win_target_mode,
+        )
+        return learner, model, target
+
+    def _terminal(self) -> Transition:
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=0,
+            reward=10.0,
+            next_observation=None,
+            next_action_features=(),
+            next_action_mask=(),
+            done=True,
+            win_target=True,
+            win_mask=True,
+            final_ante=3,
+        )
+
+    def _truncated(self) -> Transition:
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=0,
+            reward=0.0,
+            next_observation=None,
+            next_action_features=(),
+            next_action_mask=(),
+            done=True,
+            truncated=True,
+            win_target=None,
+            win_mask=False,
+            final_ante=None,
+        )
+
+    def test_truncated_transition_has_no_false_td_or_aux_loss(self) -> None:
+        learner, _, _ = self._learner()
+        metrics = learner.train_step([self._truncated()])
+        self.assertEqual(metrics["q_return_loss"], 0.0)
+        self.assertEqual(metrics["q_depth_loss"], 0.0)
+        self.assertEqual(metrics["q_win_loss"], 0.0)
+        self.assertEqual(metrics["loss"], 0.0)
+        self.assertTrue(math.isfinite(metrics["loss"]))
+
+    def test_win_td_uses_terminal_outcome_and_skips_truncation(self) -> None:
+        learner, _, _ = self._learner(q_win_target_mode="win-td")
+        metrics = learner.train_step(
+            [self._terminal(), self._truncated()]
+        )
+        self.assertEqual(metrics["q_win_labels"], 1.0)
+        self.assertEqual(metrics["q_win_target_mean"], 1.0)
+        self.assertEqual(metrics["q_win_positive_rate"], 1.0)
+        self.assertGreater(metrics["q_win_loss"], 0.0)
+        self.assertTrue(math.isfinite(metrics["loss"]))
+
+    def test_win_td_bootstraps_from_an_observed_successor(self) -> None:
+        learner, _, _ = self._learner(q_win_target_mode="win-td")
+        transition = Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=0,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            final_ante=None,
+        )
+        metrics = learner.train_step([transition])
+        self.assertEqual(metrics["q_win_labels"], 1.0)
+        self.assertGreaterEqual(metrics["q_win_target_mean"], 0.0)
+        self.assertLessEqual(metrics["q_win_target_mean"], 1.0)
+        self.assertTrue(math.isfinite(metrics["q_win_loss"]))
+
+    def test_truncated_episode_depth_labels_are_masked(self) -> None:
+        learner, _, _ = self._learner()
+        transition = Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=0,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            final_ante=None,
+        )
+        metrics = learner.train_step([transition])
+        self.assertEqual(metrics["q_depth_loss"], 0.0)
+        self.assertGreater(metrics["q_return_loss"], 0.0)
+        self.assertTrue(math.isfinite(metrics["loss"]))
+
+    def test_genuine_terminal_keeps_reward_and_aux_labels(self) -> None:
+        learner, _, _ = self._learner()
+        metrics = learner.train_step([self._terminal()])
+        self.assertGreater(metrics["q_return_loss"], 0.0)
+        self.assertGreater(metrics["q_win_loss"], 0.0)
+        self.assertGreater(metrics["q_depth_loss"], 0.0)
+        self.assertAlmostEqual(metrics["target_mean"], 10.0)
+        self.assertTrue(math.isfinite(metrics["loss"]))
+
+        loss = Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=0,
+            reward=0.0,
+            next_observation=None,
+            next_action_features=(),
+            next_action_mask=(),
+            done=True,
+            win_target=False,
+            win_mask=True,
+            final_ante=1,
+        )
+        metrics = learner.train_step([loss])
+        self.assertGreater(metrics["q_return_loss"], 0.0)
+        self.assertGreater(metrics["q_win_loss"], 0.0)
+        self.assertGreater(metrics["q_depth_loss"], 0.0)
+        self.assertAlmostEqual(metrics["target_mean"], 0.0)
+        self.assertTrue(math.isfinite(metrics["loss"]))
+
+    def test_zero_auxiliary_weights_are_finite_and_trainable(self) -> None:
+        learner, _, _ = self._learner(
+            q_return_weight=0.0,
+            q_win_weight=0.0,
+            q_depth_weight=0.0,
+        )
+        metrics = learner.train_step([self._terminal()])
+        self.assertEqual(metrics["loss"], 0.0)
+        self.assertTrue(math.isfinite(metrics["loss"]))
+
+    def test_truncated_hint_sample_is_excluded_from_both_losses(self) -> None:
+        learner, _, _ = self._learner()
+        metrics = learner.train_hint_step(
+            [
+                HintSample(
+                    observation=self.tokens,
+                    hint_index=0,
+                    blind_clear=None,
+                    win_target=None,
+                    win_mask=False,
+                )
+            ]
+        )
+        self.assertEqual(metrics["hint_win_loss"], 0.0)
+        self.assertEqual(metrics["hint_clear_loss"], 0.0)
+        self.assertEqual(metrics["hint_mean"], 0.0)
+        self.assertEqual(metrics["hint_loss"], 0.0)
+
+    def test_target_network_matches_the_online_model_after_sync(self) -> None:
+        learner, model, target = self._learner()
+        self.assertTrue(
+            torch.equal(
+                model.q_win_head.weight,
+                target.q_win_head.weight,
+            ),
+            "a fresh target network must start as a copy of the online model",
+        )
+        with torch.no_grad():
+            model.q_win_head.weight.add_(1.0)
+        learner.sync_target()
+        self.assertTrue(
+            torch.equal(
+                model.q_win_head.weight,
+                target.q_win_head.weight,
+            )
+        )
+        self.assertTrue(
+            all(
+                not parameter.requires_grad
+                for parameter in target.parameters()
+            )
+        )
+
+    def test_inference_q_win_values_use_the_effective_mask(self) -> None:
+        model = _StaticQModel([0.0, 10.0])
+        values = q_win_values(
+            model,  # type: ignore[arg-type]
+            self.tokens,
+            (self.row, self.row),
+            device=torch.device("cpu"),
+            positions=(0,),
+        )
+        self.assertEqual(len(values), 2)
+        self.assertEqual(model.action_masks[-1], [[True, False]])
+
+
+class ProbeSafetyGateTest(unittest.TestCase):
+    def test_probe_modes_require_explicit_opt_in(self) -> None:
+        parser = build_arg_parser()
+        with self.assertRaises(OnlineQError):
+            _validate_args(
+                parser.parse_args(
+                    ["--checkpoint", "unused.pt", "--q-win-target", "probe-q"]
+                )
+            )
+        _validate_args(
+            parser.parse_args(
+                [
+                    "--checkpoint",
+                    "unused.pt",
+                    "--q-win-target",
+                    "probe-q",
+                    "--allow-unsafe-probes",
+                ]
+            )
+        )
+        _validate_args(
+            parser.parse_args(
+                ["--checkpoint", "unused.pt", "--q-win-target", "mc"]
+            )
+        )
+        _validate_args(
+            parser.parse_args(
+                [
+                    "--checkpoint",
+                    "unused.pt",
+                    "--q-win-target",
+                    "win-td",
+                ]
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
+

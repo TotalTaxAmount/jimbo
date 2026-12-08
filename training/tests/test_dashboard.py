@@ -14,6 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.dashboard import (  # noqa: E402
+    blind_results,
+    build_runs,
     build_state,
     create_server,
     metric_catalog,
@@ -266,6 +268,141 @@ class BuildStateTest(unittest.TestCase):
             self.assertEqual(state["status"]["state"], "stale")
 
 
+class RunGroupingTest(unittest.TestCase):
+    def test_interleaved_decisions_group_by_seed_and_episode(self) -> None:
+        events = [
+            {
+                "event": "decision",
+                "seed": 10,
+                "episode": 0,
+                "stage": "shop",
+                "ante": 1,
+                "next_blind": "small",
+                "money": 4,
+                "chosen_key": "shop/leave_shop",
+                "ts": 1.0,
+            },
+            {
+                "event": "decision",
+                "seed": 11,
+                "episode": 1,
+                "stage": "pre_blind",
+                "ante": 1,
+                "next_blind": "small",
+                "money": 2,
+                "chosen_key": "pre_blind/select_blind",
+                "ts": 2.0,
+            },
+            {
+                "event": "decision",
+                "seed": 10,
+                "episode": 0,
+                "stage": "pre_blind",
+                "ante": 1,
+                "next_blind": "small",
+                "money": 5,
+                "chosen_key": "pre_blind/select_blind",
+                "ts": 3.0,
+            },
+        ]
+        runs = build_runs(events)
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0]["seed"], 10)
+        self.assertEqual(runs[0]["decisions"], 2)
+        self.assertEqual(runs[0]["last_action"], "pre_blind/select_blind")
+        self.assertEqual(runs[0]["money"], 5.0)
+        self.assertEqual(runs[1]["seed"], 11)
+        self.assertEqual(runs[1]["decisions"], 1)
+
+    def test_terminal_episode_marks_done_and_keeps_result(self) -> None:
+        events = [
+            {
+                "event": "decision",
+                "seed": 20,
+                "episode": 2,
+                "stage": "shop",
+                "ts": 1.0,
+            },
+            {
+                "event": "episode",
+                "seed": 20,
+                "episode": 2,
+                "win": True,
+                "final_ante": 8,
+                "end_reason": "win",
+                "steps": 90,
+                "fixture": False,
+                "ts": 2.0,
+            },
+        ]
+        runs = build_runs(events)
+        self.assertEqual(runs[0]["status"], "done")
+        self.assertTrue(runs[0]["win"])
+        self.assertEqual(runs[0]["final_ante"], 8)
+        self.assertEqual(runs[0]["end_reason"], "win")
+        self.assertEqual(runs[0]["steps"], 90)
+
+    def test_live_runs_sort_before_finished_runs(self) -> None:
+        events = [
+            {
+                "event": "episode",
+                "seed": 1,
+                "episode": 0,
+                "win": False,
+                "final_ante": 2,
+                "ts": 99.0,
+            },
+            {
+                "event": "decision",
+                "seed": 2,
+                "episode": 1,
+                "stage": "shop",
+                "ts": 1.0,
+            },
+        ]
+        runs = build_runs(events)
+        self.assertEqual([run["status"] for run in runs], ["live", "done"])
+
+    def test_missing_identifiers_share_unknown_key(self) -> None:
+        events = [{"event": "decision", "stage": "shop", "ts": 1.0}]
+        runs = build_runs(events)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["key"], "-:-")
+        self.assertIsNone(runs[0]["seed"])
+        self.assertIsNone(runs[0]["episode"])
+
+
+class BlindResultsTest(unittest.TestCase):
+    def test_repeated_last_blind_collapses_to_one_row(self) -> None:
+        micro = {
+            "last_blind": {
+                "ante": 2,
+                "blind": "big",
+                "cleared": True,
+                "p_clear": 0.9,
+                "expected_cash": 12.0,
+                "margin": 300.0,
+            }
+        }
+        events = [
+            {"event": "decision", "seed": 1, "episode": 0, "micro_context": micro, "ts": 1.0},
+            {"event": "decision", "seed": 1, "episode": 0, "micro_context": micro, "ts": 2.0},
+        ]
+        results = blind_results(events)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["ante"], 2)
+        self.assertEqual(results[0]["blind"], "big")
+        self.assertTrue(results[0]["cleared"])
+        self.assertEqual(results[0]["margin"], 300.0)
+
+    def test_decisions_without_micro_feedback_are_ignored(self) -> None:
+        events = [
+            {"event": "decision", "seed": 1, "episode": 0, "ts": 1.0},
+            {"event": "episode", "seed": 1, "episode": 0, "micro_context": {}, "ts": 2.0},
+        ]
+        self.assertEqual(blind_results(events), [])
+
+
 class HttpServerTest(unittest.TestCase):
     def test_api_state_and_index_are_served(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -307,7 +444,21 @@ class HttpServerTest(unittest.TestCase):
                 ) as response:
                     html = response.read().decode("utf-8")
                 self.assertIn("Jimbo RL dashboard", html)
-                self.assertIn("Current decision", html)
+                self.assertIn("Selected run", html)
+                self.assertIn("Runs", html)
+                self.assertIn("/static/uplot.js", html)
+                with urllib.request.urlopen(
+                    f"http://{host}:{port}/static/uplot.js", timeout=5
+                ) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIn(
+                        "uPlot",
+                        response.read(400).decode("utf-8", errors="replace"),
+                    )
+                with urllib.request.urlopen(
+                    f"http://{host}:{port}/static/uplot.css", timeout=5
+                ) as response:
+                    self.assertEqual(response.status, 200)
             finally:
                 server.shutdown()
                 server.server_close()

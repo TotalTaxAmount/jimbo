@@ -27,6 +27,13 @@ use super::blind::{advance_blind_until_macro, end_reason, terminal_end};
 /// The clone uses the main run's current `steps` as its step-counter baseline,
 /// so a probe that reaches the harness cap reports the same `step_cap` end the
 /// main loop would. The main game and context are never mutated.
+///
+/// SAFETY: when a probe lands in a blind it advances through the same Micro
+/// helper as the main env, and that helper calls `Micro::decide` /
+/// `decide_with_intent`. Those entry points build a simulation belief from the
+/// true hidden hand, so the hypothetical outcome is not a public-information
+/// rollout. Probe targets must therefore stay behind the Python
+/// `--allow-unsafe-probes` gate until a public-belief probe path exists.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn probe_action(
     game: &Game,

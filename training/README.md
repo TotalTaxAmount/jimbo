@@ -627,18 +627,39 @@ the replay buffer is not persisted. For live serving, pass
 `--policy q --q-head return` so the scalar Q-return head is used instead of the
 legacy `q_win` selector.
 
-### Probe-based q_win curriculum
+### q_win target modes and the cap curriculum
 
-`--q-win-target probe-q` removes the Monte-Carlo outcome label from q_win.
-At every collected decision, `jimbo-env` probes every legal action. A probe
-that reaches a terminal win/loss contributes `1`/`0`; a step-cap probe is
-masked; a non-terminal probe contributes
-`max_a q_win_target(next_state, a)` over its next legal actions. The q_win loss
-then trains every legal action with a target mask instead of only the chosen
-action. `probe-v` uses the state value head `V_win(s')` instead and is kept as a
-cheaper comparison.
+`--q-win-target` supports four modes:
 
-Cap-4 curriculum from the cap-3 checkpoint (eval scores 9/50 at cap 4 before
+- `mc`: the episode outcome is copied onto the chosen action. This is the
+  legacy Monte-Carlo regression target.
+- `win-td`: the safe overnight mode. Observed successor states are used; the
+  online network selects the best effective successor action and the target
+  network evaluates it. Genuine terminal wins/losses give `1`/`0`, and the
+  bootstrap is undiscounted so q_win estimates cap-relative win probability.
+- `probe-v`: one-step probes every effective legal action and regresses on
+  `V_win(s')`.
+- `probe-q`: one-step probes use
+  `max_a q_win_target(next_state, a)` with the target network.
+
+`probe-v`/`probe-q` currently require `--allow-unsafe-probes`. The Rust probe
+path advances Micro with `Micro::decide`, which derives a simulation belief
+from the true hidden hand; it is not a public-information rollout. Probe modes
+are therefore offline diagnostics only until a public-belief probe path exists.
+`mc` and `win-td` never request probes. Probe-q stores collection-time scalar
+targets, so its labels become stale after target-network synchronization; it
+is not an independent rollout estimate and is kept for offline comparison
+only. Win-TD recomputes its targets at training time from the stored observed
+successor observation/action/mask data.
+
+`--skip-min-ante` is now applied consistently to behavior, evaluation, replay
+masks, probe requests, and probe successor maximization. Filtering preserves
+full action rows and original indices; if it would remove every action, the
+original legal set is kept. Step-cap endings are stored as truncated
+transitions: they are excluded from q_return TD, q_depth, and hint win/clear
+labels, and never invent a terminal loss or final ante.
+
+Cap-4 curriculum from the cap-3 checkpoint (eval scores 8/50 at cap 4 before
 training):
 
 ```sh
@@ -647,7 +668,7 @@ python -m jimbo_rl.online_q \
   --checkpoint ../datasets/runs/online_q_cap3/best.pt \
   --config ../datasets/m3/bench.yaml \
   --env-bin ../target/release/jimbo-env \
-  --output-dir ../datasets/runs/online_q_cap4_probeq \
+  --output-dir ../datasets/runs/online_q_cap4_wintd \
   --episodes 600 --seed 72021 --ante-cap 4 \
   --episode-workers 4 --episode-timeout 600 \
   --fixture-ratio 0 \
@@ -661,7 +682,7 @@ python -m jimbo_rl.online_q \
   --count-bonus 0.05 \
   --train-q-head win --eval-q-head win \
   --hint-mode off \
-  --q-win-target probe-q \
+  --q-win-target win-td \
   --q-win-weight 1.0 --q-return-weight 0.1 --q-depth-weight 0.15 \
   --positive-class-weight 1.0 --win-replay-extra 0 \
   --warmup 1000 --train-every 1 \
@@ -672,12 +693,12 @@ python -m jimbo_rl.online_q \
 
 `metrics.jsonl` now records `q_win_target_mean`, `q_win_positive_rate`,
 `q_win_labels`, `q_win_prob_spread`, and `q_win_chosen_rank` alongside the
-losses. It also records per-episode probe ranking diagnostics:
+losses. In probe modes it also records per-episode probe ranking diagnostics:
 `q_win_predicted_best_minus_second`, `q_win_target_best_minus_second`,
 `q_win_target_spread`, `q_win_action_rank_correlation`,
 `q_win_top1_accuracy`, `q_win_action_regret`, `q_win_rank_states`, and
 `q_win_rank_corr_states`. These compare the online q_win action ranking with
-the probe target ranking; they are omitted in `mc` mode. Cap wins are
+the probe target ranking and are omitted in `mc`/`win-td` mode. Cap wins are
 cap-relative; the final gate remains 100 fresh seeds at ante cap 8.
 
 ## Live serving
