@@ -23,12 +23,14 @@ import math
 import os
 import random
 import statistics
+import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, deque
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -65,6 +67,7 @@ from .hints import HINT_COUNT, HINT_NAMES, hint_payload
 from .online_rl import epsilon_greedy_action, improves_on_best
 from .policy import ACTION_FEATURE_DIM, encode_action
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET
+from .telemetry import EventWriter
 from .train_entity import TrainingBatch, resolve_device, set_seed
 
 DEFAULT_OUTPUT_DIR = Path("datasets/runs/online_q_return")
@@ -1007,6 +1010,139 @@ class ActionCounts:
             }
 
 
+def _public_micro_context(decision: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return the public Micro planner estimates attached to a decision.
+
+    Only belief-aware planner values are copied. No hand, deck, Joker, or
+    future-draw identity is exposed by this helper.
+    """
+
+    raw = decision.get("micro_context")
+    if not isinstance(raw, Mapping):
+        observation = decision.get("observation")
+        raw = (
+            observation.get("micro_context")
+            if isinstance(observation, Mapping)
+            else None
+        )
+    if not isinstance(raw, Mapping):
+        return None
+
+    cleaned: dict[str, Any] = {}
+    for section in ("current_blind", "last_blind"):
+        value = raw.get(section)
+        if not isinstance(value, Mapping):
+            continue
+        entry: dict[str, Any] = {}
+        for key in ("p_clear", "expected_cash", "margin"):
+            number = value.get(key)
+            if (
+                isinstance(number, (int, float))
+                and not isinstance(number, bool)
+                and math.isfinite(float(number))
+            ):
+                entry[key] = float(number)
+        if section == "last_blind":
+            cleared = value.get("cleared")
+            if isinstance(cleared, bool):
+                entry["cleared"] = cleared
+            ante = value.get("ante")
+            if isinstance(ante, int) and not isinstance(ante, bool):
+                entry["ante"] = ante
+            blind = value.get("blind")
+            if isinstance(blind, str):
+                entry["blind"] = blind
+        if entry:
+            cleaned[section] = entry
+    return cleaned or None
+
+
+def _decision_event_payload(
+    *,
+    decision: Mapping[str, Any],
+    legal: Sequence[Mapping[str, Any]],
+    stage_key: str,
+    ante: int,
+    q_head: str,
+    q_values: Sequence[float] | None,
+    q_values_effective: Sequence[float] | None,
+    chosen: int,
+    greedy_index: int | None,
+    exploration: bool,
+    exploration_branch: str,
+    epsilon: float,
+    active_count: int,
+    latency_ms: float,
+) -> dict[str, Any]:
+    """Build one public, additive decision event payload."""
+
+    observation = decision.get("observation")
+    obs: Mapping[str, Any] = observation if isinstance(observation, Mapping) else {}
+
+    def number(key: str) -> float | int | None:
+        value = obs.get(key)
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            return value
+        return None
+
+    def text(key: str) -> str | None:
+        value = obs.get(key)
+        return value if isinstance(value, str) else None
+
+    keys = [
+        entry.get("key") if isinstance(entry.get("key"), str) else None
+        for entry in legal
+    ]
+    chosen_key = keys[chosen] if 0 <= chosen < len(keys) else None
+    step = decision.get("step")
+    payload: dict[str, Any] = {
+        "event": "decision",
+        "step": step if isinstance(step, int) and not isinstance(step, bool) else None,
+        "stage": stage_key,
+        "ante": ante,
+        "blind": text("blind"),
+        "next_blind": text("next_blind"),
+        "boss": (
+            obs.get("boss")
+            if isinstance(obs.get("boss"), (bool, str))
+            else None
+        ),
+        "target": number("blind_target"),
+        "score": number("score"),
+        "score_ratio": number("score_ratio"),
+        "money": number("money"),
+        "hands_left": number("hands_left"),
+        "discards_left": number("discards_left"),
+        "legal_actions": keys,
+        "legal_action_keys": keys,
+        "legal_count": len(keys),
+        "active_count": active_count,
+        "q_head": q_head,
+        "q_values": (
+            [float(value) for value in q_values]
+            if q_values is not None
+            else None
+        ),
+        "q_values_effective": (
+            [float(value) for value in q_values_effective]
+            if q_values_effective is not None
+            else None
+        ),
+        "chosen": chosen,
+        "chosen_index": chosen,
+        "chosen_key": chosen_key,
+        "greedy_index": greedy_index,
+        "exploration": bool(exploration),
+        "exploration_branch": exploration_branch,
+        "epsilon": float(epsilon),
+        "latency_ms": float(latency_ms),
+        "micro_context": _public_micro_context(decision),
+    }
+    return payload
+
+
 def make_select_action(
     *,
     model: EntityTransformer,
@@ -1019,8 +1155,14 @@ def make_select_action(
     count_bonus: float,
     skip_min_ante: int = 0,
     q_head: str = "return",
+    on_select: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> SelectAction:
-    """Build one episode's exploration-aware macro-Q selector."""
+    """Build one episode's exploration-aware macro-Q selector.
+
+    ``on_select`` receives one additive telemetry payload per non-blind macro
+    decision. Targeted shop/blind exploration omits Q values and reports
+    ``exploration=True``. Callback failures never change action selection.
+    """
 
     if q_head not in ("return", "win"):
         raise ValueError(f"q_head must be 'return' or 'win', got {q_head!r}")
@@ -1031,6 +1173,7 @@ def make_select_action(
         rows: tuple[tuple[float, ...], ...],
         positions: tuple[int, ...],
     ) -> int:
+        started = time.perf_counter()
         legal = _legal_actions(decision)
         if len(legal) != len(rows):
             raise EpisodeFailure("legal actions and encoded rows disagree")
@@ -1052,6 +1195,39 @@ def make_select_action(
             ]
             if filtered:
                 active_positions = filtered
+
+        def report(
+            *,
+            q_values: Sequence[float] | None,
+            q_values_effective: Sequence[float] | None,
+            chosen: int,
+            greedy_index: int | None,
+            exploration: bool,
+            branch: str,
+        ) -> None:
+            if on_select is None or stage_key == "blind":
+                return
+            try:
+                payload = _decision_event_payload(
+                    decision=decision,
+                    legal=legal,
+                    stage_key=stage_key,
+                    ante=ante,
+                    q_head=q_head,
+                    q_values=q_values,
+                    q_values_effective=q_values_effective,
+                    chosen=chosen,
+                    greedy_index=greedy_index,
+                    exploration=exploration,
+                    exploration_branch=branch,
+                    epsilon=epsilon,
+                    active_count=len(active_positions),
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                )
+                on_select(payload)
+            except Exception:  # noqa: BLE001 - telemetry must not stop training
+                pass
+
         if shop_explore > 0.0 and stage_key == "shop" and rng.random() < shop_explore:
             candidates = [
                 position
@@ -1061,6 +1237,14 @@ def make_select_action(
             if candidates:
                 chosen = rng.choice(candidates)
                 counts.add(stage_key, kinds[chosen])
+                report(
+                    q_values=None,
+                    q_values_effective=None,
+                    chosen=chosen,
+                    greedy_index=None,
+                    exploration=True,
+                    branch="shop_targeted",
+                )
                 return chosen
 
         if blind_explore > 0.0 and stage_key == "pre_blind" and rng.random() < blind_explore:
@@ -1072,6 +1256,14 @@ def make_select_action(
             if candidates:
                 chosen = rng.choice(candidates)
                 counts.add(stage_key, kinds[chosen])
+                report(
+                    q_values=None,
+                    q_values_effective=None,
+                    chosen=chosen,
+                    greedy_index=None,
+                    exploration=True,
+                    branch="blind_targeted",
+                )
                 return chosen
 
         values = (
@@ -1079,6 +1271,7 @@ def make_select_action(
             if q_head == "win"
             else q_return_values(model, tokens, rows, device=device)
         )
+        model_values = [float(value) for value in values]
         if count_bonus > 0.0:
             values = list(values)
             for position in active_positions:
@@ -1090,6 +1283,15 @@ def make_select_action(
         )
         if 0 <= chosen < len(kinds):
             counts.add(stage_key, kinds[chosen])
+        greedy_index = max(active_positions, key=lambda item: values[item])
+        report(
+            q_values=model_values,
+            q_values_effective=[float(value) for value in values],
+            chosen=chosen,
+            greedy_index=greedy_index,
+            exploration=chosen != greedy_index,
+            branch="epsilon" if chosen != greedy_index else "greedy",
+        )
         return chosen
 
     return select
@@ -2299,6 +2501,236 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+def _iso_utc(timestamp: float | None = None) -> str:
+    """UTC ISO-8601 timestamp with second precision."""
+
+    moment = time.time() if timestamp is None else timestamp
+    return datetime.fromtimestamp(moment, tz=timezone.utc).isoformat(
+        timespec="seconds"
+    )
+
+
+def _git_metadata() -> dict[str, Any]:
+    """Best-effort git revision metadata; never fatal for a training run."""
+
+    root = Path(__file__).resolve().parents[2]
+    if not (root / ".git").exists():
+        return {}
+    metadata: dict[str, Any] = {}
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if commit.returncode == 0:
+            text = commit.stdout.strip()
+            if text:
+                metadata["commit"] = text
+        branch = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if branch.returncode == 0:
+            text = branch.stdout.strip()
+            if text:
+                metadata["branch"] = text
+        status = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if status.returncode == 0:
+            metadata["dirty"] = bool(status.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return metadata
+    return metadata
+
+
+def append_jsonl(path: Path, payload: Mapping[str, Any]) -> None:
+    """Append one JSON object as a single atomic line."""
+
+    data = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    descriptor = os.open(
+        path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644
+    )
+    try:
+        os.write(descriptor, data)
+    finally:
+        os.close(descriptor)
+
+
+def flatten_numeric_metrics(
+    metrics: Mapping[str, Any],
+    *,
+    prefix: str = "train_",
+) -> dict[str, float]:
+    """Flatten finite numeric training metrics with an additive prefix."""
+
+    flattened: dict[str, float] = {}
+    for key, value in metrics.items():
+        if not isinstance(key, str) or not key:
+            continue
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            flattened[f"{prefix}{key}"] = float(value)
+    return flattened
+
+
+def reward_statistics(rewards: Sequence[float]) -> dict[str, Any]:
+    """Summarise one episode's transition rewards."""
+
+    values = [float(value) for value in rewards]
+    if not values:
+        return {
+            "sum": 0.0,
+            "mean": None,
+            "min": None,
+            "max": None,
+            "std": None,
+            "positive_count": 0,
+            "negative_count": 0,
+            "zero_count": 0,
+        }
+    return {
+        "sum": float(sum(values)),
+        "mean": float(statistics.fmean(values)),
+        "min": float(min(values)),
+        "max": float(max(values)),
+        "std": float(statistics.pstdev(values)) if len(values) > 1 else 0.0,
+        "positive_count": sum(1 for value in values if value > 0.0),
+        "negative_count": sum(1 for value in values if value < 0.0),
+        "zero_count": sum(1 for value in values if value == 0.0),
+    }
+
+
+def cumulative_episode_stats(
+    history: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Cumulative win/ante stats over successful episode history rows."""
+
+    count = len(history)
+    wins = sum(1 for row in history if row.get("win") is True)
+    antes = [
+        int(row["final_ante"])
+        for row in history
+        if isinstance(row.get("final_ante"), int)
+        and not isinstance(row.get("final_ante"), bool)
+    ]
+    return {
+        "episodes": count,
+        "wins": wins,
+        "win_rate": (wins / count) if count else None,
+        "mean_final_ante": (
+            sum(antes) / len(antes) if antes else None
+        ),
+    }
+
+
+def rolling_episode_stats(
+    history: Sequence[Mapping[str, Any]],
+    window: int,
+) -> dict[str, Any]:
+    """Win rate and mean final ante over the last ``window`` episodes."""
+
+    if window < 1:
+        raise ValueError("rolling window must be positive")
+    tail = list(history[-window:])
+    return cumulative_episode_stats(tail)
+
+
+def ante_histogram(final_antes: Sequence[int]) -> dict[str, int]:
+    """Count final antes with string keys so the histogram is JSON-safe."""
+
+    counts = Counter(int(ante) for ante in final_antes)
+    return {str(ante): counts[ante] for ante in sorted(counts)}
+
+
+def action_kind_counts(snapshot: Mapping[str, int]) -> dict[str, int]:
+    """Aggregate cumulative ``stage/kind`` counts by action kind."""
+
+    counts: Counter[str] = Counter()
+    for key, value in snapshot.items():
+        if not isinstance(key, str) or not isinstance(value, int):
+            continue
+        if isinstance(value, bool):
+            continue
+        _, separator, kind = key.partition("/")
+        counts[kind if separator else key] += value
+    return dict(sorted(counts.items()))
+
+
+def load_metrics_history(path: Path) -> list[dict[str, Any]]:
+    """Read per-episode win/ante rows from an existing metrics file.
+
+    Malformed or partial lines are skipped. Only fields needed for rolling
+    charts are retained, so a resume never has to load embedded metrics blobs.
+    """
+
+    history: list[dict[str, Any]] = []
+    if not path.is_file():
+        return history
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    row = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, Mapping) or row.get("failed") is True:
+                    continue
+                win = row.get("win")
+                final_ante = row.get("final_ante")
+                if not isinstance(win, bool):
+                    continue
+                if (
+                    isinstance(final_ante, bool)
+                    or not isinstance(final_ante, int)
+                ):
+                    continue
+                episode = row.get("episode")
+                reward_sum = row.get("reward_sum")
+                history.append(
+                    {
+                        "episode": (
+                            episode
+                            if isinstance(episode, int)
+                            and not isinstance(episode, bool)
+                            else None
+                        ),
+                        "win": win,
+                        "final_ante": final_ante,
+                        "fixture": row.get("fixture") is not None,
+                        "start_ante": (
+                            row.get("start_ante")
+                            if isinstance(row.get("start_ante"), int)
+                            and not isinstance(row.get("start_ante"), bool)
+                            else None
+                        ),
+                        "reward_sum": (
+                            float(reward_sum)
+                            if isinstance(reward_sum, (int, float))
+                            and not isinstance(reward_sum, bool)
+                            else None
+                        ),
+                    }
+                )
+    except OSError:
+        return history
+    return history
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=None)
@@ -2436,6 +2868,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--torch-threads", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument(
+        "--events-path",
+        type=Path,
+        default=None,
+        help=(
+            "dashboard JSONL path (default: <output-dir>/events.jsonl); "
+            "fresh runs truncate it and resumes append"
+        ),
+    )
+    parser.add_argument(
+        "--no-events",
+        action="store_true",
+        help="disable dashboard event logging",
+    )
+    parser.add_argument(
+        "--event-train-every",
+        type=int,
+        default=10,
+        help=(
+            "emit one train_step event per N gradient steps (0 disables; "
+            "default: 10)"
+        ),
+    )
     return parser
 
 
@@ -2496,6 +2951,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--skip-min-ante must be non-negative")
     if args.offline_q_epochs < 0:
         raise OnlineQError("--offline-q-epochs must be non-negative")
+    if args.event_train_every < 0:
+        raise OnlineQError("--event-train-every must be non-negative")
 
 
 def _epsilon_at(args: argparse.Namespace, decisions: int) -> float:
@@ -2564,8 +3021,49 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     pretrained_path = output_dir / "pretrained.pt"
     if resume_path is None:
         metrics_path.write_text("", encoding="utf-8")
+        episode_history: list[dict[str, Any]] = []
     else:
         metrics_path.touch(exist_ok=True)
+        episode_history = load_metrics_history(metrics_path)
+
+    events_path: Path | None = None
+    event_writer: EventWriter | None = None
+    if not args.no_events:
+        events_path = (
+            Path(args.events_path).expanduser()
+            if args.events_path is not None
+            else output_dir / "events.jsonl"
+        )
+        try:
+            event_writer = EventWriter(
+                events_path,
+                run_id=output_dir.resolve().name or "run",
+                append=resume_path is not None,
+            )
+        except OSError as error:
+            print(
+                f"event logging disabled: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            events_path = None
+    events_broken = False
+
+    def emit_event(event: Mapping[str, Any]) -> None:
+        nonlocal events_broken
+        if event_writer is None or events_broken:
+            return
+        try:
+            event_writer.emit(event)
+        except (OSError, ValueError, TypeError) as error:
+            events_broken = True
+            print(
+                f"event logging disabled after write error: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    session_started_at = _iso_utc()
 
     offline_metrics: dict[str, Any] = {"enabled": False, "epochs": 0, "samples": 0}
     if resume_path is not None:
@@ -2738,6 +3236,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if eval_seeds and args.eval_every > 0
         else None
     )
+    latest_train_metrics: dict[str, float] = {}
+    latest_hint_metrics: dict[str, float] = {}
     session_start = time.perf_counter()
 
     def save_model(path: Path, *, episode: int, with_optimizer: bool) -> None:
@@ -2824,6 +3324,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "best_checkpoint": str(best_path),
             "metrics": str(metrics_path),
             "summary": str(summary_path),
+            "events": str(events_path) if events_path is not None else None,
             "reward": reward_config.to_dict(),
             "offline": offline_metrics,
             "action_counts": counts.snapshot(),
@@ -2836,6 +3337,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         nonlocal best_eval
         if not eval_seeds:
             return
+        eval_started = time.perf_counter()
+        eval_started_at = _iso_utc()
         evaluation = evaluate_policy(
             model=model,
             vocab=vocab,
@@ -2866,6 +3369,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             ),
         )
         eval_history.append(evaluation)
+        evaluation["started_at"] = eval_started_at
+        evaluation["finished_at"] = _iso_utc()
+        evaluation["wall_s"] = time.perf_counter() - eval_started
         agreement = evaluation.get("q_return_win_agreement")
         agreement_text = (
             f"{float(agreement):.3f}" if agreement is not None else "n/a"
@@ -2879,6 +3385,37 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             file=sys.stderr,
             flush=True,
         )
+        emit_event(
+            {
+                "event": "eval",
+                "trigger": trigger,
+                "kind": evaluation.get("kind"),
+                "episode": episodes_run,
+                "wins": evaluation.get("wins"),
+                "episodes": evaluation.get("episodes"),
+                "win_rate": evaluation.get("win_rate"),
+                "mean_final_ante": evaluation.get("mean_final_ante"),
+                "median_final_ante": evaluation.get("median_final_ante"),
+                "p90_final_ante": evaluation.get("p90_final_ante"),
+                "max_final_ante": evaluation.get("max_final_ante"),
+                "failures": evaluation.get("failures"),
+                "q_head": evaluation.get("q_head"),
+                "q_return_win_agreement": evaluation.get(
+                    "q_return_win_agreement"
+                ),
+                "q_return_win_checks": evaluation.get(
+                    "q_return_win_checks"
+                ),
+                "sell_preference_rate": evaluation.get(
+                    "sell_preference_rate"
+                ),
+                "valid": evaluation.get("valid"),
+                "wall_s": evaluation["wall_s"],
+                "started_at": eval_started_at,
+                "finished_at": evaluation["finished_at"],
+                "result": evaluation,
+            }
+        )
         if _eval_improves(evaluation, best_eval):
             best_eval = dict(evaluation)
             save_model(best_path, episode=episodes_run, with_optimizer=False)
@@ -2886,6 +3423,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     def evaluate_fixture_set() -> None:
         if not eval_fixtures:
             return
+        eval_started = time.perf_counter()
+        eval_started_at = _iso_utc()
         evaluation = evaluate_policy(
             model=model,
             vocab=vocab,
@@ -2919,6 +3458,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             kind="fixture",
         )
         eval_history.append(evaluation)
+        evaluation["started_at"] = eval_started_at
+        evaluation["finished_at"] = _iso_utc()
+        evaluation["wall_s"] = time.perf_counter() - eval_started
         print(
             f"eval fixture_final episodes={evaluation['fixture_episodes']} "
             f"wins={evaluation['wins']} mean_ante={evaluation['mean_final_ante']} "
@@ -2927,6 +3469,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             file=sys.stderr,
             flush=True,
         )
+        emit_event(
+            {
+                "event": "eval",
+                "trigger": "fixture_final",
+                "kind": "fixture",
+                "episode": episodes_run,
+                "wins": evaluation.get("wins"),
+                "episodes": evaluation.get("episodes"),
+                "win_rate": evaluation.get("win_rate"),
+                "fixture_episodes": evaluation.get("fixture_episodes"),
+                "mean_final_ante": evaluation.get("mean_final_ante"),
+                "mean_fixture_ante_gain": evaluation.get(
+                    "mean_fixture_ante_gain"
+                ),
+                "failures": evaluation.get("failures"),
+                "q_head": evaluation.get("q_head"),
+                "valid": evaluation.get("valid"),
+                "wall_s": evaluation["wall_s"],
+                "started_at": eval_started_at,
+                "finished_at": evaluation["finished_at"],
+                "result": evaluation,
+            }
+        )
 
     def run_eval_if_due() -> None:
         nonlocal next_eval_at
@@ -2934,22 +3499,70 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             evaluate("periodic")
             next_eval_at += args.eval_every
 
+    emit_event(
+        {
+            "event": "run_start",
+            "fresh": resume_path is None,
+            "start_episode": episodes_run,
+            "episodes": args.episodes,
+            "epsilon": _epsilon_at(args, decisions),
+            "config": _jsonable(vars(args)),
+            "reward": reward_config.to_dict(),
+            "model_config": _jsonable(model.config.to_dict()),
+            "outputs": {
+                "output_dir": str(output_dir),
+                "metrics": str(metrics_path),
+                "summary": str(summary_path),
+                "events": str(events_path) if events_path is not None else None,
+                "checkpoint": str(checkpoint_out),
+                "best": str(best_path),
+                "pretrained": str(pretrained_path),
+            },
+            "checkpoint": {
+                "path": str(checkpoint_path),
+                "stage": resume_extra.get("stage"),
+                "episode": resume_extra.get("episode"),
+            },
+            "teacher": {
+                "env_bin": str(args.env_bin),
+                "config": str(args.config),
+                "deck": args.deck,
+                "stake": args.stake,
+            },
+            "git": _git_metadata(),
+        }
+    )
+
     start_episode = episodes_run
     while start_episode < args.episodes:
         count = min(args.episode_workers, args.episodes - start_episode)
         epsilon = _epsilon_at(args, decisions)
-        select_builder = lambda _seed, rng: make_select_action(
-            model=model,
-            device=device,
-            epsilon=epsilon,
-            rng=rng,
-            counts=counts,
-            shop_explore=args.shop_explore,
-            blind_explore=args.blind_explore,
-            count_bonus=args.count_bonus,
-            skip_min_ante=args.skip_min_ante,
-            q_head=args.train_q_head,
-        )
+
+        def select_builder(seed: int | None, rng: random.Random) -> SelectAction:
+            def on_select(payload: Mapping[str, Any]) -> None:
+                event = dict(payload)
+                event["event"] = "decision"
+                event["episode"] = (
+                    seed - args.seed
+                    if isinstance(seed, int) and not isinstance(seed, bool)
+                    else None
+                )
+                event["seed"] = seed
+                emit_event(event)
+
+            return make_select_action(
+                model=model,
+                device=device,
+                epsilon=epsilon,
+                rng=rng,
+                counts=counts,
+                shop_explore=args.shop_explore,
+                blind_explore=args.blind_explore,
+                count_bonus=args.count_bonus,
+                skip_min_ante=args.skip_min_ante,
+                q_head=args.train_q_head,
+                on_select=on_select,
+            )
         batch_start = time.perf_counter()
         results = collect_batch(
             vocab=vocab,
@@ -2986,22 +3599,56 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         batch_metrics: list[dict[str, float]] = []
 
         for index, seed, episode, error in results:
+            episode_perf = time.perf_counter()
             if error is not None or episode is None:
                 failures += 1
                 episodes_run += 1
-                with metrics_path.open("a", encoding="utf-8") as handle:
-                    handle.write(
-                        json.dumps(
-                            {
-                                "episode": index,
-                                "seed": seed,
-                                "failed": True,
-                                "error": str(error)[:500],
-                            },
-                            sort_keys=True,
-                        )
-                        + "\n"
-                    )
+                error_text = str(error)[:500]
+                failure_row = {
+                    "episode": index,
+                    "seed": seed,
+                    "failed": True,
+                    "error": error_text,
+                    "started_at": session_started_at,
+                    "finished_at": _iso_utc(),
+                    "duration_s": time.perf_counter() - session_start,
+                    "episode_duration_s": time.perf_counter() - episode_perf,
+                    "episodes_run": episodes_run,
+                    "epsilon": epsilon,
+                    "replay": len(replay),
+                    "training_steps": training_steps,
+                    "q_head": args.train_q_head,
+                    "extra": {
+                        "batch_size": count,
+                        "event_logging": events_path is not None,
+                    },
+                }
+                append_jsonl(metrics_path, failure_row)
+                emit_event(
+                    {
+                        "event": "episode",
+                        "episode": index,
+                        "seed": seed,
+                        "failed": True,
+                        "error": error_text,
+                        "epsilon": epsilon,
+                        "episodes_run": episodes_run,
+                        "replay": len(replay),
+                        "training_steps": training_steps,
+                        "q_head": args.train_q_head,
+                        "finished_at": failure_row["finished_at"],
+                        "duration_s": failure_row["duration_s"],
+                    }
+                )
+                emit_event(
+                    {
+                        "event": "error",
+                        "episode": index,
+                        "seed": seed,
+                        "error": error_text,
+                        "epsilon": epsilon,
+                    }
+                )
                 continue
 
             transitions = episode.transitions
@@ -3036,28 +3683,128 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             for transition in transitions:
                 decisions += 1
                 if len(replay) >= args.warmup and decisions % args.train_every == 0:
-                    for _ in range(args.gradient_steps):
+                    for _gradient_step in range(args.gradient_steps):
                         sample = replay.sample(args.batch_size, replay_rng)
-                        batch_metrics.append(learner.train_step(sample))
+                        step_metrics = learner.train_step(sample)
+                        batch_metrics.append(step_metrics)
+                        latest_train_metrics = dict(step_metrics)
                         training_steps += 1
                         if training_steps % args.target_update == 0:
                             learner.sync_target()
+                        if (
+                            args.event_train_every > 0
+                            and training_steps % args.event_train_every == 0
+                        ):
+                            emit_event(
+                                {
+                                    "event": "train_step",
+                                    "episode": index,
+                                    "step": training_steps,
+                                    "replay": len(replay),
+                                    "batch_size": args.batch_size,
+                                    "epsilon": epsilon,
+                                    "q_head": args.train_q_head,
+                                    "loss": step_metrics.get("loss"),
+                                    "q_return_loss": step_metrics.get(
+                                        "q_return_loss"
+                                    ),
+                                    "q_win_loss": step_metrics.get("q_win_loss"),
+                                    "q_depth_loss": step_metrics.get(
+                                        "q_depth_loss"
+                                    ),
+                                    "target_mean": step_metrics.get("target_mean"),
+                                    "q_mean": step_metrics.get("q_mean"),
+                                    "metrics": step_metrics,
+                                }
+                            )
 
             if len(hint_replay) >= args.hint_warmup and episode.hint_samples:
                 hint_metrics = None
-                for _ in range(args.hint_gradient_steps):
+                for _hint_step in range(args.hint_gradient_steps):
                     hint_metrics = learner.train_hint_step(
                         hint_replay.sample(args.batch_size, replay_rng),
                         weight=args.hint_loss_weight,
                         clear_weight=args.hint_clear_weight,
                     )
                     hint_steps += 1
+                    latest_hint_metrics = dict(hint_metrics)
             else:
                 hint_metrics = None
 
             ranking_metrics = q_win_ranking_diagnostics(
                 model, transitions, device=device
             )
+
+            reward_values = [
+                float(transition.reward) for transition in transitions
+            ]
+            reward_stats = reward_statistics(reward_values)
+            reward_sum = reward_stats["sum"]
+            episode_history.append(
+                {
+                    "episode": index,
+                    "win": won,
+                    "final_ante": final_ante,
+                    "fixture": episode.fixture is not None,
+                    "start_ante": start_ante,
+                    "reward_sum": reward_sum,
+                }
+            )
+            cumulative_count = len(final_antes)
+            cumulative = {
+                "episodes": cumulative_count,
+                "wins": wins,
+                "win_rate": (
+                    wins / cumulative_count if cumulative_count else None
+                ),
+                "mean_final_ante": (
+                    sum(final_antes) / cumulative_count
+                    if cumulative_count
+                    else None
+                ),
+            }
+            rolling_20 = rolling_episode_stats(episode_history, 20)
+            rolling_50 = rolling_episode_stats(episode_history, 50)
+            fresh_stats = {
+                "episodes": len(fresh_antes),
+                "wins": fresh_wins,
+                "win_rate": (
+                    fresh_wins / len(fresh_antes) if fresh_antes else None
+                ),
+                "mean_final_ante": (
+                    sum(fresh_antes) / len(fresh_antes)
+                    if fresh_antes
+                    else None
+                ),
+            }
+            fixture_stats = {
+                "episodes": len(fixture_antes),
+                "wins": fixture_wins,
+                "win_rate": (
+                    fixture_wins / len(fixture_antes)
+                    if fixture_antes
+                    else None
+                ),
+                "mean_final_ante": (
+                    sum(fixture_antes) / len(fixture_antes)
+                    if fixture_antes
+                    else None
+                ),
+                "mean_ante_gain": (
+                    sum(fixture_gains) / len(fixture_gains)
+                    if fixture_gains
+                    else None
+                ),
+            }
+            reach_8_count = sum(1 for ante in final_antes if ante >= 8)
+            action_counts_snapshot = counts.snapshot()
+            kind_counts = action_kind_counts(action_counts_snapshot)
+            cumulative_rewards = [
+                float(row["reward_sum"])
+                for row in episode_history
+                if isinstance(row.get("reward_sum"), (int, float))
+                and not isinstance(row.get("reward_sum"), bool)
+            ]
 
             row = {
                 "episode": index,
@@ -3077,12 +3824,82 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "replay": len(replay),
                 "training_steps": training_steps,
                 "win_replay_extra": args.win_replay_extra,
-                "reward_sum": float(sum(transition.reward for transition in transitions)),
-                "action_counts": counts.snapshot(),
+                "reward_sum": reward_sum,
+                "reward_mean": reward_stats["mean"],
+                "reward_min": reward_stats["min"],
+                "reward_max": reward_stats["max"],
+                "reward_std": reward_stats["std"],
+                "reward_positive_count": reward_stats["positive_count"],
+                "reward_negative_count": reward_stats["negative_count"],
+                "reward_zero_count": reward_stats["zero_count"],
+                "action_counts": action_counts_snapshot,
+                "action_kind_counts": kind_counts,
+                "transitions_total": decisions,
+                "decisions_total": decisions,
+                "hint_samples": len(episode.hint_samples),
+                "hint_total": sum(hint_counts.values()),
+                "started_at": session_started_at,
+                "finished_at": _iso_utc(),
+                "duration_s": time.perf_counter() - session_start,
+                "episode_duration_s": time.perf_counter() - episode_perf,
+                "episodes_run": episodes_run,
+                "q_head": args.train_q_head,
+                "eval_q_head": args.eval_q_head,
+                "ante_cap": args.ante_cap,
+                "cumulative_episodes": cumulative["episodes"],
+                "cumulative_wins": cumulative["wins"],
+                "cumulative_win_rate": cumulative["win_rate"],
+                "cumulative_mean_final_ante": cumulative["mean_final_ante"],
+                "cumulative_reward_sum": (
+                    sum(cumulative_rewards) if cumulative_rewards else None
+                ),
+                "cumulative_reward_mean": (
+                    statistics.fmean(cumulative_rewards)
+                    if cumulative_rewards
+                    else None
+                ),
+                "rolling_20_episodes": rolling_20["episodes"],
+                "rolling_20_wins": rolling_20["wins"],
+                "rolling_20_win_rate": rolling_20["win_rate"],
+                "rolling_20_mean_final_ante": rolling_20["mean_final_ante"],
+                "rolling_50_episodes": rolling_50["episodes"],
+                "rolling_50_wins": rolling_50["wins"],
+                "rolling_50_win_rate": rolling_50["win_rate"],
+                "rolling_50_mean_final_ante": rolling_50["mean_final_ante"],
+                "fresh": fresh_stats,
+                "fixture_stats": fixture_stats,
+                "fresh_episodes": fresh_stats["episodes"],
+                "fresh_wins": fresh_stats["wins"],
+                "fresh_win_rate": fresh_stats["win_rate"],
+                "fresh_mean_final_ante": fresh_stats["mean_final_ante"],
+                "fixture_episodes": fixture_stats["episodes"],
+                "fixture_wins": fixture_stats["wins"],
+                "fixture_win_rate": fixture_stats["win_rate"],
+                "fixture_mean_final_ante": fixture_stats["mean_final_ante"],
+                "fixture_mean_ante_gain": fixture_stats["mean_ante_gain"],
+                "ante_histogram": ante_histogram(final_antes),
+                "reach_8_count": reach_8_count,
+                "reach_8_rate": (
+                    reach_8_count / len(final_antes) if final_antes else None
+                ),
+                "train_metrics_count": len(batch_metrics),
+                "extra": {
+                    "end_reason": str(result.get("end_reason", "unknown")),
+                    "deck": result.get("deck"),
+                    "stake": result.get("stake"),
+                    "batch_size": count,
+                    "fixture": episode.fixture is not None,
+                    "event_logging": events_path is not None,
+                },
             }
             row.update(ranking_metrics)
-            if batch_metrics:
-                latest = batch_metrics[-1]
+            row.update(flatten_numeric_metrics(latest_train_metrics))
+            row.update(
+                flatten_numeric_metrics(
+                    latest_hint_metrics, prefix="train_hint_"
+                )
+            )
+            if latest_train_metrics:
                 for key in (
                     "loss",
                     "q_return_loss",
@@ -3095,18 +3912,52 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "q_win_target_mean",
                     "q_win_positive_rate",
                 ):
-                    if key in latest:
-                        row[key] = latest[key]
-            if hint_metrics is not None:
-                row["hint_loss"] = hint_metrics["hint_loss"]
-                row["hint_win_loss"] = hint_metrics["hint_win_loss"]
-                row["hint_clear_loss"] = hint_metrics["hint_clear_loss"]
-                row["hint_mean"] = hint_metrics["hint_mean"]
-            with metrics_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(row, sort_keys=True) + "\n")
+                    if key in latest_train_metrics:
+                        row[key] = latest_train_metrics[key]
+            if latest_hint_metrics:
+                for key in (
+                    "hint_loss",
+                    "hint_win_loss",
+                    "hint_clear_loss",
+                    "hint_mean",
+                ):
+                    if key in latest_hint_metrics:
+                        row[key] = latest_hint_metrics[key]
+            append_jsonl(metrics_path, row)
             summary_path.write_text(
                 json.dumps(summary_payload(), indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
+            )
+            emit_event(
+                {
+                    "event": "episode",
+                    "episode": index,
+                    "seed": seed,
+                    "win": won,
+                    "final_ante": final_ante,
+                    "start_ante": start_ante,
+                    "ante_gain": row["ante_gain"],
+                    "end_reason": row["extra"]["end_reason"],
+                    "steps": row["steps"],
+                    "transitions": len(transitions),
+                    "reward_sum": reward_sum,
+                    "reward_mean": reward_stats["mean"],
+                    "epsilon": epsilon,
+                    "replay": len(replay),
+                    "training_steps": training_steps,
+                    "q_head": args.train_q_head,
+                    "episodes_run": episodes_run,
+                    "win_rate": cumulative["win_rate"],
+                    "mean_final_ante": cumulative["mean_final_ante"],
+                    "rolling_20_win_rate": rolling_20["win_rate"],
+                    "rolling_50_win_rate": rolling_50["win_rate"],
+                    "fixture": episode.fixture is not None,
+                    "action_counts": action_counts_snapshot,
+                    "train_metrics": dict(latest_train_metrics),
+                    "hint_metrics": dict(latest_hint_metrics),
+                    "finished_at": row["finished_at"],
+                    "duration_s": row["duration_s"],
+                }
             )
 
         if (
@@ -3149,6 +4000,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
     save_model(checkpoint_out, episode=episodes_run, with_optimizer=True)
     print(json.dumps(summary, indent=2, sort_keys=True))
+    if event_writer is not None:
+        event_writer.close()
     return summary
 
 

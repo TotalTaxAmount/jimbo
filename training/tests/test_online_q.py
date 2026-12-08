@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
+import random
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -27,11 +30,20 @@ from jimbo_rl.online_q import (  # noqa: E402
     _eval_improves,
     _fixture_start_ante,
     _resolve_fixtures,
+    action_kind_counts,
+    ante_histogram,
+    cumulative_episode_stats,
+    flatten_numeric_metrics,
+    load_metrics_history,
+    make_select_action,
     q_win_ranking_metrics,
+    reward_statistics,
+    rolling_episode_stats,
     score_probe_win_targets,
     set_q_train_scope,
 )
-from jimbo_rl.policy import ACTION_FEATURE_DIM  # noqa: E402
+from jimbo_rl.policy import ACTION_FEATURE_DIM, encode_action  # noqa: E402
+from jimbo_rl.telemetry import EventWriter, SCHEMA, VERSION  # noqa: E402
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v5_sample.jsonl"
@@ -432,6 +444,281 @@ class QWinRankingMetricsTest(unittest.TestCase):
         self.assertAlmostEqual(
             metrics["q_win_action_rank_correlation"], 1.0
         )
+
+
+class EventWriterTest(unittest.TestCase):
+    def test_writer_truncates_appends_and_adds_the_envelope(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            writer = EventWriter(path, run_id="test-run", append=False)
+            first = writer.emit({"event": "run_start", "fresh": True})
+            writer.close()
+            resumed = EventWriter(path, run_id="test-run", append=True)
+            resumed.emit("episode", episode=0, win=False)
+            resumed.close()
+
+            self.assertEqual(first["schema"], SCHEMA)
+            self.assertEqual(first["version"], VERSION)
+            self.assertEqual(first["source"], "online_q")
+            self.assertEqual(first["run_id"], "test-run")
+            self.assertIsInstance(first["ts"], float)
+
+            lines = [
+                json.loads(line)
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0]["event"], "run_start")
+            self.assertEqual(lines[1]["event"], "episode")
+            self.assertEqual(lines[1]["episode"], 0)
+
+    def test_concurrent_emits_are_whole_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            writer = EventWriter(path, run_id="threaded", append=False)
+
+            def worker(worker_id: int) -> None:
+                for index in range(25):
+                    writer.emit(
+                        {
+                            "event": "decision",
+                            "worker": worker_id,
+                            "index": index,
+                            "legal_actions": ["shop/leave_shop"],
+                        }
+                    )
+
+            threads = [
+                threading.Thread(target=worker, args=(worker_id,))
+                for worker_id in range(4)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            writer.close()
+
+            lines = path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 100)
+            for line in lines:
+                payload = json.loads(line)
+                self.assertEqual(payload["event"], "decision")
+                self.assertEqual(payload["run_id"], "threaded")
+
+    def test_emit_after_close_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            writer = EventWriter(
+                Path(directory) / "events.jsonl", run_id="closed", append=False
+            )
+            writer.close()
+            with self.assertRaises(ValueError):
+                writer.emit({"event": "late"})
+
+
+class DecisionEventTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        records = list(build.runs[0].records)
+        cls.shop_record = next(
+            record for record in records if record.observation.stage == "shop"
+        )
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        config = EntityTransformerConfig(
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            category_sizes=cls.vocab.category_sizes,
+        )
+        cls.model = EntityTransformer(config).eval()
+        cls.device = next(cls.model.parameters()).device
+
+    def _select(
+        self,
+        record: object,
+        *,
+        events: list[dict[str, object]],
+        shop_explore: float = 0.0,
+        epsilon: float = 0.0,
+    ) -> tuple[int, tuple[dict[str, object], ...]]:
+        raw = record.raw
+        legal = raw["legal_actions"]
+        tokens = tokenize_observation(raw["observation"], self.vocab)
+        rows = tuple(encode_action(entry) for entry in legal)
+        positions = tuple(range(len(rows)))
+        selector = make_select_action(
+            model=self.model,
+            device=self.device,
+            epsilon=epsilon,
+            rng=random.Random(7),
+            counts=ActionCounts(),
+            shop_explore=shop_explore,
+            blind_explore=0.0,
+            count_bonus=0.0,
+            q_head="return",
+            on_select=events.append,
+        )
+        chosen = selector(raw, tokens, rows, positions)
+        return chosen, tuple(events)
+
+    def test_decision_event_has_public_scores_and_chosen_action(self) -> None:
+        events: list[dict[str, object]] = []
+        chosen, captured = self._select(self.shop_record, events=events)
+        self.assertEqual(len(captured), 1)
+        event = captured[0]
+        legal = self.shop_record.raw["legal_actions"]
+        self.assertEqual(event["event"], "decision")
+        self.assertEqual(event["stage"], "shop")
+        self.assertEqual(event["chosen"], chosen)
+        self.assertEqual(event["chosen_index"], chosen)
+        self.assertEqual(event["chosen_key"], legal[chosen]["key"])
+        self.assertEqual(event["legal_count"], len(legal))
+        self.assertEqual(
+            event["legal_actions"], [entry["key"] for entry in legal]
+        )
+        self.assertEqual(
+            event["legal_action_keys"], [entry["key"] for entry in legal]
+        )
+        self.assertEqual(event["q_head"], "return")
+        self.assertEqual(len(event["q_values"]), len(legal))
+        self.assertTrue(
+            all(
+                isinstance(value, float) and math.isfinite(value)
+                for value in event["q_values"]
+            )
+        )
+        self.assertFalse(event["exploration"])
+        self.assertIsInstance(event["latency_ms"], float)
+        for hidden_key in ("hand", "jokers", "deck_composition", "draw_pile"):
+            self.assertNotIn(hidden_key, event)
+
+    def test_targeted_shop_exploration_omits_q_values(self) -> None:
+        build = load_runs([FIXTURE])
+        record = next(
+            (
+                item
+                for item in build.runs[0].records
+                if item.observation.stage == "shop"
+                and any(
+                    str(action.get("key", "")).split(":", 1)[0]
+                    in ("sell_joker", "sell_consumable", "use_consumable")
+                    for action in item.raw["legal_actions"]
+                )
+            ),
+            None,
+        )
+        if record is None:
+            self.skipTest("fixture has no shop sell/use action")
+        events: list[dict[str, object]] = []
+        _, captured = self._select(record, events=events, shop_explore=1.0)
+        self.assertEqual(len(captured), 1)
+        event = captured[0]
+        self.assertTrue(event["exploration"])
+        self.assertEqual(event["exploration_branch"], "shop_targeted")
+        self.assertIsNone(event["q_values"])
+        self.assertEqual(
+            event["active_count"], event["legal_count"]
+        )
+
+    def test_blind_decisions_do_not_emit(self) -> None:
+        raw = dict(self.shop_record.raw)
+        raw["stage"] = "blind"
+        legal = raw["legal_actions"]
+        tokens = tokenize_observation(raw["observation"], self.vocab)
+        rows = tuple(encode_action(entry) for entry in legal)
+        events: list[dict[str, object]] = []
+        selector = make_select_action(
+            model=self.model,
+            device=self.device,
+            epsilon=0.0,
+            rng=random.Random(7),
+            counts=ActionCounts(),
+            shop_explore=0.0,
+            blind_explore=0.0,
+            count_bonus=0.0,
+            q_head="return",
+            on_select=events.append,
+        )
+        selector(raw, tokens, rows, tuple(range(len(rows))))
+        self.assertEqual(events, [])
+
+
+class MetricsRowHelpersTest(unittest.TestCase):
+    def test_flatten_numeric_metrics_skips_flags_and_non_finite(self) -> None:
+        flattened = flatten_numeric_metrics(
+            {
+                "loss": 0.5,
+                "flag": True,
+                "bad": float("nan"),
+                "count": 3,
+                "skipped": "text",
+            }
+        )
+        self.assertEqual(
+            flattened, {"train_loss": 0.5, "train_count": 3.0}
+        )
+        self.assertEqual(
+            flatten_numeric_metrics({"x": 1}, prefix="hint_"),
+            {"hint_x": 1.0},
+        )
+
+    def test_reward_statistics(self) -> None:
+        stats = reward_statistics([0.0, 2.0, -1.0])
+        self.assertEqual(stats["sum"], 1.0)
+        self.assertAlmostEqual(stats["mean"], 1.0 / 3.0)
+        self.assertEqual(stats["min"], -1.0)
+        self.assertEqual(stats["max"], 2.0)
+        self.assertEqual(stats["positive_count"], 1)
+        self.assertEqual(stats["negative_count"], 1)
+        self.assertEqual(stats["zero_count"], 1)
+        self.assertEqual(reward_statistics([])["mean"], None)
+
+    def test_cumulative_and_rolling_episode_stats(self) -> None:
+        history = [
+            {"win": True, "final_ante": 8},
+            {"win": False, "final_ante": 3},
+            {"win": True, "final_ante": 5},
+        ]
+        cumulative = cumulative_episode_stats(history)
+        self.assertEqual(cumulative["episodes"], 3)
+        self.assertEqual(cumulative["wins"], 2)
+        self.assertAlmostEqual(cumulative["win_rate"], 2.0 / 3.0)
+        self.assertAlmostEqual(cumulative["mean_final_ante"], 16.0 / 3.0)
+        rolling = rolling_episode_stats(history, 2)
+        self.assertEqual(rolling["episodes"], 2)
+        self.assertEqual(rolling["wins"], 1)
+        self.assertAlmostEqual(rolling["mean_final_ante"], 4.0)
+
+    def test_ante_histogram_and_action_kinds(self) -> None:
+        self.assertEqual(
+            ante_histogram([1, 1, 3, 8]),
+            {"1": 2, "3": 1, "8": 1},
+        )
+        self.assertEqual(
+            action_kind_counts(
+                {"shop/buy_joker": 2, "shop/leave_shop": 1, "blind/x": 4}
+            ),
+            {"buy_joker": 2, "leave_shop": 1, "x": 4},
+        )
+
+    def test_load_metrics_history_skips_failures_and_partial_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "metrics.jsonl"
+            path.write_text(
+                json.dumps({"episode": 0, "win": True, "final_ante": 8})
+                + "\n"
+                + json.dumps({"episode": 1, "failed": True})
+                + "\n"
+                + json.dumps({"episode": 2, "win": False, "final_ante": 3})
+                + "\n"
+                + '{"episode": 3, "win":',
+                encoding="utf-8",
+            )
+            history = load_metrics_history(path)
+            self.assertEqual([row["episode"] for row in history], [0, 2])
+            self.assertEqual(history[0]["fixture"], False)
 
 
 if __name__ == "__main__":
