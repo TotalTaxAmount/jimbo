@@ -51,6 +51,11 @@ from .closed_loop import (
     percentile,
     run_episode,
 )
+from .action_refs import (
+    ActionEntityRefs,
+    encode_action_with_refs,
+    resolve_action_refs,
+)
 from .corpus import ShardDataset
 from .entities import (
     EntityTokens,
@@ -62,6 +67,7 @@ from .entity_transformer import (
     EntityTransformer,
     entity_batch_to_tensors,
     load_checkpoint,
+    pad_action_references,
     save_checkpoint,
 )
 from .hints import HINT_COUNT, HINT_NAMES, hint_payload
@@ -195,6 +201,8 @@ class Transition:
     q_win_target_mask: tuple[bool, ...] | None = None
     episode_id: int | None = None
     episode_position: int | None = None
+    action_refs: tuple[ActionEntityRefs, ...] | None = None
+    next_action_refs: tuple[ActionEntityRefs, ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.action_features:
@@ -256,6 +264,33 @@ class Transition:
                 raise ValueError(
                     f"invalid episode position {self.episode_position!r}"
                 )
+        if self.action_refs is not None:
+            if len(self.action_refs) != len(self.action_features):
+                raise ValueError(
+                    "action references and action rows disagree"
+                )
+            for reference in self.action_refs:
+                if not isinstance(reference, ActionEntityRefs):
+                    raise ValueError(
+                        "action references must be ActionEntityRefs"
+                    )
+        if self.next_action_refs is not None:
+            if self.done:
+                if self.next_action_refs:
+                    raise ValueError(
+                        "terminal transition must not have next references"
+                    )
+            elif len(self.next_action_refs) != len(
+                self.next_action_features
+            ):
+                raise ValueError(
+                    "next action references and next action rows disagree"
+                )
+            for reference in self.next_action_refs:
+                if not isinstance(reference, ActionEntityRefs):
+                    raise ValueError(
+                        "next action references must be ActionEntityRefs"
+                    )
         if (self.q_win_targets is None) != (self.q_win_target_mask is None):
             raise ValueError(
                 "q_win_targets and q_win_target_mask must be set together"
@@ -293,6 +328,7 @@ class _PendingTransition:
     step: int | None
     stage: str | None
     seed: int | None
+    action_refs: tuple[ActionEntityRefs, ...] | None = None
     q_win_targets: tuple[float, ...] | None = None
     q_win_target_mask: tuple[bool, ...] | None = None
 
@@ -303,6 +339,7 @@ class _PendingTransition:
         next_observation: EntityTokens | None,
         next_action_features: tuple[tuple[float, ...], ...],
         next_action_mask: tuple[bool, ...],
+        next_action_refs: tuple[ActionEntityRefs, ...] | None = None,
         done: bool,
         truncated: bool = False,
     ) -> Transition:
@@ -321,6 +358,8 @@ class _PendingTransition:
             step=self.step,
             stage=self.stage,
             seed=self.seed,
+            action_refs=self.action_refs,
+            next_action_refs=next_action_refs,
             q_win_targets=self.q_win_targets,
             q_win_target_mask=self.q_win_target_mask,
         )
@@ -334,6 +373,10 @@ class CollectedEpisode:
     fixture: Path | None = None
     start_ante: int | None = None
     action_counts: Mapping[str, int] = field(default_factory=dict)
+    action_refs_total: int = 0
+    action_refs_unresolved: int = 0
+    secondary_refs_total: int = 0
+    secondary_refs_unresolved: int = 0
 
 
 @dataclass(frozen=True)
@@ -409,6 +452,25 @@ def _legal_mask(count: int, positions: Sequence[int]) -> tuple[bool, ...]:
         if 0 <= position < count:
             mask[position] = True
     return tuple(mask)
+
+
+def _scoring_reference_tensors(
+    model: EntityTransformer,
+    references: Sequence[ActionEntityRefs] | None,
+    *,
+    device: torch.device,
+) -> tuple[Tensor | None, Tensor | None]:
+    if getattr(model.config, "action_link_mode", "none") == "none":
+        return None, None
+    if references is None:
+        raise OnlineQError(
+            "entity-linked model needs action references for scoring"
+        )
+    return pad_action_references(
+        [references],
+        secondary_slots=model.config.action_secondary_slots,
+        device=device,
+    )
 
 
 def _scoring_action_mask(
@@ -706,6 +768,10 @@ def collect_episode(
     hint_samples: list[HintSample] = []
     active_hint_index: int | None = None
     action_counter: Counter[str] = Counter()
+    action_refs_total = 0
+    action_refs_unresolved = 0
+    secondary_refs_total = 0
+    secondary_refs_unresolved = 0
     reward_state = _EpisodeReward(reward_config)
 
     def record(transition: Transition) -> None:
@@ -736,6 +802,8 @@ def collect_episode(
         probe: Callable[[Sequence[int]], Sequence[Mapping[str, Any]]] | None = None,
     ) -> int:
         nonlocal pending, active_hint_index
+        nonlocal action_refs_total, action_refs_unresolved
+        nonlocal secondary_refs_total, secondary_refs_unresolved
 
         legal = _legal_actions(decision)
         positions = effective_legal_positions(
@@ -746,7 +814,25 @@ def collect_episode(
             raise EpisodeFailure("decision observation is not an object")
         metrics = _step_metrics(observation)
         tokens = tokenize_observation(observation, vocab)
-        rows = tuple(encode_action(entry) for entry in legal)
+        encoded_actions = tuple(
+            encode_action_with_refs(entry, observation)
+            for entry in legal
+        )
+        rows = tuple(features for features, _refs in encoded_actions)
+        action_refs = tuple(refs for _features, refs in encoded_actions)
+        action_refs_total += len(action_refs)
+        action_refs_unresolved += sum(
+            1 for refs in action_refs if refs.unresolved > 0
+        )
+        secondary_refs_total += sum(
+            len(refs.secondary) for refs in action_refs
+        )
+        secondary_refs_unresolved += sum(
+            1
+            for refs in action_refs
+            for target in refs.secondary
+            if target < 0
+        )
         mask = _legal_mask(len(legal), positions)
 
         if active_hint_index is not None:
@@ -823,6 +909,7 @@ def collect_episode(
                     next_observation=tokens,
                     next_action_features=rows,
                     next_action_mask=mask,
+                    next_action_refs=action_refs,
                     done=False,
                 )
             )
@@ -838,6 +925,7 @@ def collect_episode(
             step=step if isinstance(step, int) and not isinstance(step, bool) else None,
             stage=stage if isinstance(stage, str) else metrics.stage,
             seed=seed,
+            action_refs=action_refs,
             q_win_targets=q_win_targets,
             q_win_target_mask=q_win_target_mask,
         )
@@ -883,6 +971,7 @@ def collect_episode(
                 next_observation=None,
                 next_action_features=(),
                 next_action_mask=(),
+                next_action_refs=(),
                 done=True,
                 truncated=truncated,
             )
@@ -912,6 +1001,10 @@ def collect_episode(
         fixture=fixture,
         start_ante=_fixture_start_ante(fixture),
         action_counts=dict(sorted(action_counter.items())),
+        action_refs_total=action_refs_total,
+        action_refs_unresolved=action_refs_unresolved,
+        secondary_refs_total=secondary_refs_total,
+        secondary_refs_unresolved=secondary_refs_unresolved,
     )
 
 
@@ -1015,6 +1108,7 @@ def q_return_values(
     *,
     device: torch.device,
     positions: Sequence[int] | None = None,
+    references: Sequence[ActionEntityRefs] | None = None,
 ) -> list[float]:
     """Score action rows, masking rows outside the effective action set."""
 
@@ -1034,6 +1128,9 @@ def q_return_values(
     action_mask = _scoring_action_mask(
         len(rows), positions, device=device
     )
+    primary_refs, secondary_refs = _scoring_reference_tensors(
+        model, references, device=device
+    )
     was_training = model.training
     model.eval()
     try:
@@ -1042,6 +1139,8 @@ def q_return_values(
                 **tensors,
                 action_features=actions,
                 action_mask=action_mask,
+                action_primary_refs=primary_refs,
+                action_secondary_refs=secondary_refs,
             )
     finally:
         model.train(was_training)
@@ -1058,6 +1157,7 @@ def q_win_values(
     *,
     device: torch.device,
     positions: Sequence[int] | None = None,
+    references: Sequence[ActionEntityRefs] | None = None,
 ) -> list[float]:
     """Score action rows with q_win logits under the effective action mask."""
 
@@ -1077,6 +1177,9 @@ def q_win_values(
     action_mask = _scoring_action_mask(
         len(rows), positions, device=device
     )
+    primary_refs, secondary_refs = _scoring_reference_tensors(
+        model, references, device=device
+    )
     was_training = model.training
     model.eval()
     try:
@@ -1085,6 +1188,8 @@ def q_win_values(
                 **tensors,
                 action_features=actions,
                 action_mask=action_mask,
+                action_primary_refs=primary_refs,
+                action_secondary_refs=secondary_refs,
             )
     finally:
         model.train(was_training)
@@ -1471,6 +1576,43 @@ def _decision_event_payload(
     items = _public_items(obs, stage_key)
     payload.update(items)
     payload["chosen_item"] = _resolve_chosen_item(chosen_key, items)
+    if q_values is not None and q_head == "win":
+        probabilities = [
+            1.0 / (1.0 + math.exp(-float(value)))
+            for value in q_values
+        ]
+        if 0 <= chosen < len(probabilities):
+            payload["chosen_probability"] = probabilities[chosen]
+        sell_indices = [
+            int(entry["index"])
+            for entry in legal
+            if isinstance(entry.get("index"), int)
+            and _action_kind(entry.get("key")).startswith("sell_")
+        ]
+        non_sell_indices = [
+            int(entry["index"])
+            for entry in legal
+            if isinstance(entry.get("index"), int)
+            and not _action_kind(entry.get("key")).startswith("sell_")
+        ]
+        payload["has_non_sell"] = bool(non_sell_indices)
+        if sell_indices:
+            payload["best_sell_probability"] = max(
+                probabilities[index]
+                for index in sell_indices
+                if 0 <= index < len(probabilities)
+            )
+        if non_sell_indices:
+            payload["best_non_sell_probability"] = max(
+                probabilities[index]
+                for index in non_sell_indices
+                if 0 <= index < len(probabilities)
+            )
+        if sell_indices and non_sell_indices:
+            payload["sell_probability_gap"] = (
+                payload["best_sell_probability"]
+                - payload["best_non_sell_probability"]
+            )
     return payload
 
 
@@ -1591,6 +1733,14 @@ def make_select_action(
                 )
                 return chosen
 
+        observation = decision.get("observation")
+        observation_map = (
+            observation if isinstance(observation, Mapping) else {}
+        )
+        references = tuple(
+            resolve_action_refs(entry, observation_map)
+            for entry in legal
+        )
         values = (
             q_win_values(
                 model,
@@ -1598,6 +1748,7 @@ def make_select_action(
                 rows,
                 device=device,
                 positions=active_positions,
+                references=references,
             )
             if q_head == "win"
             else q_return_values(
@@ -1606,6 +1757,7 @@ def make_select_action(
                 rows,
                 device=device,
                 positions=active_positions,
+                references=references,
             )
         )
         model_values = [float(value) for value in values]
@@ -2025,6 +2177,12 @@ def q_win_ranking_diagnostics(
         [transition.action_mask for transition in rows],
         device=device,
     )
+    primary_refs, secondary_refs = _action_reference_tensors(
+        model,
+        rows,
+        attribute="action_refs",
+        device=device,
+    )
     was_training = model.training
     model.eval()
     try:
@@ -2033,6 +2191,8 @@ def q_win_ranking_diagnostics(
                 **state_tensors,
                 action_features=actions,
                 action_mask=action_mask,
+                action_primary_refs=primary_refs,
+                action_secondary_refs=secondary_refs,
             )
             probabilities = torch.sigmoid(output.q_win_logits)
         probability_rows = probabilities.detach().cpu().tolist()
@@ -2086,6 +2246,7 @@ def compute_win_td_targets(
     bootstrap_observations: list[EntityTokens] = []
     bootstrap_rows: list[tuple[tuple[float, ...], ...]] = []
     bootstrap_masks: list[tuple[bool, ...]] = []
+    bootstrap_transitions: list[Transition] = []
 
     for index, transition in enumerate(batch):
         if (
@@ -2139,6 +2300,7 @@ def compute_win_td_targets(
         )
         bootstrap_rows.append(bootstrap_transition.next_action_features)
         bootstrap_masks.append(bootstrap_transition.next_action_mask)
+        bootstrap_transitions.append(bootstrap_transition)
 
     if bootstrap_indices:
         state_tensors = entity_batch_to_tensors(
@@ -2147,6 +2309,12 @@ def compute_win_td_targets(
         )
         actions, action_mask = _pad_action_features(
             bootstrap_rows, bootstrap_masks, device=device
+        )
+        primary_refs, secondary_refs = _action_reference_tensors(
+            model,
+            bootstrap_transitions,
+            attribute="next_action_refs",
+            device=device,
         )
         was_training = model.training
         model.eval()
@@ -2158,11 +2326,15 @@ def compute_win_td_targets(
                     **state_tensors,
                     action_features=actions,
                     action_mask=action_mask,
+                    action_primary_refs=primary_refs,
+                    action_secondary_refs=secondary_refs,
                 ).q_win_logits
                 target_next = target_model(
                     **state_tensors,
                     action_features=actions,
                     action_mask=action_mask,
+                    action_primary_refs=primary_refs,
+                    action_secondary_refs=secondary_refs,
                 ).q_win_logits
                 masked_online = online_next.masked_fill(
                     ~action_mask, torch.finfo(online_next.dtype).min
@@ -2218,6 +2390,12 @@ def q_win_episode_diagnostics(
         [transition.action_mask for transition in transitions],
         device=device,
     )
+    primary_refs, secondary_refs = _action_reference_tensors(
+        model,
+        transitions,
+        attribute="action_refs",
+        device=device,
+    )
     was_training = model.training
     model.eval()
     was_target_training = target_model.training
@@ -2228,11 +2406,15 @@ def q_win_episode_diagnostics(
                 **state_tensors,
                 action_features=actions,
                 action_mask=action_mask,
+                action_primary_refs=primary_refs,
+                action_secondary_refs=secondary_refs,
             ).q_win_logits
             target_logits = target_model(
                 **state_tensors,
                 action_features=actions,
                 action_mask=action_mask,
+                action_primary_refs=primary_refs,
+                action_secondary_refs=secondary_refs,
             ).q_win_logits
         online_probabilities = torch.sigmoid(
             online_logits
@@ -2338,6 +2520,30 @@ def q_win_episode_diagnostics(
     return metrics
 
 
+def _action_reference_tensors(
+    model: EntityTransformer,
+    transitions: Sequence[Transition],
+    *,
+    attribute: str,
+    device: torch.device,
+) -> tuple[Tensor | None, Tensor | None]:
+    if getattr(model.config, "action_link_mode", "none") == "none":
+        return None, None
+    rows: list[Sequence[ActionEntityRefs]] = []
+    for transition in transitions:
+        refs = getattr(transition, attribute)
+        if refs is None:
+            raise OnlineQError(
+                f"entity-linked model is missing {attribute} on a transition"
+            )
+        rows.append(refs)
+    return pad_action_references(
+        rows,
+        secondary_slots=model.config.action_secondary_slots,
+        device=device,
+    )
+
+
 def _depth_index(final_ante: int) -> int:
     if isinstance(final_ante, bool) or not isinstance(final_ante, int):
         raise ValueError(f"final ante must be an integer, got {final_ante!r}")
@@ -2347,7 +2553,7 @@ def _depth_index(final_ante: int) -> int:
 
 def _head_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
     result: list[torch.nn.Parameter] = []
-    for module in (
+    modules = [
         model.action_feature_proj,
         model.action_norm,
         model.q_win_head,
@@ -2355,7 +2561,15 @@ def _head_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
         model.q_return_head,
         model.hint_win_head,
         model.hint_clear_head,
+    ]
+    for name in (
+        "action_primary_proj",
+        "action_secondary_proj",
     ):
+        module = getattr(model, name, None)
+        if module is not None:
+            modules.append(module)
+    for module in modules:
         result.extend(module.parameters())
     return result
 
@@ -2630,11 +2844,21 @@ class QLearner:
             device=self.device,
         )
 
+        current_primary_refs, current_secondary_refs = (
+            _action_reference_tensors(
+                self.model,
+                batch,
+                attribute="action_refs",
+                device=self.device,
+            )
+        )
         self.model.eval()
         output = self.model(
             **state_tensors,
             action_features=current_actions,
             action_mask=current_mask,
+            action_primary_refs=current_primary_refs,
+            action_secondary_refs=current_secondary_refs,
         )
         q_return_chosen = output.q_return.gather(
             1, chosen.unsqueeze(1)
@@ -2668,16 +2892,28 @@ class QLearner:
                 [batch[index].next_action_mask for index in next_indices],
                 device=self.device,
             )
+            next_primary_refs, next_secondary_refs = (
+                _action_reference_tensors(
+                    self.model,
+                    [batch[index] for index in next_indices],
+                    attribute="next_action_refs",
+                    device=self.device,
+                )
+            )
             with torch.no_grad():
                 online_next_output = self.model(
                     **next_state_tensors,
                     action_features=next_actions,
                     action_mask=next_mask,
+                    action_primary_refs=next_primary_refs,
+                    action_secondary_refs=next_secondary_refs,
                 )
                 target_next_output = self.target_model(
                     **next_state_tensors,
                     action_features=next_actions,
                     action_mask=next_mask,
+                    action_primary_refs=next_primary_refs,
+                    action_secondary_refs=next_secondary_refs,
                 )
                 online_next = online_next_output.q_return
                 target_next = target_next_output.q_return
@@ -2891,7 +3127,33 @@ class QLearner:
                 [parameter for parameter in self.model.parameters() if parameter.requires_grad],
                 self.gradient_clip,
             )
+        link_stats: dict[str, float] = {}
+        if self.model.config.action_link_mode != "none":
+            for name in (
+                "action_primary_proj",
+                "action_secondary_proj",
+            ):
+                module = getattr(self.model, name, None)
+                if module is None:
+                    continue
+                gradient = module.weight.grad
+                link_stats[f"q_win_link_{name}_grad_norm"] = (
+                    float(gradient.detach().norm())
+                    if gradient is not None
+                    else 0.0
+                )
         self.optimizer.step()
+        if self.model.config.action_link_mode != "none":
+            for name in (
+                "action_primary_proj",
+                "action_secondary_proj",
+            ):
+                module = getattr(self.model, name, None)
+                if module is None:
+                    continue
+                link_stats[f"q_win_link_{name}_weight_norm"] = float(
+                    module.weight.detach().norm()
+                )
         with torch.no_grad():
             q_win_probs = torch.sigmoid(output.q_win_logits)
             chosen_q_win_prob = q_win_probs.gather(
@@ -2943,6 +3205,7 @@ class QLearner:
         if self.q_win_target_mode == "win-td":
             result["q_win_td_error_abs_mean"] = q_win_td_error_abs_mean
             result["q_win_td_error_p90"] = q_win_td_error_p90
+        result.update(link_stats)
         return result
 
 
@@ -2988,6 +3251,12 @@ def pretrain_q(
 ) -> dict[str, Any]:
     """Pretrain Q heads on existing prepared-corpus search-Q samples."""
 
+    if model.config.action_link_mode != "none":
+        raise OnlineQError(
+            "offline Q pretraining does not support entity-linked actions; "
+            "regenerate the corpus with reference metadata or use unlinked "
+            "mode"
+        )
     if epochs <= 0:
         return {"enabled": False, "epochs": 0, "samples": 0}
     indices = _q_sample_indices(dataset)
@@ -3149,12 +3418,23 @@ def evaluate_policy(
                 skip_min_ante=skip_min_ante,
             )
 
+            observation = decision.get("observation")
+            observation_map = (
+                observation
+                if isinstance(observation, Mapping)
+                else {}
+            )
+            references = tuple(
+                resolve_action_refs(entry, observation_map)
+                for entry in legal
+            )
             return_values = q_return_values(
                 model,
                 tokens,
                 rows,
                 device=device,
                 positions=active_positions,
+                references=references,
             )
             win_values = q_win_values(
                 model,
@@ -3162,6 +3442,7 @@ def evaluate_policy(
                 rows,
                 device=device,
                 positions=active_positions,
+                references=references,
             )
             return_choice = epsilon_greedy_action(
                 return_values, active_positions, epsilon=0.0
@@ -3618,6 +3899,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "the replay buffer is not persisted"
         ),
     )
+    parser.add_argument(
+        "--action-link-mode",
+        choices=("none", "entity_v1"),
+        default=None,
+        help=(
+            "architecture override: entity_v1 explicitly migrates an unlinked "
+            "checkpoint with zero-initialized action-entity link projections; "
+            "omit to use the checkpoint's mode"
+        ),
+    )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--env-bin", type=Path, default=DEFAULT_ENV_BIN)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -3703,6 +3994,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=4000,
         help="maximum episodes retained for n-step win-td targets",
+    )
+    parser.add_argument(
+        "--win-td-episode-transition-capacity",
+        type=int,
+        default=0,
+        help=(
+            "maximum referenced transitions retained for n-step win-td "
+            "targets (0 uses --replay-capacity)"
+        ),
     )
     parser.add_argument(
         "--allow-unsafe-probes",
@@ -3813,6 +4113,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def _validate_args(args: argparse.Namespace) -> None:
     if (args.checkpoint is None) == (args.resume is None):
         raise OnlineQError("exactly one of --checkpoint or --resume is required")
+    if args.action_link_mode is not None and args.resume is not None:
+        raise OnlineQError(
+            "--action-link-mode cannot override a resumed checkpoint's "
+            "architecture"
+        )
     if args.episodes < 0:
         raise OnlineQError("--episodes must be non-negative")
     for name in (
@@ -3869,6 +4174,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--win-td-steps must be at least 1")
     if args.win_td_episode_capacity < 1:
         raise OnlineQError("--win-td-episode-capacity must be at least 1")
+    if args.win_td_episode_transition_capacity < 0:
+        raise OnlineQError(
+            "--win-td-episode-transition-capacity must be non-negative"
+        )
     if (
         args.q_win_target in ("probe-v", "probe-q")
         and not args.allow_unsafe_probes
@@ -3876,6 +4185,19 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError(
             "probe q_win targets currently advance Micro on the true hidden "
             "state; pass --allow-unsafe-probes only for offline diagnostics"
+        )
+    if args.action_link_mode == "entity_v1" and args.offline_q_corpus is not None:
+        raise OnlineQError(
+            "offline Q corpora do not carry action references; linked mode "
+            "requires a migrated checkpoint with a fresh replay buffer"
+        )
+    if (
+        args.action_link_mode == "entity_v1"
+        and args.q_win_target in ("probe-v", "probe-q")
+    ):
+        raise OnlineQError(
+            "linked mode rejects probe targets until a public-belief probe "
+            "path exists"
         )
     if args.offline_q_epochs < 0:
         raise OnlineQError("--offline-q-epochs must be non-negative")
@@ -3923,11 +4245,26 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
     if checkpoint_path is None or not checkpoint_path.is_file():
         raise OnlineQError(f"checkpoint not found: {checkpoint_path}")
-    loaded = load_checkpoint(checkpoint_path, device=device)
+    loaded = load_checkpoint(
+        checkpoint_path,
+        device=device,
+        action_link_mode=args.action_link_mode,
+    )
     model = loaded["model"]
     vocab = loaded["vocab"]
     if not isinstance(model, EntityTransformer) or not isinstance(vocab, EntityVocab):
         raise OnlineQError("checkpoint did not rebuild an entity model and vocab")
+    if model.config.action_link_mode != "none":
+        if args.offline_q_corpus is not None:
+            raise OnlineQError(
+                "offline Q corpora do not carry action references; linked "
+                "mode requires a fresh replay buffer"
+            )
+        if args.q_win_target in ("probe-v", "probe-q"):
+            raise OnlineQError(
+                "linked mode rejects probe targets until a public-belief "
+                "probe path exists"
+            )
     if model.config.hint_count != HINT_COUNT:
         raise OnlineQError(
             f"checkpoint hint_count {model.config.hint_count} does not match "
@@ -4119,7 +4456,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
     win_td_episodes = EpisodeReplay(
         max_episodes=args.win_td_episode_capacity,
-        max_transitions=args.replay_capacity,
+        max_transitions=(
+            args.win_td_episode_transition_capacity
+            if args.win_td_episode_transition_capacity > 0
+            else args.replay_capacity
+        ),
     )
     hint_replay = HintReplay(args.hint_replay_capacity)
     hint_counts: Counter[int] = Counter()
@@ -4290,6 +4631,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "events": str(events_path) if events_path is not None else None,
             "store": str(store_path) if store_path is not None else None,
             "reward": reward_config.to_dict(),
+            "model_config": _jsonable(model.config.to_dict()),
             "offline": offline_metrics,
             "action_counts": counts.snapshot(),
             "eval_history": eval_history,
@@ -4844,6 +5186,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "episode_action_kind_counts": action_kind_counts(
                     episode.action_counts
                 ),
+                "action_refs_total": episode.action_refs_total,
+                "action_refs_unresolved": episode.action_refs_unresolved,
+                "secondary_refs_total": episode.secondary_refs_total,
+                "secondary_refs_unresolved": (
+                    episode.secondary_refs_unresolved
+                ),
                 "transitions_total": decisions,
                 "decisions_total": decisions,
                 "hint_samples": len(episode.hint_samples),
@@ -4926,6 +5274,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "q_win_td_error_abs_mean",
                     "q_win_td_error_p90",
                     "q_win_td_missing_episode",
+                    "q_win_link_action_primary_proj_grad_norm",
+                    "q_win_link_action_primary_proj_weight_norm",
+                    "q_win_link_action_secondary_proj_grad_norm",
+                    "q_win_link_action_secondary_proj_weight_norm",
                 ):
                     if key in latest_train_metrics:
                         row[key] = latest_train_metrics[key]
@@ -4972,6 +5324,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "episode_action_counts": dict(episode.action_counts),
                     "episode_action_kind_counts": action_kind_counts(
                         episode.action_counts
+                    ),
+                    "action_refs_total": episode.action_refs_total,
+                    "action_refs_unresolved": episode.action_refs_unresolved,
+                    "secondary_refs_total": episode.secondary_refs_total,
+                    "secondary_refs_unresolved": (
+                        episode.secondary_refs_unresolved
                     ),
                     "train_metrics": dict(latest_train_metrics),
                     "hint_metrics": dict(latest_hint_metrics),

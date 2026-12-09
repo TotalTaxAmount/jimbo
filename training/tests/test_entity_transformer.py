@@ -26,11 +26,13 @@ except Exception:  # pragma: no cover - depends on the host environment
     _HAS_TORCH = False
 
 if _HAS_TORCH:
+    from jimbo_rl.action_refs import ActionEntityRefs  # noqa: E402
     from jimbo_rl.entity_transformer import (  # noqa: E402
         EntityTransformer,
         EntityTransformerConfig,
         entity_batch_to_tensors,
         load_checkpoint,
+        pad_action_references,
         save_checkpoint,
     )
 
@@ -212,6 +214,73 @@ class EntityTransformerTests(unittest.TestCase):
             batched.q_depth_logits[:1], single.q_depth_logits
         )
 
+    def test_action_positions_ignore_unrelated_batch_padding(self) -> None:
+        model = self._model()
+        short_index = min(
+            range(len(self.tokens)),
+            key=lambda index: len(self.tokens[index]),
+        )
+        long_index = max(
+            range(len(self.tokens)),
+            key=lambda index: len(self.tokens[index]),
+        )
+        if short_index == long_index:  # pragma: no cover - fixture invariant
+            self.skipTest("fixture observations all have the same length")
+        short = self.tokens[short_index]
+        long = self.tokens[long_index]
+        actions = torch.randn(1, 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(1, 2, dtype=torch.bool)
+        with torch.no_grad():
+            short_single = model(
+                **entity_batch_to_tensors(
+                    collate_entity_tokens([short])
+                ),
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            long_single = model(
+                **entity_batch_to_tensors(
+                    collate_entity_tokens([long])
+                ),
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            short_first = model(
+                **entity_batch_to_tensors(
+                    collate_entity_tokens([short, long])
+                ),
+                action_features=torch.cat([actions, actions], dim=0),
+                action_mask=torch.cat([action_mask, action_mask], dim=0),
+            )
+            long_first = model(
+                **entity_batch_to_tensors(
+                    collate_entity_tokens([long, short])
+                ),
+                action_features=torch.cat([actions, actions], dim=0),
+                action_mask=torch.cat([action_mask, action_mask], dim=0),
+            )
+        for single, batched, row in (
+            (short_single, short_first, 0),
+            (short_single, long_first, 1),
+            (long_single, short_first, 1),
+            (long_single, long_first, 0),
+        ):
+            torch.testing.assert_close(
+                batched.win_logits[row], single.win_logits[0]
+            )
+            torch.testing.assert_close(
+                batched.depth_logits[row], single.depth_logits[0]
+            )
+            torch.testing.assert_close(
+                batched.q_win_logits[row], single.q_win_logits[0]
+            )
+            torch.testing.assert_close(
+                batched.q_depth_logits[row], single.q_depth_logits[0]
+            )
+            torch.testing.assert_close(
+                batched.q_return[row], single.q_return[0]
+            )
+
     def test_save_load_round_trip(self) -> None:
         model = self._model()
         with tempfile.TemporaryDirectory() as directory:
@@ -249,6 +318,303 @@ class EntityTransformerTests(unittest.TestCase):
         torch.testing.assert_close(
             actual.q_win_logits, expected.q_win_logits
         )
+
+    def test_load_rejects_wrong_action_feature_schema(self) -> None:
+        model = self._model()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "entity.pt"
+            save_checkpoint(path, model=model, vocab=self.vocab)
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            for key, value in (
+                ("action_feature_version", 999),
+                ("action_feature_dim", 1),
+            ):
+                broken = dict(payload)
+                broken[key] = value
+                broken_path = Path(directory) / f"broken-{key}.pt"
+                torch.save(broken, broken_path)
+                with self.assertRaises(ValueError):
+                    load_checkpoint(broken_path, device="cpu")
+
+    def test_linked_zero_init_matches_legacy_outputs(self) -> None:
+        legacy = self._model()
+        linked = self._model(
+            action_link_mode="entity_v1",
+            action_secondary_slots=4,
+        )
+        missing, unexpected = linked.load_state_dict(
+            legacy.state_dict(), strict=False
+        )
+        self.assertEqual(unexpected, [])
+        self.assertEqual(
+            set(missing),
+            {
+                "action_primary_proj.weight",
+                "action_secondary_proj.weight",
+            },
+        )
+        self.assertFalse(
+            bool(linked.action_primary_proj.weight.abs().any())
+        )
+        self.assertFalse(
+            bool(linked.action_secondary_proj.weight.abs().any())
+        )
+
+        tokens = collate_entity_tokens([self.tokens[0]])
+        tensors = entity_batch_to_tensors(tokens)
+        actions = torch.randn(1, 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(1, 2, dtype=torch.bool)
+        references = [[
+            ActionEntityRefs(primary=1, secondary=(1,)),
+            ActionEntityRefs(primary=1, secondary=(1,)),
+        ]]
+        primary, secondary = pad_action_references(
+            references, secondary_slots=4
+        )
+        with torch.no_grad():
+            expected = legacy(
+                **tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            actual = linked(
+                **tensors,
+                action_features=actions,
+                action_mask=action_mask,
+                action_primary_refs=primary,
+                action_secondary_refs=secondary,
+            )
+        for left, right in (
+            (actual.win_logits, expected.win_logits),
+            (actual.depth_logits, expected.depth_logits),
+            (actual.q_win_logits, expected.q_win_logits),
+            (actual.q_depth_logits, expected.q_depth_logits),
+            (actual.q_return, expected.q_return),
+        ):
+            torch.testing.assert_close(left, right)
+
+    def test_linked_model_requires_references(self) -> None:
+        linked = self._model(
+            action_link_mode="entity_v1",
+            action_secondary_slots=4,
+        )
+        tensors = entity_batch_to_tensors(
+            collate_entity_tokens([self.tokens[0]])
+        )
+        actions = torch.randn(1, 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(1, 2, dtype=torch.bool)
+        with torch.no_grad():
+            with self.assertRaises(ValueError):
+                linked(
+                    **tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                )
+
+    def test_linked_batch_padding_invariance_with_nonzero_links(self) -> None:
+        linked = self._model(
+            action_link_mode="entity_v1",
+            action_secondary_slots=4,
+        )
+        linked.train()
+        with torch.no_grad():
+            linked.action_primary_proj.weight.normal_(std=0.1)
+            linked.action_secondary_proj.weight.normal_(std=0.1)
+        linked.eval()
+        short = collate_entity_tokens([self.tokens[0]])
+        long = collate_entity_tokens([self.tokens[1]])
+        batched = collate_entity_tokens([self.tokens[0], self.tokens[1]])
+        actions = torch.randn(1, 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(1, 2, dtype=torch.bool)
+        refs = [[
+            ActionEntityRefs(primary=1, secondary=(1,)),
+            ActionEntityRefs(primary=1, secondary=(1,)),
+        ]]
+        primary, secondary = pad_action_references(
+            refs, secondary_slots=4
+        )
+        with torch.no_grad():
+            short_out = linked(
+                **entity_batch_to_tensors(short),
+                action_features=actions,
+                action_mask=action_mask,
+                action_primary_refs=primary,
+                action_secondary_refs=secondary,
+            )
+            long_out = linked(
+                **entity_batch_to_tensors(long),
+                action_features=actions,
+                action_mask=action_mask,
+                action_primary_refs=primary,
+                action_secondary_refs=secondary,
+            )
+            batched_out = linked(
+                **entity_batch_to_tensors(batched),
+                action_features=torch.cat([actions, actions], dim=0),
+                action_mask=torch.cat([action_mask, action_mask], dim=0),
+                action_primary_refs=torch.cat([primary, primary], dim=0),
+                action_secondary_refs=torch.cat(
+                    [secondary, secondary], dim=0
+                ),
+            )
+        for left, right in (
+            (batched_out.q_win_logits[0], short_out.q_win_logits[0]),
+            (batched_out.q_win_logits[1], long_out.q_win_logits[0]),
+            (batched_out.q_return[0], short_out.q_return[0]),
+            (batched_out.q_return[1], long_out.q_return[0]),
+            (batched_out.win_logits[0], short_out.win_logits[0]),
+            (batched_out.win_logits[1], long_out.win_logits[0]),
+        ):
+            torch.testing.assert_close(left, right)
+
+    def test_link_projection_receives_gradient_and_moves(self) -> None:
+        linked = self._model(
+            action_link_mode="entity_v1",
+            action_secondary_slots=4,
+        )
+        with torch.no_grad():
+            linked.action_primary_proj.weight.normal_(std=0.1)
+            linked.action_secondary_proj.weight.normal_(std=0.1)
+        optimizer = torch.optim.SGD(
+            [
+                linked.action_primary_proj.weight,
+                linked.action_secondary_proj.weight,
+            ],
+            lr=0.1,
+        )
+        before_primary = (
+            linked.action_primary_proj.weight.detach().clone()
+        )
+        before_secondary = (
+            linked.action_secondary_proj.weight.detach().clone()
+        )
+        tensors = entity_batch_to_tensors(
+            collate_entity_tokens([self.tokens[0]])
+        )
+        actions = torch.randn(1, 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(1, 2, dtype=torch.bool)
+        primary, secondary = pad_action_references(
+            [[
+                ActionEntityRefs(primary=1, secondary=(1,)),
+                ActionEntityRefs(primary=1, secondary=(1,)),
+            ]],
+            secondary_slots=4,
+        )
+        output = linked(
+            **tensors,
+            action_features=actions,
+            action_mask=action_mask,
+            action_primary_refs=primary,
+            action_secondary_refs=secondary,
+        )
+        loss = output.q_win_logits.sum()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        self.assertIsNotNone(
+            linked.action_primary_proj.weight.grad
+        )
+        self.assertGreater(
+            float(linked.action_primary_proj.weight.grad.abs().sum()),
+            0.0,
+        )
+        self.assertIsNotNone(
+            linked.action_secondary_proj.weight.grad
+        )
+        self.assertGreater(
+            float(linked.action_secondary_proj.weight.grad.abs().sum()),
+            0.0,
+        )
+        self.assertGreater(
+            float(
+                linked.token_feature_proj[0].weight.grad.abs().sum()
+            ),
+            0.0,
+            "link path must send gradients back into state embeddings",
+        )
+        optimizer.step()
+        self.assertFalse(
+            torch.equal(
+                linked.action_primary_proj.weight.detach(),
+                before_primary,
+            )
+        )
+        self.assertFalse(
+            torch.equal(
+                linked.action_secondary_proj.weight.detach(),
+                before_secondary,
+            )
+        )
+
+    def test_linked_checkpoint_migration_and_round_trip(self) -> None:
+        legacy = self._model()
+        with tempfile.TemporaryDirectory() as directory:
+            legacy_path = Path(directory) / "legacy.pt"
+            linked_path = Path(directory) / "linked.pt"
+            save_checkpoint(legacy_path, model=legacy, vocab=self.vocab)
+            migrated = load_checkpoint(
+                legacy_path,
+                device="cpu",
+                action_link_mode="entity_v1",
+            )
+            linked = migrated["model"]
+            self.assertEqual(
+                linked.config.action_link_mode, "entity_v1"
+            )
+            self.assertEqual(
+                linked.config.action_secondary_slots, 8
+            )
+            self.assertFalse(
+                bool(linked.action_primary_proj.weight.abs().any())
+            )
+            save_checkpoint(
+                linked_path, model=linked, vocab=self.vocab
+            )
+            reloaded = load_checkpoint(linked_path, device="cpu")
+            self.assertEqual(
+                reloaded["model"].config.action_link_mode,
+                "entity_v1",
+            )
+
+            tensors = entity_batch_to_tensors(
+                collate_entity_tokens([self.tokens[0]])
+            )
+            actions = torch.randn(1, 2, ACTION_FEATURE_DIM)
+            action_mask = torch.ones(1, 2, dtype=torch.bool)
+            primary, secondary = pad_action_references(
+                [[
+                    ActionEntityRefs(primary=1),
+                    ActionEntityRefs(primary=1),
+                ]],
+                secondary_slots=8,
+            )
+            with torch.no_grad():
+                legacy_out = legacy(
+                    **tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                )
+                migrated_out = linked(
+                    **tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                    action_primary_refs=primary,
+                    action_secondary_refs=secondary,
+                )
+                reloaded_out = reloaded["model"](
+                    **tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                    action_primary_refs=primary,
+                    action_secondary_refs=secondary,
+                )
+            torch.testing.assert_close(
+                migrated_out.q_win_logits,
+                legacy_out.q_win_logits,
+            )
+            torch.testing.assert_close(
+                reloaded_out.q_win_logits,
+                migrated_out.q_win_logits,
+            )
 
     def test_gradient_step(self) -> None:
         torch.manual_seed(1)

@@ -707,6 +707,87 @@ fraction in the sampled replay batch. Probe ranking diagnostics remain
 probe-mode only. Cap wins are cap-relative; the final gate remains 100 fresh
 seeds at ante cap 8.
 
+### Entity-linked action experiment
+
+`--action-link-mode entity_v1` explicitly migrates an unlinked checkpoint: the
+legacy weights load exactly, the new primary/secondary residual projections are
+zero-initialized, and the linked architecture is stored in the new output
+directory. Legacy checkpoints still load in `none` mode. Linked mode requires
+the fresh online replay path and rejects unprepared offline Q corpora and probe
+targets.
+
+Reference indices address the unpadded public state-token sequence; `-1` is the
+absent sentinel. The resolver uses only public observation slots and the raw
+serialized action, never hidden identities, RNG state or future draws.
+
+Matched control and linked commands (do not launch until reviewed):
+
+```sh
+cd training
+# B: padding-fixed, unlinked control
+python -m jimbo_rl.online_q \
+  --checkpoint ../datasets/runs/online_q_cap3/best.pt \
+  --action-link-mode none \
+  --config ../datasets/m3/bench.yaml \
+  --env-bin ../target/release/jimbo-env \
+  --output-dir ../datasets/runs/online_q_cap3_wintd5_control \
+  --episodes 5000 --seed 100000 --ante-cap 3 \
+  --episode-workers 4 --episode-timeout 600 --fixture-ratio 0 \
+  --replay-capacity 200000 --shop-replay-fraction 0.5 --warmup 8000 \
+  --batch-size 64 --gradient-steps 1 --train-every 2 \
+  --target-update 1000 --gamma 0.995 \
+  --lr 1.5e-5 --encoder-lr 5e-6 \
+  --freeze-trunk-episodes 0 --train-scope-after last_block \
+  --epsilon-start 0.10 --epsilon-end 0.05 \
+  --epsilon-decay-decisions 200000 \
+  --skip-min-ante 9 --shop-explore 0 --blind-explore 0 --count-bonus 0 \
+  --train-q-head win --eval-q-head win --hint-mode off \
+  --q-win-target win-td --win-td-steps 5 \
+  --win-td-episode-capacity 10000 \
+  --win-td-episode-transition-capacity 400000 \
+  --q-win-weight 1 --q-return-weight 0 --q-depth-weight 0 \
+  --positive-class-weight 1 --win-replay-extra 0 \
+  --ante-reward 0 --blind-reward 0 --money-reward 0 \
+  --score-reward 0 --win-reward 1 \
+  --eval-seed-start 4000 --eval-seed-count 50 --eval-every 100 \
+  --eval-workers 4 --device cuda
+
+# C: same, with explicit entity links
+python -m jimbo_rl.online_q \
+  --checkpoint ../datasets/runs/online_q_cap3/best.pt \
+  --action-link-mode entity_v1 \
+  --config ../datasets/m3/bench.yaml \
+  --env-bin ../target/release/jimbo-env \
+  --output-dir ../datasets/runs/online_q_cap3_wintd5_entitylink \
+  --episodes 5000 --seed 100000 --ante-cap 3 \
+  --episode-workers 4 --episode-timeout 600 --fixture-ratio 0 \
+  --replay-capacity 200000 --shop-replay-fraction 0.5 --warmup 8000 \
+  --batch-size 64 --gradient-steps 1 --train-every 2 \
+  --target-update 1000 --gamma 0.995 \
+  --lr 1.5e-5 --encoder-lr 5e-6 \
+  --freeze-trunk-episodes 0 --train-scope-after last_block \
+  --epsilon-start 0.10 --epsilon-end 0.05 \
+  --epsilon-decay-decisions 200000 \
+  --skip-min-ante 9 --shop-explore 0 --blind-explore 0 --count-bonus 0 \
+  --train-q-head win --eval-q-head win --hint-mode off \
+  --q-win-target win-td --win-td-steps 5 \
+  --win-td-episode-capacity 10000 \
+  --win-td-episode-transition-capacity 400000 \
+  --q-win-weight 1 --q-return-weight 0 --q-depth-weight 0 \
+  --positive-class-weight 1 --win-replay-extra 0 \
+  --ante-reward 0 --blind-reward 0 --money-reward 0 \
+  --score-reward 0 --win-reward 1 \
+  --eval-seed-start 4000 --eval-seed-count 50 --eval-every 100 \
+  --eval-workers 4 --device cuda
+```
+
+`metrics.jsonl` adds `action_refs_total`, `action_refs_unresolved`,
+`secondary_refs_total`, `secondary_refs_unresolved`, and linked-mode
+`q_win_link_action_{primary,secondary}_proj_{grad,weight}_norm`. The linked
+smoke shows zero unresolved refs, zero missing episodes, and nonzero link
+weight/gradient movement. Detailed per-sale Joker telemetry is a separate
+diagnostic addition.
+
 ## Live serving
 
 `jimbo_rl.live_loop` serves a Q or value checkpoint against a live

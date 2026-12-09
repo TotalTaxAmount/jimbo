@@ -375,6 +375,31 @@ def _save_entity_checkpoint(
 
 
 class QScoringTest(unittest.TestCase):
+    def test_linked_q_scoring_resolves_public_refs(self) -> None:
+        vocab = EntityVocab()
+        config = EntityTransformerConfig.from_vocab(
+            vocab,
+            d_model=16,
+            nhead=4,
+            layers=1,
+            ff=32,
+            dropout=0.0,
+            action_link_mode="entity_v1",
+            action_secondary_slots=8,
+        )
+        torch.manual_seed(0)
+        model = EntityTransformer(config).eval()
+        scores = _score_q_decision(
+            model,
+            _q_decision(),
+            torch.device("cpu"),  # type: ignore[arg-type]
+            vocab=vocab,
+        )
+        self.assertEqual(len(scores), 3)
+        for score in scores:
+            self.assertGreaterEqual(score.p_win, 0.0)
+            self.assertLessEqual(score.p_win, 1.0)
+
     def test_q_scores_use_sigmoid_and_expected_depth(self) -> None:
         uniform = [0.0] * DEPTH_BINS
         peaked = [0.0] * DEPTH_BINS

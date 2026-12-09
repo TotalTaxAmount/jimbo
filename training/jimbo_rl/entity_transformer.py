@@ -32,7 +32,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import torch
 from torch import Tensor, nn
@@ -48,8 +48,12 @@ from .entities import (
     EntityBatch,
     EntityVocab,
 )
+from .action_refs import (
+    ACTION_REFERENCE_SCHEMA_VERSION,
+    ActionEntityRefs,
+)
 from .features import FEATURE_DIM, FEATURE_VERSION
-from .policy import ACTION_FEATURE_DIM, ACTION_FEATURE_VERSION
+from .policy import ACTION_FEATURE_DIM, ACTION_FEATURE_VERSION, MAX_ACTION_TARGETS
 from .schema import DEPTH_BINS, DEPTH_MIN_ANTE
 
 
@@ -82,6 +86,8 @@ class EntityTransformerConfig:
     category_sizes: tuple[int, ...] = field(default_factory=_default_category_sizes)
     num_token_types: int = NUM_TOKEN_TYPES
     hint_count: int = 12
+    action_link_mode: str = "none"
+    action_secondary_slots: int = 0
 
     def __post_init__(self) -> None:
         if self.d_model <= 0:
@@ -130,6 +136,23 @@ class EntityTransformerConfig:
             raise ValueError("every category axis needs at least pad and unknown ids")
         if self.num_token_types < CLS_TYPE_ID + 1:
             raise ValueError("num_token_types does not cover the CLS/action ids")
+        if self.action_link_mode not in ("none", "entity_v1"):
+            raise ValueError(
+                f"unknown action_link_mode {self.action_link_mode!r}"
+            )
+        if self.action_secondary_slots < 0:
+            raise ValueError("action_secondary_slots must be non-negative")
+        if self.action_secondary_slots > MAX_ACTION_TARGETS:
+            raise ValueError(
+                "action_secondary_slots cannot exceed MAX_ACTION_TARGETS"
+            )
+        if (
+            self.action_link_mode == "none"
+            and self.action_secondary_slots != 0
+        ):
+            raise ValueError(
+                "action_secondary_slots requires entity_v1 action linking"
+            )
 
     @classmethod
     def from_vocab(
@@ -155,6 +178,8 @@ class EntityTransformerConfig:
             "category_sizes": list(self.category_sizes),
             "num_token_types": self.num_token_types,
             "hint_count": self.hint_count,
+            "action_link_mode": self.action_link_mode,
+            "action_secondary_slots": self.action_secondary_slots,
         }
 
     @classmethod
@@ -175,6 +200,8 @@ class EntityTransformerConfig:
             "category_sizes",
             "num_token_types",
             "hint_count",
+            "action_link_mode",
+            "action_secondary_slots",
         }
         values = {key: value for key, value in data.items() if key in known}
         if "category_sizes" in values and values["category_sizes"] is not None:
@@ -374,6 +401,16 @@ class EntityTransformer(nn.Module):
             nn.Dropout(self.config.dropout),
         )
         self.action_norm = nn.LayerNorm(self.config.d_model)
+        if self.config.action_link_mode == "entity_v1":
+            self.action_primary_proj = nn.Linear(
+                self.config.d_model, self.config.d_model, bias=False
+            )
+            nn.init.zeros_(self.action_primary_proj.weight)
+            if self.config.action_secondary_slots > 0:
+                self.action_secondary_proj = nn.Linear(
+                    self.config.d_model, self.config.d_model, bias=False
+                )
+                nn.init.zeros_(self.action_secondary_proj.weight)
         self.q_win_head = nn.Linear(self.config.d_model, 1)
         self.q_depth_head = nn.Linear(self.config.d_model, self.config.depth_bins)
         self.q_return_head = nn.Linear(self.config.d_model, 1)
@@ -464,7 +501,11 @@ class EntityTransformer(nn.Module):
         action_features: Tensor | None,
         action_mask: Tensor | None,
         *,
+        state_embedded: Tensor,
+        state_mask: Tensor,
         state_token_count: int,
+        action_primary_refs: Tensor | None,
+        action_secondary_refs: Tensor | None,
         dtype: torch.dtype,
     ) -> tuple[Tensor, Tensor, int]:
         batch_size = action_features.shape[0] if action_features is not None else 0
@@ -503,15 +544,23 @@ class EntityTransformer(nn.Module):
                 0,
             )
 
-        # CLS is position 0; state tokens are 1..T; actions start at T+1.
-        action_positions = (
-            torch.arange(
-                state_token_count + 1,
-                state_token_count + 1 + action_count,
-                device=action_features.device,
+        if state_mask.shape != (batch_size, state_token_count):
+            raise ValueError(
+                "state_mask must match the padded state token width"
             )
-            .unsqueeze(0)
-            .expand(batch_size, -1)
+        # CLS is position 0; valid state tokens are 1..L. Actions start at
+        # L+1 for each row, not at the padded batch width. This keeps a state's
+        # action positions identical whether it is scored alone or alongside
+        # longer observations. The tokenizer contract is contiguous,
+        # right-padded valid state tokens, so the mask sum is the true length.
+        state_lengths = state_mask.long().sum(dim=1)
+        action_positions = (
+            state_lengths[:, None]
+            + 1
+            + torch.arange(
+                action_count,
+                device=action_features.device,
+            )[None, :]
         )
         # Large legal-action lists (for example a crowded shop) can exceed the
         # learned position table. Clamp overflow to the final position rather
@@ -531,6 +580,107 @@ class EntityTransformer(nn.Module):
             )
         )
         embedded = embedded + self.position_embedding(action_positions)
+
+        if self.config.action_link_mode == "entity_v1":
+            if action_primary_refs is None:
+                raise ValueError(
+                    "entity-linked actions require primary references"
+                )
+            if action_primary_refs.shape != (batch_size, action_count):
+                raise ValueError(
+                    "action_primary_refs must be [batch, actions]"
+                )
+            if torch.any(action_primary_refs < -1):
+                raise ValueError(
+                    "primary references must be -1 or non-negative"
+                )
+            present_primary = action_primary_refs >= 0
+            if torch.any(
+                present_primary
+                & (
+                    action_primary_refs
+                    >= state_lengths[:, None]
+                )
+            ):
+                raise ValueError(
+                    "primary reference points outside the state tokens"
+                )
+            primary_index = action_primary_refs.clamp(min=0)
+            primary_vectors = torch.gather(
+                state_embedded,
+                1,
+                primary_index.unsqueeze(-1).expand(
+                    -1, -1, state_embedded.shape[-1]
+                ),
+            )
+            primary_delta = self.action_primary_proj(primary_vectors)
+            primary_delta = primary_delta * present_primary.unsqueeze(
+                -1
+            ).to(primary_delta.dtype)
+
+            linked = primary_delta
+            secondary_slots = self.config.action_secondary_slots
+            if secondary_slots > 0:
+                if action_secondary_refs is None:
+                    raise ValueError(
+                        "entity-linked actions require secondary references"
+                    )
+                expected = (batch_size, action_count, secondary_slots)
+                if action_secondary_refs.shape != expected:
+                    raise ValueError(
+                        "action_secondary_refs must be "
+                        f"[batch, actions, {secondary_slots}]"
+                    )
+                if torch.any(action_secondary_refs < -1):
+                    raise ValueError(
+                        "secondary references must be -1 or non-negative"
+                    )
+                present_secondary = action_secondary_refs >= 0
+                if torch.any(
+                    present_secondary
+                    & (
+                        action_secondary_refs
+                        >= state_lengths[:, None, None]
+                    )
+                ):
+                    raise ValueError(
+                        "secondary reference points outside the state tokens"
+                    )
+                secondary_index = action_secondary_refs.clamp(min=0)
+                secondary_index = secondary_index.reshape(
+                    batch_size, action_count * secondary_slots
+                )
+                secondary_vectors = torch.gather(
+                    state_embedded,
+                    1,
+                    secondary_index.unsqueeze(-1).expand(
+                        -1, -1, state_embedded.shape[-1]
+                    ),
+                ).reshape(
+                    batch_size,
+                    action_count,
+                    secondary_slots,
+                    state_embedded.shape[-1],
+                )
+                weights = present_secondary.to(
+                    secondary_vectors.dtype
+                )
+                denominator = weights.sum(dim=2).clamp(min=1.0)
+                pooled = (
+                    secondary_vectors * weights.unsqueeze(-1)
+                ).sum(dim=2) / denominator.unsqueeze(-1)
+                any_secondary = present_secondary.any(dim=2)
+                secondary_delta = self.action_secondary_proj(pooled)
+                secondary_delta = (
+                    secondary_delta
+                    * any_secondary.unsqueeze(-1).to(
+                        secondary_delta.dtype
+                    )
+                )
+                linked = linked + secondary_delta
+            embedded = embedded + linked * action_mask.unsqueeze(-1).to(
+                linked.dtype
+            )
         return embedded, action_mask, action_count
 
     def forward(
@@ -545,6 +695,8 @@ class EntityTransformer(nn.Module):
         global_features: Tensor | None = None,
         action_features: Tensor | None = None,
         action_mask: Tensor | None = None,
+        action_primary_refs: Tensor | None = None,
+        action_secondary_refs: Tensor | None = None,
     ) -> EntityTransformerOutput:
         """Run value + Q inference.
 
@@ -602,6 +754,16 @@ class EntityTransformer(nn.Module):
             action_features = action_features.to(self.device)
         if action_mask is not None and action_mask.device != self.device:
             action_mask = action_mask.to(self.device)
+        if (
+            action_primary_refs is not None
+            and action_primary_refs.device != self.device
+        ):
+            action_primary_refs = action_primary_refs.to(self.device)
+        if (
+            action_secondary_refs is not None
+            and action_secondary_refs.device != self.device
+        ):
+            action_secondary_refs = action_secondary_refs.to(self.device)
 
         batch_size = type_ids.shape[0]
         state_embedded, state_mask, state_token_count = self._embed_state(
@@ -615,7 +777,11 @@ class EntityTransformer(nn.Module):
         action_embedded, action_valid, action_count = self._embed_actions(
             action_features,
             action_mask,
+            state_embedded=state_embedded,
+            state_mask=state_mask,
             state_token_count=state_token_count,
+            action_primary_refs=action_primary_refs,
+            action_secondary_refs=action_secondary_refs,
             dtype=state_embedded.dtype,
         )
         if action_count > 0 and action_embedded.shape[0] != batch_size:
@@ -713,6 +879,39 @@ class EntityTransformer(nn.Module):
         return (probabilities * self.ante_values.to(probabilities.dtype)).sum(dim=-1)
 
 
+def pad_action_references(
+    rows: Sequence[Sequence[ActionEntityRefs]],
+    *,
+    secondary_slots: int,
+    device: torch.device | str | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Pad per-row action references along the action and target axes."""
+
+    if secondary_slots < 0 or secondary_slots > MAX_ACTION_TARGETS:
+        raise ValueError("invalid secondary reference slot count")
+    batch_size = len(rows)
+    action_count = max((len(row) for row in rows), default=0)
+    primary = torch.full(
+        (batch_size, action_count), -1, dtype=torch.long
+    )
+    secondary = torch.full(
+        (batch_size, action_count, secondary_slots),
+        -1,
+        dtype=torch.long,
+    )
+    for row_index, row in enumerate(rows):
+        for action_index, refs in enumerate(row):
+            primary[row_index, action_index] = refs.primary
+            for target_index, target in enumerate(
+                refs.secondary[:secondary_slots]
+            ):
+                secondary[row_index, action_index, target_index] = target
+    if device is not None:
+        primary = primary.to(device)
+        secondary = secondary.to(device)
+    return primary, secondary
+
+
 # --- checkpointing ----------------------------------------------------------
 
 
@@ -747,6 +946,7 @@ def save_checkpoint(
         "feature_dim": FEATURE_DIM,
         "action_feature_version": ACTION_FEATURE_VERSION,
         "action_feature_dim": ACTION_FEATURE_DIM,
+        "action_reference_schema_version": ACTION_REFERENCE_SCHEMA_VERSION,
     }
     if optimizer is not None:
         payload["optimizer_state"] = optimizer.state_dict()
@@ -761,8 +961,13 @@ def load_checkpoint(
     path: str | Path,
     *,
     device: torch.device | str = "cpu",
+    action_link_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Load a checkpoint and rebuild its model/config/vocab."""
+    """Load a checkpoint and rebuild its model/config/vocab.
+
+    ``action_link_mode="entity_v1"`` explicitly migrates an unlinked checkpoint
+    to the linked architecture, zero-initializing only the new link projections.
+    """
 
     checkpoint = torch.load(path, map_location=device, weights_only=False)
     if not isinstance(checkpoint, Mapping):
@@ -779,12 +984,56 @@ def load_checkpoint(
         raise ValueError(
             "checkpoint entity schema version does not match this tokenizer"
         )
+    if (
+        int(checkpoint.get("action_feature_version", -1))
+        != ACTION_FEATURE_VERSION
+    ):
+        raise ValueError(
+            "checkpoint action feature version does not match this encoder"
+        )
+    if int(checkpoint.get("action_feature_dim", -1)) != ACTION_FEATURE_DIM:
+        raise ValueError(
+            "checkpoint action feature dimension does not match this encoder"
+        )
 
     config_data = checkpoint.get("model_config")
     vocab_data = checkpoint.get("vocab")
     if not isinstance(config_data, Mapping) or not isinstance(vocab_data, Mapping):
         raise ValueError("checkpoint is missing model_config or vocab")
+    config_data = dict(config_data)
+    checkpoint_mode = str(
+        config_data.get("action_link_mode", "none")
+    )
+    migrating_links = False
+    if action_link_mode is not None:
+        if action_link_mode not in ("none", "entity_v1"):
+            raise ValueError(
+                f"unknown requested action_link_mode {action_link_mode!r}"
+            )
+        if action_link_mode != checkpoint_mode:
+            if (
+                checkpoint_mode != "none"
+                or action_link_mode != "entity_v1"
+            ):
+                raise ValueError(
+                    "only unlinked -> entity_v1 checkpoint migration is "
+                    "supported"
+                )
+            migrating_links = True
+            config_data["action_link_mode"] = "entity_v1"
+            config_data["action_secondary_slots"] = MAX_ACTION_TARGETS
     config = EntityTransformerConfig.from_dict(config_data)
+    if config.action_link_mode == "entity_v1":
+        reference_version = int(
+            checkpoint.get("action_reference_schema_version", -1)
+        )
+        if (
+            not migrating_links
+            and reference_version != ACTION_REFERENCE_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "checkpoint action reference schema version does not match"
+            )
     vocab = EntityVocab.from_dict(vocab_data)
     if tuple(config.category_sizes) != tuple(vocab.category_sizes):
         raise ValueError("checkpoint model config and vocab category sizes disagree")
@@ -802,6 +1051,13 @@ def load_checkpoint(
         "hint_clear_head.weight",
         "hint_clear_head.bias",
     }
+    if migrating_links:
+        allowed_missing.update(
+            {
+                "action_primary_proj.weight",
+                "action_secondary_proj.weight",
+            }
+        )
     unexpected = [key for key in unexpected]
     missing = [key for key in missing if key not in allowed_missing]
     if unexpected or missing:
@@ -826,5 +1082,6 @@ __all__ = [
     "EntityTransformerOutput",
     "entity_batch_to_tensors",
     "load_checkpoint",
+    "pad_action_references",
     "save_checkpoint",
 ]

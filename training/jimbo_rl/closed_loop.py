@@ -60,10 +60,12 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 
 from .entities import EntityVocab, collate_entity_tokens, tokenize_observation
+from .action_refs import resolve_action_refs
 from .entity_transformer import (
     EntityTransformer,
     entity_batch_to_tensors,
     load_checkpoint as load_entity_checkpoint,
+    pad_action_references,
 )
 from .policy import encode_action
 from .schema import DEPTH_BINS, DEPTH_MAX_ANTE, DEPTH_MIN_ANTE
@@ -747,6 +749,18 @@ def _score_q_decision(
     action_mask = torch.ones(
         (1, len(action_rows)), dtype=torch.bool, device=device
     )
+    primary_refs = None
+    secondary_refs = None
+    if getattr(model.config, "action_link_mode", "none") != "none":
+        references = tuple(
+            resolve_action_refs(entry, observation)
+            for entry in legal
+        )
+        primary_refs, secondary_refs = pad_action_references(
+            [references],
+            secondary_slots=model.config.action_secondary_slots,
+            device=device,
+        )
 
     try:
         with torch.no_grad():
@@ -754,6 +768,8 @@ def _score_q_decision(
                 **tensors,
                 action_features=action_features,
                 action_mask=action_mask,
+                action_primary_refs=primary_refs,
+                action_secondary_refs=secondary_refs,
             )
     except Exception as error:  # noqa: BLE001 - re-raised with context
         raise ClosedLoopError(f"entity Q forward: {error}") from error

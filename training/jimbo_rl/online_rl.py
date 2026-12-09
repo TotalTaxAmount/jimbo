@@ -688,6 +688,11 @@ class OnlineLearner:
                 f"resume checkpoint {checkpoint_path} did not rebuild an "
                 "entity model and vocab"
             )
+        if model.config.action_link_mode != "none":
+            raise OnlineRLError(
+                "online_rl does not support entity-linked checkpoints; use "
+                "jimbo_rl.online_q"
+            )
         model.to(device)
         for parameter in model.parameters():
             parameter.requires_grad_(True)

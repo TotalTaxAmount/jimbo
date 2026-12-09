@@ -16,6 +16,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from jimbo_rl.action_refs import ActionEntityRefs  # noqa: E402
 from jimbo_rl.closed_loop import QActionScore, choose_q_action  # noqa: E402
 from jimbo_rl.dataset import load_runs  # noqa: E402
 from jimbo_rl.entities import EntityVocab, tokenize_observation  # noqa: E402
@@ -558,6 +559,7 @@ class DecisionEventTest(unittest.TestCase):
         events: list[dict[str, object]],
         shop_explore: float = 0.0,
         epsilon: float = 0.0,
+        q_head: str = "return",
     ) -> tuple[int, tuple[dict[str, object], ...]]:
         raw = record.raw
         legal = raw["legal_actions"]
@@ -573,7 +575,7 @@ class DecisionEventTest(unittest.TestCase):
             shop_explore=shop_explore,
             blind_explore=0.0,
             count_bonus=0.0,
-            q_head="return",
+            q_head=q_head,
             on_select=events.append,
         )
         chosen = selector(raw, tokens, rows, positions)
@@ -637,6 +639,34 @@ class DecisionEventTest(unittest.TestCase):
         self.assertEqual(
             event["active_count"], event["legal_count"]
         )
+
+    def test_shop_sell_probability_telemetry(self) -> None:
+        build = load_runs([FIXTURE])
+        record = next(
+            (
+                item
+                for item in build.runs[0].records
+                if item.observation.stage == "shop"
+                and any(
+                    str(action.get("key", "")).split(":", 1)[0]
+                    == "sell_joker"
+                    for action in item.raw["legal_actions"]
+                )
+            ),
+            None,
+        )
+        if record is None:
+            self.skipTest("fixture has no shop Joker sale")
+        events: list[dict[str, object]] = []
+        _, captured = self._select(
+            record, events=events, q_head="win"
+        )
+        event = captured[0]
+        self.assertIn("chosen_probability", event)
+        self.assertIn("best_non_sell_probability", event)
+        self.assertIn("best_sell_probability", event)
+        self.assertIn("sell_probability_gap", event)
+        self.assertIsInstance(event["owned_jokers"], list)
 
     def test_blind_decisions_do_not_emit(self) -> None:
         raw = dict(self.shop_record.raw)
@@ -892,6 +922,7 @@ class _StaticQModel:
     def __init__(self, win_values: list[float]) -> None:
         self.training = True
         self.win_values = win_values
+        self.config = SimpleNamespace(action_link_mode="none")
         self.action_masks: list[list[list[bool]]] = []
 
     def eval(self) -> "_StaticQModel":
@@ -1168,6 +1199,7 @@ class CollectionMaskAndTruncationTest(unittest.TestCase):
             self.assertEqual(
                 transition.action_mask, (True, False, True)
             )
+            self.assertEqual(len(transition.action_refs), 3)
             self.assertTrue(transition.done)
             self.assertFalse(transition.truncated)
             self.assertTrue(transition.win_mask)
@@ -1236,6 +1268,7 @@ class CollectionMaskAndTruncationTest(unittest.TestCase):
             self.assertEqual(seen_positions, [(0,)])
             transition = episode.transitions[0]
             self.assertEqual(transition.action_mask, (True, False))
+            self.assertEqual(len(transition.action_refs), 2)
             self.assertEqual(
                 transition.q_win_targets, (0.25, 0.0)
             )
@@ -1552,6 +1585,204 @@ class QLearnerTruncationAndTargetTest(unittest.TestCase):
         self.assertEqual(model.action_masks[-1], [[True, False]])
 
 
+class EntityLinkedOnlineQTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _model(self) -> EntityTransformer:
+        config = EntityTransformerConfig(
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            category_sizes=self.vocab.category_sizes,
+            action_link_mode="entity_v1",
+            action_secondary_slots=8,
+        )
+        torch.manual_seed(11)
+        model = EntityTransformer(config).eval()
+        with torch.no_grad():
+            model.action_primary_proj.weight.normal_(std=0.02)
+            model.action_secondary_proj.weight.normal_(std=0.02)
+        return model
+
+    def _learner(self) -> tuple[QLearner, EntityTransformer, EntityTransformer]:
+        model = self._model()
+        target = EntityTransformer(model.config).eval()
+        target.load_state_dict(model.state_dict())
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
+        learner = QLearner(
+            model=model,
+            target_model=target,
+            vocab=self.vocab,
+            optimizer=optimizer,
+            device=torch.device("cpu"),
+            gamma=0.99,
+            q_return_weight=0.1,
+            q_win_weight=1.0,
+            q_depth_weight=0.15,
+            positive_class_weight=1.0,
+            gradient_clip=1.0,
+            q_win_target_mode="win-td",
+        )
+        return learner, model, target
+
+    def _refs(self, count: int) -> tuple[ActionEntityRefs, ...]:
+        return tuple(
+            ActionEntityRefs(primary=0, secondary=(0,))
+            for _ in range(count)
+        )
+
+    def _transition(
+        self,
+        *,
+        done: bool = False,
+        win: bool | None = None,
+        episode_id: int = 1,
+        position: int = 0,
+    ) -> Transition:
+        refs = self._refs(2)
+        if done:
+            return Transition(
+                observation=self.tokens,
+                action_features=(self.row, self.row),
+                action_mask=(True, True),
+                action_index=0,
+                reward=1.0 if win else 0.0,
+                next_observation=None,
+                next_action_features=(),
+                next_action_mask=(),
+                next_action_refs=(),
+                done=True,
+                win_target=win,
+                win_mask=True,
+                final_ante=3 if win else 1,
+                episode_id=episode_id,
+                episode_position=position,
+                action_refs=refs,
+            )
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=0,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            next_action_refs=refs,
+            done=False,
+            win_target=win,
+            win_mask=True,
+            episode_id=episode_id,
+            episode_position=position,
+            action_refs=refs,
+        )
+
+    def test_linked_train_step_is_finite_and_uses_refs(self) -> None:
+        learner, model, _ = self._learner()
+        metrics = learner.train_step(
+            [self._transition(done=True, win=True), self._transition(done=True, win=False)],
+            win_td_targets=(1.0, 0.0),
+            win_td_mask=(True, True),
+        )
+        self.assertTrue(math.isfinite(metrics["loss"]))
+        self.assertEqual(metrics["q_win_labels"], 2.0)
+        self.assertGreater(metrics["q_win_td_error_abs_mean"], 0.0)
+        self.assertIsNotNone(model.action_primary_proj.weight.grad)
+
+    def test_linked_model_rejects_missing_transition_refs(self) -> None:
+        learner, _, _ = self._learner()
+        transition = self._transition(done=True, win=True)
+        transition = Transition(
+            observation=transition.observation,
+            action_features=transition.action_features,
+            action_mask=transition.action_mask,
+            action_index=transition.action_index,
+            reward=transition.reward,
+            next_observation=None,
+            next_action_features=(),
+            next_action_mask=(),
+            done=True,
+            win_target=True,
+            win_mask=True,
+            final_ante=3,
+        )
+        with self.assertRaises(OnlineQError):
+            learner.train_step([transition])
+
+    def test_linked_inference_requires_refs(self) -> None:
+        model = self._model()
+        refs = self._refs(2)
+        values = q_win_values(
+            model,
+            self.tokens,
+            (self.row, self.row),
+            device=torch.device("cpu"),
+            references=refs,
+        )
+        self.assertEqual(len(values), 2)
+        with self.assertRaises(OnlineQError):
+            q_win_values(
+                model,
+                self.tokens,
+                (self.row, self.row),
+                device=torch.device("cpu"),
+            )
+
+    def test_linked_episode_diagnostics_run(self) -> None:
+        model = self._model()
+        target = EntityTransformer(model.config).eval()
+        target.load_state_dict(model.state_dict())
+        transitions = [
+            self._transition(win=True, episode_id=1, position=0),
+            self._transition(done=True, win=True, episode_id=1, position=1),
+        ]
+        metrics = q_win_episode_diagnostics(
+            model,
+            target,
+            transitions,
+            device=torch.device("cpu"),
+        )
+        self.assertIn("q_win_initial_state_mean", metrics)
+        self.assertIn("q_win_terminal_win_prob", metrics)
+
+    def test_linked_five_step_bootstrap_uses_successor_refs(self) -> None:
+        model = self._model()
+        target = EntityTransformer(model.config).eval()
+        target.load_state_dict(model.state_dict())
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        episode = [
+            self._transition(win=True, episode_id=1, position=position)
+            for position in range(5)
+        ] + [self._transition(done=True, win=True, episode_id=1, position=5)]
+        replay.add(1, episode)
+        targets, mask, missing = compute_win_td_targets(
+            model,
+            target,
+            [episode[0]],
+            replay,
+            steps=5,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(missing, 0)
+        self.assertEqual(mask, (True,))
+        self.assertGreaterEqual(targets[0], 0.0)
+        self.assertLessEqual(targets[0], 1.0)
+
+    def test_link_projection_is_trainable_in_heads_scope(self) -> None:
+        model = self._model()
+        set_q_train_scope(model, "heads")
+        self.assertTrue(model.action_primary_proj.weight.requires_grad)
+        self.assertTrue(model.action_secondary_proj.weight.requires_grad)
+
+
 class ProbeSafetyGateTest(unittest.TestCase):
     def test_probe_modes_require_explicit_opt_in(self) -> None:
         parser = build_arg_parser()
@@ -1577,6 +1808,44 @@ class ProbeSafetyGateTest(unittest.TestCase):
                 ["--checkpoint", "unused.pt", "--q-win-target", "mc"]
             )
         )
+        with self.assertRaises(OnlineQError):
+            _validate_args(
+                parser.parse_args(
+                    [
+                        "--checkpoint",
+                        "unused.pt",
+                        "--action-link-mode",
+                        "entity_v1",
+                        "--offline-q-corpus",
+                        "unused",
+                    ]
+                )
+            )
+        with self.assertRaises(OnlineQError):
+            _validate_args(
+                parser.parse_args(
+                    [
+                        "--checkpoint",
+                        "unused.pt",
+                        "--action-link-mode",
+                        "entity_v1",
+                        "--q-win-target",
+                        "probe-q",
+                        "--allow-unsafe-probes",
+                    ]
+                )
+            )
+        with self.assertRaises(OnlineQError):
+            _validate_args(
+                parser.parse_args(
+                    [
+                        "--resume",
+                        "unused.pt",
+                        "--action-link-mode",
+                        "entity_v1",
+                    ]
+                )
+            )
         _validate_args(
             parser.parse_args(
                 [
@@ -1736,6 +2005,97 @@ class WinTDReplayTest(unittest.TestCase):
         self.assertEqual(mask, (False,))
         self.assertEqual(targets, (0.0,))
         self.assertEqual(missing, 1)
+
+    def test_bootstrap_batch_matches_singletons_across_state_lengths(
+        self,
+    ) -> None:
+        build = load_runs([FIXTURE])
+        vocab = EntityVocab.from_runs(build.runs)
+        observations = [
+            record.raw["observation"]
+            for record in build.runs[0].records
+        ]
+        tokens = [
+            tokenize_observation(observation, vocab)
+            for observation in observations
+        ]
+        short_index = min(range(len(tokens)), key=lambda i: len(tokens[i]))
+        long_index = max(range(len(tokens)), key=lambda i: len(tokens[i]))
+        if short_index == long_index:  # pragma: no cover - fixture invariant
+            self.skipTest("fixture observations all have the same length")
+        config = EntityTransformerConfig(
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            category_sizes=vocab.category_sizes,
+        )
+        torch.manual_seed(4)
+        online = EntityTransformer(config).eval()
+        target = EntityTransformer(config).eval()
+        target.load_state_dict(online.state_dict())
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+
+        def episode(
+            episode_id: int,
+            next_tokens,
+        ) -> list[Transition]:
+            return [
+                Transition(
+                    observation=tokens[short_index],
+                    action_features=(self.row, self.row),
+                    action_mask=(True, True),
+                    action_index=0,
+                    reward=0.0,
+                    next_observation=next_tokens,
+                    next_action_features=(self.row, self.row),
+                    next_action_mask=(True, True),
+                    done=False,
+                    episode_id=episode_id,
+                    episode_position=0,
+                ),
+                self._transition(
+                    1,
+                    done=True,
+                    win=True,
+                    episode_id=episode_id,
+                ),
+            ]
+
+        short_episode = episode(1, tokens[short_index])
+        long_episode = episode(2, tokens[long_index])
+        replay.add(1, short_episode)
+        replay.add(2, long_episode)
+        batch_targets, batch_mask, missing = compute_win_td_targets(
+            online,
+            target,
+            [short_episode[0], long_episode[0]],
+            replay,
+            steps=1,
+            device=torch.device("cpu"),
+        )
+        short_targets, short_mask, _ = compute_win_td_targets(
+            online,
+            target,
+            [short_episode[0]],
+            replay,
+            steps=1,
+            device=torch.device("cpu"),
+        )
+        long_targets, long_mask, _ = compute_win_td_targets(
+            online,
+            target,
+            [long_episode[0]],
+            replay,
+            steps=1,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(missing, 0)
+        self.assertEqual(batch_mask, (True, True))
+        self.assertTrue(short_mask[0] and long_mask[0])
+        self.assertAlmostEqual(batch_targets[0], short_targets[0], places=5)
+        self.assertAlmostEqual(batch_targets[1], long_targets[0], places=5)
 
     def test_one_step_bootstrap_matches_observed_successor(self) -> None:
         replay = EpisodeReplay(max_episodes=10, max_transitions=100)

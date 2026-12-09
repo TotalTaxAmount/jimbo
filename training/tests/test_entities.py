@@ -326,6 +326,13 @@ class EntityTokenTests(unittest.TestCase):
         self.assertEqual(padded.global_features[0], single.global_features[0])
 
         for row in range(padded.batch_size):
+            self.assertTrue(
+                all(
+                    padded.valid_mask[row][
+                        : padded.token_counts[row]
+                    ]
+                )
+            )
             for position in range(padded.token_counts[row], padded.max_tokens):
                 self.assertFalse(padded.valid_mask[row][position])
                 self.assertEqual(padded.type_ids[row][position], PAD_ID)
