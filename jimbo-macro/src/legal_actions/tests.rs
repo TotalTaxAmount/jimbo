@@ -240,6 +240,74 @@ fn pack_open_enumerates_target_combinations_and_skip() {
 }
 
 #[test]
+fn pack_open_allows_selling_non_eternal_jokers() {
+    use balatro_rs::joker::Luchador;
+    use balatro_types::joker::Stickers;
+
+    let mut game = open_pack_game(Vec::new());
+    let mut eternal = Jokers::TheJoker(TheJoker::default());
+    eternal.set_stickers(Stickers {
+        eternal: true,
+        ..Stickers::default()
+    });
+    game.jokers = vec![
+        Jokers::TheJoker(TheJoker::default()),
+        eternal,
+        Jokers::Luchador(Luchador::default()),
+    ];
+
+    let actions = legal_macro_actions(&game);
+    let sells: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            MacroAction::SellJoker(index) => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sells, vec![0, 2], "eternal Jokers cannot be sold");
+    assert_eq!(actions.last(), Some(&MacroAction::SkipPack));
+}
+
+#[test]
+fn pack_open_hides_joker_generating_contents_until_a_slot_is_free() {
+    let mut game = open_pack_game(vec![
+        PackContent::Tarot(Tarot::Judgement),
+        PackContent::Spectral(Spectral::Soul),
+        PackContent::Spectral(Spectral::Wraith),
+        PackContent::Joker(Jokers::TheJoker(TheJoker::default())),
+    ]);
+    game.jokers = (0..game.joker_slots())
+        .map(|_| Jokers::TheJoker(TheJoker::default()))
+        .collect();
+
+    let full = legal_macro_actions(&game);
+    assert!(
+        !full
+            .iter()
+            .any(|action| matches!(action, MacroAction::PickPackCard { .. })),
+        "no pack card that adds a Joker may be picked with a full lineup"
+    );
+    assert_eq!(
+        full.iter()
+            .filter(|action| matches!(action, MacroAction::SellJoker(_)))
+            .count(),
+        game.jokers.len()
+    );
+
+    game.jokers.pop();
+    let free = legal_macro_actions(&game);
+    for index in 0..4 {
+        assert!(
+            free.contains(&MacroAction::PickPackCard {
+                index,
+                targets: Vec::new(),
+            }),
+            "pack index {index} must be pickable after freeing a slot"
+        );
+    }
+}
+
+#[test]
 fn pack_open_skips_out_of_range_targets() {
     let mut game = open_pack_game(vec![PackContent::Tarot(Tarot::Star)]);
     game.available = Available::from_cards(Vec::new());

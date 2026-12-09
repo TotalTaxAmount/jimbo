@@ -8,7 +8,7 @@
 //! | `PreBlind` | `SelectBlind(next)`, `SkipBlind(next)` (Boss cannot be skipped) |
 //! | `PostBlind` | `CashOut` |
 //! | `Shop` | affordable buys, sells, usable consumables, `Reroll`, `LeaveShop` |
-//! | `PackOpen` | `PickPackCard` for each legal pick/target set, `SkipPack` |
+//! | `PackOpen` | non-eternal `SellJoker`, `PickPackCard` for each legal pick/target set, `SkipPack` |
 //! | `Blind` | non-eternal `SellJoker`, usable consumables + target sets, `ContinueBlind` |
 //! | `TarotHand`, `SpectralHand`, `End` | none (Micro/pack controller owns these) |
 //!
@@ -30,6 +30,7 @@ use balatro_rs::{
     game::Game,
     joker::Jokers,
     pack::{PackCategory, PackContent},
+    spectral::Spectral,
     stage::{Blind, Stage},
     tarot::Tarot,
 };
@@ -212,6 +213,13 @@ fn pack_actions(game: &Game) -> Vec<MacroAction> {
             actions.push(MacroAction::PickPackCard { index, targets });
         }
     }
+    // Selling is legal while a pack is open and does not depend on a
+    // replacement being available. Eternal Jokers are never sellable.
+    for (index, joker) in game.jokers.iter().enumerate() {
+        if !joker.stickers().eternal {
+            actions.push(MacroAction::SellJoker(index));
+        }
+    }
     actions.push(MacroAction::SkipPack);
     actions
 }
@@ -264,12 +272,27 @@ fn usable_consumable(index: usize, consumable: &Consumable) -> Option<MacroActio
 }
 
 fn pack_content_legal(game: &Game, content: &PackContent) -> bool {
+    !pack_content_needs_joker_slot(game, content)
+}
+
+/// Whether this pack content can add a Joker but the lineup has no free slot.
+///
+/// Direct Joker cards are gated by the effective slot count, including a
+/// Negative Joker's extra slot. Judgement, Soul, and Wraith add a Joker as
+/// their effect and otherwise silently do nothing on a full lineup.
+pub(crate) fn pack_content_needs_joker_slot(game: &Game, content: &PackContent) -> bool {
     match content {
-        PackContent::Joker(joker) => joker_slots_after(game, joker) > game.jokers.len(),
-        // Picking a pack playing card is not gated on `deck_max`; only the
-        // shop shelf purchase is.
-        PackContent::PlayingCard(_) => true,
-        PackContent::Planet(_) | PackContent::Tarot(_) | PackContent::Spectral(_) => true,
+        PackContent::Joker(joker) => joker_slots_after(game, joker) <= game.jokers.len(),
+        PackContent::Tarot(Tarot::Judgement) => game.jokers.len() >= game.joker_slots(),
+        PackContent::Spectral(Spectral::Soul | Spectral::Wraith) => {
+            game.jokers.len() >= game.joker_slots()
+        }
+        // A pack playing card is not gated on `deck_max`; only the shop shelf
+        // purchase is. Other Tarot/Spectral cards do not add a Joker.
+        PackContent::PlayingCard(_)
+        | PackContent::Planet(_)
+        | PackContent::Tarot(_)
+        | PackContent::Spectral(_) => false,
     }
 }
 

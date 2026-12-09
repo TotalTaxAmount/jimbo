@@ -2,6 +2,7 @@
 
 use balatro_rs::{
     game::Game,
+    joker::Jokers,
     shop::ShopOffer,
     stage::{Blind, Stage},
 };
@@ -92,7 +93,7 @@ impl ExecuteLive for MacroAction {
             // Inventory order is imported unchanged, so the model index is
             // the client's index. Validate it against the model first.
             Self::SellJoker(index) => {
-                require_inventory(&game.jokers, *index, "sell joker")?;
+                require_sellable_joker(&game.jokers, *index)?;
                 bot.sell_joker(*index).await
             }
             Self::SellConsumable(index) => {
@@ -191,6 +192,16 @@ fn require_inventory<T>(items: &[T], index: usize, action: &str) -> BotResult<()
             items.len()
         )))
     }
+}
+
+fn require_sellable_joker(jokers: &[Jokers], index: usize) -> BotResult<()> {
+    require_inventory(jokers, index, "sell joker")?;
+    if jokers[index].stickers().eternal {
+        return Err(bot_error_string(format!(
+            "sell joker: index {index} is Eternal and cannot be sold"
+        )));
+    }
+    Ok(())
 }
 
 fn require_stage(game: &Game, action: &str, allowed: impl Fn(&Stage) -> bool) -> BotResult<()> {

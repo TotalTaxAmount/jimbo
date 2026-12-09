@@ -502,6 +502,86 @@ fn same_category_packs_rank_by_ev_at_equal_cost() {
 }
 
 #[test]
+fn pack_action_sells_an_unusable_joker_without_a_replacement() {
+    let mut game = game_with_hand(vec![(Value::Two, Suit::Spade)]);
+    game.jokers = vec![Jokers::Dna(Dna::default())];
+    open_pack(
+        &mut game,
+        vec![PackContent::PlayingCard(Card::new(Value::Two, Suit::Spade))],
+        1,
+    );
+
+    assert_eq!(
+        pack_action(&game),
+        Some(MacroAction::SellJoker(0)),
+        "a trap Joker is sold even when the open pack has no replacement"
+    );
+}
+
+#[test]
+fn pack_action_sells_to_make_room_for_a_generated_joker() {
+    for content in [
+        PackContent::Tarot(Tarot::Judgement),
+        PackContent::Spectral(Spectral::Soul),
+    ] {
+        let mut game = game_with_hand(vec![(Value::Two, Suit::Spade)]);
+        full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
+        open_pack(&mut game, vec![content], 1);
+
+        assert_eq!(
+            pack_action(&game),
+            Some(MacroAction::SellJoker(0)),
+            "a full lineup sells a Joker before picking a generated Joker"
+        );
+
+        game.jokers.remove(0);
+        assert!(
+            matches!(
+                pack_action(&game),
+                Some(MacroAction::PickPackCard { index: 0, .. })
+            ),
+            "the generated-Joker pick is legal after the sale"
+        );
+    }
+}
+
+#[test]
+fn selling_for_pack_room_then_picking_is_legal() {
+    let mut game = game_with_hand(vec![(Value::Two, Suit::Spade)]);
+    full_jokers(&mut game, Jokers::TheJoker(TheJoker::default()));
+    open_pack(&mut game, vec![PackContent::Spectral(Spectral::Soul)], 1);
+
+    let sell = pack_action(&game).expect("sell for room");
+    assert!(matches!(sell, MacroAction::SellJoker(_)));
+    sell.execute_sim(&mut game)
+        .expect("sell is legal in a pack");
+
+    let pick = pack_action(&game).expect("pick after the sale");
+    assert!(
+        matches!(pick, MacroAction::PickPackCard { index: 0, .. }),
+        "the Soul pick must be the next action"
+    );
+    pick.execute_sim(&mut game).expect("Soul pick is legal");
+    assert_eq!(game.jokers.len(), game.joker_slots());
+}
+
+#[test]
+fn pack_action_never_sells_an_eternal_joker_to_make_room() {
+    use balatro_types::joker::Stickers;
+
+    let mut game = game_with_hand(vec![(Value::Two, Suit::Spade)]);
+    let mut eternal = Jokers::TheJoker(TheJoker::default());
+    eternal.set_stickers(Stickers {
+        eternal: true,
+        ..Stickers::default()
+    });
+    game.jokers = (0..game.joker_slots()).map(|_| eternal.clone()).collect();
+    open_pack(&mut game, vec![PackContent::Tarot(Tarot::Judgement)], 1);
+
+    assert_eq!(pack_action(&game), Some(MacroAction::SkipPack));
+}
+
+#[test]
 fn unopened_pack_score_ignores_hidden_contents() {
     let mut empty = shop_game(30);
     empty.shop.packs.push(ShopOffer::with_cost(

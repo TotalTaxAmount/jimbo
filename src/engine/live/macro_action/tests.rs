@@ -2,6 +2,7 @@ use balatro_rs::{
     config::Config,
     consumable::Consumable,
     game::Game,
+    joker::{Jokers, TheJoker},
     shop::ShopOffer,
     stage::{Blind, Stage},
     tarot::Tarot,
@@ -26,6 +27,22 @@ fn live_shop_indices_require_an_imported_offer() {
 
     let error = live_shop_index(&imported, 1, "consumable").expect_err("no second offer");
     assert!(error.to_string().contains("does not exist"));
+}
+
+#[test]
+fn live_sells_reject_out_of_range_and_eternal_jokers() {
+    use balatro_types::joker::Stickers;
+
+    let mut eternal = Jokers::TheJoker(TheJoker::default());
+    eternal.set_stickers(Stickers {
+        eternal: true,
+        ..Stickers::default()
+    });
+    let jokers = vec![Jokers::TheJoker(TheJoker::default()), eternal];
+
+    assert!(require_sellable_joker(&jokers, 0).is_ok());
+    assert!(require_sellable_joker(&jokers, 1).is_err());
+    assert!(require_sellable_joker(&jokers, 2).is_err());
 }
 
 #[test]

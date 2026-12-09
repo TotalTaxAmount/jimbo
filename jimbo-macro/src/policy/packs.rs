@@ -16,11 +16,13 @@ use super::consumables::{
 use super::evaluation::projected_coverage_adj;
 use super::jokers::{
     MIN_JOKER_SCORE, coverage_adj, has_joker, joker_fits, joker_purchase_gain,
-    joker_purchase_gain_from_baseline, joker_score, lineup_baseline,
+    joker_purchase_gain_from_baseline, joker_score, lineup_baseline, unusable_joker_index,
+    worst_non_negative_joker,
 };
 use super::shop::affordable;
 use super::suits::{is_flush_run, primary_suit};
 use crate::MacroAction;
+use crate::legal_actions::pack_content_needs_joker_slot;
 use crate::util::deck_has_room;
 
 /// Boosts that make a scaling Joker's favourite pack worth opening.
@@ -548,13 +550,39 @@ fn pack_content_choice(game: &Game, content: &PackContent) -> Option<PackChoice>
 }
 
 /// Choose a card from the open booster.
+///
+/// A Joker sale is legal by itself: it does not need a replacement in the
+/// pack. The heuristic sells a trap/dead Joker before picking anything, and
+/// otherwise sells the worst Joker only when it unlocks a Joker-generating
+/// pack card whose value exceeds the sold Joker's score.
 pub(crate) fn pack_action(game: &Game) -> Option<MacroAction> {
     let open = game.open_pack.as_ref()?;
     if open.picks_remaining == 0 {
         return Some(MacroAction::SkipPack);
     }
+
+    // Unusable Jokers are sold regardless of whether this pack has a useful
+    // replacement, matching the shop policy's treatment of trap Jokers.
+    if let Some(index) = unusable_joker_index(game) {
+        return Some(MacroAction::SellJoker(index));
+    }
+
+    if let Some((score, index, targets)) = best_pack_choice(game, &open.contents)
+        && score > 0.0
+    {
+        return Some(MacroAction::PickPackCard { index, targets });
+    }
+
+    if let Some(index) = sell_for_pack_room(game, &open.contents) {
+        return Some(MacroAction::SellJoker(index));
+    }
+
+    Some(MacroAction::SkipPack)
+}
+
+fn best_pack_choice(game: &Game, contents: &[PackContent]) -> Option<(f64, usize, Vec<usize>)> {
     let mut best: Option<(f64, usize, Vec<usize>)> = None;
-    for (index, content) in open.contents.iter().enumerate() {
+    for (index, content) in contents.iter().enumerate() {
         let Some(choice) = pack_content_choice(game, content) else {
             continue;
         };
@@ -563,10 +591,40 @@ pub(crate) fn pack_action(game: &Game) -> Option<MacroAction> {
             _ => best = Some((choice.score, index, choice.targets)),
         }
     }
-    match best {
-        Some((score, index, targets)) if score > 0.0 => {
-            Some(MacroAction::PickPackCard { index, targets })
-        }
-        _ => Some(MacroAction::SkipPack),
+    best
+}
+
+/// Sell one non-negative Joker to unlock a pack card that adds a Joker.
+///
+/// Returns `None` when no pack content is slot-blocked, when the lineup has no
+/// sellable Joker, or when the projected pack value does not exceed the sold
+/// Joker's heuristic score. The caller re-evaluates on the next step and then
+/// picks the now-legal card.
+fn sell_for_pack_room(game: &Game, contents: &[PackContent]) -> Option<usize> {
+    let blocked: Vec<&PackContent> = contents
+        .iter()
+        .filter(|content| pack_content_needs_joker_slot(game, content))
+        .collect();
+    if blocked.is_empty() {
+        return None;
     }
+
+    let (index, sold_score) = worst_non_negative_joker(game)?;
+    let mut projected = game.clone();
+    projected.money = projected
+        .money
+        .saturating_add(projected.jokers[index].sell_value());
+    projected.jokers.remove(index);
+    projected.register_jokers();
+
+    let worthwhile = blocked.iter().any(|content| {
+        let Some(raw) = pack_content_raw(&projected, content) else {
+            return false;
+        };
+        if raw <= sold_score {
+            return false;
+        }
+        pack_content_choice(&projected, content).is_some_and(|choice| choice.score > 0.0)
+    });
+    worthwhile.then_some(index)
 }
