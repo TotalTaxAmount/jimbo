@@ -14,7 +14,11 @@ from jimbo_rl.action_refs import (  # noqa: E402
     encode_action_with_refs,
     resolve_action_refs,
 )
-from jimbo_rl.entities import EntityVocab, tokenize_observation  # noqa: E402
+from jimbo_rl.entities import (  # noqa: E402
+    TOKEN_FEATURE_INDEX,
+    EntityVocab,
+    tokenize_observation,
+)
 from jimbo_rl.policy import ACTION_FEATURE_DIM  # noqa: E402
 
 
@@ -75,12 +79,13 @@ class ActionEntityRefsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.observation = _observation()
+        cls.vocab = EntityVocab()
         cls.tokens = tokenize_observation(
-            cls.observation, EntityVocab()
+            cls.observation, cls.vocab
         ).tokens
 
     def _refs(self, action) -> ActionEntityRefs:
-        return resolve_action_refs(action, self.observation)
+        return resolve_action_refs(action, self.observation, self.vocab)
 
     def _assert_token(
         self,
@@ -167,15 +172,42 @@ class ActionEntityRefsTest(unittest.TestCase):
             self.assertEqual(refs.secondary, (), action)
             self.assertEqual(refs.unresolved, 0, action)
 
+    def test_duplicate_consumables_compress_by_public_key(self) -> None:
+        observation = _observation()
+        observation["negative_consumables"] = []
+        observation["consumables"] = [
+            {"key": "c_perkeo_copy", "kind": "tarot", "index": slot}
+            for slot in range(5)
+        ]
+        vocab = EntityVocab()
+        tokens = tokenize_observation(observation, vocab).tokens
+        consumable_tokens = [
+            token for token in tokens if token.kind == "CONSUMABLE"
+        ]
+        self.assertEqual(len(consumable_tokens), 1)
+        counter_index = TOKEN_FEATURE_INDEX["state_counter_log"]
+        self.assertGreater(
+            consumable_tokens[0].features[counter_index], 0.0
+        )
+        first = resolve_action_refs(
+            {"SellConsumable": 0}, observation, vocab
+        )
+        last = resolve_action_refs(
+            {"SellConsumable": 4}, observation, vocab
+        )
+        self.assertEqual(first.primary, last.primary)
+        self.assertGreaterEqual(first.primary, 0)
+
     def test_capacity_overflow_is_reported_not_bound_nearby(self) -> None:
         observation = _observation()
         observation["hand"] = [
             {"rank": "Ace", "suit": "spade", "position": index}
-            for index in range(20)
+            for index in range(70)
         ]
         refs = resolve_action_refs(
-            {"UseConsumable": {"index": 0, "targets": [19]}},
+            {"UseConsumable": {"index": 0, "targets": [69]}},
             observation,
+            EntityVocab(),
         )
         self.assertEqual(refs.secondary, (-1,))
         self.assertGreaterEqual(refs.unresolved, 1)
@@ -185,13 +217,13 @@ class ActionEntityRefsTest(unittest.TestCase):
             {"key": f"j_{index}", "index": index}
             for index in range(30)
         ]
-        refs = resolve_action_refs({"BuyJoker": 29}, observation)
+        refs = resolve_action_refs({"BuyJoker": 29}, observation, EntityVocab())
         self.assertEqual(refs.primary, -1)
         self.assertGreaterEqual(refs.unresolved, 1)
 
     def test_encode_action_with_refs_keeps_feature_schema(self) -> None:
         features, refs = encode_action_with_refs(
-            {"SellJoker": 0}, self.observation
+            {"SellJoker": 0}, self.observation, self.vocab
         )
         self.assertEqual(len(features), ACTION_FEATURE_DIM)
         self.assertGreaterEqual(refs.primary, 0)
@@ -202,8 +234,8 @@ class ActionEntityRefsTest(unittest.TestCase):
         first["jokers"][0]["key"] = "j_hidden_a"
         second = copy.deepcopy(first)
         second["jokers"][0]["key"] = "j_hidden_b"
-        first_refs = resolve_action_refs({"SellJoker": 0}, first)
-        second_refs = resolve_action_refs({"SellJoker": 0}, second)
+        first_refs = resolve_action_refs({"SellJoker": 0}, first, EntityVocab())
+        second_refs = resolve_action_refs({"SellJoker": 0}, second, EntityVocab())
         self.assertEqual(first_refs, second_refs)
         first_token = tokenize_observation(
             first, EntityVocab()

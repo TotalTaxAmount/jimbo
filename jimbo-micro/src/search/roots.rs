@@ -59,7 +59,13 @@ impl Micro {
         };
         let base = &top[0];
         let to_clear = game.score + base.evaluation.score >= game.required_score();
-        let discard_slots = if conserve { 1 } else if to_clear { 1 } else { 3 };
+        let discard_slots = if conserve {
+            1
+        } else if to_clear {
+            1
+        } else {
+            3
+        };
 
         // Discards preserve the hand (and therefore the unused-hand bonus), so
         // give the larger kicker discards real root slots when the current
@@ -468,9 +474,7 @@ fn bias_keep_score(
         Some(CardBias::ConnectedRanks) => {
             let value = card.value as i32;
             hand.iter()
-                .filter(|other| {
-                    other.id != card.id && ((other.value as i32) - value).abs() <= 2
-                })
+                .filter(|other| other.id != card.id && ((other.value as i32) - value).abs() <= 2)
                 .count() as i32
                 * 20
         }
@@ -481,10 +485,7 @@ fn bias_keep_score(
                 * 30
         }
         Some(CardBias::Enhanced) => {
-            if card.enhancement.is_some()
-                || card.seal.is_some()
-                || card.edition != Edition::Base
-            {
+            if card.enhancement.is_some() || card.seal.is_some() || card.edition != Edition::Base {
                 100
             } else {
                 0

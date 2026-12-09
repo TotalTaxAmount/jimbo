@@ -18,6 +18,7 @@ from jimbo_rl.closed_loop import QActionScore  # noqa: E402
 from jimbo_rl.live_loop import (  # noqa: E402
     LiveLoopError,
     _resolve_binary_path,
+    _resolve_skip_min_ante,
     _validate_done,
     build_arg_parser,
     build_bridge_command,
@@ -229,6 +230,86 @@ class QSelectionTest(unittest.TestCase):
             )
         self.assertEqual(chosen, 1)
         score.assert_called_once()
+
+    def test_skip_is_masked_before_q_selection(self) -> None:
+        decision = {
+            "stage": "pre_blind",
+            "ante": 1,
+            "legal_actions": [
+                {
+                    "index": 0,
+                    "key": "select_blind:small",
+                    "action": {"SelectBlind": "Small"},
+                },
+                {
+                    "index": 1,
+                    "key": "skip_blind:small",
+                    "action": {"SkipBlind": "Small"},
+                },
+            ],
+            "legal_mask": [1, 1],
+            "observation": {},
+        }
+        scores = [
+            QActionScore(0, "select_blind:small", 0.20, 3.0),
+            QActionScore(1, "skip_blind:small", 0.90, 2.0),
+        ]
+        with mock.patch(
+            "jimbo_rl.live_loop._score_q_decision",
+            return_value=scores,
+        ):
+            masked = select_q_action(
+                object(),
+                decision,
+                device=torch.device("cpu"),
+                risk_epsilon=0.05,
+                skip_min_ante=9,
+            )
+            unmasked = select_q_action(
+                object(),
+                decision,
+                device=torch.device("cpu"),
+                risk_epsilon=0.05,
+                skip_min_ante=0,
+            )
+        self.assertEqual(masked, 0)
+        self.assertEqual(unmasked, 1)
+
+    def test_skip_fallback_keeps_skip_when_it_is_the_only_action(self) -> None:
+        decision = {
+            "stage": "pre_blind",
+            "ante": 1,
+            "legal_actions": [
+                {
+                    "index": 0,
+                    "key": "skip_blind:small",
+                    "action": {"SkipBlind": "Small"},
+                }
+            ],
+            "legal_mask": [1],
+            "observation": {},
+        }
+        scores = [QActionScore(0, "skip_blind:small", 0.90, 2.0)]
+        with mock.patch(
+            "jimbo_rl.live_loop._score_q_decision",
+            return_value=scores,
+        ):
+            chosen = select_q_action(
+                object(),
+                decision,
+                device=torch.device("cpu"),
+                risk_epsilon=0.05,
+                skip_min_ante=9,
+            )
+        self.assertEqual(chosen, 0)
+
+    def test_skip_mask_defaults_to_checkpoint_training_value(self) -> None:
+        model = mock.Mock()
+        model.checkpoint_extra = {"args": {"skip_min_ante": 9}}
+        self.assertEqual(_resolve_skip_min_ante(None, model), 9)
+        self.assertEqual(_resolve_skip_min_ante(0, model), 0)
+        model.checkpoint_extra = {}
+        self.assertEqual(_resolve_skip_min_ante(None, model), 0)
 
 
 class DriveBridgeTest(unittest.TestCase):

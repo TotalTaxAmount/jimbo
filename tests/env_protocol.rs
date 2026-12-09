@@ -326,9 +326,7 @@ fn a_probe_of_all_legal_actions_predicts_each_next_state_without_consuming_the_d
         let legal = probe["legal_actions"]
             .as_array()
             .expect("probe legal actions");
-        let mask = probe["legal_mask"]
-            .as_array()
-            .expect("probe legal mask");
+        let mask = probe["legal_mask"].as_array().expect("probe legal mask");
         assert_eq!(mask.len(), legal.len());
         assert!(mask.iter().all(|value| value == 1));
     }

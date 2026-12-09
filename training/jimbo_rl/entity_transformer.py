@@ -962,11 +962,14 @@ def load_checkpoint(
     *,
     device: torch.device | str = "cpu",
     action_link_mode: str | None = None,
+    token_schema_version: int | None = None,
 ) -> dict[str, Any]:
     """Load a checkpoint and rebuild its model/config/vocab.
 
     ``action_link_mode="entity_v1"`` explicitly migrates an unlinked checkpoint
     to the linked architecture, zero-initializing only the new link projections.
+    ``token_schema_version=2`` upgrades a legacy token layout to the larger
+    capacity caps and per-key consumable compression.
     """
 
     checkpoint = torch.load(path, map_location=device, weights_only=False)
@@ -1035,6 +1038,21 @@ def load_checkpoint(
                 "checkpoint action reference schema version does not match"
             )
     vocab = EntityVocab.from_dict(vocab_data)
+    if token_schema_version is not None:
+        if token_schema_version not in (1, 2):
+            raise ValueError(
+                f"unknown requested token schema {token_schema_version!r}"
+            )
+        if token_schema_version != vocab.token_schema_version:
+            if (
+                vocab.token_schema_version == 1
+                and token_schema_version == 2
+            ):
+                vocab = vocab.with_token_schema(2)
+            else:
+                raise ValueError(
+                    "only legacy token schema 1 -> 2 upgrade is supported"
+                )
     if tuple(config.category_sizes) != tuple(vocab.category_sizes):
         raise ValueError("checkpoint model config and vocab category sizes disagree")
 

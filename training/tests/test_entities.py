@@ -13,6 +13,7 @@ from jimbo_rl.dataset import load_runs  # noqa: E402
 from jimbo_rl.entities import (  # noqa: E402
     CATEGORY_INDEX,
     CATEGORY_NAMES,
+    LEGACY_TOKEN_CAPS,
     MAX_ENTITY_TOKENS,
     NUM_CATEGORIES,
     PAD_ID,
@@ -90,6 +91,21 @@ class EntityVocabTests(unittest.TestCase):
     def test_token_caps_are_fixed(self) -> None:
         self.assertEqual(MAX_ENTITY_TOKENS, sum(TOKEN_CAPS.values()))
         self.assertEqual(set(TOKEN_CAPS), set(TOKEN_KINDS))
+
+    def test_new_vocab_uses_current_caps_and_legacy_vocab_keeps_old(self) -> None:
+        self.assertEqual(self.vocab.token_schema_version, 2)
+        self.assertEqual(
+            dict(self.vocab.token_caps), dict(TOKEN_CAPS)
+        )
+        payload = self.vocab.to_dict()
+        payload.pop("token_caps")
+        payload.pop("token_schema_version")
+        legacy = EntityVocab.from_dict(payload)
+        self.assertEqual(legacy.token_schema_version, 1)
+        self.assertEqual(
+            dict(legacy.token_caps), dict(LEGACY_TOKEN_CAPS)
+        )
+        self.assertEqual(legacy.total_tokens, 89)
 
 
 class EntityTokenTests(unittest.TestCase):

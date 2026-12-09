@@ -194,6 +194,7 @@ class Transition:
     step: int | None = None
     stage: str | None = None
     seed: int | None = None
+    money: float | None = None
     win_target: bool | None = None
     win_mask: bool = True
     final_ante: int | None = None
@@ -219,6 +220,8 @@ class Transition:
             raise ValueError("the chosen action is masked illegal")
         if not math.isfinite(self.reward):
             raise ValueError("transition reward must be finite")
+        if self.money is not None and not math.isfinite(self.money):
+            raise ValueError("transition money must be finite")
         if self.truncated and not self.done:
             raise ValueError("a truncated transition must be done")
         if self.truncated and self.win_mask:
@@ -358,6 +361,7 @@ class _PendingTransition:
             step=self.step,
             stage=self.stage,
             seed=self.seed,
+            money=self.metrics.money,
             action_refs=self.action_refs,
             next_action_refs=next_action_refs,
             q_win_targets=self.q_win_targets,
@@ -377,6 +381,11 @@ class CollectedEpisode:
     action_refs_unresolved: int = 0
     secondary_refs_total: int = 0
     secondary_refs_unresolved: int = 0
+    final_money: float | None = None
+    money_spent: float = 0.0
+    joker_buys: int = 0
+    joker_sells: int = 0
+    same_shop_joker_roundtrips: int = 0
 
 
 @dataclass(frozen=True)
@@ -772,6 +781,11 @@ def collect_episode(
     action_refs_unresolved = 0
     secondary_refs_total = 0
     secondary_refs_unresolved = 0
+    shop_active = False
+    bought_jokers: Counter[str] = Counter()
+    joker_buys = 0
+    joker_sells = 0
+    same_shop_joker_roundtrips = 0
     reward_state = _EpisodeReward(reward_config)
 
     def record(transition: Transition) -> None:
@@ -804,6 +818,8 @@ def collect_episode(
         nonlocal pending, active_hint_index
         nonlocal action_refs_total, action_refs_unresolved
         nonlocal secondary_refs_total, secondary_refs_unresolved
+        nonlocal shop_active, joker_buys, joker_sells
+        nonlocal same_shop_joker_roundtrips
 
         legal = _legal_actions(decision)
         positions = effective_legal_positions(
@@ -815,7 +831,7 @@ def collect_episode(
         metrics = _step_metrics(observation)
         tokens = tokenize_observation(observation, vocab)
         encoded_actions = tuple(
-            encode_action_with_refs(entry, observation)
+            encode_action_with_refs(entry, observation, vocab)
             for entry in legal
         )
         rows = tuple(features for features, _refs in encoded_actions)
@@ -894,6 +910,66 @@ def collect_episode(
         action_key = legal[chosen].get("key")
         kind = _action_kind(action_key)
         action_counter[f"{metrics.stage}/{kind}"] += 1
+
+        if metrics.stage == "shop":
+            if not shop_active:
+                shop_active = True
+                bought_jokers.clear()
+        elif metrics.stage != "pack_open":
+            # Opening a pack is part of the same shop visit; returning to the
+            # shop must not reset the buy/sell round-trip tracker.
+            shop_active = False
+        if kind in ("buy_joker", "sell_joker"):
+            def _slot_index(key: Any) -> int | None:
+                if not isinstance(key, str):
+                    return None
+                parts = key.split(":")
+                if len(parts) < 2:
+                    return None
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return None
+
+            slot = _slot_index(action_key)
+            if kind == "buy_joker":
+                joker_buys += 1
+                shop = observation.get("shop")
+                offers = (
+                    shop.get("jokers")
+                    if isinstance(shop, Mapping)
+                    else None
+                )
+                if (
+                    slot is not None
+                    and isinstance(offers, Sequence)
+                    and not isinstance(offers, (str, bytes, bytearray))
+                    and 0 <= slot < len(offers)
+                    and isinstance(offers[slot], Mapping)
+                ):
+                    offer_key = offers[slot].get("key")
+                    if isinstance(offer_key, str) and offer_key:
+                        bought_jokers[offer_key] += 1
+            else:
+                joker_sells += 1
+                owned = observation.get("jokers")
+                if (
+                    slot is not None
+                    and isinstance(owned, Sequence)
+                    and not isinstance(owned, (str, bytes, bytearray))
+                    and 0 <= slot < len(owned)
+                    and isinstance(owned[slot], Mapping)
+                ):
+                    owned_joker = owned[slot]
+                    owned_key = owned_joker.get("key")
+                    hidden = bool(owned_joker.get("hidden", False))
+                    if (
+                        not hidden
+                        and isinstance(owned_key, str)
+                        and bought_jokers[owned_key] > 0
+                    ):
+                        bought_jokers[owned_key] -= 1
+                        same_shop_joker_roundtrips += 1
 
         if pending is not None:
             reward = reward_state.compute(
@@ -994,6 +1070,18 @@ def collect_episode(
         )
         for sample in hint_samples
     )
+    final_money = (
+        completed[-1].money
+        if completed and completed[-1].money is not None
+        else None
+    )
+    money_spent = sum(
+        max(0.0, previous.money - following.money)
+        for previous, following in zip(completed, completed[1:])
+        if previous.stage == "shop"
+        and previous.money is not None
+        and following.money is not None
+    )
     return CollectedEpisode(
         result=result,
         transitions=completed,
@@ -1005,6 +1093,11 @@ def collect_episode(
         action_refs_unresolved=action_refs_unresolved,
         secondary_refs_total=secondary_refs_total,
         secondary_refs_unresolved=secondary_refs_unresolved,
+        final_money=final_money,
+        money_spent=float(money_spent),
+        joker_buys=joker_buys,
+        joker_sells=joker_sells,
+        same_shop_joker_roundtrips=same_shop_joker_roundtrips,
     )
 
 
@@ -1737,10 +1830,22 @@ def make_select_action(
         observation_map = (
             observation if isinstance(observation, Mapping) else {}
         )
-        references = tuple(
-            resolve_action_refs(entry, observation_map)
-            for entry in legal
-        )
+        references = None
+        if (
+            getattr(model.config, "action_link_mode", "none")
+            != "none"
+        ):
+            model_vocab = getattr(model, "entity_vocab", None)
+            if not isinstance(model_vocab, EntityVocab):
+                raise EpisodeFailure(
+                    "linked model is missing its entity vocabulary"
+                )
+            references = tuple(
+                resolve_action_refs(
+                    entry, observation_map, model_vocab
+                )
+                for entry in legal
+            )
         values = (
             q_win_values(
                 model,
@@ -3424,10 +3529,22 @@ def evaluate_policy(
                 if isinstance(observation, Mapping)
                 else {}
             )
-            references = tuple(
-                resolve_action_refs(entry, observation_map)
-                for entry in legal
-            )
+            references = None
+            if (
+                getattr(model.config, "action_link_mode", "none")
+                != "none"
+            ):
+                model_vocab = getattr(model, "entity_vocab", None)
+                if not isinstance(model_vocab, EntityVocab):
+                    raise EpisodeFailure(
+                        "linked model is missing its entity vocabulary"
+                    )
+                references = tuple(
+                    resolve_action_refs(
+                        entry, observation_map, model_vocab
+                    )
+                    for entry in legal
+                )
             return_values = q_return_values(
                 model,
                 tokens,
@@ -3532,6 +3649,15 @@ def evaluate_policy(
 
     wins = 0
     final_antes: list[int] = []
+    final_monies: list[float] = []
+    money_spent_values: list[float] = []
+    clear_monies: list[float] = []
+    death_monies: list[float] = []
+    clear_spend: list[float] = []
+    death_spend: list[float] = []
+    joker_buys_total = 0
+    joker_sells_total = 0
+    same_shop_joker_roundtrips_total = 0
     steps: list[int] = []
     end_reasons: dict[str, int] = {}
     failures: list[dict[str, Any]] = []
@@ -3544,12 +3670,29 @@ def evaluate_policy(
             continue
         result = episode.result
         final_ante = int(result["final_ante"])
-        if result.get("win") is True:
+        won = result.get("win") is True
+        if won:
             wins += 1
         final_antes.append(final_ante)
         steps.append(int(result.get("steps", 0)))
         reason = str(result.get("end_reason", "unknown"))
         end_reasons[reason] = end_reasons.get(reason, 0) + 1
+        if episode.final_money is not None:
+            final_monies.append(float(episode.final_money))
+            if won:
+                clear_monies.append(float(episode.final_money))
+            elif reason != "step_cap":
+                death_monies.append(float(episode.final_money))
+        money_spent_values.append(float(episode.money_spent))
+        if won:
+            clear_spend.append(float(episode.money_spent))
+        elif reason != "step_cap":
+            death_spend.append(float(episode.money_spent))
+        joker_buys_total += episode.joker_buys
+        joker_sells_total += episode.joker_sells
+        same_shop_joker_roundtrips_total += (
+            episode.same_shop_joker_roundtrips
+        )
         if episode.fixture is not None:
             fixture_episodes += 1
             fixture_antes.append(final_ante)
@@ -3568,6 +3711,46 @@ def evaluate_policy(
         "losses": valid_count - wins,
         "win_rate": wins / len(seed_list) if seed_list else 0.0,
         "mean_final_ante": (sum(final_antes) / len(final_antes)) if final_antes else None,
+        "mean_final_money": (
+            sum(final_monies) / len(final_monies)
+            if final_monies
+            else None
+        ),
+        "mean_money_spent": (
+            sum(money_spent_values) / len(money_spent_values)
+            if money_spent_values
+            else None
+        ),
+        "mean_money_at_clear": (
+            sum(clear_monies) / len(clear_monies)
+            if clear_monies
+            else None
+        ),
+        "mean_money_at_death": (
+            sum(death_monies) / len(death_monies)
+            if death_monies
+            else None
+        ),
+        "mean_money_spent_clear": (
+            sum(clear_spend) / len(clear_spend)
+            if clear_spend
+            else None
+        ),
+        "mean_money_spent_death": (
+            sum(death_spend) / len(death_spend)
+            if death_spend
+            else None
+        ),
+        "joker_buys": joker_buys_total,
+        "joker_sells": joker_sells_total,
+        "same_shop_joker_roundtrips": (
+            same_shop_joker_roundtrips_total
+        ),
+        "same_shop_joker_roundtrip_rate": (
+            same_shop_joker_roundtrips_total / joker_buys_total
+            if joker_buys_total
+            else None
+        ),
         "median_final_ante": float(statistics.median(final_antes)) if final_antes else None,
         "p90_final_ante": percentile(final_antes, 90.0) if final_antes else None,
         "max_final_ante": max(final_antes) if final_antes else None,
@@ -3644,6 +3827,22 @@ def _restore_int_list(extra: Mapping[str, Any], key: str) -> list[int]:
         if isinstance(item, bool) or not isinstance(item, int):
             continue
         result.append(item)
+    return result
+
+
+def _restore_float_list(extra: Mapping[str, Any], key: str) -> list[float]:
+    value = extra.get(key)
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return []
+    result: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            continue
+        number = float(item)
+        if math.isfinite(number):
+            result.append(number)
     return result
 
 
@@ -3909,6 +4108,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "omit to use the checkpoint's mode"
         ),
     )
+    parser.add_argument(
+        "--token-schema-version",
+        choices=(1, 2),
+        type=int,
+        default=None,
+        help=(
+            "tokenizer override: 2 upgrades legacy caps and enables per-key "
+            "consumable compression; omit to use the checkpoint's schema"
+        ),
+    )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--env-bin", type=Path, default=DEFAULT_ENV_BIN)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -4118,6 +4327,11 @@ def _validate_args(args: argparse.Namespace) -> None:
             "--action-link-mode cannot override a resumed checkpoint's "
             "architecture"
         )
+    if args.token_schema_version is not None and args.resume is not None:
+        raise OnlineQError(
+            "--token-schema-version cannot override a resumed checkpoint's "
+            "tokenizer"
+        )
     if args.episodes < 0:
         raise OnlineQError("--episodes must be non-negative")
     for name in (
@@ -4249,6 +4463,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         checkpoint_path,
         device=device,
         action_link_mode=args.action_link_mode,
+        token_schema_version=args.token_schema_version,
     )
     model = loaded["model"]
     vocab = loaded["vocab"]
@@ -4482,6 +4697,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     wins = 0
     failures = 0
     final_antes: list[int] = []
+    final_monies: list[float] = []
+    money_spent_values: list[float] = []
+    clear_monies: list[float] = []
+    death_monies: list[float] = []
+    clear_spend: list[float] = []
+    death_spend: list[float] = []
+    joker_buys_total = 0
+    joker_sells_total = 0
+    same_shop_joker_roundtrips_total = 0
     fresh_wins = 0
     fixture_wins = 0
     fresh_antes: list[int] = []
@@ -4508,6 +4732,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         wins = _restore_int(resume_extra, "wins", 0)
         failures = _restore_int(resume_extra, "failures", 0)
         final_antes = _restore_int_list(resume_extra, "final_antes")
+        final_monies = _restore_float_list(resume_extra, "final_monies")
+        money_spent_values = _restore_float_list(
+            resume_extra, "money_spent_values"
+        )
+        clear_monies = _restore_float_list(resume_extra, "clear_monies")
+        death_monies = _restore_float_list(resume_extra, "death_monies")
+        clear_spend = _restore_float_list(resume_extra, "clear_spend")
+        death_spend = _restore_float_list(resume_extra, "death_spend")
+        joker_buys_total = _restore_int(
+            resume_extra, "joker_buys_total", 0
+        )
+        joker_sells_total = _restore_int(
+            resume_extra, "joker_sells_total", 0
+        )
+        same_shop_joker_roundtrips_total = _restore_int(
+            resume_extra, "same_shop_joker_roundtrips_total", 0
+        )
         fresh_wins = _restore_int(resume_extra, "fresh_wins", 0)
         fixture_wins = _restore_int(resume_extra, "fixture_wins", 0)
         fresh_antes = _restore_int_list(resume_extra, "fresh_antes")
@@ -4565,6 +4806,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "wins": wins,
                 "failures": failures,
                 "final_antes": final_antes,
+                "final_monies": final_monies,
+                "money_spent_values": money_spent_values,
+                "clear_monies": clear_monies,
+                "death_monies": death_monies,
+                "clear_spend": clear_spend,
+                "death_spend": death_spend,
+                "joker_buys_total": joker_buys_total,
+                "joker_sells_total": joker_sells_total,
+                "same_shop_joker_roundtrips_total": (
+                    same_shop_joker_roundtrips_total
+                ),
                 "fresh_wins": fresh_wins,
                 "fixture_wins": fixture_wins,
                 "fresh_antes": fresh_antes,
@@ -4589,6 +4841,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     def summary_payload() -> dict[str, Any]:
         elapsed = time.perf_counter() - session_start
         mean_ante = (sum(final_antes) / len(final_antes)) if final_antes else None
+
+        def mean(values: Sequence[float]) -> float | None:
+            return sum(values) / len(values) if values else None
+
         fresh = {
             "episodes": len(fresh_antes),
             "wins": fresh_wins,
@@ -4619,6 +4875,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "wins": wins,
             "failures": failures,
             "mean_final_ante": mean_ante,
+            "mean_final_money": mean(final_monies),
+            "mean_money_spent": mean(money_spent_values),
+            "mean_money_at_clear": mean(clear_monies),
+            "mean_money_at_death": mean(death_monies),
+            "mean_money_spent_clear": mean(clear_spend),
+            "mean_money_spent_death": mean(death_spend),
+            "joker_buys": joker_buys_total,
+            "joker_sells": joker_sells_total,
+            "same_shop_joker_roundtrips": (
+                same_shop_joker_roundtrips_total
+            ),
+            "same_shop_joker_roundtrip_rate": (
+                same_shop_joker_roundtrips_total / joker_buys_total
+                if joker_buys_total
+                else None
+            ),
             "fresh": fresh,
             "fixture": fixture,
             "replay_size": len(replay),
@@ -4632,6 +4904,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "store": str(store_path) if store_path is not None else None,
             "reward": reward_config.to_dict(),
             "model_config": _jsonable(model.config.to_dict()),
+            "token_schema_version": vocab.token_schema_version,
+            "token_caps": dict(vocab.token_caps),
             "offline": offline_metrics,
             "action_counts": counts.snapshot(),
             "eval_history": eval_history,
@@ -4817,6 +5091,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "config": _jsonable(vars(args)),
             "reward": reward_config.to_dict(),
             "model_config": _jsonable(model.config.to_dict()),
+            "token_schema_version": vocab.token_schema_version,
+            "token_caps": dict(vocab.token_caps),
             "outputs": {
                 "output_dir": str(output_dir),
                 "metrics": str(metrics_path),
@@ -4988,6 +5264,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if won:
                 wins += 1
             final_antes.append(final_ante)
+            end_reason = str(result.get("end_reason", "unknown"))
+            if episode.final_money is not None:
+                final_monies.append(float(episode.final_money))
+                if won:
+                    clear_monies.append(float(episode.final_money))
+                elif end_reason != "step_cap":
+                    death_monies.append(float(episode.final_money))
+            money_spent_values.append(float(episode.money_spent))
+            if won:
+                clear_spend.append(float(episode.money_spent))
+            elif end_reason != "step_cap":
+                death_spend.append(float(episode.money_spent))
+            joker_buys_total += episode.joker_buys
+            joker_sells_total += episode.joker_sells
+            same_shop_joker_roundtrips_total += (
+                episode.same_shop_joker_roundtrips
+            )
             start_ante = episode.start_ante
             if episode.fixture is None:
                 fresh_antes.append(final_ante)
@@ -5192,6 +5485,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "secondary_refs_unresolved": (
                     episode.secondary_refs_unresolved
                 ),
+                "final_money": episode.final_money,
+                "money_spent": episode.money_spent,
+                "joker_buys": episode.joker_buys,
+                "joker_sells": episode.joker_sells,
+                "same_shop_joker_roundtrips": (
+                    episode.same_shop_joker_roundtrips
+                ),
+                "same_shop_joker_roundtrip_rate": (
+                    episode.same_shop_joker_roundtrips
+                    / episode.joker_buys
+                    if episode.joker_buys
+                    else None
+                ),
                 "transitions_total": decisions,
                 "decisions_total": decisions,
                 "hint_samples": len(episode.hint_samples),
@@ -5330,6 +5636,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     "secondary_refs_total": episode.secondary_refs_total,
                     "secondary_refs_unresolved": (
                         episode.secondary_refs_unresolved
+                    ),
+                    "final_money": episode.final_money,
+                    "money_spent": episode.money_spent,
+                    "joker_buys": episode.joker_buys,
+                    "joker_sells": episode.joker_sells,
+                    "same_shop_joker_roundtrips": (
+                        episode.same_shop_joker_roundtrips
                     ),
                     "train_metrics": dict(latest_train_metrics),
                     "hint_metrics": dict(latest_hint_metrics),

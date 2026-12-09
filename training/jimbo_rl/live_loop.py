@@ -49,6 +49,7 @@ from .closed_loop import (
     ClosedLoopError,
     EpisodeFailure,
     _legal_actions,
+    _filter_skip_scores,
     _make_value_selector,
     _score_q_decision,
     _validate_probes,
@@ -160,6 +161,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "discounted q_return head (default: win)"
         ),
     )
+    parser.add_argument(
+        "--skip-min-ante",
+        type=int,
+        default=None,
+        help=(
+            "mask skip_blind below this ante; omit to use the checkpoint's "
+            "training value when present, otherwise 0"
+        ),
+    )
     return parser
 
 
@@ -216,11 +226,13 @@ def select_q_action(
     device: torch.device,
     risk_epsilon: float,
     q_head: str = "win",
+    skip_min_ante: int = 0,
     vocab: Any | None = None,
 ) -> int:
     """Score one decision's legal actions with the Q heads and pick one."""
 
     scores = _score_q_decision(model, decision, device, vocab=vocab)
+    scores = _filter_skip_scores(decision, scores, skip_min_ante)
     return choose_q_action(
         scores, risk_epsilon=risk_epsilon, q_head=q_head
     )
@@ -444,6 +456,34 @@ def drive_bridge(
     }
 
 
+def _resolve_skip_min_ante(
+    requested: int | None,
+    model: Any,
+) -> int:
+    """Resolve the live skip mask from CLI or checkpoint training metadata."""
+
+    if requested is not None:
+        if requested < 0:
+            raise LiveLoopError("--skip-min-ante must be non-negative")
+        return requested
+    extra = getattr(model, "checkpoint_extra", {})
+    train_args = (
+        extra.get("args") if isinstance(extra, Mapping) else None
+    )
+    value = (
+        train_args.get("skip_min_ante")
+        if isinstance(train_args, Mapping)
+        else None
+    )
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 0
+    ):
+        return value
+    return 0
+
+
 def _run(args: argparse.Namespace) -> int:
     if args.policy not in ("q", "value"):
         raise LiveLoopError("policy must be q or value")
@@ -472,16 +512,20 @@ def _run(args: argparse.Namespace) -> int:
         raise LiveLoopError(str(error)) from error
     if args.policy == "value":
         model, vocab = load_value_policy(checkpoint, device)
+        supports_probes = True
+    else:
+        model, vocab = load_q_policy(checkpoint, device)
+        supports_probes = False
+    skip_min_ante = _resolve_skip_min_ante(args.skip_min_ante, model)
+    if args.policy == "value":
         selector = _make_value_selector(
             model,
             device,
             risk_epsilon=args.risk_epsilon,
+            skip_min_ante=skip_min_ante,
             vocab=vocab,
         )
-        supports_probes = True
     else:
-        model, vocab = load_q_policy(checkpoint, device)
-
         def selector(decision: Mapping[str, Any]) -> int:
             return select_q_action(
                 model,
@@ -489,12 +533,13 @@ def _run(args: argparse.Namespace) -> int:
                 device=device,
                 risk_epsilon=args.risk_epsilon,
                 q_head=args.q_head,
+                skip_min_ante=skip_min_ante,
                 vocab=vocab,
             )
 
-        supports_probes = False
     print(
-        f"loaded {args.policy} checkpoint: {checkpoint} (device={device})",
+        f"loaded {args.policy} checkpoint: {checkpoint} "
+        f"(device={device}, skip_min_ante={skip_min_ante})",
         file=sys.stderr,
     )
 

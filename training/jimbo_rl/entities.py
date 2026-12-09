@@ -103,10 +103,12 @@ ACTION_TYPE_ID = len(TOKEN_KINDS) + 1
 CLS_TYPE_ID = len(TOKEN_KINDS) + 2
 NUM_TOKEN_TYPES = CLS_TYPE_ID + 1
 
-# Fixed token budgets. These are capacity caps, not trainable sizes. The flat
-# global features still count overflow, so dropping extra tokens does not hide
-# the fact that the board is unusually large.
-TOKEN_CAPS: dict[str, int] = {
+# Token schema 1 is the legacy layout used by existing checkpoints. Schema 2
+# adds larger capacity caps and per-key consumable compression. Capacities and
+# the order-normalisation total live on EntityVocab so old checkpoints keep
+# their original feature semantics.
+TOKEN_SCHEMA_VERSION = 2
+LEGACY_TOKEN_CAPS: dict[str, int] = {
     "GLOBAL": 1,
     "JOKER": 12,
     "CARD": 12,
@@ -116,6 +118,17 @@ TOKEN_CAPS: dict[str, int] = {
     "TAG": 8,
     "PACK": 12,
 }
+DEFAULT_TOKEN_CAPS: dict[str, int] = {
+    "GLOBAL": 1,
+    "JOKER": 16,
+    "CARD": 64,
+    "CONSUMABLE": 32,
+    "SHOP": 24,
+    "VOUCHER": 32,
+    "TAG": 8,
+    "PACK": 12,
+}
+TOKEN_CAPS: dict[str, int] = dict(DEFAULT_TOKEN_CAPS)
 MAX_ENTITY_TOKENS = sum(TOKEN_CAPS.values())
 
 # --- categorical axes -------------------------------------------------------
@@ -322,6 +335,9 @@ class EntityVocab:
     def __init__(
         self,
         categories: Mapping[str, Sequence[Any]] | None = None,
+        *,
+        token_caps: Mapping[str, int] | None = None,
+        token_schema_version: int = TOKEN_SCHEMA_VERSION,
     ) -> None:
         if categories is None:
             categories = {
@@ -330,6 +346,30 @@ class EntityVocab:
         missing = [name for name in CATEGORY_NAMES if name not in categories]
         if missing:
             raise ValueError(f"entity vocab is missing categories: {missing}")
+        if token_schema_version not in (1, 2):
+            raise ValueError(
+                f"unknown token schema version {token_schema_version!r}"
+            )
+        if token_caps is None:
+            token_caps = (
+                LEGACY_TOKEN_CAPS
+                if token_schema_version == 1
+                else DEFAULT_TOKEN_CAPS
+            )
+        caps = {
+            str(name): int(value)
+            for name, value in token_caps.items()
+        }
+        if set(caps) != set(TOKEN_KINDS):
+            raise ValueError(
+                "token caps must cover exactly the token kinds"
+            )
+        if any(value < 1 for value in caps.values()):
+            raise ValueError("token caps must be positive")
+        if caps["GLOBAL"] != 1:
+            raise ValueError("the GLOBAL token cap must be 1")
+        self._token_caps = caps
+        self._token_schema_version = int(token_schema_version)
 
         self._entries: dict[str, tuple[str, ...]] = {}
         self._lookup: dict[str, dict[str, int]] = {}
@@ -391,11 +431,33 @@ class EntityVocab:
 
         return cls.from_observations(_iter_run_observations(runs))
 
+    def with_token_schema(self, version: int) -> "EntityVocab":
+        """Return the same categories under a different token schema."""
+
+        return EntityVocab(
+            categories=self._entries,
+            token_schema_version=version,
+        )
+
     # -- serialization ----------------------------------------------------
+
+    @property
+    def token_caps(self) -> Mapping[str, int]:
+        return dict(self._token_caps)
+
+    @property
+    def token_schema_version(self) -> int:
+        return self._token_schema_version
+
+    @property
+    def total_tokens(self) -> int:
+        return sum(self._token_caps.values())
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "entity_schema_version": ENTITY_SCHEMA_VERSION,
+            "token_schema_version": self.token_schema_version,
+            "token_caps": dict(self._token_caps),
             "pad_id": PAD_ID,
             "unk_id": UNK_ID,
             "category_names": list(CATEGORY_NAMES),
@@ -424,7 +486,17 @@ class EntityVocab:
         categories = data.get("categories")
         if not isinstance(categories, Mapping):
             raise ValueError("entity vocab is missing its categories mapping")
-        vocab = cls(categories=categories)
+        token_schema_version = int(
+            data.get("token_schema_version", 1)
+        )
+        raw_caps = data.get("token_caps")
+        if raw_caps is not None and not isinstance(raw_caps, Mapping):
+            raise ValueError("entity vocab token_caps is not a mapping")
+        vocab = cls(
+            categories=categories,
+            token_caps=raw_caps,
+            token_schema_version=token_schema_version,
+        )
         sizes = tuple(data.get("category_sizes", ()))
         if sizes and tuple(int(size) for size in sizes) != vocab.category_sizes:
             raise ValueError("entity vocab category sizes are inconsistent")
@@ -466,10 +538,18 @@ class EntityVocab:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, EntityVocab):
             return NotImplemented
-        return self._entries == other._entries
+        return (
+            self._entries == other._entries
+            and self._token_caps == other._token_caps
+            and self._token_schema_version == other._token_schema_version
+        )
 
     def __repr__(self) -> str:  # pragma: no cover - debug helper
-        return f"EntityVocab(category_sizes={self.category_sizes})"
+        return (
+            "EntityVocab("
+            f"category_sizes={self.category_sizes}, "
+            f"token_schema_version={self.token_schema_version})"
+        )
 
 
 def _collect_observation(
@@ -665,10 +745,15 @@ def _feature_vector(values: Mapping[str, float] | None = None) -> tuple[float, .
     return tuple(vector)
 
 
-def _slot_features(slot: int, cap: int, order: int) -> dict[str, float]:
+def _slot_features(
+    slot: int,
+    cap: int,
+    order: int,
+    total_tokens: int,
+) -> dict[str, float]:
     return {
         "slot_norm": _norm(slot, cap),
-        "order_norm": _norm(order, MAX_ENTITY_TOKENS),
+        "order_norm": _norm(order, total_tokens),
     }
 
 
@@ -712,7 +797,7 @@ def _joker_token(vocab: EntityVocab, joker: Any, slot: int) -> EntityToken:
     )
     features = _feature_vector(
         {
-            **_slot_features(slot, TOKEN_CAPS["JOKER"], order),
+            **_slot_features(slot, vocab.token_caps["JOKER"], order, vocab.total_tokens),
             "hidden": _as_bool(hidden),
             "debuff": 0.0 if hidden else _as_bool(_get(joker, "debuff", False)),
             "cost_log": 0.0 if hidden else _log10p1(_get(joker, "cost", 0)),
@@ -774,11 +859,68 @@ def _card_token(vocab: EntityVocab, card: Any, slot: int) -> EntityToken:
     categories = _category_ids(vocab, **_card_categories(vocab, card))
     features = _feature_vector(
         {
-            **_slot_features(slot, TOKEN_CAPS["CARD"], order),
+            **_slot_features(slot, vocab.token_caps["CARD"], order, vocab.total_tokens),
             **_card_features(card),
         }
     )
     return _make_token("CARD", categories, features, slot, order)
+
+
+def consumable_groups(
+    observation: Any,
+    cap: int,
+) -> tuple[list[dict[str, Any]], dict[int, int]]:
+    """Group consumables by public key for schema-2 tokenization.
+
+    The returned group order is first-occurrence order. ``index_to_group`` maps
+    each inventory slot to a group index, or ``-1`` when the group was omitted
+    by the cap. Normal and negative copies of the same key share a group so
+    Perkeo-style duplication cannot exhaust the token budget.
+    """
+
+    normal = list(_sequence(_get(observation, "consumables", ())))
+    negative = list(_sequence(_get(observation, "negative_consumables", ())))
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
+    index_to_group: dict[int, int] = {}
+    overflow_keys: set[tuple[str, str]] = set()
+
+    for slot, consumable in enumerate(normal + negative):
+        is_negative = (
+            slot >= len(normal)
+            or bool(_get(consumable, "negative", False))
+        )
+        group_key = (
+            _key(_get(consumable, "key", "")),
+            _key(_get(consumable, "kind", "")),
+        )
+        if group_key in overflow_keys:
+            index_to_group[slot] = -1
+            continue
+        group = grouped.get(group_key)
+        if group is None:
+            if len(grouped) >= cap:
+                overflow_keys.add(group_key)
+                index_to_group[slot] = -1
+                continue
+            group = {
+                "index": len(order),
+                "consumable": consumable,
+                "slot": slot,
+                "order": _as_int(
+                    _get(consumable, "index", slot), slot
+                ),
+                "count": 0,
+                "negative_count": 0,
+            }
+            grouped[group_key] = group
+            order.append(group_key)
+        group["count"] += 1
+        if is_negative:
+            group["negative_count"] += 1
+        index_to_group[slot] = int(group["index"])
+
+    return [grouped[key] for key in order], index_to_group
 
 
 def _consumable_token(
@@ -787,25 +929,50 @@ def _consumable_token(
     slot: int,
     *,
     negative_slot: bool,
+    stack_count: int = 1,
+    negative_count: int = 0,
+    compressed: bool = False,
 ) -> EntityToken:
     order = _as_int(_get(consumable, "index", slot), slot)
-    negative = negative_slot or bool(_get(consumable, "negative", False))
+    negative = (
+        negative_slot
+        or bool(_get(consumable, "negative", False))
+        or negative_count > 0
+    )
     categories = _category_ids(
         vocab,
         consumable=_get(consumable, "key", ""),
         kind=_get(consumable, "kind", ""),
     )
-    features = _feature_vector(
-        {
-            **_slot_features(slot, TOKEN_CAPS["CONSUMABLE"], order),
-            "sell_value_log": _log10p1(_get(consumable, "sell_value", 0)),
-            "min_targets_norm": _norm(_get(consumable, "min_targets", 0), 2.0),
-            "max_targets_norm": _norm(_get(consumable, "max_targets", 0), 2.0),
-            "negative": _as_bool(negative),
-            "negative_slot": _as_bool(negative_slot),
-        }
+    features = {
+        **_slot_features(
+            slot,
+            vocab.token_caps["CONSUMABLE"],
+            order,
+            vocab.total_tokens,
+        ),
+        "sell_value_log": _log10p1(_get(consumable, "sell_value", 0)),
+        "min_targets_norm": _norm(
+            _get(consumable, "min_targets", 0), 2.0
+        ),
+        "max_targets_norm": _norm(
+            _get(consumable, "max_targets", 0), 2.0
+        ),
+        "negative": _as_bool(negative),
+        "negative_slot": _as_bool(negative_slot or negative_count > 0),
+    }
+    if compressed:
+        features["state_counter_log"] = _log10p1(stack_count)
+        features["state_aux_norm"] = _norm(
+            negative_count / max(1, stack_count), 1.0
+        )
+    return _make_token(
+        "CONSUMABLE",
+        categories,
+        _feature_vector(features),
+        slot,
+        order,
     )
-    return _make_token("CONSUMABLE", categories, features, slot, order)
 
 
 def _shop_offer_token(
@@ -824,7 +991,7 @@ def _shop_offer_token(
         "kind": kind,
     }
     feature_values: dict[str, float] = {
-        **_slot_features(slot, TOKEN_CAPS["SHOP"], order),
+        **_slot_features(slot, vocab.token_caps["SHOP"], order, vocab.total_tokens),
         "cost_log": _log10p1(_get(details, "cost", 0)),
         "sell_value_log": _log10p1(_get(details, "sell_value", 0)),
         "listed_cost_norm": _norm(_get(offer, "listed_cost", 0), 20.0),
@@ -898,7 +1065,7 @@ def _voucher_token(vocab: EntityVocab, voucher: Any, slot: int) -> EntityToken:
     categories = _category_ids(vocab, voucher=voucher)
     features = _feature_vector(
         {
-            **_slot_features(slot, TOKEN_CAPS["VOUCHER"], slot),
+            **_slot_features(slot, vocab.token_caps["VOUCHER"], slot, vocab.total_tokens),
             "owned": 1.0,
         }
     )
@@ -907,7 +1074,7 @@ def _voucher_token(vocab: EntityVocab, voucher: Any, slot: int) -> EntityToken:
 
 def _tag_token(vocab: EntityVocab, tag: Any, slot: int) -> EntityToken:
     categories = _category_ids(vocab, tag=tag)
-    features = _feature_vector(_slot_features(slot, TOKEN_CAPS["TAG"], slot))
+    features = _feature_vector(_slot_features(slot, vocab.token_caps["TAG"], slot, vocab.total_tokens))
     return _make_token("TAG", categories, features, slot, slot)
 
 
@@ -935,7 +1102,7 @@ def _pack_content_token(
 
     features = _feature_vector(
         {
-            **_slot_features(slot, TOKEN_CAPS["PACK"], order),
+            **_slot_features(slot, vocab.token_caps["PACK"], order, vocab.total_tokens),
             "min_targets_norm": _norm(_get(content, "min_targets", 0), 2.0),
             "max_targets_norm": _norm(_get(content, "max_targets", 0), 2.0),
             "picks_remaining_norm": _norm(picks_remaining, 3.0),
@@ -955,6 +1122,7 @@ def tokenize_observation(
     """Tokenize one observation into global + ordered entity tokens."""
 
     flat = tuple(float(value) for value in encode_observation(observation))
+    caps = vocab.token_caps
     deck = _get(observation, "deck", None) or DEFAULT_DECK
     stake = _get(observation, "stake", None) or DEFAULT_STAKE
     blind = _get(observation, "blind", None) or "none"
@@ -978,45 +1146,62 @@ def tokenize_observation(
     ]
 
     for slot, joker in enumerate(
-        _sequence(_get(observation, "jokers", ()))[: TOKEN_CAPS["JOKER"]]
+        _sequence(_get(observation, "jokers", ()))[: caps["JOKER"]]
     ):
         tokens.append(_joker_token(vocab, joker, slot))
 
     for slot, card in enumerate(
-        _sequence(_get(observation, "hand", ()))[: TOKEN_CAPS["CARD"]]
+        _sequence(_get(observation, "hand", ()))[: caps["CARD"]]
     ):
         tokens.append(_card_token(vocab, card, slot))
 
     normal = list(_sequence(_get(observation, "consumables", ())))
     negative = list(_sequence(_get(observation, "negative_consumables", ())))
-    consumables = (normal + negative)[: TOKEN_CAPS["CONSUMABLE"]]
-    for slot, consumable in enumerate(consumables):
-        tokens.append(
-            _consumable_token(
-                vocab,
-                consumable,
-                slot,
-                negative_slot=slot >= len(normal),
-            )
+    if vocab.token_schema_version >= 2:
+        groups, _index_map = consumable_groups(
+            observation, caps["CONSUMABLE"]
         )
+        for group in groups:
+            tokens.append(
+                _consumable_token(
+                    vocab,
+                    group["consumable"],
+                    int(group["slot"]),
+                    negative_slot=bool(group["negative_count"]),
+                    stack_count=int(group["count"]),
+                    negative_count=int(group["negative_count"]),
+                    compressed=True,
+                )
+            )
+    else:
+        consumables = (normal + negative)[: caps["CONSUMABLE"]]
+        for slot, consumable in enumerate(consumables):
+            tokens.append(
+                _consumable_token(
+                    vocab,
+                    consumable,
+                    slot,
+                    negative_slot=slot >= len(normal),
+                )
+            )
 
     shop = _mapping(_get(observation, "shop", {}))
     offer_order = 0
     shop_tokens: list[EntityToken] = []
     for category in SHOP_CATEGORIES:
         for slot, offer in enumerate(_sequence(shop.get(category, ()))):
-            if len(shop_tokens) >= TOKEN_CAPS["SHOP"]:
+            if len(shop_tokens) >= caps["SHOP"]:
                 break
             shop_tokens.append(
                 _shop_offer_token(vocab, offer, slot, offer_order, category)
             )
             offer_order += 1
-        if len(shop_tokens) >= TOKEN_CAPS["SHOP"]:
+        if len(shop_tokens) >= caps["SHOP"]:
             break
     tokens.extend(shop_tokens)
 
     vouchers = _sequence(_get(observation, "vouchers", ()))
-    for slot, voucher in enumerate(vouchers[: TOKEN_CAPS["VOUCHER"]]):
+    for slot, voucher in enumerate(vouchers[: caps["VOUCHER"]]):
         tokens.append(_voucher_token(vocab, voucher, slot))
 
     tag_values = list(_sequence(_get(observation, "tags", ())))
@@ -1024,13 +1209,13 @@ def tokenize_observation(
         value = _get(observation, field_name, "")
         if value:
             tag_values.append(value)
-    for slot, tag in enumerate(tag_values[: TOKEN_CAPS["TAG"]]):
+    for slot, tag in enumerate(tag_values[: caps["TAG"]]):
         tokens.append(_tag_token(vocab, tag, slot))
 
     open_pack = _mapping(_get(observation, "open_pack", {}))
     picks_remaining = _get(open_pack, "picks_remaining", 0)
     for slot, content in enumerate(
-        _sequence(_get(open_pack, "contents", ()))[: TOKEN_CAPS["PACK"]]
+        _sequence(_get(open_pack, "contents", ()))[: caps["PACK"]]
     ):
         tokens.append(
             _pack_content_token(vocab, content, slot, picks_remaining)

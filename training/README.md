@@ -707,6 +707,44 @@ fraction in the sampled replay batch. Probe ranking diagnostics remain
 probe-mode only. Cap wins are cap-relative; the final gate remains 100 fresh
 seeds at ante cap 8.
 
+Run-money metrics are written per episode as `final_money` and `money_spent`
+(shop purchases/rerolls/pack costs), with summary means `mean_final_money`,
+`mean_money_spent`, `mean_money_at_clear`, `mean_money_at_death`,
+`mean_money_spent_clear`, and `mean_money_spent_death`. Joker churn is logged as
+`joker_buys`, `joker_sells`, `same_shop_joker_roundtrips`, and
+`same_shop_joker_roundtrip_rate`: a round trip is a Joker bought and later sold
+during the same shop visit (pack opening stays part of that visit). Hidden
+Jokers are counted as sales but are not matched by identity.
+
+### Token schema 2: larger caps and consumable compression
+
+Token schema is checkpoint-scoped. Legacy vocabs loaded without a
+`token_schema_version` keep schema 1 and the old caps/feature normalization.
+Schema 2 uses:
+
+```text
+GLOBAL 1, JOKER 16, CARD 64, CONSUMABLE 32,
+SHOP 24, VOUCHER 32, TAG 8, PACK 12
+```
+
+Schema 2 groups consumables by public `(key, kind)` into one token with a
+stack-count feature and a negative-count fraction. This keeps Perkeo-style
+negative duplicates from exhausting the token budget while preserving the
+public item identity. Normal and negative copies share a group; inventory
+indices for `SellConsumable` / `UseConsumable` resolve to that group token.
+`slot_norm` and `order_norm` are computed from the checkpoint's own caps/total,
+so old checkpoints are behavior-compatible.
+
+To upgrade an old checkpoint's tokenizer in a new run:
+
+```text
+--token-schema-version 2
+```
+
+Upgrading changes feature normalization and enables compression, so expect a
+fine-tuning shift even though the model weights load. `--resume` cannot change
+the checkpoint's token schema.
+
 ### Entity-linked action experiment
 
 `--action-link-mode entity_v1` explicitly migrates an unlinked checkpoint: the
@@ -728,6 +766,7 @@ cd training
 python -m jimbo_rl.online_q \
   --checkpoint ../datasets/runs/online_q_cap3/best.pt \
   --action-link-mode none \
+  --token-schema-version 2 \
   --config ../datasets/m3/bench.yaml \
   --env-bin ../target/release/jimbo-env \
   --output-dir ../datasets/runs/online_q_cap3_wintd5_control \
@@ -756,6 +795,7 @@ python -m jimbo_rl.online_q \
 python -m jimbo_rl.online_q \
   --checkpoint ../datasets/runs/online_q_cap3/best.pt \
   --action-link-mode entity_v1 \
+  --token-schema-version 2 \
   --config ../datasets/m3/bench.yaml \
   --env-bin ../target/release/jimbo-env \
   --output-dir ../datasets/runs/online_q_cap3_wintd5_entitylink \
@@ -808,6 +848,12 @@ python -m jimbo_rl.live_loop \
   --checkpoint ../datasets/runs/value_rl_t5_5k/best.pt \
   --host 127.0.0.1 --port 12346 --device cuda
 ```
+
+Live selection now applies the trainer's effective skip mask to both Q and
+value policies. `--skip-min-ante N` masks `skip_blind` below ante `N`; omit it
+to use the checkpoint's training `skip_min_ante` when present, otherwise `0`.
+This prevents a model trained with `--skip-min-ante 9` from skipping live.
+The same fallback keeps the skip action when it is the only legal action.
 
 Value serving uses the bridge's speculative probe support: the bridge clones
 live states, applies each legal action, advances Micro, and returns next-state

@@ -480,6 +480,7 @@ def load_entity_model(
     for parameter in model.parameters():
         parameter.requires_grad_(False)
     model.entity_vocab = vocab
+    model.checkpoint_extra = loaded.get("extra", {})
     return model, vocab
 
 
@@ -533,6 +534,62 @@ def _sigmoid(value: float) -> float:
         return 1.0 / (1.0 + math.exp(-value))
     exponential = math.exp(value)
     return exponential / (1.0 + exponential)
+
+
+def _filter_skip_positions(
+    decision: Mapping[str, Any],
+    positions: Sequence[int],
+    skip_min_ante: int,
+) -> list[int]:
+    """Apply the trainer's pre-blind skip ban to legal positions."""
+
+    if skip_min_ante <= 0:
+        return list(positions)
+    stage = decision.get("stage")
+    ante = decision.get("ante")
+    if (
+        stage != "pre_blind"
+        or isinstance(ante, bool)
+        or not isinstance(ante, int)
+        or ante >= skip_min_ante
+    ):
+        return list(positions)
+    legal = _legal_actions(decision)
+    filtered = [
+        position
+        for position in positions
+        if 0 <= position < len(legal)
+        and not str(legal[position].get("key", "")).startswith(
+            "skip_blind"
+        )
+    ]
+    return filtered or list(positions)
+
+
+def _filter_skip_scores(
+    decision: Mapping[str, Any],
+    scores: Sequence[QActionScore],
+    skip_min_ante: int,
+) -> list[QActionScore]:
+    """Apply the trainer's pre-blind skip ban to scored actions."""
+
+    if skip_min_ante <= 0:
+        return list(scores)
+    stage = decision.get("stage")
+    ante = decision.get("ante")
+    if (
+        stage != "pre_blind"
+        or isinstance(ante, bool)
+        or not isinstance(ante, int)
+        or ante >= skip_min_ante
+    ):
+        return list(scores)
+    filtered = [
+        score
+        for score in scores
+        if not str(score.key or "").startswith("skip_blind")
+    ]
+    return filtered or list(scores)
 
 
 def _check_q_score(score: QActionScore) -> None:
@@ -753,7 +810,9 @@ def _score_q_decision(
     secondary_refs = None
     if getattr(model.config, "action_link_mode", "none") != "none":
         references = tuple(
-            resolve_action_refs(entry, observation)
+            resolve_action_refs(
+                entry, observation, resolved_vocab
+            )
             for entry in legal
         )
         primary_refs, secondary_refs = pad_action_references(
@@ -849,6 +908,7 @@ def _make_q_selector(
     *,
     risk_epsilon: float,
     q_head: str = "win",
+    skip_min_ante: int = 0,
     verbose: bool = False,
     vocab: EntityVocab | None = None,
 ) -> Callable[[Mapping[str, Any]], int]:
@@ -859,6 +919,9 @@ def _make_q_selector(
     def select_action(decision: Mapping[str, Any]) -> int:
         legal = _legal_actions(decision)
         scores = _score_q_decision(model, decision, device, vocab=vocab)
+        scores = _filter_skip_scores(
+            decision, scores, skip_min_ante
+        )
         chosen = choose_q_action(
             scores, risk_epsilon=risk_epsilon, q_head=q_head
         )
@@ -1655,6 +1718,7 @@ def _make_value_selector(
     device: torch.device,
     *,
     risk_epsilon: float,
+    skip_min_ante: int = 0,
     verbose: bool = False,
     vocab: EntityVocab | None = None,
 ) -> Callable[
@@ -1668,7 +1732,11 @@ def _make_value_selector(
         probe: Callable[[Sequence[int]], Sequence[Mapping[str, Any]]],
     ) -> int:
         legal = _legal_actions(decision)
-        positions = _legal_positions(decision, len(legal))
+        positions = _filter_skip_positions(
+            decision,
+            _legal_positions(decision, len(legal)),
+            skip_min_ante,
+        )
         probes = probe(positions)
         candidates = [
             _score_value_probe(model, entry, device, vocab=vocab)

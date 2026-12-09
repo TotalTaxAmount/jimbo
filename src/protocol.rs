@@ -49,9 +49,7 @@ pub fn parse_request(line: &str) -> Result<Request, String> {
             index,
             intent: response.intent,
         }),
-        (None, Some(indices)) if response.intent.is_none() => {
-            Ok(Request::Probe(indices))
-        }
+        (None, Some(indices)) if response.intent.is_none() => Ok(Request::Probe(indices)),
         (None, Some(_)) => Err(format!(
             "invalid action response {text:?}: intent is only valid with action_index"
         )),

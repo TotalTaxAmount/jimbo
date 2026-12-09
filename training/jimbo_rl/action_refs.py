@@ -18,7 +18,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from .entities import SHOP_CATEGORIES, TOKEN_CAPS
+from .entities import (
+    SHOP_CATEGORIES,
+    EntityVocab,
+    consumable_groups,
+)
 from .policy import (
     MAX_ACTION_TARGETS,
     _action_from_record,
@@ -96,6 +100,7 @@ class _TokenOffsets:
     hand_count: int
     consumable_start: int
     consumable_count: int
+    consumable: Mapping[int, int]
     shop: Mapping[tuple[str, int], int]
     voucher_start: int
     voucher_count: int
@@ -105,9 +110,13 @@ class _TokenOffsets:
     pack_count: int
 
 
-def _token_offsets(observation: Mapping[str, Any]) -> _TokenOffsets:
+def _token_offsets(
+    observation: Mapping[str, Any],
+    vocab: EntityVocab,
+) -> _TokenOffsets:
     """Rebuild the tokenizer's public token offsets for one observation."""
 
+    caps = vocab.token_caps
     jokers = _sequence(_get(observation, "jokers", ()))
     hand = _sequence(_get(observation, "hand", ()))
     normal_consumables = _sequence(
@@ -127,16 +136,33 @@ def _token_offsets(observation: Mapping[str, Any]) -> _TokenOffsets:
     open_pack = _mapping(_get(observation, "open_pack", {}))
     contents = _sequence(_get(open_pack, "contents", ()))
 
-    joker_count = min(len(jokers), TOKEN_CAPS["JOKER"])
-    hand_count = min(len(hand), TOKEN_CAPS["CARD"])
-    consumable_count = min(len(consumables), TOKEN_CAPS["CONSUMABLE"])
-    voucher_count = min(len(vouchers), TOKEN_CAPS["VOUCHER"])
-    tag_count = min(len(tags), TOKEN_CAPS["TAG"])
-    pack_count = min(len(contents), TOKEN_CAPS["PACK"])
+    joker_count = min(len(jokers), caps["JOKER"])
+    hand_count = min(len(hand), caps["CARD"])
+    if vocab.token_schema_version >= 2:
+        groups, index_to_group = consumable_groups(
+            observation, caps["CONSUMABLE"]
+        )
+        consumable_count = len(groups)
+        group_indices = index_to_group
+    else:
+        consumable_count = min(
+            len(consumables), caps["CONSUMABLE"]
+        )
+        group_indices = {
+            slot: slot for slot in range(consumable_count)
+        }
+    voucher_count = min(len(vouchers), caps["VOUCHER"])
+    tag_count = min(len(tags), caps["TAG"])
+    pack_count = min(len(contents), caps["PACK"])
 
     joker_start = 1
     hand_start = joker_start + joker_count
     consumable_start = hand_start + hand_count
+    consumable_map = {
+        slot: consumable_start + group
+        for slot, group in group_indices.items()
+        if group >= 0
+    }
     shop_start = consumable_start + consumable_count
     shop_map: dict[tuple[str, int], int] = {}
     offer_order = 0
@@ -144,11 +170,11 @@ def _token_offsets(observation: Mapping[str, Any]) -> _TokenOffsets:
         for slot, _offer in enumerate(
             _sequence(shop_offers.get(category, ()))
         ):
-            if offer_order >= TOKEN_CAPS["SHOP"]:
+            if offer_order >= caps["SHOP"]:
                 break
             shop_map[(category, slot)] = shop_start + offer_order
             offer_order += 1
-        if offer_order >= TOKEN_CAPS["SHOP"]:
+        if offer_order >= caps["SHOP"]:
             break
     voucher_start = shop_start + offer_order
     tag_start = voucher_start + voucher_count
@@ -160,6 +186,7 @@ def _token_offsets(observation: Mapping[str, Any]) -> _TokenOffsets:
         hand_count=hand_count,
         consumable_start=consumable_start,
         consumable_count=consumable_count,
+        consumable=consumable_map,
         shop=shop_map,
         voucher_start=voucher_start,
         voucher_count=voucher_count,
@@ -179,6 +206,7 @@ def _slot(payload: Any) -> int | None:
 def resolve_action_refs(
     record: Any,
     observation: Mapping[str, Any],
+    vocab: EntityVocab,
 ) -> ActionEntityRefs:
     """Resolve one raw action against one public observation."""
 
@@ -188,7 +216,7 @@ def resolve_action_refs(
     kind, payload_kind, payload = _parse_action(raw_action)
     if kind is None:
         return ActionEntityRefs(unresolved=1)
-    offsets = _token_offsets(observation)
+    offsets = _token_offsets(observation, vocab)
     primary = -1
     secondary: list[int] = []
     unresolved = 0
@@ -225,15 +253,21 @@ def resolve_action_refs(
         else:
             primary = offsets.shop[("packs", index)]
     elif kind == "SellConsumable":
-        if index is None or not 0 <= index < offsets.consumable_count:
+        primary = (
+            offsets.consumable.get(index, -1)
+            if index is not None
+            else -1
+        )
+        if primary < 0:
             unresolved += 1
-        else:
-            primary = offsets.consumable_start + index
     elif kind == "UseConsumable":
-        if index is None or not 0 <= index < offsets.consumable_count:
+        primary = (
+            offsets.consumable.get(index, -1)
+            if index is not None
+            else -1
+        )
+        if primary < 0:
             unresolved += 1
-        else:
-            primary = offsets.consumable_start + index
         targets = _sequence(_get(payload, "targets", ()))
         for target in targets[:MAX_ACTION_TARGETS]:
             position = _as_int(target)
@@ -290,10 +324,14 @@ def resolve_action_refs(
 def encode_action_with_refs(
     record: Any,
     observation: Mapping[str, Any],
+    vocab: EntityVocab,
 ) -> tuple[tuple[float, ...], ActionEntityRefs]:
     """Encode one action and its public entity references together."""
 
-    return encode_action(record), resolve_action_refs(record, observation)
+    return (
+        encode_action(record),
+        resolve_action_refs(record, observation, vocab),
+    )
 
 
 __all__ = [

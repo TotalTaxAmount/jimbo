@@ -863,6 +863,59 @@ emit({"type": "done", "win": False, "final_ante": 1,
       "end_reason": "step_cap", "steps": 1})
 '''
 
+_ROUNDTRIP_ENV = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 1, "policy": "external",
+      "fixture": None, "deck": "Red", "stake": "White"})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 1,
+    "observation": {
+        "stage": "shop", "ante": 1, "money": 10,
+        "jokers": [],
+        "shop": {"jokers": [{"key": "j_red_card", "index": 0}]},
+    },
+    "legal_actions": [
+        {"index": 0, "key": "buy_joker:0", "action": {"BuyJoker": 0}},
+        {"index": 1, "key": "leave_shop", "action": "LeaveShop"},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+if json.loads(sys.stdin.readline()) != {"action_index": 0}:
+    sys.exit(3)
+emit({
+    "type": "decision",
+    "step": 1,
+    "stage": "shop",
+    "ante": 1,
+    "observation": {
+        "stage": "shop", "ante": 1, "money": 6,
+        "jokers": [{"key": "j_red_card", "sell_value": 4}],
+        "shop": {"jokers": []},
+    },
+    "legal_actions": [
+        {"index": 0, "key": "sell_joker:0", "action": {"SellJoker": 0}},
+        {"index": 1, "key": "leave_shop", "action": "LeaveShop"},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+if json.loads(sys.stdin.readline()) != {"action_index": 0}:
+    sys.exit(4)
+emit({"type": "done", "win": False, "final_ante": 1,
+      "end_reason": "lose", "steps": 2})
+'''
+
 _PROBE_ENV = r'''
 import json
 import sys
@@ -1274,6 +1327,42 @@ class CollectionMaskAndTruncationTest(unittest.TestCase):
             )
             self.assertEqual(
                 transition.q_win_target_mask, (True, False)
+            )
+
+    def test_money_and_same_shop_joker_roundtrip_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            script, config = self._env(
+                Path(temporary), _ROUNDTRIP_ENV
+            )
+
+            def select_action(
+                decision, tokens, rows, positions
+            ) -> int:
+                del decision, tokens, rows, positions
+                return 0
+
+            episode = collect_episode(
+                vocab=self.vocab,
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=1,
+                max_steps=4,
+                deck="Red",
+                stake="White",
+                reward_config=RewardConfig(),
+                select_action=select_action,
+                q_win_target_mode="mc",
+                skip_min_ante=0,
+            )
+            self.assertEqual(episode.joker_buys, 1)
+            self.assertEqual(episode.joker_sells, 1)
+            self.assertEqual(episode.same_shop_joker_roundtrips, 1)
+            self.assertEqual(episode.final_money, 6.0)
+            self.assertEqual(episode.money_spent, 4.0)
+            self.assertEqual(
+                [transition.money for transition in episode.transitions],
+                [10.0, 6.0],
             )
 
     def test_step_cap_is_truncation_not_a_terminal_loss(self) -> None:

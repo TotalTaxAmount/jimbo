@@ -737,10 +737,8 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_request(
-                "{\"action_index\": 3, \"intent\": \"Clear\"}\n"
-            )
-            .expect("action with intent"),
+            parse_request("{\"action_index\": 3, \"intent\": \"Clear\"}\n")
+                .expect("action with intent"),
             Request::Action {
                 index: 3,
                 intent: Some(jimbo::engine::micro::BlindIntent::Clear),
