@@ -345,9 +345,9 @@ fn evaluate_lineup_core(
         .iter()
         .filter(|h| h.availability > 0.0)
         .map(|h| {
-            let value = if threat.boss == Some(BossBlind::Mouth) {
-                h.score * h.availability
-            } else if h.availability >= RELIABLE_AVAILABILITY {
+            let value = if threat.boss == Some(BossBlind::Mouth)
+                || h.availability >= RELIABLE_AVAILABILITY
+            {
                 h.score * h.availability
             } else {
                 fallback + (h.score - fallback).max(0.0) * h.availability

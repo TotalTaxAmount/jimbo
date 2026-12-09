@@ -3,17 +3,20 @@
 //! `jimbo-live` never starts, restores, or forces a run. It imports the
 //! currently running game, lets the Rust T5 macro/Micro teachers play by
 //! default, and can instead ask an external policy (the Python entity Q model)
-//! for one legal macro action at each non-blind decision.
+//! for one legal macro action at every macro decision, including blinds.
 //!
-//! Blind stages always stay in Rust: Macro may sell a Joker or spend an
-//! in-hand consumable once before Micro plans the blind; `ContinueBlind` and
-//! the absence of a macro action both hand the step to Micro. Non-blind stages
-//! use `Macro::run_action` for `--policy
-//! t5`, or emit the same JSON-lines decision shape as `jimbo-env` and block for
-//! `{"action_index": N}` for `--policy external`. External value policies may
-//! also ask the bridge to clone live states with `{"probe":[indices]}`; the
-//! bridge answers with the same speculative probe records used by `jimbo-env`.
-//! Q policies score the decision's existing legal actions directly.
+//! For T5, Macro may take any number of in-blind Joker/consumable sales or
+//! consumable uses before Micro plays one hand. `ContinueBlind` hands that one
+//! hand to Micro. For `--policy external`, blind decisions expose the same
+//! legal actions and the same probe protocol as non-blind decisions; a
+//! non-continue action keeps the blind open, and `ContinueBlind` runs exactly
+//! one Micro play/discard before the next decision. Non-blind stages use
+//! `Macro::run_action` for `--policy t5`, or emit the same JSON-lines decision
+//! shape as `jimbo-env` and block for `{"action_index": N}` for `--policy
+//! external`. External value policies may also ask the bridge to clone live
+//! states with `{"probe":[indices]}`; the bridge answers with the same
+//! speculative probe records used by `jimbo-env`. Q policies score the
+//! decision's existing legal actions directly.
 //!
 //! Every executed action is logged to stderr. A malformed response, an
 //! out-of-range action, an invalid Micro plan, or a Tarot/Spectral hand stage
@@ -67,7 +70,7 @@ jimbo-live [options]
   --help                      show this help
 ";
 
-/// How non-blind macro decisions are made.
+/// How macro decisions are made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Policy {
     T5,
@@ -185,16 +188,25 @@ async fn run_bridge<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
 
         match game.stage {
             Stage::Blind(_) => {
-                game = blind_step(
-                    &bot,
-                    &mut micro_context,
-                    &micro,
-                    &macros,
-                    cli.policy,
-                    &game,
-                    steps,
-                )
-                .await?;
+                game = match cli.policy {
+                    Policy::T5 => {
+                        blind_step_t5(&bot, &mut micro_context, &micro, &macros, &game, steps)
+                            .await?
+                    }
+                    Policy::External => {
+                        blind_step_external(
+                            reader,
+                            writer,
+                            &bot,
+                            &mut micro_context,
+                            &micro,
+                            &game,
+                            &cli,
+                            steps,
+                        )
+                        .await?
+                    }
+                };
             }
             Stage::PreBlind() | Stage::PostBlind() | Stage::Shop() | Stage::PackOpen() => {
                 game = macro_step(
@@ -223,19 +235,20 @@ async fn run_bridge<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
     }
 }
 
-/// One live blind step: Macro's in-blind sale/consumable, otherwise Micro's
-/// plan. `ContinueBlind` falls through to Micro.
-async fn blind_step(
+/// One live blind step for the Rust T5 teacher.
+///
+/// Macro may take any number of in-blind Joker/consumable sales or consumable
+/// uses. A non-continue action returns immediately so the bridge loop prompts
+/// T5 again; `ContinueBlind` runs exactly one Micro play/discard.
+async fn blind_step_t5(
     bot: &BalatroBot,
     micro_context: &mut MicroContext,
     micro: &Micro,
     macros: &Macro,
-    policy: Policy,
     game: &Game,
     step: usize,
 ) -> Result<Game, String> {
-    if policy == Policy::T5
-        && let Some(action) = macros.blind_action(game)
+    if let Some(action) = macros.blind_action(game)
         && !matches!(action, MacroAction::ContinueBlind)
     {
         let after = live_timeout(
@@ -247,14 +260,76 @@ async fn blind_step(
         return Ok(after);
     }
 
+    run_micro_blind(
+        bot,
+        micro_context,
+        micro,
+        macros.blind_intent(game),
+        game,
+        step,
+    )
+    .await
+}
+
+/// One live blind step for an external policy.
+///
+/// The external policy sees every legal blind macro action. A non-continue
+/// action is applied and the bridge immediately asks for another decision;
+/// `ContinueBlind` runs exactly one Micro play/discard.
+#[allow(clippy::too_many_arguments)]
+async fn blind_step_external<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    bot: &BalatroBot,
+    micro_context: &mut MicroContext,
+    micro: &Micro,
+    game: &Game,
+    cli: &Cli,
+    step: usize,
+) -> Result<Game, String> {
+    let mut legal = legal_macro_actions(game);
+    if legal.is_empty() {
+        // External policies still need a blind decision so they can hand off
+        // to Micro and attach any available metadata.
+        legal.push(MacroAction::ContinueBlind);
+    }
+    let action = external_decision(
+        reader,
+        writer,
+        micro,
+        micro_context,
+        game,
+        cli,
+        &legal,
+        step,
+    )
+    .await?;
+
+    if matches!(action, MacroAction::ContinueBlind) {
+        return run_micro_blind(bot, micro_context, micro, None, game, step).await;
+    }
+    let after = live_timeout(
+        &format!("blind action {action:?}"),
+        action.execute_live(bot, game),
+    )
+    .await?;
+    log_action(step, game, &action, &after);
+    Ok(after)
+}
+
+/// Run exactly one Micro play/discard and update the blind context.
+async fn run_micro_blind(
+    bot: &BalatroBot,
+    micro_context: &mut MicroContext,
+    micro: &Micro,
+    intent: Option<BlindIntent>,
+    game: &Game,
+    step: usize,
+) -> Result<Game, String> {
     let ante = game.ante_current.as_usize();
     let blind = game.blind.map(blind_key);
     let score_before = game.score;
     let required_score = game.required_score();
-    let intent: Option<BlindIntent> = match policy {
-        Policy::T5 => macros.blind_intent(game),
-        Policy::External => None,
-    };
     let plan = match intent {
         Some(intent) => micro.decide_with_intent_and_belief(game, None, intent),
         None => micro.decide_with_belief(game, None),
@@ -406,66 +481,17 @@ async fn macro_step<R: BufRead, W: Write>(
                     game.stage
                 ));
             }
-            let observation = MacroObservation::from_game_with_context(game, Some(micro_context));
-            let stage = observation.stage.clone();
-            let ante = observation.ante;
-            let micro_context_value = serde_json::to_value(&observation.micro_context)
-                .map_err(|error| format!("encode micro_context: {error}"))?;
-            write_json(
+            external_decision(
+                reader,
                 writer,
-                &json!({
-                    "type": "decision",
-                    "step": step,
-                    "stage": stage,
-                    "ante": ante,
-                    "observation": observation,
-                    "legal_actions": legal_action_records(&legal),
-                    "legal_mask": legal_mask(&legal),
-                    "micro_context": micro_context_value,
-                }),
-            )?;
-
-            let ante_cap = game.ante_end.as_usize().max(game.ante_current.as_usize());
-            let mut run_config = RunConfig::new(ante_cap);
-            run_config.max_steps = cli.max_steps;
-
-            let action = loop {
-                match read_request_skipping_blank(reader)? {
-                    Request::Action { index, .. } => {
-                        break legal.get(index).cloned().ok_or_else(|| {
-                            format!(
-                                "action_index {index} is out of range: {} legal action(s) at \
-                                 step {step}",
-                                legal.len()
-                            )
-                        })?;
-                    }
-                    Request::Probe(indices) => {
-                        let mut probes = Vec::with_capacity(indices.len());
-                        for index in indices {
-                            let probe_action = legal.get(index).ok_or_else(|| {
-                                format!(
-                                    "probe action index {index} is out of range: {} legal \
-                                     action(s) at step {step}",
-                                    legal.len()
-                                )
-                            })?;
-                            probes.push(probe::probe_action(
-                                game,
-                                micro_context,
-                                index,
-                                probe_action,
-                                micro,
-                                &run_config,
-                                ante_cap,
-                                step,
-                            )?);
-                        }
-                        write_json(writer, &json!({"type": "probes", "probes": probes}))?;
-                    }
-                }
-            };
-            action
+                micro,
+                micro_context,
+                game,
+                cli,
+                &legal,
+                step,
+            )
+            .await?
         }
     };
 
@@ -476,6 +502,79 @@ async fn macro_step<R: BufRead, W: Write>(
     .await?;
     log_action(step, game, &action, &after);
     Ok(after)
+}
+
+/// Emit one external-policy decision and read the chosen action or probes.
+#[allow(clippy::too_many_arguments)]
+async fn external_decision<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    micro: &Micro,
+    micro_context: &MicroContext,
+    game: &Game,
+    cli: &Cli,
+    legal: &[MacroAction],
+    step: usize,
+) -> Result<MacroAction, String> {
+    let observation = MacroObservation::from_game_with_context(game, Some(micro_context));
+    let stage = observation.stage.clone();
+    let ante = observation.ante;
+    let micro_context_value = serde_json::to_value(&observation.micro_context)
+        .map_err(|error| format!("encode micro_context: {error}"))?;
+    write_json(
+        writer,
+        &json!({
+            "type": "decision",
+            "step": step,
+            "stage": stage,
+            "ante": ante,
+            "observation": observation,
+            "legal_actions": legal_action_records(legal),
+            "legal_mask": legal_mask(legal),
+            "micro_context": micro_context_value,
+        }),
+    )?;
+
+    let ante_cap = game.ante_end.as_usize().max(game.ante_current.as_usize());
+    let mut run_config = RunConfig::new(ante_cap);
+    run_config.max_steps = cli.max_steps;
+
+    loop {
+        match read_request_skipping_blank(reader)? {
+            Request::Action { index, .. } => {
+                return legal.get(index).cloned().ok_or_else(|| {
+                    format!(
+                        "action_index {index} is out of range: {} legal action(s) at step \
+                         {step}",
+                        legal.len()
+                    )
+                });
+            }
+            Request::Probe(indices) => {
+                let mut probes = Vec::with_capacity(indices.len());
+                for index in indices {
+                    let probe_action = legal.get(index).ok_or_else(|| {
+                        format!(
+                            "probe action index {index} is out of range: {} legal action(s) \
+                             at step {step}",
+                            legal.len()
+                        )
+                    })?;
+                    probes.push(probe::probe_action(
+                        game,
+                        micro_context,
+                        index,
+                        probe_action,
+                        micro,
+                        &run_config,
+                        ante_cap,
+                        step,
+                    )?);
+                }
+                write_json(writer, &json!({"type": "probes", "probes": probes}))?;
+            }
+        }
+    }
 }
 
 async fn fetch_game(bot: &BalatroBot) -> Result<Game, String> {
@@ -679,8 +778,9 @@ fn resolve_config_path(cli: &Cli) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use balatro_rs::stage::Blind;
+    use balatro_rs::{config::Config, stage::Blind};
     use jimbo::protocol::parse_request;
+    use std::io::Cursor;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -725,6 +825,40 @@ mod tests {
         assert!(parse_cli_from(args(&["--max-steps", "-1"])).is_err());
         assert!(parse_cli_from(args(&["--host", ""])).is_err());
         assert!(parse_cli_from(args(&["--wat"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn external_blind_decision_emits_legal_actions_and_reads_continue() {
+        let mut game = Game::new(Config::new());
+        game.stage = Stage::Blind(Blind::Small);
+        let legal = vec![MacroAction::ContinueBlind];
+        let mut reader = Cursor::new(b"{\"action_index\":0}\n");
+        let mut writer = Vec::new();
+
+        let action = external_decision(
+            &mut reader,
+            &mut writer,
+            &Micro::default(),
+            &MicroContext::default(),
+            &game,
+            &Cli::default(),
+            &legal,
+            7,
+        )
+        .await
+        .expect("blind decision");
+
+        assert_eq!(action, MacroAction::ContinueBlind);
+        let lines: Vec<serde_json::Value> = String::from_utf8(writer)
+            .expect("utf8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("decision JSON"))
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["type"], "decision");
+        assert_eq!(lines[0]["stage"], "blind");
+        assert_eq!(lines[0]["step"], 7);
+        assert_eq!(lines[0]["legal_actions"][0]["key"], "continue_blind");
     }
 
     #[test]

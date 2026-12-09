@@ -14,15 +14,15 @@ use jimbo::engine::{
 };
 use serde_json::{Value as JsonValue, json};
 
-use super::blind::{advance_blind_until_macro, end_reason, terminal_end};
+use super::blind::{advance_blind_once, end_reason, terminal_end};
 
 /// Speculatively apply one legal action on a clone and encode the next macro
 /// decision or terminal state.
 ///
-/// A blind decision can contain a Joker sale, a consumable use, or
-/// `ContinueBlind`. Whatever is applied, a clone still in `Stage::Blind` is
-/// advanced through the same Micro helper the main run uses, so the probe
-/// reports the state after the in-blind macro action and a Micro step.
+/// A blind decision can contain a Joker/consumable sale, a consumable use, or
+/// `ContinueBlind`. A non-continue action leaves the next state as another
+/// blind Macro decision. `ContinueBlind` runs exactly one Micro play/discard
+/// before the next decision, matching the main loop.
 ///
 /// The clone uses the main run's current `steps` as its step-counter baseline,
 /// so a probe that reaches the harness cap reports the same `step_cap` end the
@@ -54,8 +54,13 @@ pub(crate) fn probe_action(
 
     let mut probe_steps = steps.saturating_add(1);
     let mut end = terminal_end(&simulated);
-    if end.is_none() && matches!(simulated.stage, Stage::Blind(_)) {
-        end = advance_blind_until_macro(
+    // A non-continue Macro action leaves the blind open, so the next state is
+    // another Macro decision. ContinueBlind runs exactly one Micro step.
+    if end.is_none()
+        && matches!(action, &jimbo::engine::MacroAction::ContinueBlind)
+        && matches!(simulated.stage, Stage::Blind(_))
+    {
+        end = advance_blind_once(
             &mut simulated,
             &mut context,
             micro,

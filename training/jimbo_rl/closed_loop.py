@@ -14,10 +14,11 @@ stdout line. This module drives that protocol for three policies:
   choose one action. No probe is sent; the decision already carries every legal
   action.
 
-At a blind entry the env sends a normal ``stage="blind"`` decision whose legal
-actions are Joker sales, consumable uses, and the final ``ContinueBlind``
-control. Choosing ``ContinueBlind`` hands the blind step to Micro; choosing a
-sale or consumable applies that macro action before Micro continues.
+At every blind prompt the env sends a normal ``stage="blind"`` decision whose
+legal actions are Joker/consumable sales, consumable uses, and the final
+``ContinueBlind`` control. Choosing ``ContinueBlind`` runs exactly one Micro
+play/discard and then prompts again; choosing a sale or consumable keeps the
+blind open and immediately prompts again.
 ``--policy value`` and ``--policy q`` both require an explicit ``--checkpoint``
 holding an entity-transformer model and vocabulary.
 

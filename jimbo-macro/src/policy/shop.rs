@@ -38,7 +38,7 @@ use jimbo_types::rng::fnv1a;
 /// Identifier for the hand-written macro policy that owns shop decisions.
 pub const POLICY_ID: &str = "teacher6";
 /// Human-readable policy revision for provenance/dataset manifests.
-pub const POLICY_REVISION: &str = "t6.2";
+pub const POLICY_REVISION: &str = "t6.3";
 
 /// Stable hash of the shop-policy tuning, for corpus provenance.
 pub fn policy_config_hash() -> u64 {

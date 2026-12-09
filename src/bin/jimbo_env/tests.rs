@@ -160,7 +160,7 @@ fn run_env_once(
             reader: &mut reader,
             writer: &mut output,
             steps: 0,
-            blind_macro_decided: false,
+            blind_steps: 0,
             blind_intent: None,
             micro_context: MicroContext::default(),
         };
@@ -175,14 +175,16 @@ fn run_env_once(
 }
 
 #[test]
-fn external_blind_decision_sells_a_joker_then_runs_micro() {
+fn external_blind_decision_sells_a_joker_then_reprompts_and_runs_micro() {
     let game = blind_decision_game(BossBlind::VerdantLeaf);
     let legal = jimbo::engine::macros::legal_macro_actions(&game);
     let sell_index = legal
         .iter()
         .position(|action| *action == MacroAction::SellJoker(0))
         .expect("blind decision exposes the Joker sale");
-    let input = format!("{{\"action_index\":{sell_index}}}\n");
+    // The sale leaves no real action, so the env synthesizes one ContinueBlind
+    // decision before handing the blind to Micro.
+    let input = format!("{{\"action_index\":{sell_index}}}\n{{\"action_index\":0}}\n");
 
     let (game, end, records) = run_env_once(game, Policy::External, 2, &input);
 
@@ -195,6 +197,14 @@ fn external_blind_decision_sells_a_joker_then_runs_micro() {
     let actions = decision["legal_actions"].as_array().expect("legal actions");
     assert_eq!(actions.last().expect("last")["key"], "continue_blind");
     assert_eq!(
+        records[1]["stage"], "blind",
+        "a non-continue action is followed by another blind decision"
+    );
+    assert_eq!(
+        records[1]["legal_actions"].as_array().expect("legal")[0]["key"],
+        "continue_blind"
+    );
+    assert_eq!(
         game.active_boss(),
         None,
         "the sold Joker disabled Verdant Leaf"
@@ -202,7 +212,7 @@ fn external_blind_decision_sells_a_joker_then_runs_micro() {
     assert_eq!(
         game.stage,
         Stage::PostBlind(),
-        "Micro ran after the blind macro action and cleared the blind"
+        "Micro ran after ContinueBlind and cleared the blind"
     );
     assert_eq!(end, RunEnd::StepCap, "the harness cap bounds the test run");
 }
@@ -232,7 +242,42 @@ fn external_continue_blind_falls_through_to_micro() {
 }
 
 #[test]
-fn probing_a_blind_sale_advances_through_micro() {
+fn probing_continue_blind_runs_one_micro_step() {
+    let game = blind_decision_game(BossBlind::Club);
+    let legal = jimbo::engine::macros::legal_macro_actions(&game);
+    let continue_index = legal
+        .iter()
+        .position(|action| *action == MacroAction::ContinueBlind)
+        .expect("blind decision exposes ContinueBlind");
+    let micro = Micro::default();
+    let run_config = RunConfig {
+        max_steps: 3,
+        ..RunConfig::new(1)
+    };
+
+    let probe = probe_action(
+        &game,
+        &MicroContext::default(),
+        continue_index,
+        &legal[continue_index],
+        &micro,
+        None,
+        &run_config,
+        8,
+        0,
+    )
+    .expect("probe ContinueBlind");
+
+    assert_eq!(probe["action_index"], continue_index);
+    assert_eq!(
+        probe["stage"], "post_blind",
+        "ContinueBlind runs exactly one Micro step"
+    );
+    assert_eq!(probe["done"], false);
+}
+
+#[test]
+fn probing_a_blind_sale_reports_the_next_blind_decision() {
     let game = blind_decision_game(BossBlind::VerdantLeaf);
     let legal = jimbo::engine::macros::legal_macro_actions(&game);
     let sell_index = legal
@@ -260,8 +305,8 @@ fn probing_a_blind_sale_advances_through_micro() {
 
     assert_eq!(probe["action_index"], sell_index);
     assert_eq!(
-        probe["stage"], "post_blind",
-        "the probe runs Micro after applying the blind sale"
+        probe["stage"], "blind",
+        "a non-continue blind action does not run Micro"
     );
     assert_eq!(probe["done"], false);
 }

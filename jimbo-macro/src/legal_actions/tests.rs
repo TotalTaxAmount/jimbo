@@ -355,8 +355,8 @@ fn blind_enumerates_target_tarot_uses() {
     }
     assert_eq!(
         actions.len(),
-        8,
-        "the Star's legal sets plus ContinueBlind are listed"
+        9,
+        "the Star's legal sets, SellConsumable, and ContinueBlind are listed"
     );
     assert_eq!(actions.last(), Some(&MacroAction::ContinueBlind));
 }
@@ -374,7 +374,7 @@ fn blind_enumerates_target_spectral_uses() {
             targets: vec![target]
         }));
     }
-    assert_eq!(actions.len(), 4);
+    assert_eq!(actions.len(), 5);
     assert_eq!(actions.last(), Some(&MacroAction::ContinueBlind));
 }
 
@@ -386,6 +386,7 @@ fn blind_enumerates_a_no_target_tarot() {
     assert_eq!(
         legal_macro_actions(&game),
         vec![
+            MacroAction::SellConsumable(0),
             MacroAction::UseConsumable {
                 index: 0,
                 targets: Vec::new()
@@ -409,22 +410,27 @@ fn blind_target_lists_are_legal_and_duplicate_free() {
     assert!(!actions.is_empty());
     assert_eq!(actions.last(), Some(&MacroAction::ContinueBlind));
     for action in &actions[..actions.len() - 1] {
-        let MacroAction::UseConsumable { index, targets } = action else {
-            panic!(
-                "blind action list must only contain consumable uses before Continue: {action:?}"
-            );
-        };
-        assert!(*index < game.consumables.len());
-        let consumable = game.consumables[*index];
-        let (min, max) = consumable_target_range(&consumable);
-        assert!(targets.len() >= min && targets.len() <= max);
-        let unique: std::collections::HashSet<_> = targets.iter().copied().collect();
-        assert_eq!(
-            unique.len(),
-            targets.len(),
-            "duplicate target in {targets:?}"
-        );
-        assert!(targets.iter().all(|target| *target < hand_len));
+        match action {
+            MacroAction::SellConsumable(index) => {
+                assert!(*index < game.consumables.len());
+            }
+            MacroAction::UseConsumable { index, targets } => {
+                assert!(*index < game.consumables.len());
+                let consumable = game.consumables[*index];
+                let (min, max) = consumable_target_range(&consumable);
+                assert!(targets.len() >= min && targets.len() <= max);
+                let unique: std::collections::HashSet<_> = targets.iter().copied().collect();
+                assert_eq!(
+                    unique.len(),
+                    targets.len(),
+                    "duplicate target in {targets:?}"
+                );
+                assert!(targets.iter().all(|target| *target < hand_len));
+            }
+            other => {
+                panic!("blind action list must only contain sells/uses before Continue: {other:?}")
+            }
+        }
     }
 
     // Death needs two distinct targets and Star can take up to three.
@@ -571,16 +577,17 @@ fn blind_sells_are_non_eternal_stable_and_come_before_continue() {
 
     let actions = legal_macro_actions(&game);
     assert_eq!(
-        &actions[..3],
+        &actions[..4],
         &[
             MacroAction::SellJoker(0),
             MacroAction::SellJoker(2),
+            MacroAction::SellConsumable(0),
             MacroAction::UseConsumable {
                 index: 0,
                 targets: Vec::new(),
             },
         ],
-        "sell indices ascend and skip the eternal Joker"
+        "sells ascend and skip the eternal Joker"
     );
     assert_eq!(actions.last(), Some(&MacroAction::ContinueBlind));
     assert_eq!(
@@ -609,6 +616,19 @@ fn verdant_leaf_blind_exposes_only_non_eternal_sells_and_continue() {
         legal_macro_actions(&game),
         vec![MacroAction::SellJoker(0), MacroAction::ContinueBlind]
     );
+}
+
+#[test]
+fn blind_actions_include_consumable_sales() {
+    let mut game = blind_game();
+    game.consumables = vec![
+        Consumable::Planet(balatro_rs::planet::Planets::Mars),
+        Consumable::Tarot(Tarot::Hermit),
+    ];
+    let actions = legal_macro_actions(&game);
+    assert!(actions.contains(&MacroAction::SellConsumable(0)));
+    assert!(actions.contains(&MacroAction::SellConsumable(1)));
+    assert_eq!(actions.last(), Some(&MacroAction::ContinueBlind));
 }
 
 #[test]

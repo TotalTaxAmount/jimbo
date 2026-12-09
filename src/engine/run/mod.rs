@@ -13,8 +13,9 @@
 //!
 //! For RL data collection, [`Exploration`] adds deterministic epsilon-greedy
 //! sampling over [`legal_macro_actions`]; it never samples on a Blind stage.
-//! There, [`Macro::blind_action`] may first take one non-state-driven macro
-//! action (a Joker sale or consumable use), and Micro then owns hand decisions.
+//! There, [`Macro::blind_action`] may take any number of non-state-driven macro
+//! actions (Joker/consumable sales and consumable uses) between Micro hand
+//! decisions, and Micro owns every play/discard.
 
 use std::{
     fmt,
@@ -481,7 +482,8 @@ pub fn play_run(
 /// from the current legal macro actions with that probability and otherwise
 /// uses `macros`. The per-step RNG is derived from the exploration seed, run id,
 /// and step, so the same inputs reproduce the same action sequence. Blind
-/// stages are always left to `apply_blind_step` (Micro).
+/// stages ask Macro for any number of in-blind actions, then call
+/// `apply_blind_step` once per Micro play/discard.
 ///
 /// The blind callback receives Macro's optional [`BlindIntent`] for the step
 /// and may return a [`MicroSummary`] for the blind-step record; return `None`

@@ -331,24 +331,17 @@ fn a_probe_of_all_legal_actions_predicts_each_next_state_without_consuming_the_d
         assert!(mask.iter().all(|value| value == 1));
     }
 
-    // SelectBlind enters the blind; the probe must run the same Micro loop and
-    // stop at the next macro stage with its Micro context.
+    // SelectBlind enters the blind. A non-continue probe does not run Micro;
+    // the next state is the blind's first Macro decision.
     let select = &list[0];
     assert_eq!(select["done"], false);
-    assert_eq!(select["stage"], "post_blind");
-    assert_eq!(select["observation"]["stage"], "post_blind");
+    assert_eq!(select["stage"], "blind");
+    assert_eq!(select["observation"]["stage"], "blind");
     assert_eq!(
         select["observation"]["micro_context"], select["micro_context"],
         "the top-level copy mirrors the observation context"
     );
-    assert_eq!(
-        select["observation"]["micro_context"]["last_blind"]["blind"],
-        "small"
-    );
-    assert_eq!(
-        select["observation"]["micro_context"]["last_blind"]["cleared"],
-        true
-    );
+    assert!(select["observation"]["micro_context"]["last_blind"].is_null());
     assert!(select["win"].is_null());
     assert!(select["final_ante"].is_null());
     assert!(select["end_reason"].is_null());
@@ -371,62 +364,6 @@ fn a_probe_of_all_legal_actions_predicts_each_next_state_without_consuming_the_d
     );
     assert!(decisions[1]["step"].as_u64().expect("step") > 0);
     assert!(done(&messages)["steps"].as_u64().expect("steps") > 0);
-
-    fs::remove_dir_all(dir).ok();
-}
-
-#[test]
-fn a_probe_that_ends_the_run_reports_terminal_fields() {
-    let dir = temp_dir("probe-terminal");
-    let config = tiny_config(&dir);
-    let config = config.to_str().expect("path");
-
-    // Action 0 selects the next blind at every PreBlind decision. With these
-    // seeds and the tiny Micro config, that speculation reaches the final
-    // blind and terminates inside the probe: seed 1 wins, seed 2 loses.
-    for (seed, win, reason) in [("1", true, "win"), ("2", false, "lose")] {
-        let input = probe_zero_then_action_input(60);
-        let output = run_env(
-            &[
-                "--seed",
-                seed,
-                "--ante-cap",
-                "1",
-                "--config",
-                config,
-                "--policy",
-                "external",
-                "--max-steps",
-                "100",
-            ],
-            Some(&input),
-        );
-        assert!(
-            output.status.success(),
-            "seed {seed} stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let messages = messages(&output);
-        let terminal: Vec<&Value> = probes(&messages)
-            .into_iter()
-            .filter(|probe| probe["done"] == true)
-            .collect();
-        assert!(
-            !terminal.is_empty(),
-            "seed {seed} should produce at least one terminal probe"
-        );
-        for probe in terminal {
-            assert_eq!(probe["action_index"], 0);
-            assert_eq!(probe["stage"], "end");
-            assert_eq!(probe["win"], win);
-            assert_eq!(probe["final_ante"], 1);
-            assert_eq!(probe["end_reason"], reason);
-            assert!(probe["observation"].is_null());
-            assert!(probe["micro_context"].is_null());
-            assert!(probe["legal_actions"].as_array().unwrap().is_empty());
-        }
-    }
 
     fs::remove_dir_all(dir).ok();
 }
@@ -667,22 +604,21 @@ fn blind_without_macro_actions_goes_straight_to_micro() {
         .copied()
         .filter(|message| message["stage"] == "blind")
         .collect();
-    assert_eq!(
-        blind_decisions.len(),
-        1,
-        "a blind with no sell/use still offers one ContinueBlind decision"
-    );
-    let legal = blind_decisions[0]["legal_actions"]
-        .as_array()
-        .expect("legal actions");
-    assert_eq!(legal.len(), 1);
-    assert_eq!(legal[0]["key"], "continue_blind");
-    assert_eq!(blind_decisions[0]["step"], 0);
-    assert!(decisions.len() > 1, "Micro should advance past the blind");
-    assert_eq!(decisions[1]["stage"], "post_blind");
     assert!(
-        decisions[1]["step"].as_u64().unwrap_or(0) > 0,
-        "Micro owns the blind after ContinueBlind"
+        blind_decisions.len() > 1,
+        "the external policy is re-prompted before every Micro hand"
+    );
+    for decision in &blind_decisions {
+        let legal = decision["legal_actions"].as_array().expect("legal actions");
+        assert_eq!(legal.len(), 1, "a crowded blind only exposes ContinueBlind");
+        assert_eq!(legal[0]["key"], "continue_blind");
+    }
+    assert_eq!(blind_decisions[0]["step"], 0);
+    assert!(
+        decisions
+            .iter()
+            .any(|decision| decision["stage"] == "post_blind"),
+        "Micro clears the blind after the prompt sequence"
     );
     let done = done(&messages);
     assert_eq!(done["end_reason"], "step_cap");

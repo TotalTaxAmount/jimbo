@@ -1,8 +1,9 @@
 //! Speculative value probes for the live bridge.
 //!
-//! A probe clones the imported live game, applies one legal macro action on the
-//! clone, then advances Micro through the blind exactly as the live loop would.
-//! Nothing here touches the live client.
+//! A probe clones the imported live game and applies one legal macro action.
+//! A non-continue blind action leaves the clone at the next Macro decision;
+//! `ContinueBlind` advances exactly one Micro play/discard, matching the live
+//! loop. Nothing here touches the live client.
 
 use balatro_rs::{
     game::Game,
@@ -35,8 +36,13 @@ pub(crate) fn probe_action(
 
     let mut probe_steps = steps.saturating_add(1);
     let mut end = terminal_end(&simulated);
-    if end.is_none() && matches!(simulated.stage, Stage::Blind(_)) {
-        end = advance_blind_until_macro(
+    // A non-continue action leaves the next state as another blind Macro
+    // decision. ContinueBlind runs exactly one Micro play/discard.
+    if end.is_none()
+        && matches!(action, jimbo::engine::MacroAction::ContinueBlind)
+        && matches!(simulated.stage, Stage::Blind(_))
+    {
+        end = advance_blind_once(
             &mut simulated,
             &mut context,
             micro,
@@ -101,7 +107,7 @@ pub(crate) fn probe_action(
     })
 }
 
-fn advance_blind_until_macro(
+fn advance_blind_once(
     game: &mut Game,
     micro_context: &mut MicroContext,
     micro: &Micro,
@@ -109,38 +115,29 @@ fn advance_blind_until_macro(
     ante_cap: usize,
     steps: &mut usize,
 ) -> Result<Option<RunEnd>, String> {
-    let mut blind_steps = 0usize;
-    loop {
-        if let Some(end) = terminal_end(game) {
-            micro_context.current_blind = None;
-            return Ok(Some(end));
-        }
-        if !matches!(game.stage, Stage::Blind(_)) {
-            micro_context.current_blind = None;
-            return Ok(None);
-        }
-        if *steps >= run_config.max_steps {
-            return Ok(Some(RunEnd::StepCap));
-        }
-
-        blind_steps += 1;
-        if blind_steps > run_config.max_blind_steps {
-            return Err(format!(
-                "blind {:?} did not terminate within {} decisions",
-                game.blind, run_config.max_blind_steps
-            ));
-        }
-        blind_step(game, micro_context, micro, *steps)?;
-        *steps += 1;
-
-        if game.ante_current.as_usize() > ante_cap {
-            return Ok(Some(if matches!(game.stage, Stage::End(End::Win)) {
-                RunEnd::Win
-            } else {
-                RunEnd::Lose
-            }));
-        }
+    if let Some(end) = terminal_end(game) {
+        micro_context.current_blind = None;
+        return Ok(Some(end));
     }
+    if !matches!(game.stage, Stage::Blind(_)) {
+        micro_context.current_blind = None;
+        return Ok(None);
+    }
+    if *steps >= run_config.max_steps {
+        return Ok(Some(RunEnd::StepCap));
+    }
+
+    blind_step(game, micro_context, micro, *steps)?;
+    *steps += 1;
+
+    if game.ante_current.as_usize() > ante_cap {
+        return Ok(Some(if matches!(game.stage, Stage::End(End::Win)) {
+            RunEnd::Win
+        } else {
+            RunEnd::Lose
+        }));
+    }
+    Ok(None)
 }
 
 fn blind_step(
@@ -251,7 +248,41 @@ mod tests {
     }
 
     #[test]
-    fn probing_a_blind_sale_advances_through_micro() {
+    fn probing_continue_blind_runs_one_micro_step() {
+        let game = blind_decision_game(BossBlind::Club);
+        let legal = legal_macro_actions(&game);
+        let continue_index = legal
+            .iter()
+            .position(|action| *action == MacroAction::ContinueBlind)
+            .expect("blind decision exposes ContinueBlind");
+        let micro = Micro::default();
+        let run_config = RunConfig {
+            max_steps: 3,
+            ..RunConfig::new(1)
+        };
+
+        let probe = probe_action(
+            &game,
+            &MicroContext::default(),
+            continue_index,
+            &legal[continue_index],
+            &micro,
+            &run_config,
+            8,
+            0,
+        )
+        .expect("probe ContinueBlind");
+
+        assert_eq!(probe["action_index"], continue_index);
+        assert_eq!(
+            probe["stage"], "post_blind",
+            "ContinueBlind runs exactly one Micro step"
+        );
+        assert_eq!(probe["done"], false);
+    }
+
+    #[test]
+    fn probing_a_blind_sale_reports_the_next_blind_decision() {
         let game = blind_decision_game(BossBlind::VerdantLeaf);
         let legal = legal_macro_actions(&game);
         let sell_index = legal
@@ -277,7 +308,10 @@ mod tests {
         .expect("probe the blind sale");
 
         assert_eq!(probe["action_index"], sell_index);
-        assert_eq!(probe["stage"], "post_blind");
+        assert_eq!(
+            probe["stage"], "blind",
+            "a non-continue blind action does not run Micro"
+        );
         assert_eq!(probe["done"], false);
     }
 }

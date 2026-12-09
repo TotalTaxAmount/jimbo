@@ -369,12 +369,12 @@ next section.
 
 ## Closed-loop evaluation
 
-`jimbo-env` owns a full run and prints one compact JSON object per line. At a
-blind entry it sends a normal `stage="blind"` decision with Joker-sale,
-consumable-use, and final `ContinueBlind` legal actions; the Python evaluator
-chooses one. `ContinueBlind` hands the blind step to Micro, while a sale or
-consumable use is applied before Micro continues. Build the binary once from the
-repository root:
+`jimbo-env` owns a full run and prints one compact JSON object per line. At every
+blind prompt it sends a normal `stage="blind"` decision with Joker/consumable
+sales, consumable uses, and final `ContinueBlind` legal actions; the Python
+evaluator chooses one. `ContinueBlind` runs exactly one Micro play/discard and
+then prompts again; a sale or consumable use keeps the blind open and prompts
+again immediately. Build the binary once from the repository root:
 
 ```sh
 cargo build --release --bin jimbo-env
@@ -556,8 +556,9 @@ HighRank). A low-weight `q_hint_clear` auxiliary is trained on whether the
 blind cleared, so hints get a dense signal before the first full-run wins.
 Selection uses `p_win + hint_clear_weight * p_clear`. External `jimbo-env` runs
 never read the teacher `blind_intent`; Micro applies only the learned hint and
-falls back to Clear when it is invalid. Hints are currently re-evaluated at
-blind/macro boundaries; per-Micro refresh is a later option.
+falls back to Clear when it is invalid. Hints are re-evaluated at every blind
+prompt, including after each Micro hand/discard when the policy chooses
+`ContinueBlind`.
 
 The shaped reward is:
 
@@ -890,9 +891,10 @@ diagnostic addition.
 ## Live serving
 
 `jimbo_rl.live_loop` serves a Q or value checkpoint against a live
-BalatroBot game. It spawns `jimbo-live --policy external`, answers each
-non-blind macro decision, and never starts or restores a run. Blind stages stay
-in Rust Micro.
+BalatroBot game. It spawns `jimbo-live --policy external`, answers every macro
+decision including blind decisions, and never starts or restores a run.
+`ContinueBlind` lets Rust Micro play one hand/discard before the next prompt;
+sales and consumable uses keep the blind open.
 
 ```sh
 cd training
@@ -962,8 +964,9 @@ live-serving paths.
   carry the game-relative `won_game` and its `ante_cap`. A `blind` step may
   carry non-empty `legal_actions` containing `SellJoker`, `SellConsumable`,
   `UseConsumable`, and/or the final `ContinueBlind` control. `ContinueBlind`
-  hands the blind to Micro; a sale or consumable use is a macro action before
-  Micro acts. Other blind macro actions are rejected. Observation v2 records
+  runs exactly one Micro play/discard; a sale or consumable use keeps the blind
+  open and prompts Macro again. Other blind macro actions are rejected.
+  Observation v2 records
   have no `micro_context`/setup fields, so their `micro` feature block is zero
   and they default to a Red/White setup.
 - Depth targets cover terminal antes 1..38, so early losses keep their exact

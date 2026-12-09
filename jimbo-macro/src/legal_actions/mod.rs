@@ -157,11 +157,12 @@ fn shop_actions(game: &Game) -> Vec<MacroAction> {
     actions
 }
 
-/// In-blind macro actions: Joker sales, in-hand consumable uses, and the
-/// control action that hands the blind to Micro.
+/// In-blind macro actions: Joker and consumable sales, in-hand consumable
+/// uses, and the control action that hands the blind to Micro.
 ///
-/// Sell indices ascend first, then consumable target sets in inventory order.
-/// `ContinueBlind` is last so it remains the stable "no state change" choice.
+/// Joker sell indices ascend, then consumable sell indices ascend, then
+/// consumable target sets in inventory order. `ContinueBlind` is last so it
+/// remains the stable "no state change" choice.
 /// A list with no sell and no usable consumable is empty; `ContinueBlind` is
 /// only listed when Macro has at least one real alternative.
 ///
@@ -176,6 +177,9 @@ fn blind_actions(game: &Game) -> Vec<MacroAction> {
         if !joker.stickers().eternal {
             actions.push(MacroAction::SellJoker(index));
         }
+    }
+    for index in 0..game.consumables.len() {
+        actions.push(MacroAction::SellConsumable(index));
     }
     for (index, consumable) in game.consumables.iter().enumerate() {
         if !matches!(

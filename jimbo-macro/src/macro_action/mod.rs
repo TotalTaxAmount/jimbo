@@ -92,7 +92,7 @@ pub enum MacroAction {
     CashOut,
 
     // --- in-blind controls -------------------------------------------------
-    /// Leave the blind to Micro after Macro has had its one in-blind decision.
+    /// Leave the blind to Micro after Macro has finished its in-blind actions.
     ContinueBlind,
 }
 

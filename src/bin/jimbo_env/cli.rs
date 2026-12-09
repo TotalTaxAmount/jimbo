@@ -37,7 +37,7 @@ jimbo-env [options]
   --help                     show this help
 ";
 
-/// How non-blind macro decisions are made.
+/// How macro decisions are made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Policy {
     Heuristic,

@@ -66,14 +66,16 @@ impl Macro {
         policy::shop_action(game)
     }
 
-    /// The single in-blind action Macro owns before Micro plans a hand.
+    /// One in-blind action Macro wants before Micro plans a hand.
     ///
-    /// This is where sales that require macro judgment happen: the cheapest
-    /// non-eternal Joker sale against Verdant Leaf, a Luchador sale that
-    /// disables the active Boss Blind, or a positive-value consumable use.
-    /// `None` means the stage is not a blind. Inside a blind with nothing to
-    /// do, the method returns [`MacroAction::ContinueBlind`], which is a no-op
-    /// that hands control to Micro.
+    /// The caller may ask repeatedly: non-continue sales/uses keep the blind
+    /// open, and [`MacroAction::ContinueBlind`] hands exactly one play/discard
+    /// to Micro before the next prompt. This is where sales that require macro
+    /// judgment happen: the cheapest non-eternal Joker sale against Verdant
+    /// Leaf, a Luchador sale that disables the active Boss Blind, or a
+    /// positive-value consumable use. `None` means the stage is not a blind.
+    /// Inside a blind with nothing to do, the method returns
+    /// [`MacroAction::ContinueBlind`], which is a no-op control action.
     pub fn blind_action(&self, game: &Game) -> Option<MacroAction> {
         if !matches!(game.stage, Stage::Blind(_)) {
             return None;

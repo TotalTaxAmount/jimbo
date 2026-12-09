@@ -189,6 +189,7 @@ fn blind_consumable_runs_before_micro_and_keeps_the_next_step() {
             .get("UseConsumable")
             .is_some_and(|value| value.get("index").is_some())
             || action["action"].get("SellJoker").is_some()
+            || action["action"].get("SellConsumable").is_some()
             || action["key"] == "continue_blind"
     }));
     let chosen_index = first["chosen_action_index"].as_u64().expect("chosen index") as usize;
@@ -197,13 +198,68 @@ fn blind_consumable_runs_before_micro_and_keeps_the_next_step() {
         "chosen_action_index resolves to the executed consumable"
     );
 
-    // The next blind record is Micro's, and it still reaches a terminal.
+    // The consumable is followed by a fresh Macro prompt, where the policy
+    // hands the blind to Micro with ContinueBlind, then Micro's record.
     let second = &records[1];
     assert_eq!(second["stage"], "blind");
-    assert!(second["chosen_action"].is_null());
+    assert_eq!(second["chosen_action"], "ContinueBlind");
     assert!(second["micro"].is_null());
-    assert_eq!(second["next_observation"]["stage"], "end");
+    assert_eq!(second["next_observation"]["stage"], "blind");
 
+    let third = &records[2];
+    assert_eq!(third["stage"], "blind");
+    assert!(third["chosen_action"].is_null());
+    assert!(third["micro"].is_null());
+    assert_eq!(third["next_observation"]["stage"], "end");
+
+    fs::remove_file(path).ok();
+}
+
+#[test]
+fn macro_is_reprompted_after_every_micro_blind_step() {
+    let path = temp_log_path();
+    let mut logger = TransitionLogger::create(&path).expect("create log");
+    let mut game = blind_setup_game(Jokers::TheJoker(TheJoker::default()));
+    let mut micro_calls = 0usize;
+
+    let outcome = play_run_logged(
+        &mut game,
+        &RunConfig::new(1),
+        &Macro::default(),
+        Exploration::disabled(),
+        Some(RunLogging {
+            logger: &mut logger,
+            run_id: "blind-reprompt-run".to_string(),
+            seed: 1,
+        }),
+        |state, _intent| {
+            micro_calls += 1;
+            if micro_calls == 1 {
+                state.stage = Stage::Blind(Blind::Small);
+            } else {
+                state.stage = Stage::End(End::Lose);
+            }
+            Ok(None)
+        },
+    )
+    .expect("logged run");
+
+    assert_eq!(outcome.end, RunEnd::Lose);
+    assert_eq!(micro_calls, 2);
+    assert_eq!(
+        outcome.macro_counts.continue_blind, 2,
+        "Macro is asked again after the first Micro step"
+    );
+
+    logger.flush().expect("flush");
+    drop(logger);
+
+    let records = logged_records(&path);
+    assert_eq!(records.len(), 4, "continue + Micro, then continue + Micro");
+    assert_eq!(records[0]["chosen_action"], "ContinueBlind");
+    assert_eq!(records[1]["chosen_action"], serde_json::Value::Null);
+    assert_eq!(records[2]["chosen_action"], "ContinueBlind");
+    assert_eq!(records[3]["chosen_action"], serde_json::Value::Null);
     fs::remove_file(path).ok();
 }
 

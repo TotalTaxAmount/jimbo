@@ -26,6 +26,48 @@ from jimbo_rl.live_loop import (  # noqa: E402
     select_q_action,
 )
 
+FAKE_BLIND_BRIDGE = r'''#!/usr/bin/env python3
+import json
+import sys
+
+print(json.dumps({
+    "type": "start",
+    "policy": "external",
+    "teacher": "test-teacher",
+    "seed": "TEST",
+    "ante": 1,
+    "deck": "Red",
+    "stake": "White",
+}), flush=True)
+print(json.dumps({
+    "type": "decision",
+    "step": 0,
+    "stage": "blind",
+    "ante": 1,
+    "legal_actions": [
+        {"index": 0, "key": "sell_consumable:0", "action": {"SellConsumable": 0}},
+        {"index": 1, "key": "continue_blind", "action": "ContinueBlind"},
+    ],
+    "legal_mask": [1, 1],
+    "observation": {"stage": "blind"},
+    "micro_context": {},
+}), flush=True)
+line = sys.stdin.readline()
+if not line:
+    sys.exit("fake blind bridge: missing action response")
+response = json.loads(line)
+if response != {"action_index": 1}:
+    sys.exit(f"fake blind bridge: unexpected response {response!r}")
+print(json.dumps({
+    "type": "done",
+    "win": False,
+    "final_ante": 1,
+    "end_reason": "step_cap",
+    "steps": 1,
+}), flush=True)
+'''
+
+
 FAKE_VALUE_BRIDGE = r'''#!/usr/bin/env python3
 import json
 import sys
@@ -344,6 +386,16 @@ class DriveBridgeTest(unittest.TestCase):
         self.assertEqual(seen, [0, 1])
         self.assertEqual(result["decisions"], 1)
         self.assertEqual(result["done"]["end_reason"], "lose")
+
+    def test_blind_decision_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fake_blind_bridge.py"
+            path.write_text(FAKE_BLIND_BRIDGE, encoding="utf-8")
+            path.chmod(0o755)
+            result = drive_bridge([str(path)], lambda decision: 1)
+
+        self.assertEqual(result["decisions"], 1)
+        self.assertEqual(result["done"]["end_reason"], "step_cap")
 
     def test_fake_bridge_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

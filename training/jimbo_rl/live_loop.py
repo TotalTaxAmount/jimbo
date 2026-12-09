@@ -1,14 +1,16 @@
 """Serve a learned value or Q checkpoint against a live BalatroBot game.
 
 ``jimbo-live --policy external`` attaches to the already-running game and
-blocks once per non-blind macro decision. The Q policy scores the decision's
-own legal actions with either the scalar discounted ``q_return`` head or the
-legacy ``q_win`` head and sends one positional ``{"action_index": N}``
-response.
-The value policy asks the bridge to probe legal actions with
+blocks once per macro decision, including blind decisions. The Q policy scores
+the decision's own legal actions with the scalar discounted ``q_return`` head
+or the legacy ``q_win`` head and sends one positional ``{"action_index": N}``
+response. Blind decisions expose Joker/consumable sales, consumable uses, and
+``ContinueBlind``. The value policy asks the bridge to probe legal actions with
 ``{"probe": [indices]}``, scores the returned next states with ``V_win`` and
-``V_depth``, then sends the chosen action. Blind stages stay in Rust Micro and
-never reach this server.
+``V_depth``, then sends the chosen action. A non-continue blind action leaves
+the next state as another blind decision; ``ContinueBlind`` lets Rust Micro
+play or discard exactly one hand, then the bridge asks the external policy
+again.
 
 The bridge is attach-only: this module never starts, resets, or restores a run.
 

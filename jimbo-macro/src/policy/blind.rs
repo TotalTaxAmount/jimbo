@@ -7,13 +7,14 @@ use super::consumables::blind_consumable_action;
 use super::jokers::joker_score;
 use crate::MacroAction;
 
-/// The one in-blind action Macro wants before Micro takes over.
+/// One in-blind action Macro wants before Micro takes over.
 ///
-/// Verdant Leaf makes every playing card score nothing until any Joker is
-/// sold, so Macro sells the non-eternal Joker whose loss costs the least.
-/// Luchador can otherwise be sold to disable an active Boss Blind. When no
-/// sale is useful, a positive-value consumable wins; otherwise `None` means
-/// there is nothing to do and the caller should continue with Micro.
+/// The caller may call this repeatedly until it returns `None`. Verdant Leaf
+/// makes every playing card score nothing until any Joker is sold, so Macro
+/// sells the non-eternal Joker whose loss costs the least. Luchador can
+/// otherwise be sold to disable an active Boss Blind. When no sale is useful,
+/// a positive-value consumable wins; otherwise `None` means there is nothing
+/// more to do and the caller should continue with Micro.
 pub(crate) fn blind_action(game: &Game) -> Option<MacroAction> {
     if !matches!(game.stage, Stage::Blind(_)) {
         return None;

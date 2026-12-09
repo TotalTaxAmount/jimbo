@@ -2,10 +2,11 @@
 //!
 //! The binary is intentionally small: it owns the simulated run loop, emits
 //! one compact JSON object per line on stdout, and logs on stderr. At every
-//! non-blind macro decision an external policy is asked for one legal-action
-//! index. A blind offers one macro decision first (Joker sales, consumable
-//! uses, or `ContinueBlind`) when legal macro actions exist; Micro then owns
-//! the rest of the blind, exactly like the heuristic run loop in `engine::run`.
+//! macro decision an external policy is asked for one legal-action index.
+//! Blinds offer Joker/consumable sales, consumable uses, or `ContinueBlind`
+//! before every Micro play/discard. A non-continue action keeps the blind
+//! open; `ContinueBlind` runs exactly one Micro step, then the policy is asked
+//! again. This matches the heuristic run loop in `engine::run`.
 //!
 //! Protocol:
 //!
@@ -20,14 +21,13 @@
 //!
 //! `--policy heuristic` runs the existing `Macro`/`Micro` policies to
 //! termination without reading stdin. `--policy external` blocks for one
-//! response per non-blind decision.
+//! response per macro decision, including blind decisions.
 //!
 //! A response may instead be a probe request: a list of legal-action indices
 //! from the current decision. For each index the env clones the game and Micro
-//! context, applies the action to the clone, and (when the clone is in or
-//! enters a blind) advances the clone through the same Micro loop the main env
-//! uses until it reaches another macro decision stage or a terminal. A blind
-//! probe action (including a Joker sale) is therefore followed by Micro.
+//! context, applies the action to the clone, and reports the next macro
+//! decision. A non-continue blind action leaves the next state as another
+//! blind decision; `ContinueBlind` runs exactly one Micro play/discard first.
 //! Probing never mutates the main game or advances the main run's step count;
 //! after the `probes` response the client still sends the normal
 //! `{"action_index":N}` for the main run.
@@ -59,7 +59,7 @@ mod cli;
 mod probe;
 mod protocol;
 
-pub(crate) use blind::{advance_blind_until_macro, end_reason, terminal_end};
+pub(crate) use blind::{advance_blind_once, end_reason, terminal_end};
 pub(crate) use cli::{DEFAULT_ANTE_CAP, Policy, load_micro_config, parse_cli, resolve_config_path};
 pub(crate) use probe::probe_action;
 pub(crate) use protocol::{Request, read_request, write_json};
@@ -151,7 +151,7 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
             reader,
             writer,
             steps: 0,
-            blind_macro_decided: false,
+            blind_steps: 0,
             blind_intent: None,
             micro_context: MicroContext::default(),
         };
@@ -185,9 +185,9 @@ struct Env<'a, R: BufRead, W: Write> {
     /// Completed macro decisions plus blind Micro plans. Probes never
     /// increment it.
     steps: usize,
-    /// Whether the one blind-level macro decision has already been offered for
-    /// the current blind. Reset when the run leaves `Stage::Blind`.
-    blind_macro_decided: bool,
+    /// Completed actions in the current blind. Reset when the run leaves
+    /// `Stage::Blind`.
+    blind_steps: usize,
     /// Macro-selected hint for the current blind. External mode never reads
     /// the hand-written teacher intent.
     blind_intent: Option<BlindIntent>,
@@ -202,7 +202,7 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
             // persists.
             if !matches!(self.game.stage, Stage::Blind(_)) {
                 self.micro_context.current_blind = None;
-                self.blind_macro_decided = false;
+                self.blind_steps = 0;
                 self.blind_intent = None;
             }
 
@@ -217,48 +217,48 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
 
             match self.game.stage {
                 Stage::Blind(_) => {
-                    // Macro gets one in-blind decision before Micro owns the
-                    // hand: sell a Joker or use a consumable. `ContinueBlind`
-                    // is a no-op; both it and an empty legal list fall
-                    // through to the shared Micro advance path.
-                    if !self.blind_macro_decided {
-                        self.blind_macro_decided = true;
-                        let mut legal = legal_macro_actions(self.game);
-                        if legal.is_empty() && self.policy == Policy::External {
-                            // External policies still need one blind decision so
-                            // they can select a Macro hint. ContinueBlind is a
-                            // no-op and preserves the teacher's empty-list path.
-                            legal.push(MacroAction::ContinueBlind);
-                        }
-                        if !legal.is_empty() {
-                            let action = match self.policy {
-                                Policy::Heuristic => self
-                                    .macros
-                                    .blind_action(self.game)
-                                    .unwrap_or(MacroAction::ContinueBlind),
-                                Policy::External => self.external_action(&legal)?,
-                            };
-                            if !matches!(action, MacroAction::ContinueBlind) {
-                                let step = self.steps;
-                                action.execute_sim(self.game).map_err(|error| {
-                                    format!(
-                                        "blind macro action {action:?} failed at step {step}: \
-                                         {error}"
-                                    )
-                                })?;
-                                self.steps += 1;
-                                continue;
-                            }
+                    if self.blind_steps >= self.run_config.max_blind_steps {
+                        return Err(format!(
+                            "blind {:?} did not terminate within {} decisions",
+                            self.game.blind, self.run_config.max_blind_steps
+                        ));
+                    }
+
+                    let mut legal = legal_macro_actions(self.game);
+                    if legal.is_empty() && self.policy == Policy::External {
+                        // External policies still need a blind decision so they
+                        // can hand off to Micro and attach a Macro hint.
+                        legal.push(MacroAction::ContinueBlind);
+                    }
+                    if !legal.is_empty() {
+                        let action = match self.policy {
+                            Policy::Heuristic => self
+                                .macros
+                                .blind_action(self.game)
+                                .unwrap_or(MacroAction::ContinueBlind),
+                            Policy::External => self.external_action(&legal)?,
+                        };
+                        if !matches!(action, MacroAction::ContinueBlind) {
+                            let step = self.steps;
+                            action.execute_sim(self.game).map_err(|error| {
+                                format!(
+                                    "blind macro action {action:?} failed at step {step}: \
+                                     {error}"
+                                )
+                            })?;
+                            self.steps += 1;
+                            self.blind_steps += 1;
+                            continue;
                         }
                     }
 
-                    // Micro owns the rest of the blind; the helper also
-                    // enforces the blind and harness step caps.
+                    // Exactly one Micro play/discard, then the loop asks Macro
+                    // again if the blind is still in progress.
                     let intent = match self.policy {
                         Policy::Heuristic => self.macros.blind_intent(self.game),
                         Policy::External => self.blind_intent,
                     };
-                    if let Some(end) = advance_blind_until_macro(
+                    if let Some(end) = advance_blind_once(
                         self.game,
                         &mut self.micro_context,
                         self.micro,
@@ -269,6 +269,7 @@ impl<R: BufRead, W: Write> Env<'_, R, W> {
                     )? {
                         return Ok(end);
                     }
+                    self.blind_steps += 1;
                 }
                 Stage::End(End::Win) => return Ok(RunEnd::Win),
                 Stage::End(End::Lose) => return Ok(RunEnd::Lose),

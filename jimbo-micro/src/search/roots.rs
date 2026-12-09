@@ -59,13 +59,7 @@ impl Micro {
         };
         let base = &top[0];
         let to_clear = game.score + base.evaluation.score >= game.required_score();
-        let discard_slots = if conserve {
-            1
-        } else if to_clear {
-            1
-        } else {
-            3
-        };
+        let discard_slots = if conserve || to_clear { 1 } else { 3 };
 
         // Discards preserve the hand (and therefore the unused-hand bonus), so
         // give the larger kicker discards real root slots when the current
