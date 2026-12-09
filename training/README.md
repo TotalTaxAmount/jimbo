@@ -766,6 +766,22 @@ Migration is not zero-output equivalent because the deck tokens participate in
 attention immediately. Use a fresh optimizer and expect a transient output
 shift. `--resume` preserves the stored mode and rejects an override.
 
+For migration, use the `deck_heads` training scope or a dedicated deck learning
+rate:
+
+```text
+--checkpoint old.pt --deck-context-mode set_v1 \
+--train-scope-after deck_heads --deck-lr 1.5e-5
+```
+
+`deck_heads` trains the old action/Q heads plus the new deck encoder while
+keeping the entity trunk frozen. `heads` still leaves deck parameters frozen;
+`last_block` and `all` train deck parameters too. When
+`--freeze-trunk-episodes` is positive and the checkpoint is `set_v1`, the freeze
+period uses `deck_heads` automatically so the new deck module can adapt before
+the last encoder block is unfrozen. Omit `--deck-lr` to keep the deck group on
+`--encoder-lr`.
+
 Online deck mode works with a fresh `jimbo-env` that emits observation schema 4.
 Offline deck-mode training needs a corpus with per-card deck data:
 

@@ -2726,25 +2726,49 @@ def _head_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
     return result
 
 
+def _deck_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
+    """Parameters of the optional per-card deck encoder."""
+
+    return [
+        parameter
+        for name, parameter in model.named_parameters()
+        if name.startswith("deck_")
+    ]
+
+
 def _trunk_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
-    head_ids = {id(parameter) for parameter in _head_parameters(model)}
+    excluded = {
+        id(parameter) for parameter in _head_parameters(model)
+    } | {
+        id(parameter) for parameter in _deck_parameters(model)
+    }
     return [
         parameter
         for parameter in model.parameters()
-        if id(parameter) not in head_ids
+        if id(parameter) not in excluded
     ]
 
 
 def set_q_train_scope(model: EntityTransformer, scope: str) -> None:
-    """Freeze everything except the requested Q-training scope."""
+    """Freeze everything except the requested Q-training scope.
 
-    if scope not in ("heads", "last_block", "all"):
-        raise ValueError("scope must be 'heads', 'last_block', or 'all'")
+    ``deck_heads`` trains the old action/Q heads and the new deck encoder while
+    keeping the entity trunk frozen. It is the migration-friendly scope for a
+    freshly initialized deck module.
+    """
+
+    if scope not in ("heads", "deck_heads", "last_block", "all"):
+        raise ValueError(
+            "scope must be 'heads', 'deck_heads', 'last_block', or 'all'"
+        )
     for parameter in model.parameters():
         parameter.requires_grad_(False)
     for parameter in _head_parameters(model):
         parameter.requires_grad_(True)
-    if scope == "heads":
+    if scope in ("deck_heads", "last_block", "all"):
+        for parameter in _deck_parameters(model):
+            parameter.requires_grad_(True)
+    if scope in ("heads", "deck_heads"):
         return
     if scope in ("last_block", "all"):
         if scope == "last_block":
@@ -2754,13 +2778,6 @@ def set_q_train_scope(model: EntityTransformer, scope: str) -> None:
         for module in modules:
             for parameter in module.parameters():
                 parameter.requires_grad_(True)
-        if scope == "last_block":
-            # The deck encoder is a parallel input module outside the encoder
-            # stack, so it follows the trunk scope explicitly. Head-only
-            # scopes keep it frozen.
-            for name, parameter in model.named_parameters():
-                if name.startswith("deck_"):
-                    parameter.requires_grad_(True)
 
 
 class QLearner:
@@ -4247,17 +4264,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gamma", type=float, default=DEFAULT_GAMMA)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--encoder-lr", type=float, default=3e-5)
+    parser.add_argument(
+        "--deck-lr",
+        type=float,
+        default=None,
+        help=(
+            "learning rate for the deck encoder; omit to use --encoder-lr. "
+            "Only relevant to checkpoints with deck_context_mode='set_v1'"
+        ),
+    )
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--gradient-clip", type=float, default=1.0)
     parser.add_argument("--warmup", type=int, default=256)
     parser.add_argument("--train-every", type=int, default=1)
     parser.add_argument("--gradient-steps", type=int, default=1)
     parser.add_argument("--target-update", type=int, default=1000)
-    parser.add_argument("--freeze-trunk-episodes", type=int, default=100)
+    parser.add_argument(
+        "--freeze-trunk-episodes",
+        type=int,
+        default=100,
+        help=(
+            "episodes to train only heads before unfreezing the encoder; "
+            "deck-context checkpoints use deck_heads during this period"
+        ),
+    )
     parser.add_argument(
         "--train-scope-after",
-        choices=("heads", "last_block", "all"),
+        choices=("heads", "deck_heads", "last_block", "all"),
         default="last_block",
+        help=(
+            "scope after the trunk freeze; deck_heads trains the old heads "
+            "plus the new deck encoder while keeping the trunk frozen"
+        ),
     )
     parser.add_argument("--q-return-weight", type=float, default=1.0)
     parser.add_argument("--q-win-weight", type=float, default=0.25)
@@ -4434,6 +4472,10 @@ def _validate_args(args: argparse.Namespace) -> None:
             raise OnlineQError(f"--{name.replace('_', '-')} must be at least 1")
     if not 0.0 <= args.gamma <= 1.0:
         raise OnlineQError("--gamma must be in [0, 1]")
+    if args.deck_lr is not None and (
+        not math.isfinite(args.deck_lr) or args.deck_lr < 0.0
+    ):
+        raise OnlineQError("--deck-lr must be finite and non-negative")
     if not 0.0 <= args.epsilon_start <= 1.0:
         raise OnlineQError("--epsilon-start must be in [0, 1]")
     if not 0.0 <= args.epsilon_end <= 1.0:
@@ -4721,11 +4763,24 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     head_parameters = _head_parameters(model)
     trunk_parameters = _trunk_parameters(model)
+    deck_parameters = _deck_parameters(model)
+    optimizer_groups = [
+        {"params": head_parameters, "lr": args.lr},
+        {"params": trunk_parameters, "lr": args.encoder_lr},
+    ]
+    if deck_parameters:
+        optimizer_groups.append(
+            {
+                "params": deck_parameters,
+                "lr": (
+                    args.encoder_lr
+                    if args.deck_lr is None
+                    else args.deck_lr
+                ),
+            }
+        )
     optimizer = torch.optim.AdamW(
-        [
-            {"params": head_parameters, "lr": args.lr},
-            {"params": trunk_parameters, "lr": args.encoder_lr},
-        ],
+        optimizer_groups,
         weight_decay=args.weight_decay,
     )
     if resume_path is not None and loaded.get("optimizer_state"):
@@ -4738,7 +4793,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 flush=True,
             )
     if args.freeze_trunk_episodes > 0:
-        set_q_train_scope(model, "heads")
+        set_q_train_scope(
+            model,
+            (
+                "deck_heads"
+                if _deck_context_mode(model) != "none"
+                else "heads"
+            ),
+        )
     else:
         set_q_train_scope(model, args.train_scope_after)
 

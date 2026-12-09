@@ -307,6 +307,33 @@ class DeckContextArgTest(unittest.TestCase):
         self.assertEqual(set_v1.deck_context_mode, "set_v1")
         _validate_args(set_v1)
 
+    def test_deck_training_scope_and_learning_rate_flags(self) -> None:
+        parser = build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--checkpoint",
+                "unused.pt",
+                "--train-scope-after",
+                "deck_heads",
+                "--deck-lr",
+                "1e-5",
+            ]
+        )
+        self.assertEqual(args.train_scope_after, "deck_heads")
+        self.assertEqual(args.deck_lr, 1e-5)
+        _validate_args(args)
+        with self.assertRaisesRegex(OnlineQError, "--deck-lr"):
+            _validate_args(
+                parser.parse_args(
+                    [
+                        "--checkpoint",
+                        "unused.pt",
+                        "--deck-lr",
+                        "-1",
+                    ]
+                )
+            )
+
     def test_deck_mode_cannot_override_a_resumed_checkpoint(self) -> None:
         parser = build_arg_parser()
         with self.assertRaisesRegex(
@@ -341,6 +368,25 @@ class DeckTrainScopeTest(unittest.TestCase):
         for parameter in deck_parameters:
             self.assertFalse(parameter.requires_grad)
         self.assertTrue(self.model.q_return_head.weight.requires_grad)
+
+    def test_deck_heads_scope_trains_deck_and_heads_but_not_trunk(self) -> None:
+        set_q_train_scope(self.model, "deck_heads")
+        deck_parameters = [
+            parameter
+            for name, parameter in self.model.named_parameters()
+            if name.startswith("deck_")
+        ]
+        self.assertTrue(deck_parameters)
+        for parameter in deck_parameters:
+            self.assertTrue(parameter.requires_grad)
+        self.assertTrue(self.model.q_return_head.weight.requires_grad)
+        self.assertTrue(self.model.action_feature_proj[0].weight.requires_grad)
+        self.assertFalse(
+            next(self.model.encoder.layers[-1].parameters()).requires_grad
+        )
+        self.assertFalse(
+            next(self.model.encoder.layers[0].parameters()).requires_grad
+        )
 
     def test_last_block_scope_trains_deck_parameters(self) -> None:
         set_q_train_scope(self.model, "last_block")
