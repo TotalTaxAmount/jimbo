@@ -57,6 +57,7 @@ from .action_refs import (
     resolve_action_refs,
 )
 from .corpus import ShardDataset
+from .deck_context import DECK_CONTEXT_VERSION
 from .entities import (
     EntityTokens,
     EntityVocab,
@@ -764,6 +765,7 @@ def collect_episode(
     q_win_target_mode: str = "mc",
     probe_win_scorer: ProbeWinScorer | None = None,
     skip_min_ante: int = 0,
+    deck_context_mode: str = "none",
 ) -> CollectedEpisode:
     """Run one shaped-reward episode and capture every visited decision."""
 
@@ -828,6 +830,18 @@ def collect_episode(
         observation = decision.get("observation")
         if not isinstance(observation, Mapping):
             raise EpisodeFailure("decision observation is not an object")
+        if deck_context_mode == "set_v1":
+            version = observation.get("schema_version")
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version < 4
+                or "deck_cards" not in observation
+            ):
+                raise EpisodeFailure(
+                    "deck_context_mode 'set_v1' requires a jimbo-env that "
+                    "emits observation schema 4 with deck_cards"
+                )
         metrics = _step_metrics(observation)
         tokens = tokenize_observation(observation, vocab)
         encoded_actions = tuple(
@@ -1127,6 +1141,7 @@ def collect_batch(
     q_win_target_mode: str = "mc",
     probe_win_scorer: ProbeWinScorer | None = None,
     skip_min_ante: int = 0,
+    deck_context_mode: str = "none",
 ) -> list[tuple[int, int, CollectedEpisode | None, Exception | None]]:
     """Collect independent episodes, optionally in parallel."""
 
@@ -1171,6 +1186,7 @@ def collect_batch(
                 q_win_target_mode=q_win_target_mode,
                 probe_win_scorer=probe_win_scorer,
                 skip_min_ante=skip_min_ante,
+                deck_context_mode=deck_context_mode,
             )
             recorded_seed = int(
                 episode.result.get(
@@ -2672,6 +2688,21 @@ def _depth_index(final_ante: int) -> int:
     return clamped - DEPTH_INDEX_OFFSET
 
 
+def _deck_context_mode(model: EntityTransformer) -> str:
+    """Deck mode for real or test-double models without a config object."""
+
+    config = getattr(model, "config", None)
+    return getattr(config, "deck_context_mode", "none")
+
+
+def _deck_context_version(model: EntityTransformer) -> int:
+    """Persisted deck context version for the model's configured mode."""
+
+    if _deck_context_mode(model) == "none":
+        return 0
+    return DECK_CONTEXT_VERSION
+
+
 def _head_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
     result: list[torch.nn.Parameter] = []
     modules = [
@@ -2723,6 +2754,13 @@ def set_q_train_scope(model: EntityTransformer, scope: str) -> None:
         for module in modules:
             for parameter in module.parameters():
                 parameter.requires_grad_(True)
+        if scope == "last_block":
+            # The deck encoder is a parallel input module outside the encoder
+            # stack, so it follows the trunk scope explicitly. Head-only
+            # scopes keep it frozen.
+            for name, parameter in model.named_parameters():
+                if name.startswith("deck_"):
+                    parameter.requires_grad_(True)
 
 
 class QLearner:
@@ -3378,6 +3416,23 @@ def pretrain_q(
             "regenerate the corpus with reference metadata or use unlinked "
             "mode"
         )
+    if _deck_context_mode(model) == "set_v1":
+        raw_version = getattr(
+            getattr(dataset, "corpus", None),
+            "deck_context_version",
+            0,
+        )
+        try:
+            corpus_version = int(raw_version)
+        except (TypeError, ValueError):
+            corpus_version = 0
+        if corpus_version != DECK_CONTEXT_VERSION:
+            raise OnlineQError(
+                "offline Q corpus deck context version "
+                f"{corpus_version} does not match {DECK_CONTEXT_VERSION}; "
+                "deck_context_mode 'set_v1' requires a corpus prepared from "
+                "schema-4 observations with public deck cards"
+            )
     if epochs <= 0:
         return {"enabled": False, "epochs": 0, "samples": 0}
     indices = _q_sample_indices(dataset)
@@ -3661,6 +3716,7 @@ def evaluate_policy(
         fixture_ratio=fixture_ratio,
         hint_builder=counted_hint_builder,
         skip_min_ante=skip_min_ante,
+        deck_context_mode=_deck_context_mode(model),
     )
 
     wins = 0
@@ -4134,6 +4190,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "consumable compression; omit to use the checkpoint's schema"
         ),
     )
+    parser.add_argument(
+        "--deck-context-mode",
+        choices=("none", "set_v1"),
+        default=None,
+        help=(
+            "architecture override: set_v1 explicitly migrates a legacy "
+            "unlinked checkpoint by instantiating the per-card deck encoder; "
+            "omit to use the checkpoint's mode"
+        ),
+    )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--env-bin", type=Path, default=DEFAULT_ENV_BIN)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -4348,6 +4414,11 @@ def _validate_args(args: argparse.Namespace) -> None:
             "--token-schema-version cannot override a resumed checkpoint's "
             "tokenizer"
         )
+    if args.deck_context_mode is not None and args.resume is not None:
+        raise OnlineQError(
+            "--deck-context-mode cannot override a resumed checkpoint's "
+            "architecture"
+        )
     if args.episodes < 0:
         raise OnlineQError("--episodes must be non-negative")
     for name in (
@@ -4480,6 +4551,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         device=device,
         action_link_mode=args.action_link_mode,
         token_schema_version=args.token_schema_version,
+        deck_context_mode=args.deck_context_mode,
     )
     model = loaded["model"]
     vocab = loaded["vocab"]
@@ -4625,6 +4697,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "stage": "offline_q_pretrain",
                 "offline": offline_metrics,
                 "reward": reward_config.to_dict(),
+                "deck_context_mode": _deck_context_mode(model),
+                "deck_context_version": _deck_context_version(model),
             },
         )
 
@@ -4844,6 +4918,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "action_counts": counts.snapshot(),
                 "reward": reward_config.to_dict(),
                 "offline": offline_metrics,
+                "deck_context_mode": _deck_context_mode(model),
+                "deck_context_version": _deck_context_version(model),
                 "eval_history": eval_history,
                 "best_eval": best_eval,
                 "args": _jsonable(vars(args)),
@@ -4920,6 +4996,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "store": str(store_path) if store_path is not None else None,
             "reward": reward_config.to_dict(),
             "model_config": _jsonable(model.config.to_dict()),
+            "deck_context_mode": _deck_context_mode(model),
+            "deck_context_version": _deck_context_version(model),
             "token_schema_version": vocab.token_schema_version,
             "token_caps": dict(vocab.token_caps),
             "offline": offline_metrics,
@@ -5107,6 +5185,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "config": _jsonable(vars(args)),
             "reward": reward_config.to_dict(),
             "model_config": _jsonable(model.config.to_dict()),
+            "deck_context_mode": _deck_context_mode(model),
+            "deck_context_version": _deck_context_version(model),
             "token_schema_version": vocab.token_schema_version,
             "token_caps": dict(vocab.token_caps),
             "outputs": {
@@ -5197,6 +5277,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             q_win_target_mode=args.q_win_target,
             probe_win_scorer=probe_win_scorer,
             skip_min_ante=args.skip_min_ante,
+            deck_context_mode=_deck_context_mode(model),
         )
         batch_metrics: list[dict[str, float]] = []
 

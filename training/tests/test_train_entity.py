@@ -33,6 +33,7 @@ if _HAS_TORCH:
     )
     from jimbo_rl.train_entity import (  # noqa: E402
         _concat_padded_actions,
+        _model_config,
         batch_loss,
         build_arg_parser,
         collect_samples,
@@ -469,6 +470,55 @@ class TrainEntityTests(unittest.TestCase):
         self.assertEqual(args.batch_size, 512)
         self.assertEqual(args.max_positions, 1024)
         self.assertEqual(args.max_tokens, 512)
+
+    def test_deck_context_config_uses_pinned_fields(self) -> None:
+        vocab = EntityVocab()
+        args = build_arg_parser().parse_args(
+            [
+                "--data",
+                str(FIXTURE),
+                "--deck-context-mode",
+                "set_v1",
+                "--d-model",
+                "32",
+                "--nhead",
+                "4",
+            ]
+        )
+        config = _model_config(args, vocab)
+        self.assertEqual(config.deck_context_mode, "set_v1")
+        self.assertEqual(config.deck_summary_tokens, 32)
+        self.assertEqual(config.deck_encoder_layers, 2)
+        self.assertEqual(config.deck_encoder_heads, 4)
+        self.assertEqual(config.deck_signature_version, 1)
+
+    def test_set_v1_rejects_legacy_observations(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "schema-4 observations"):
+            main(
+                [
+                    "--data",
+                    str(FIXTURE),
+                    "--deck-context-mode",
+                    "set_v1",
+                    "--smoke",
+                    "--device",
+                    "cpu",
+                    "--d-model",
+                    "32",
+                    "--nhead",
+                    "4",
+                    "--layers",
+                    "1",
+                    "--ff",
+                    "64",
+                    "--batch-size",
+                    "2",
+                    "--limit-runs",
+                    "1",
+                    "--limit-samples",
+                    "2",
+                ]
+            )
 
     def test_smoke_cli_writes_no_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

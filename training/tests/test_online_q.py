@@ -19,10 +19,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from jimbo_rl.action_refs import ActionEntityRefs  # noqa: E402
 from jimbo_rl.closed_loop import QActionScore, choose_q_action  # noqa: E402
 from jimbo_rl.dataset import load_runs  # noqa: E402
-from jimbo_rl.entities import EntityVocab, tokenize_observation  # noqa: E402
+from jimbo_rl.entities import (  # noqa: E402
+    EntityVocab,
+    collate_entity_tokens,
+    tokenize_observation,
+)
 from jimbo_rl.entity_transformer import (  # noqa: E402
     EntityTransformer,
     EntityTransformerConfig,
+    entity_batch_to_tensors,
+    load_checkpoint,
+    save_checkpoint,
 )
 from jimbo_rl.hints import HINT_COUNT, HINT_NAMES, hint_payload  # noqa: E402
 from jimbo_rl.online_q import (  # noqa: E402
@@ -51,6 +58,7 @@ from jimbo_rl.online_q import (  # noqa: E402
     flatten_numeric_metrics,
     load_metrics_history,
     make_select_action,
+    pretrain_q,
     q_win_episode_diagnostics,
     q_win_ranking_metrics,
     q_win_values,
@@ -64,6 +72,42 @@ from jimbo_rl.telemetry import EventWriter, SCHEMA, VERSION  # noqa: E402
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = REPOSITORY_ROOT / "tests" / "fixtures" / "transitions_v5_sample.jsonl"
+
+
+def _deck_entry(rank: str, *, count: int = 1) -> dict:
+    return {
+        "rank": rank,
+        "suit": "spade",
+        "enhancement": "none",
+        "edition": "base",
+        "seal": "none",
+        "count": count,
+    }
+
+
+def _deck_tokens(base: dict, rank: str, vocab: EntityVocab):
+    observation = dict(base)
+    observation["schema_version"] = 4
+    observation["deck_cards"] = [_deck_entry(rank, count=2)]
+    return tokenize_observation(observation, vocab)
+
+
+def _tiny_deck_model(vocab: EntityVocab, **overrides) -> EntityTransformer:
+    values = {
+        "d_model": 32,
+        "nhead": 2,
+        "layers": 2,
+        "ff": 64,
+        "dropout": 0.0,
+        "deck_context_mode": "set_v1",
+        "deck_summary_tokens": 32,
+        "deck_encoder_layers": 1,
+        "deck_encoder_heads": 4,
+        "deck_signature_version": 1,
+    }
+    values.update(overrides)
+    torch.manual_seed(0)
+    return EntityTransformer(EntityTransformerConfig.from_vocab(vocab, **values))
 
 
 class EpisodeRewardTest(unittest.TestCase):
@@ -241,6 +285,244 @@ class TrainScopeTest(unittest.TestCase):
         )
         self.assertFalse(
             next(model.encoder.layers[0].parameters()).requires_grad
+        )
+
+
+class DeckContextArgTest(unittest.TestCase):
+    def test_deck_mode_defaults_to_the_checkpoint_and_accepts_an_override(
+        self,
+    ) -> None:
+        parser = build_arg_parser()
+        default = parser.parse_args(["--checkpoint", "unused.pt"])
+        self.assertIsNone(default.deck_context_mode)
+        _validate_args(default)
+        set_v1 = parser.parse_args(
+            [
+                "--checkpoint",
+                "unused.pt",
+                "--deck-context-mode",
+                "set_v1",
+            ]
+        )
+        self.assertEqual(set_v1.deck_context_mode, "set_v1")
+        _validate_args(set_v1)
+
+    def test_deck_mode_cannot_override_a_resumed_checkpoint(self) -> None:
+        parser = build_arg_parser()
+        with self.assertRaisesRegex(
+            OnlineQError, "cannot override a resumed checkpoint"
+        ):
+            _validate_args(
+                parser.parse_args(
+                    [
+                        "--resume",
+                        "unused.pt",
+                        "--deck-context-mode",
+                        "set_v1",
+                    ]
+                )
+            )
+
+
+class DeckTrainScopeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.vocab = EntityVocab()
+        cls.model = _tiny_deck_model(cls.vocab).eval()
+
+    def test_heads_scope_keeps_deck_parameters_frozen(self) -> None:
+        set_q_train_scope(self.model, "heads")
+        deck_parameters = [
+            parameter
+            for name, parameter in self.model.named_parameters()
+            if name.startswith("deck_")
+        ]
+        self.assertTrue(deck_parameters)
+        for parameter in deck_parameters:
+            self.assertFalse(parameter.requires_grad)
+        self.assertTrue(self.model.q_return_head.weight.requires_grad)
+
+    def test_last_block_scope_trains_deck_parameters(self) -> None:
+        set_q_train_scope(self.model, "last_block")
+        deck_parameters = [
+            parameter
+            for name, parameter in self.model.named_parameters()
+            if name.startswith("deck_")
+        ]
+        self.assertTrue(deck_parameters)
+        for parameter in deck_parameters:
+            self.assertTrue(parameter.requires_grad)
+        self.assertTrue(
+            next(self.model.encoder.layers[-1].parameters()).requires_grad
+        )
+        self.assertFalse(
+            next(self.model.encoder.layers[0].parameters()).requires_grad
+        )
+
+
+class DeckOfflineCorpusTest(unittest.TestCase):
+    def _pretrain(self, version: int) -> dict:
+        vocab = EntityVocab()
+        model = _tiny_deck_model(vocab).eval()
+        dataset = SimpleNamespace(
+            corpus=SimpleNamespace(deck_context_version=version),
+            shards=(),
+        )
+        return pretrain_q(
+            model=model,
+            dataset=dataset,  # type: ignore[arg-type]
+            device=torch.device("cpu"),
+            epochs=1,
+            batch_size=1,
+            lr=1e-4,
+            weight_decay=0.0,
+            reward_config=RewardConfig(),
+            q_win_weight=0.25,
+            q_depth_weight=0.1,
+            gradient_clip=1.0,
+            seed=0,
+        )
+
+    def test_set_v1_rejects_a_version_zero_offline_corpus(self) -> None:
+        with self.assertRaisesRegex(
+            OnlineQError, "deck context version 0"
+        ):
+            self._pretrain(0)
+
+    def test_set_v1_accepts_a_version_one_offline_corpus(self) -> None:
+        metrics = self._pretrain(1)
+        self.assertFalse(metrics["enabled"])
+
+
+class DeckCheckpointRoundTripTest(unittest.TestCase):
+    def test_round_trip_preserves_deck_mode_and_deck_parameters(self) -> None:
+        vocab = EntityVocab()
+        model = _tiny_deck_model(vocab)
+        with torch.no_grad():
+            for name, parameter in model.named_parameters():
+                if name.startswith("deck_"):
+                    parameter.normal_(std=0.05)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "deck.pt"
+            save_checkpoint(path, model=model, vocab=vocab)
+            payload = torch.load(
+                path, map_location="cpu", weights_only=False
+            )
+            loaded = load_checkpoint(path, device="cpu")
+
+        self.assertEqual(payload["deck_context_version"], 1)
+        self.assertEqual(loaded["config"].deck_context_mode, "set_v1")
+        self.assertEqual(loaded["config"].deck_summary_tokens, 32)
+        self.assertEqual(loaded["config"].deck_encoder_layers, 1)
+        self.assertEqual(loaded["config"].deck_encoder_heads, 4)
+        self.assertEqual(loaded["config"].deck_signature_version, 1)
+        loaded_model = loaded["model"]
+        for key, value in model.state_dict().items():
+            if key.startswith("deck_"):
+                torch.testing.assert_close(
+                    loaded_model.state_dict()[key].cpu(), value.cpu()
+                )
+
+        target = EntityTransformer(model.config)
+        missing, unexpected = target.load_state_dict(model.state_dict())
+        self.assertEqual(missing, [])
+        self.assertEqual(unexpected, [])
+        deck_keys = [
+            key for key in model.state_dict() if key.startswith("deck_")
+        ]
+        self.assertTrue(deck_keys)
+        for key in deck_keys:
+            torch.testing.assert_close(
+                target.state_dict()[key], model.state_dict()[key]
+            )
+
+
+class _DeckRecordingQModel:
+    """Model stub that records the deck tensor seen by a target forward."""
+
+    def __init__(self) -> None:
+        self.training = True
+        self.deck_inputs: list = []
+        self.config = SimpleNamespace(
+            action_link_mode="none", action_secondary_slots=0
+        )
+
+    def eval(self) -> "_DeckRecordingQModel":
+        self.training = False
+        return self
+
+    def train(self, mode: bool = True) -> "_DeckRecordingQModel":
+        self.training = mode
+        return self
+
+    def __call__(self, **kwargs):
+        deck = kwargs.get("deck_signatures")
+        self.deck_inputs.append(None if deck is None else deck.detach().clone())
+        mask = kwargs["action_mask"]
+        values = torch.zeros(
+            (mask.shape[0], mask.shape[1]), dtype=torch.float32
+        )
+        return SimpleNamespace(q_win_logits=values, q_return=values)
+
+
+class DeckSuccessorTargetTest(unittest.TestCase):
+    def test_five_step_target_uses_the_successor_deck(self) -> None:
+        build = load_runs([FIXTURE])
+        vocab = EntityVocab.from_runs(build.runs)
+        base = build.runs[0].records[0].raw["observation"]
+        decision_tokens = _deck_tokens(base, "ace", vocab)
+        successor_tokens = _deck_tokens(base, "king", vocab)
+        row = (0.0,) * ACTION_FEATURE_DIM
+
+        def transition(position: int, next_tokens) -> Transition:
+            return Transition(
+                observation=decision_tokens,
+                action_features=(row, row),
+                action_mask=(True, True),
+                action_index=0,
+                reward=0.0,
+                next_observation=next_tokens,
+                next_action_features=(row, row),
+                next_action_mask=(True, True),
+                done=False,
+                episode_id=1,
+                episode_position=position,
+            )
+
+        episode = [
+            transition(
+                position,
+                successor_tokens if position == 4 else decision_tokens,
+            )
+            for position in range(5)
+        ]
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        replay.add(1, episode)
+        online = _DeckRecordingQModel()
+        target = _DeckRecordingQModel()
+        targets, mask, missing = compute_win_td_targets(
+            online,  # type: ignore[arg-type]
+            target,  # type: ignore[arg-type]
+            [episode[0]],
+            replay,
+            steps=5,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(missing, 0)
+        self.assertEqual(mask, (True,))
+        self.assertEqual(len(online.deck_inputs), 1)
+        self.assertEqual(len(target.deck_inputs), 1)
+
+        expected = entity_batch_to_tensors(
+            collate_entity_tokens([successor_tokens])
+        )["deck_signatures"]
+        decision_deck = entity_batch_to_tensors(
+            collate_entity_tokens([decision_tokens])
+        )["deck_signatures"]
+        torch.testing.assert_close(online.deck_inputs[0], expected)
+        torch.testing.assert_close(target.deck_inputs[0], expected)
+        self.assertFalse(
+            torch.equal(target.deck_inputs[0], decision_deck)
         )
 
 

@@ -28,6 +28,7 @@ except Exception:  # pragma: no cover - depends on the host environment
 if _HAS_TORCH:
     from jimbo_rl.action_refs import ActionEntityRefs  # noqa: E402
     from jimbo_rl.entity_transformer import (  # noqa: E402
+        EntityTensorBatch,
         EntityTransformer,
         EntityTransformerConfig,
         entity_batch_to_tensors,
@@ -70,6 +71,65 @@ class EntityTransformerTests(unittest.TestCase):
         model = EntityTransformer(self._config(**overrides))
         model.eval()
         return model
+
+    def _deck_config(self, **overrides):
+        values = {
+            "deck_context_mode": "set_v1",
+            "deck_summary_tokens": 32,
+            "deck_encoder_layers": 1,
+            "deck_encoder_heads": 4,
+            "deck_signature_version": 1,
+        }
+        values.update(overrides)
+        return self._config(**values)
+
+    def _deck_model(self, **overrides):
+        torch.manual_seed(0)
+        model = EntityTransformer(self._deck_config(**overrides))
+        model.eval()
+        return model
+
+    @staticmethod
+    def _signature(index: int) -> tuple[int, int, int, int, int]:
+        return (2 + index % 4, 2, 2 + index % 2, 2, 1)
+
+    def _deck_inputs(self, rows, *, width=None):
+        batch_size = len(rows)
+        if width is None:
+            width = max((len(row) for row in rows), default=0)
+        signatures = torch.zeros(batch_size, width, 5, dtype=torch.long)
+        counts = torch.zeros(batch_size, width, dtype=torch.long)
+        mask = torch.zeros(batch_size, width, dtype=torch.bool)
+        for row_index, row in enumerate(rows):
+            for entry_index, (signature, count) in enumerate(row):
+                signatures[row_index, entry_index] = torch.tensor(signature)
+                counts[row_index, entry_index] = count
+                mask[row_index, entry_index] = True
+        return {
+            "deck_signatures": signatures,
+            "deck_counts": counts,
+            "deck_mask": mask,
+        }
+
+    @staticmethod
+    def _with_deck(tensors, deck):
+        merged = dict(tensors)
+        merged.update(deck)
+        return merged
+
+    def _assert_outputs_close(self, left, right) -> None:
+        for field in (
+            "win_logits",
+            "depth_logits",
+            "q_win_logits",
+            "q_depth_logits",
+            "q_return",
+            "hint_win_logits",
+            "hint_clear_logits",
+        ):
+            torch.testing.assert_close(
+                getattr(left, field), getattr(right, field)
+            )
 
     def test_many_actions_clamp_positions_instead_of_failing(self) -> None:
         model = self._model()
@@ -615,6 +675,622 @@ class EntityTransformerTests(unittest.TestCase):
                 reloaded_out.q_win_logits,
                 migrated_out.q_win_logits,
             )
+
+    def test_legacy_config_and_checkpoint_remain_none_mode(self) -> None:
+        config = self._config()
+        self.assertEqual(config.deck_context_mode, "none")
+        self.assertEqual(config.deck_summary_tokens, 0)
+        self.assertEqual(config.deck_signature_version, 0)
+        round_tripped = EntityTransformerConfig.from_dict(config.to_dict())
+        self.assertEqual(round_tripped.to_dict(), config.to_dict())
+
+        legacy_data = dict(config.to_dict())
+        for key in (
+            "deck_context_mode",
+            "deck_summary_tokens",
+            "deck_encoder_layers",
+            "deck_encoder_heads",
+            "deck_signature_version",
+        ):
+            legacy_data.pop(key)
+        legacy_config = EntityTransformerConfig.from_dict(legacy_data)
+        self.assertEqual(legacy_config.deck_context_mode, "none")
+        self.assertEqual(legacy_config.deck_summary_tokens, 0)
+        self.assertEqual(legacy_config.deck_signature_version, 0)
+
+        model = self._model()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.pt"
+            save_checkpoint(path, model=model, vocab=self.vocab)
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            self.assertEqual(payload["deck_context_version"], 0)
+            old_payload = dict(payload)
+            old_config = dict(old_payload["model_config"])
+            for key in (
+                "deck_context_mode",
+                "deck_summary_tokens",
+                "deck_encoder_layers",
+                "deck_encoder_heads",
+                "deck_signature_version",
+            ):
+                old_config.pop(key)
+            old_payload["model_config"] = old_config
+            old_payload.pop("deck_context_version")
+            old_path = Path(directory) / "old.pt"
+            torch.save(old_payload, old_path)
+            old_loaded = load_checkpoint(old_path, device="cpu")
+            self.assertEqual(
+                old_loaded["config"].deck_context_mode, "none"
+            )
+            loaded = load_checkpoint(path, device="cpu")
+        self.assertEqual(loaded["config"].deck_context_mode, "none")
+        self.assertEqual(loaded["config"].to_dict(), model.config.to_dict())
+
+        actions = torch.randn(len(self.tokens), 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(len(self.tokens), 2, dtype=torch.bool)
+        with torch.no_grad():
+            expected = model(
+                **self.tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            actual = loaded["model"](
+                **self.tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+        self._assert_outputs_close(actual, expected)
+
+    def test_set_v1_requires_well_formed_deck_tensors(self) -> None:
+        model = self._deck_model()
+        state_only = {
+            key: value
+            for key, value in self.tensors.items()
+            if not key.startswith("deck_")
+        }
+        with torch.no_grad():
+            with self.assertRaises(ValueError):
+                model(**state_only)
+            deck = self._deck_inputs(
+                [[(self._signature(0), 1)]] * len(self.tokens)
+            )
+            missing_mask = dict(deck)
+            del missing_mask["deck_mask"]
+            with self.assertRaises(ValueError):
+                model(**self._with_deck(self.tensors, missing_mask))
+            malformed = dict(deck)
+            malformed["deck_signatures"] = torch.zeros(
+                len(self.tokens), 1, 4, dtype=torch.long
+            )
+            with self.assertRaises(ValueError):
+                model(**self._with_deck(self.tensors, malformed))
+            bad_count = dict(deck)
+            bad_count["deck_counts"] = torch.zeros(
+                len(self.tokens), 1, dtype=torch.long
+            )
+            with self.assertRaises(ValueError):
+                model(**self._with_deck(self.tensors, bad_count))
+
+    def test_none_mode_ignores_supplied_deck_tensors(self) -> None:
+        model = self._model()
+        deck = self._deck_inputs(
+            [
+                [(self._signature(0), 4), (self._signature(1), 1)],
+                [(self._signature(2), 2)],
+                [(self._signature(3), 1)],
+                [(self._signature(0), 1)],
+            ]
+        )
+        with torch.no_grad():
+            plain = model(**self.tensors)
+            with_deck = model(**self._with_deck(self.tensors, deck))
+        self._assert_outputs_close(with_deck, plain)
+
+    def test_deck_entry_permutation_invariance(self) -> None:
+        model = self._deck_model()
+        rows = [
+            [
+                (self._signature(0), 3),
+                (self._signature(1), 1),
+                (self._signature(2), 2),
+                (self._signature(3), 1),
+            ]
+        ] * len(self.tokens)
+        deck = self._deck_inputs(rows)
+        permutation = torch.tensor([2, 0, 3, 1])
+        shuffled = {
+            "deck_signatures": deck["deck_signatures"][:, permutation],
+            "deck_counts": deck["deck_counts"][:, permutation],
+            "deck_mask": deck["deck_mask"][:, permutation],
+        }
+        actions = torch.randn(len(self.tokens), 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(len(self.tokens), 2, dtype=torch.bool)
+        with torch.no_grad():
+            base_tokens = model._encode_deck(
+                deck["deck_signatures"],
+                deck["deck_counts"],
+                deck["deck_mask"],
+            )
+            shuffled_tokens = model._encode_deck(
+                shuffled["deck_signatures"],
+                shuffled["deck_counts"],
+                shuffled["deck_mask"],
+            )
+            base = model(
+                **self._with_deck(self.tensors, deck),
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            permuted = model(
+                **self._with_deck(self.tensors, shuffled),
+                action_features=actions,
+                action_mask=action_mask,
+            )
+        torch.testing.assert_close(shuffled_tokens, base_tokens)
+        self._assert_outputs_close(permuted, base)
+
+    def test_count_weighted_attention_matches_explicit_expansion(self) -> None:
+        model = self._deck_model()
+        rows = [
+            [
+                (self._signature(0), 1),
+                (self._signature(1), 3),
+                (self._signature(2), 2),
+                (self._signature(3), 1),
+            ]
+        ] * 2
+        deck = self._deck_inputs(rows)
+        # Isolate count-weighted attention from the entry count features.
+        with torch.no_grad():
+            model.deck_count_proj.weight.zero_()
+            model.deck_count_proj.bias.zero_()
+            compact = model._encode_deck(
+                deck["deck_signatures"],
+                deck["deck_counts"],
+                deck["deck_mask"],
+            )
+
+        expanded_rows = []
+        for row_index, row in enumerate(rows):
+            expanded = []
+            for signature, count in row:
+                expanded.extend([(signature, 1)] * count)
+            expanded_rows.append(expanded)
+        expanded = self._deck_inputs(expanded_rows)
+        with torch.no_grad():
+            explicit = model._encode_deck(
+                expanded["deck_signatures"],
+                expanded["deck_counts"],
+                expanded["deck_mask"],
+            )
+        torch.testing.assert_close(explicit, compact, atol=1e-5, rtol=1e-5)
+
+    def test_count_feature_changes_entry_embedding(self) -> None:
+        model = self._deck_model()
+        one = self._deck_inputs([[(self._signature(0), 1)]])
+        many = self._deck_inputs([[(self._signature(0), 4)]])
+        with torch.no_grad():
+            one_tokens = model._encode_deck(
+                one["deck_signatures"],
+                one["deck_counts"],
+                one["deck_mask"],
+            )
+            many_tokens = model._encode_deck(
+                many["deck_signatures"],
+                many["deck_counts"],
+                many["deck_mask"],
+            )
+        self.assertFalse(bool(torch.allclose(one_tokens, many_tokens)))
+
+    def test_empty_and_fully_masked_decks_are_finite(self) -> None:
+        model = self._deck_model()
+        empty = {
+            "deck_signatures": torch.zeros(len(self.tokens), 0, 5, dtype=torch.long),
+            "deck_counts": torch.zeros(len(self.tokens), 0, dtype=torch.long),
+            "deck_mask": torch.zeros(len(self.tokens), 0, dtype=torch.bool),
+        }
+        with torch.no_grad():
+            empty_tokens = model._encode_deck(
+                empty["deck_signatures"],
+                empty["deck_counts"],
+                empty["deck_mask"],
+            )
+            empty_output = model(**self._with_deck(self.tensors, empty))
+
+            masked = self._deck_inputs(
+                [
+                    [(self._signature(0), 2), (self._signature(1), 1)]
+                ] * len(self.tokens)
+            )
+            masked["deck_mask"] = torch.zeros_like(masked["deck_mask"])
+            masked_tokens = model._encode_deck(
+                masked["deck_signatures"],
+                masked["deck_counts"],
+                masked["deck_mask"],
+            )
+            masked_output = model(**self._with_deck(self.tensors, masked))
+        self.assertEqual(empty_tokens.shape, (len(self.tokens), 32, 32))
+        self.assertTrue(bool(torch.isfinite(empty_tokens).all()))
+        self.assertTrue(bool(torch.isfinite(masked_tokens).all()))
+        self.assertTrue(bool(torch.isfinite(empty_output.win_logits).all()))
+        self.assertTrue(bool(torch.isfinite(masked_output.win_logits).all()))
+        self.assertTrue(bool(torch.isfinite(masked_output.q_depth_logits).all()))
+
+    def test_padded_deck_entries_do_not_change_outputs(self) -> None:
+        model = self._deck_model()
+        rows = [
+            [(self._signature(0), 2), (self._signature(1), 1)],
+            [(self._signature(2), 3)],
+            [(self._signature(3), 1), (self._signature(0), 1)],
+            [(self._signature(1), 2)],
+        ]
+        compact = self._deck_inputs(rows)
+        padded = self._deck_inputs(rows, width=6)
+        actions = torch.randn(len(self.tokens), 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(len(self.tokens), 2, dtype=torch.bool)
+        with torch.no_grad():
+            compact_tokens = model._encode_deck(
+                compact["deck_signatures"],
+                compact["deck_counts"],
+                compact["deck_mask"],
+            )
+            padded_tokens = model._encode_deck(
+                padded["deck_signatures"],
+                padded["deck_counts"],
+                padded["deck_mask"],
+            )
+            compact_output = model(
+                **self._with_deck(self.tensors, compact),
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            padded_output = model(
+                **self._with_deck(self.tensors, padded),
+                action_features=actions,
+                action_mask=action_mask,
+            )
+        torch.testing.assert_close(padded_tokens, compact_tokens)
+        self._assert_outputs_close(padded_output, compact_output)
+
+    def test_action_slice_and_positions_unchanged_with_deck_tokens(self) -> None:
+        model = self._deck_model()
+        batch_size = len(self.tokens)
+        actions = torch.randn(batch_size, 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(batch_size, 2, dtype=torch.bool)
+        padded_actions = torch.randn(batch_size, 5, ACTION_FEATURE_DIM)
+        padded_actions[:, :2] = actions
+        padded_mask = torch.zeros(batch_size, 5, dtype=torch.bool)
+        padded_mask[:, :2] = True
+        deck = self._deck_inputs(
+            [[(self._signature(0), 2), (self._signature(1), 1)]]
+            * batch_size
+        )
+        with torch.no_grad():
+            base = model(
+                **self._with_deck(self.tensors, deck),
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            extended = model(
+                **self._with_deck(self.tensors, deck),
+                action_features=padded_actions,
+                action_mask=padded_mask,
+            )
+        self.assertEqual(base.q_win_logits.shape, (batch_size, 2))
+        self.assertEqual(base.q_depth_logits.shape, (batch_size, 2, 38))
+        torch.testing.assert_close(
+            extended.q_win_logits[:, :2], base.q_win_logits
+        )
+        torch.testing.assert_close(
+            extended.q_depth_logits[:, :2], base.q_depth_logits
+        )
+        torch.testing.assert_close(extended.win_logits, base.win_logits)
+
+        short_index = min(
+            range(len(self.tokens)),
+            key=lambda index: len(self.tokens[index]),
+        )
+        long_index = max(
+            range(len(self.tokens)),
+            key=lambda index: len(self.tokens[index]),
+        )
+        if short_index == long_index:  # pragma: no cover - fixture invariant
+            self.skipTest("fixture observations all have the same length")
+        single_actions = torch.randn(1, 2, ACTION_FEATURE_DIM)
+        single_mask = torch.ones(1, 2, dtype=torch.bool)
+        single_deck = self._deck_inputs(
+            [[(self._signature(0), 2), (self._signature(1), 1)]]
+        )
+        batched_deck = self._deck_inputs(
+            [
+                [(self._signature(0), 2), (self._signature(1), 1)],
+                [(self._signature(0), 2), (self._signature(1), 1)],
+            ]
+        )
+        with torch.no_grad():
+            short_single = model(
+                **self._with_deck(
+                    entity_batch_to_tensors(
+                        collate_entity_tokens([self.tokens[short_index]])
+                    ),
+                    single_deck,
+                ),
+                action_features=single_actions,
+                action_mask=single_mask,
+            )
+            long_single = model(
+                **self._with_deck(
+                    entity_batch_to_tensors(
+                        collate_entity_tokens([self.tokens[long_index]])
+                    ),
+                    single_deck,
+                ),
+                action_features=single_actions,
+                action_mask=single_mask,
+            )
+            short_first = model(
+                **self._with_deck(
+                    entity_batch_to_tensors(
+                        collate_entity_tokens(
+                            [self.tokens[short_index], self.tokens[long_index]]
+                        )
+                    ),
+                    batched_deck,
+                ),
+                action_features=torch.cat([single_actions, single_actions]),
+                action_mask=torch.cat([single_mask, single_mask]),
+            )
+            long_first = model(
+                **self._with_deck(
+                    entity_batch_to_tensors(
+                        collate_entity_tokens(
+                            [self.tokens[long_index], self.tokens[short_index]]
+                        )
+                    ),
+                    batched_deck,
+                ),
+                action_features=torch.cat([single_actions, single_actions]),
+                action_mask=torch.cat([single_mask, single_mask]),
+            )
+        for single, batched, row in (
+            (short_single, short_first, 0),
+            (short_single, long_first, 1),
+            (long_single, short_first, 1),
+            (long_single, long_first, 0),
+        ):
+            torch.testing.assert_close(
+                batched.q_win_logits[row], single.q_win_logits[0]
+            )
+            torch.testing.assert_close(
+                batched.q_depth_logits[row], single.q_depth_logits[0]
+            )
+            torch.testing.assert_close(
+                batched.q_return[row], single.q_return[0]
+            )
+            torch.testing.assert_close(
+                batched.win_logits[row], single.win_logits[0]
+            )
+
+    def test_deck_tokens_do_not_count_toward_max_tokens(self) -> None:
+        state_width = int(self.tensors["type_ids"].shape[1])
+        model = self._deck_model(
+            max_tokens=state_width,
+            max_positions=max(256, state_width),
+        )
+        deck = self._deck_inputs(
+            [[(self._signature(0), 2), (self._signature(1), 1)]]
+            * len(self.tokens)
+        )
+        with torch.no_grad():
+            output = model(**self._with_deck(self.tensors, deck))
+        self.assertEqual(output.win_logits.shape, (len(self.tokens),))
+        self.assertTrue(bool(torch.isfinite(output.win_logits).all()))
+
+    def test_set_v1_checkpoint_round_trip(self) -> None:
+        model = self._deck_model()
+        with torch.no_grad():
+            for name, parameter in model.named_parameters():
+                if name.startswith("deck_"):
+                    parameter.normal_(std=0.05)
+        deck = self._deck_inputs(
+            [
+                [(self._signature(0), 2), (self._signature(1), 1)],
+                [(self._signature(2), 3)],
+                [(self._signature(3), 1), (self._signature(0), 1)],
+                [(self._signature(1), 2)],
+            ]
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "deck.pt"
+            save_checkpoint(path, model=model, vocab=self.vocab)
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            self.assertEqual(
+                payload["deck_context_version"], 1
+            )
+            loaded = load_checkpoint(path, device="cpu")
+
+        self.assertEqual(loaded["config"].deck_context_mode, "set_v1")
+        self.assertEqual(loaded["config"].deck_summary_tokens, 32)
+        self.assertEqual(loaded["config"].deck_encoder_layers, 1)
+        self.assertEqual(loaded["config"].deck_encoder_heads, 4)
+        self.assertEqual(loaded["config"].deck_signature_version, 1)
+        self.assertEqual(
+            loaded["config"].to_dict(), model.config.to_dict()
+        )
+        loaded_model = loaded["model"]
+        for key, value in model.state_dict().items():
+            torch.testing.assert_close(
+                loaded_model.state_dict()[key].cpu(), value.cpu()
+            )
+
+        target = EntityTransformer(model.config)
+        missing, unexpected = target.load_state_dict(model.state_dict())
+        self.assertEqual(missing, [])
+        self.assertEqual(unexpected, [])
+        for key in model.state_dict():
+            if key.startswith("deck_"):
+                torch.testing.assert_close(
+                    target.state_dict()[key], model.state_dict()[key]
+                )
+
+        with torch.no_grad():
+            expected = model(**self._with_deck(self.tensors, deck))
+            actual = loaded_model(**self._with_deck(self.tensors, deck))
+        self._assert_outputs_close(actual, expected)
+
+    def test_deck_parameters_are_in_optimizer_and_receive_gradients(self) -> None:
+        model = self._deck_model().train()
+        deck_parameters = [
+            parameter
+            for name, parameter in model.named_parameters()
+            if name.startswith("deck_")
+        ]
+        self.assertTrue(deck_parameters)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        optimizer_ids = {
+            id(parameter)
+            for group in optimizer.param_groups
+            for parameter in group["params"]
+        }
+        self.assertTrue(
+            all(id(parameter) in optimizer_ids for parameter in deck_parameters)
+        )
+        deck = self._deck_inputs(
+            [[(self._signature(0), 2), (self._signature(1), 1)]]
+            * len(self.tokens)
+        )
+        before = {
+            name: parameter.detach().clone()
+            for name, parameter in model.named_parameters()
+            if name.startswith("deck_")
+        }
+        output = model(**self._with_deck(self.tensors, deck))
+        loss = output.win_logits.sum() + output.q_win_logits.sum()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        gradients = [
+            parameter.grad
+            for parameter in deck_parameters
+            if parameter.grad is not None
+        ]
+        self.assertTrue(gradients)
+        self.assertTrue(
+            all(bool(torch.isfinite(gradient).all()) for gradient in gradients)
+        )
+        self.assertTrue(
+            any(float(gradient.abs().sum()) > 0 for gradient in gradients)
+        )
+        optimizer.step()
+        moved = [
+            name
+            for name, parameter in model.named_parameters()
+            if name.startswith("deck_")
+            and not torch.equal(parameter.detach(), before[name])
+        ]
+        self.assertTrue(moved)
+
+    def test_deck_checkpoint_migration_and_validation(self) -> None:
+        legacy = self._model()
+        deck = self._deck_inputs(
+            [[(self._signature(0), 2), (self._signature(1), 1)]]
+            * len(self.tokens)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            legacy_path = Path(directory) / "legacy.pt"
+            save_checkpoint(legacy_path, model=legacy, vocab=self.vocab)
+            migrated = load_checkpoint(
+                legacy_path,
+                device="cpu",
+                deck_context_mode="set_v1",
+            )
+            migrated_model = migrated["model"]
+            self.assertEqual(
+                migrated_model.config.deck_context_mode, "set_v1"
+            )
+            self.assertEqual(
+                migrated_model.config.deck_summary_tokens, 32
+            )
+            self.assertEqual(
+                migrated_model.config.deck_signature_version, 1
+            )
+            with torch.no_grad():
+                output = migrated_model(
+                    **self._with_deck(self.tensors, deck)
+                )
+            self.assertTrue(
+                bool(torch.isfinite(output.win_logits).all())
+            )
+
+            migrated_path = Path(directory) / "migrated.pt"
+            save_checkpoint(
+                migrated_path, model=migrated_model, vocab=self.vocab
+            )
+            reloaded = load_checkpoint(migrated_path, device="cpu")
+            self.assertEqual(
+                reloaded["config"].deck_context_mode, "set_v1"
+            )
+            with self.assertRaises(ValueError):
+                load_checkpoint(
+                    migrated_path,
+                    device="cpu",
+                    deck_context_mode="none",
+                )
+
+            payload = torch.load(
+                migrated_path, map_location="cpu", weights_only=False
+            )
+            broken = dict(payload)
+            broken["deck_context_version"] = 99
+            broken_path = Path(directory) / "broken.pt"
+            torch.save(broken, broken_path)
+            with self.assertRaises(ValueError):
+                load_checkpoint(broken_path, device="cpu")
+
+    def test_entity_tensor_batch_deck_plumbing(self) -> None:
+        model = self._deck_model()
+        state_tensors = {
+            key: value
+            for key, value in self.tensors.items()
+            if not key.startswith("deck_")
+        }
+        legacy = EntityTensorBatch(
+            type_ids=state_tensors["type_ids"],
+            category_ids=state_tensors["category_ids"],
+            features=state_tensors["token_features"],
+            positions=state_tensors["positions"],
+            valid_mask=state_tensors["valid_mask"],
+            global_features=state_tensors["global_features"],
+            token_counts=torch.tensor(self.batch.token_counts),
+        )
+        legacy_converted = entity_batch_to_tensors(legacy)
+        self.assertNotIn("deck_signatures", legacy_converted)
+        with torch.no_grad():
+            with self.assertRaises(ValueError):
+                model(batch=legacy)
+
+        deck = self._deck_inputs(
+            [[(self._signature(0), 2), (self._signature(1), 1)]]
+            * len(self.tokens)
+        )
+        with_deck = EntityTensorBatch(
+            type_ids=state_tensors["type_ids"],
+            category_ids=state_tensors["category_ids"],
+            features=state_tensors["token_features"],
+            positions=state_tensors["positions"],
+            valid_mask=state_tensors["valid_mask"],
+            global_features=state_tensors["global_features"],
+            token_counts=torch.tensor(self.batch.token_counts),
+            deck_signatures=deck["deck_signatures"],
+            deck_counts=deck["deck_counts"],
+            deck_mask=deck["deck_mask"],
+        )
+        converted = entity_batch_to_tensors(with_deck)
+        for key in ("deck_signatures", "deck_counts", "deck_mask"):
+            self.assertIn(key, converted)
+        with torch.no_grad():
+            from_batch = model(batch=with_deck)
+            from_tensors = model(**self._with_deck(state_tensors, deck))
+        self._assert_outputs_close(from_batch, from_tensors)
 
     def test_gradient_step(self) -> None:
         torch.manual_seed(1)

@@ -326,15 +326,42 @@ def _resolve_entity_vocab(
     return resolved
 
 
+def _deck_context_mode(model: EntityTransformer) -> str:
+    return getattr(model.config, "deck_context_mode", "none")
+
+
 def _entity_observation_tensors(
     observation: Mapping[str, Any],
     vocab: EntityVocab,
     device: torch.device,
     *,
     context: str,
+    deck_context_mode: str = "none",
 ) -> dict[str, torch.Tensor]:
-    """Tokenize/collate one observation and move its tensors to ``device``."""
+    """Tokenize/collate one observation and move its tensors to ``device``.
 
+    ``set_v1`` checkpoints require observation schema 4 with the per-card
+    ``deck_cards`` field. Older ``jimbo-env`` binaries emit schema 3, which
+    tokenizes to an empty deck context, so they are rejected here instead of
+    silently serving a deckless input.
+    """
+
+    if deck_context_mode == "set_v1":
+        version = observation.get("schema_version")
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version < 4
+        ):
+            raise ClosedLoopError(
+                f"{context}: deck_context_mode 'set_v1' requires observation "
+                f"schema 4, got {version!r}"
+            )
+        if "deck_cards" not in observation:
+            raise ClosedLoopError(
+                f"{context}: deck_context_mode 'set_v1' requires the "
+                "observation deck_cards field"
+            )
     try:
         tokens = tokenize_observation(observation, vocab)
         batch = collate_entity_tokens([tokens])
@@ -358,6 +385,7 @@ def _score_observation_value(
         resolved_vocab,
         device,
         context="tokenize probe observation",
+        deck_context_mode=_deck_context_mode(model),
     )
     try:
         with torch.no_grad():
@@ -797,6 +825,7 @@ def _score_q_decision(
         resolved_vocab,
         device,
         context="tokenize decision observation",
+        deck_context_mode=_deck_context_mode(model),
     )
     action_features = torch.tensor(
         [action_rows], dtype=torch.float32, device=device

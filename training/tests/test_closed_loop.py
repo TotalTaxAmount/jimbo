@@ -664,6 +664,90 @@ class EntityCheckpointTest(unittest.TestCase):
             ):
                 load_q_model(path, torch.device("cpu"))
 
+class DeckCheckpointServingTest(unittest.TestCase):
+    def _save_deck_checkpoint(
+        self, path: Path
+    ) -> tuple[EntityTransformer, EntityVocab]:
+        vocab = EntityVocab()
+        config = EntityTransformerConfig.from_vocab(
+            vocab,
+            d_model=16,
+            nhead=4,
+            layers=1,
+            ff=32,
+            dropout=0.0,
+            deck_context_mode="set_v1",
+            deck_summary_tokens=32,
+            deck_encoder_layers=1,
+            deck_encoder_heads=4,
+            deck_signature_version=1,
+        )
+        torch.manual_seed(0)
+        model = EntityTransformer(config)
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.zero_()
+        model.eval()
+        save_checkpoint(path, model=model, vocab=vocab)
+        return model, vocab
+
+    def test_loader_uses_the_checkpoints_stored_deck_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "deck.pt"
+            source, vocab = self._save_deck_checkpoint(path)
+            model = load_q_model(path, torch.device("cpu"))
+
+        self.assertEqual(model.config.deck_context_mode, "set_v1")
+        self.assertEqual(model.entity_vocab, vocab)
+        deck_keys = [
+            key for key in model.state_dict() if key.startswith("deck_")
+        ]
+        self.assertTrue(deck_keys)
+        for key in deck_keys:
+            torch.testing.assert_close(
+                model.state_dict()[key], source.state_dict()[key]
+            )
+
+    def test_set_v1_rejects_a_schema_three_observation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "deck.pt"
+            _source, vocab = self._save_deck_checkpoint(path)
+            model = load_q_model(path, torch.device("cpu"))
+
+        decision = _q_decision()
+        decision["observation"] = {"schema_version": 3}
+        with self.assertRaisesRegex(
+            ClosedLoopError, "requires observation schema 4"
+        ):
+            _score_q_decision(
+                model,
+                decision,
+                torch.device("cpu"),
+                vocab=vocab,
+            )
+
+        decision["observation"] = {
+            "schema_version": 4,
+            "deck_cards": [
+                {
+                    "rank": "ace",
+                    "suit": "spade",
+                    "enhancement": "none",
+                    "edition": "base",
+                    "seal": "none",
+                    "count": 2,
+                }
+            ],
+        }
+        scores = _score_q_decision(
+            model,
+            decision,
+            torch.device("cpu"),
+            vocab=vocab,
+        )
+        self.assertEqual(len(scores), 3)
+
+
 @unittest.skipUnless(os.name == "posix", "fake env needs a POSIX shebang")
 class EntitySelectorTest(unittest.TestCase):
     def _write_script(self, directory: Path, name: str, body: str) -> Path:

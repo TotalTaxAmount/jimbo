@@ -37,6 +37,11 @@ import numpy as np
 
 from .dataset import RunGroup, build_runs, expand_paths, iter_samples, load_jsonl
 from .dataset import split_run_ids
+from .deck_context import (
+    DECK_CONTEXT_VERSION,
+    DECK_SIGNATURE_FIELDS,
+    MAX_DECK_SIGNATURES,
+)
 from .entities import (
     CATEGORY_NAMES,
     ENTITY_SCHEMA_VERSION,
@@ -53,6 +58,15 @@ from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET, DEPTH_MAX_ANTE, DEPTH_MIN_AN
 
 CORPUS_FORMAT_VERSION = 1
 SHARD_FORMAT_VERSION = 1
+# The deck side channel is optional for backwards compatibility: shards written
+# before deck context existed are still loadable and read as all-empty deck
+# arrays. ``SHARD_KEYS`` lists every array a current shard may carry, while
+# ``DECK_SHARD_KEYS`` marks the ones a legacy shard can omit.
+DECK_SHARD_KEYS: tuple[str, ...] = (
+    "deck_entry_offsets",
+    "deck_signatures",
+    "deck_counts",
+)
 SHARD_KEYS: tuple[str, ...] = (
     "format_version",
     "token_offsets",
@@ -71,8 +85,28 @@ SHARD_KEYS: tuple[str, ...] = (
     "q_win_targets",
     "q_depth_targets",
     "q_loss_mask",
+) + DECK_SHARD_KEYS
+_REQUIRED_SHARD_KEYS: tuple[str, ...] = tuple(
+    key for key in SHARD_KEYS if key not in DECK_SHARD_KEYS
 )
 SPLIT_NAMES: tuple[str, ...] = ("train", "val", "test")
+
+
+def observation_has_deck_cards(observation: Any) -> bool:
+    """Return whether an observation carries a v4 ``deck_cards`` field.
+
+    A validated schema v4 observation always carries the field, even when the
+    public deck happens to be empty. Legacy v2/v3 observations only expose the
+    aggregate ``deck_composition`` and therefore report ``False``.
+    """
+
+    if isinstance(observation, Mapping):
+        return "deck_cards" in observation
+
+    raw = getattr(observation, "raw", None)
+    if isinstance(raw, Mapping):
+        return "deck_cards" in raw
+    return getattr(observation, "deck_cards", None) is not None
 
 
 # --- progress ---------------------------------------------------------------
@@ -129,6 +163,7 @@ class _ScannedRun:
     depth_label: int | None
     end_reason: str | None
     vocab_keys: dict[str, set[str]]
+    has_deck_cards: bool = False
 
 
 @dataclass
@@ -168,6 +203,10 @@ def _scan_chunk(bounds: tuple[int, int]) -> list[_ScannedFile]:
                     depth_label=run.depth_label,
                     end_reason=run.end_reason,
                     vocab_keys=keys,
+                    has_deck_cards=all(
+                        observation_has_deck_cards(record.observation)
+                        for record in run.records
+                    ),
                 )
             )
         files.append(
@@ -274,6 +313,9 @@ class _ShardResult:
     actions: int
     tokens: int
     bytes: int
+    deck_samples: int
+    deck_entries: int
+    has_deck: bool
     run_stats: dict[int, tuple[int, int, int]]
 
 
@@ -339,6 +381,11 @@ def _prepare_shard(job: _ShardJob) -> _ShardResult:
     q_depth_targets: list[np.ndarray] = []
     q_loss_masks: list[bool] = []
     action_offsets: list[int] = [0]
+    deck_entry_offsets: list[int] = [0]
+    deck_signature_chunks: list[np.ndarray] = []
+    deck_count_chunks: list[np.ndarray] = []
+    deck_samples = 0
+    all_samples_have_deck = True
     run_stats: dict[int, list[int]] = {}
 
     for source in job.sources:
@@ -367,6 +414,27 @@ def _prepare_shard(job: _ShardJob) -> _ShardResult:
                     category_chunks=category_chunks,
                     feature_chunks=feature_chunks,
                     lengths=token_lengths,
+                )
+                if observation_has_deck_cards(sample.observation):
+                    deck_samples += 1
+                else:
+                    all_samples_have_deck = False
+                deck_entries = tokens.deck_context.entries
+                if deck_entries:
+                    deck_signature_chunks.append(
+                        np.asarray(
+                            [entry.signature for entry in deck_entries],
+                            dtype=np.uint16,
+                        )
+                    )
+                    deck_count_chunks.append(
+                        np.asarray(
+                            [entry.count for entry in deck_entries],
+                            dtype=np.uint32,
+                        )
+                    )
+                deck_entry_offsets.append(
+                    deck_entry_offsets[-1] + len(deck_entries)
                 )
                 globals_list.append(
                     np.asarray(tokens.global_features, dtype=np.float32)
@@ -449,6 +517,17 @@ def _prepare_shard(job: _ShardJob) -> _ShardResult:
         )
         flat_q_depth = np.zeros((0, DEPTH_BINS), dtype=np.float32)
 
+    deck_signatures = (
+        np.concatenate(deck_signature_chunks)
+        if deck_signature_chunks
+        else np.zeros((0, len(DECK_SIGNATURE_FIELDS)), dtype=np.uint16)
+    )
+    deck_counts = (
+        np.concatenate(deck_count_chunks)
+        if deck_count_chunks
+        else np.zeros((0,), dtype=np.uint32)
+    )
+
     output = Path(job.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(output.name + ".tmp.npz")
@@ -472,6 +551,11 @@ def _prepare_shard(job: _ShardJob) -> _ShardResult:
             q_win_targets=np.asarray(q_win_targets, dtype=np.float32),
             q_depth_targets=flat_q_depth,
             q_loss_mask=np.asarray(q_loss_masks, dtype=np.bool_),
+            deck_entry_offsets=np.asarray(
+                deck_entry_offsets, dtype=np.int32
+            ),
+            deck_signatures=deck_signatures,
+            deck_counts=deck_counts,
         )
         os.replace(temporary, output)
     finally:
@@ -487,6 +571,9 @@ def _prepare_shard(job: _ShardJob) -> _ShardResult:
         actions=action_count,
         tokens=int(token_offsets[-1]),
         bytes=output.stat().st_size,
+        deck_samples=deck_samples,
+        deck_entries=int(deck_entry_offsets[-1]),
+        has_deck=all_samples_have_deck and sample_count > 0,
         run_stats={key: tuple(value) for key, value in run_stats.items()},
     )
 
@@ -629,6 +716,10 @@ class CorpusManifest:
     def vocab_path(self) -> Path:
         return self.root / str(self.raw["vocab_file"])
 
+    @property
+    def deck_context_version(self) -> int:
+        return int(self.raw.get("deck_context_version", 0))
+
 
 def _schema_payload() -> dict[str, Any]:
     return {
@@ -663,6 +754,17 @@ def load_corpus(path: str | Path | CorpusManifest) -> CorpusManifest:
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(payload, Mapping):
         raise ValueError("corpus manifest must be a JSON object")
+    deck_context_version = payload.get("deck_context_version", 0)
+    if deck_context_version not in (0, 1):
+        raise ValueError(
+            f"unsupported corpus deck context version {deck_context_version!r}"
+        )
+    if deck_context_version == 1:
+        fields = tuple(payload.get("deck_signature_fields", ()))
+        if fields != DECK_SIGNATURE_FIELDS:
+            raise ValueError(
+                "corpus deck signature fields do not match this tokenizer"
+            )
 
     expected = _schema_payload()
     schema = payload.get("schema")
@@ -825,6 +927,7 @@ def prepare_corpus(
     include_step_cap: bool = False,
     include_incomplete: bool = False,
     limit_runs: int | None = None,
+    require_deck_context: bool = False,
 ) -> CorpusManifest:
     """Build a manifest, train-only vocab, and compact shards.
 
@@ -902,6 +1005,19 @@ def prepare_corpus(
     selected = set(train_ids) | set(val_ids) | set(test_ids)
     if not selected:
         raise ValueError("no labeled runs found after filtering")
+    if require_deck_context:
+        missing = sorted(
+            run_id
+            for run_id in selected
+            if not runs_by_id[run_id].has_deck_cards
+        )
+        if missing:
+            preview = ", ".join(missing[:3])
+            raise ValueError(
+                f"{len(missing)} selected run(s) have no schema-4 "
+                f"deck_cards (for example {preview}); regenerate observations "
+                "with a current jimbo-env before preparing a deck corpus"
+            )
     run_split = {
         run_id: split for split in SPLIT_NAMES for run_id in split_ids[split]
     }
@@ -1009,6 +1125,8 @@ def prepare_corpus(
                 "actions": result.actions,
                 "tokens": result.tokens,
                 "bytes": result.bytes,
+                "deck_samples": result.deck_samples,
+                "deck_entries": result.deck_entries,
             }
         )
     for run_id in run_order:
@@ -1085,6 +1203,13 @@ def prepare_corpus(
     manifest_payload = {
         "corpus_format_version": CORPUS_FORMAT_VERSION,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "deck_context_version": (
+            DECK_CONTEXT_VERSION
+            if results and all(result.has_deck for result in results)
+            else 0
+        ),
+        "deck_signature_fields": list(DECK_SIGNATURE_FIELDS),
+        "deck_max_signatures": MAX_DECK_SIGNATURES,
         "schema": _schema_payload(),
         "source": {
             "patterns": [str(pattern) for pattern in patterns],
@@ -1162,15 +1287,35 @@ class _ShardArrays:
     q_win_targets: np.ndarray
     q_depth_targets: np.ndarray
     q_loss_mask: np.ndarray
+    deck_entry_offsets: np.ndarray
+    deck_signatures: np.ndarray
+    deck_counts: np.ndarray
 
 
 def _load_shard_arrays(path: Path) -> _ShardArrays:
     with np.load(path, allow_pickle=False) as data:
-        missing = [key for key in SHARD_KEYS if key not in data.files]
+        missing = [key for key in _REQUIRED_SHARD_KEYS if key not in data.files]
         if missing:
             raise ValueError(f"shard {path} is missing arrays: {missing}")
         if int(data["format_version"]) != SHARD_FORMAT_VERSION:
             raise ValueError(f"shard {path} has an unsupported format version")
+        sample_count = int(np.asarray(data["win_targets"]).shape[0])
+        if "deck_entry_offsets" in data.files:
+            deck_entry_offsets = np.asarray(
+                data["deck_entry_offsets"], dtype=np.int32
+            )
+            deck_signatures = np.asarray(
+                data["deck_signatures"], dtype=np.uint16
+            )
+            deck_counts = np.asarray(data["deck_counts"], dtype=np.uint32)
+        else:
+            deck_entry_offsets = np.zeros(
+                (sample_count + 1,), dtype=np.int32
+            )
+            deck_signatures = np.zeros(
+                (0, len(DECK_SIGNATURE_FIELDS)), dtype=np.uint16
+            )
+            deck_counts = np.zeros((0,), dtype=np.uint32)
         arrays = _ShardArrays(
             token_offsets=np.asarray(data["token_offsets"], dtype=np.int32),
             type_ids=np.asarray(data["type_ids"], dtype=np.uint8),
@@ -1188,6 +1333,9 @@ def _load_shard_arrays(path: Path) -> _ShardArrays:
             q_win_targets=np.asarray(data["q_win_targets"], dtype=np.float32),
             q_depth_targets=np.asarray(data["q_depth_targets"], dtype=np.float32),
             q_loss_mask=np.asarray(data["q_loss_mask"], dtype=np.bool_),
+            deck_entry_offsets=deck_entry_offsets,
+            deck_signatures=deck_signatures,
+            deck_counts=deck_counts,
         )
     sample_count = int(arrays.win_targets.shape[0])
     if arrays.token_offsets.shape != (sample_count + 1,):
@@ -1225,6 +1373,16 @@ def _load_shard_arrays(path: Path) -> _ShardArrays:
     ):
         if getattr(arrays, name).shape != (action_count,):
             raise ValueError(f"shard {path} has inconsistent {name}")
+    if arrays.deck_entry_offsets.shape != (sample_count + 1,):
+        raise ValueError(f"shard {path} has inconsistent deck entry offsets")
+    deck_entry_count = int(arrays.deck_entry_offsets[-1])
+    if arrays.deck_signatures.shape != (
+        deck_entry_count,
+        len(DECK_SIGNATURE_FIELDS),
+    ):
+        raise ValueError(f"shard {path} has inconsistent deck signatures")
+    if arrays.deck_counts.shape != (deck_entry_count,):
+        raise ValueError(f"shard {path} has inconsistent deck counts")
     return arrays
 
 
@@ -1382,6 +1540,7 @@ class ShardDataset:
         local_samples = np.empty((samples,), dtype=np.int64)
         token_lengths = np.empty((samples,), dtype=np.int64)
         action_lengths = np.empty((samples,), dtype=np.int64)
+        deck_lengths = np.empty((samples,), dtype=np.int64)
         for row, (index, shard_id) in enumerate(zip(index_array, shard_ids)):
             start = int(self._shard_starts[int(shard_id)])
             local_samples[row] = self._shard_locals[int(shard_id)][
@@ -1397,9 +1556,14 @@ class ShardDataset:
                 int(arrays.action_offsets[local + 1])
                 - int(arrays.action_offsets[local])
             )
+            deck_lengths[row] = (
+                int(arrays.deck_entry_offsets[local + 1])
+                - int(arrays.deck_entry_offsets[local])
+            )
 
         max_tokens = int(token_lengths.max()) if samples else 0
         max_actions = int(action_lengths.max()) if samples else 0
+        max_deck_entries = int(deck_lengths.max()) if samples else 0
         type_ids = np.zeros((samples, max_tokens), dtype=np.int64)
         category_ids = np.zeros(
             (samples, max_tokens, NUM_CATEGORIES), dtype=np.int64
@@ -1424,6 +1588,16 @@ class ShardDataset:
             (samples, max_actions, DEPTH_BINS), dtype=np.float32
         )
         q_loss_mask = np.zeros((samples, max_actions), dtype=np.bool_)
+        deck_signatures = np.zeros(
+            (samples, max_deck_entries, len(DECK_SIGNATURE_FIELDS)),
+            dtype=np.int64,
+        )
+        deck_counts = np.zeros(
+            (samples, max_deck_entries), dtype=np.int64
+        )
+        deck_mask = np.zeros(
+            (samples, max_deck_entries), dtype=np.bool_
+        )
 
         for row, shard_id in enumerate(shard_ids):
             arrays = shard_arrays[int(shard_id)]
@@ -1465,6 +1639,18 @@ class ShardDataset:
                     action_start:action_end
                 ]
 
+            deck_start = int(arrays.deck_entry_offsets[local])
+            deck_end = int(arrays.deck_entry_offsets[local + 1])
+            deck_count = deck_end - deck_start
+            if deck_count:
+                deck_signatures[row, :deck_count] = arrays.deck_signatures[
+                    deck_start:deck_end
+                ]
+                deck_counts[row, :deck_count] = arrays.deck_counts[
+                    deck_start:deck_end
+                ]
+                deck_mask[row, :deck_count] = True
+
         entity = EntityTensorBatch(
             type_ids=torch.from_numpy(type_ids),
             category_ids=torch.from_numpy(category_ids),
@@ -1473,6 +1659,9 @@ class ShardDataset:
             valid_mask=torch.from_numpy(valid_mask),
             global_features=torch.from_numpy(global_features),
             token_counts=torch.from_numpy(token_lengths),
+            deck_signatures=torch.from_numpy(deck_signatures),
+            deck_counts=torch.from_numpy(deck_counts),
+            deck_mask=torch.from_numpy(deck_mask),
         )
         return TrainingBatch(
             entity=entity,

@@ -4,8 +4,8 @@ The Rust encoder emits one compact JSON object per line with
 ``schema_name == "jimbo.macro.transition"`` and ``schema_version == 5``.
 Version 5 adds the terminal-only ``ante_cap`` and ``won_game`` fields, a
 game-relative win label that is independent of the configured ante cap. Each
-record embeds a ``jimbo.macro.observation`` v2 or v3 object before the action
-and, for real steps, another one after it.
+record embeds a ``jimbo.macro.observation`` v2, v3, or v4 object before the
+action and, for real steps, another one after it.
 
 Version 5 also extends the ``blind`` stage semantics: a blind step may carry a
 macro-owned decision before Micro plays. Its ``legal_actions`` may contain
@@ -35,6 +35,14 @@ Observation schema v3 adds the run setup as required non-empty strings:
 2 records have no such fields and load with ``deck=None`` and ``stake=None``;
 the feature encoder then treats them as Red/White.
 
+Observation schema v4 adds ``deck_cards``: the full publicly known deck as
+sorted, run-length encoded ``(rank, suit, enhancement, edition, seal, count)``
+entries. Version 4 requires the field and checks that ``sum(count)`` equals
+``deck_composition.total``. Versions 2 and 3 default it to an empty tuple so
+historical data remains loadable outside deck mode. Deck entries carry no card
+id, position, order, or hidden flag; the only hidden-card information remains
+the existing aggregate hidden counters.
+
 Rejecting leakage here keeps a malformed or future encoder from silently
 teaching the value model hidden card identities.
 """
@@ -54,8 +62,8 @@ TRANSITION_SCHEMA_VERSION = 5
 SUPPORTED_TRANSITION_SCHEMA_VERSIONS = (5,)
 
 OBSERVATION_SCHEMA_NAME = "jimbo.macro.observation"
-OBSERVATION_SCHEMA_VERSION = 3
-SUPPORTED_OBSERVATION_SCHEMA_VERSIONS = (2, 3)
+OBSERVATION_SCHEMA_VERSION = 4
+SUPPORTED_OBSERVATION_SCHEMA_VERSIONS = (2, 3, 4)
 
 # Version of the deterministic observation feature layout in ``features.py``.
 # Bump this whenever FEATURE_NAMES changes meaning or order.
@@ -143,12 +151,13 @@ class SchemaError(ValueError):
 
 @dataclass(frozen=True)
 class Observation:
-    """Validated ``jimbo.macro.observation`` v2/v3 record.
+    """Validated ``jimbo.macro.observation`` v2/v3/v4 record.
 
     Scalar fields mirror the JSON. Nested entities stay as read-only mappings
     because the feature encoder only reads them; keeping them raw avoids a
     second, lossy model of the Rust structures. ``micro_context`` is ``None``
-    for v2 records; ``deck`` and ``stake`` are ``None`` for v2 records.
+    for v2 records; ``deck`` and ``stake`` are ``None`` for v2 records;
+    ``deck_cards`` is empty for v2/v3 records.
     """
 
     schema_version: int
@@ -199,6 +208,7 @@ class Observation:
     shop: Mapping[str, Any]
     open_pack: Mapping[str, Any] | None
     deck_composition: Mapping[str, Any]
+    deck_cards: tuple[Mapping[str, Any], ...]
     hand: tuple[Mapping[str, Any], ...]
     hidden_hand_count: int
     hidden_card_count: int
@@ -517,6 +527,63 @@ def _validate_deck_composition(comp: Any, path: str) -> None:
             _require_int(count, f"{path}.{key}.{name}")
 
 
+_DECK_CARD_KEYS = frozenset(
+    {"rank", "suit", "enhancement", "edition", "seal", "count"}
+)
+_DECK_CARD_FORBIDDEN_KEYS = frozenset({"id", "position", "order", "hidden"})
+
+
+def _validate_deck_cards(
+    cards: Any, composition_total: int, path: str
+) -> tuple[Mapping[str, Any], ...]:
+    """Validate the v4 per-card public deck multiset.
+
+    Entries must be run-length encoded ``(rank, suit, enhancement, edition,
+    seal, count)`` objects with no hidden-information fields. The sum of counts
+    must match the aggregate ``deck_composition.total``.
+    """
+
+    items = _require_sequence(cards, path)
+    total = 0
+    for index, entry in enumerate(items):
+        entry_path = f"{path}[{index}]"
+        obj = _require_mapping(entry, entry_path)
+
+        for key in sorted(_DECK_CARD_FORBIDDEN_KEYS):
+            if key in obj:
+                _fail(
+                    f"{entry_path}.{key}",
+                    "deck entries must not carry hidden-information fields",
+                )
+
+        keys = set(obj)
+        missing = _DECK_CARD_KEYS - keys
+        if missing:
+            _fail(
+                entry_path,
+                f"missing required key(s) {sorted(missing)}",
+            )
+        extra = keys - _DECK_CARD_KEYS
+        if extra:
+            _fail(entry_path, f"unexpected key(s) {sorted(extra)}")
+
+        _require_str(obj["rank"], f"{entry_path}.rank", allow_empty=False)
+        _require_str(obj["suit"], f"{entry_path}.suit", allow_empty=False)
+        for key in ("enhancement", "edition", "seal"):
+            _require_str(obj[key], f"{entry_path}.{key}", allow_empty=True)
+        total += _require_int(
+            obj["count"], f"{entry_path}.count", minimum=1
+        )
+
+    if total != composition_total:
+        _fail(
+            path,
+            f"deck card count total {total} does not match "
+            f"deck_composition.total {composition_total}",
+        )
+    return tuple(items)
+
+
 def _validate_run_stats(stats: Any, path: str) -> None:
     obj = _require_mapping(stats, path)
     for key in (
@@ -626,6 +693,17 @@ def validate_observation(data: Any, *, path: str = "observation") -> Observation
     _validate_deck_composition(
         _require(obj, "deck_composition", path), f"{path}.deck_composition"
     )
+
+    # The per-card public deck multiset exists only from observation v4.
+    # Legacy v2/v3 records carry only the aggregate composition.
+    if version >= 4:
+        deck_cards = _validate_deck_cards(
+            _require(obj, "deck_cards", path),
+            obj["deck_composition"]["total"],
+            f"{path}.deck_cards",
+        )
+    else:
+        deck_cards = ()
 
     hand = _require_sequence(_require(obj, "hand", path), f"{path}.hand")
     for index, card in enumerate(hand):
@@ -747,6 +825,7 @@ def validate_observation(data: Any, *, path: str = "observation") -> Observation
         shop=obj["shop"],
         open_pack=obj.get("open_pack"),
         deck_composition=obj["deck_composition"],
+        deck_cards=deck_cards,
         hand=tuple(hand),
         hidden_hand_count=hidden_hand_count,
         hidden_card_count=hidden_card_count,

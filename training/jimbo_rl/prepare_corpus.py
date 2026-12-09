@@ -85,6 +85,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="use at most this many runs from each split",
     )
+    parser.add_argument(
+        "--require-deck-context",
+        action="store_true",
+        help=(
+            "fail unless every selected run has schema-4 per-card deck data; "
+            "without this flag a deck-less source produces a version-0 corpus"
+        ),
+    )
     return parser
 
 
@@ -119,6 +127,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_step_cap=args.include_step_cap,
         include_incomplete=args.include_incomplete,
         limit_runs=args.limit_runs,
+        require_deck_context=args.require_deck_context,
     )
     print(
         json.dumps(

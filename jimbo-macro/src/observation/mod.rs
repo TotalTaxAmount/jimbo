@@ -4,7 +4,8 @@
 //! share. It is versioned ([`SCHEMA_VERSION`]), deterministic, and contains no
 //! future information:
 //!
-//! - No draw order. The deck is encoded as composition counts only.
+//! - No draw order. The deck is encoded as composition counts and a sorted,
+//!   deduplicated signature multiset.
 //! - No future shop stock, pack contents, or tags. Only the current shop shelf,
 //!   the currently open pack, and the already-drawn ante tags appear.
 //! - Hidden hand cards never expose their true rank, suit, enhancement,
@@ -37,6 +38,15 @@
 //! choices encoded as canonical `DeckVariant` / `Stake` names (for example
 //! `"Red"` and `"White"`). Version-1 and version-2 observations have no such
 //! fields and deserialize as the historical Red Deck / White Stake baseline.
+//!
+//! ## Public deck set (version 4)
+//!
+//! Version 4 adds `deck_cards`, the full public known deck as sorted
+//! `(rank, suit, enhancement, edition, seal, count)` entries. It is built from
+//! the same set as `deck_composition` (draw pile + visible hand + discard) and
+//! never includes hidden cards, ids, positions, or draw order. The field is
+//! run-length encoded: `count` is the number of physical cards with that
+//! signature. Older records lack the field and deserialize with an empty list.
 
 mod cards;
 mod convert;
@@ -50,19 +60,21 @@ use serde::{Deserialize, Serialize};
 pub use self::cards::{CardObs, HandLevelObs, JokerStateObs, RunStatsObs, StickersObs};
 pub use self::convert::blind_key;
 pub use self::offers::{OpenPackObs, PackContentObs, ShopObs, ShopOfferDetails, ShopOfferObs};
-pub use self::state::{ConsumableObs, DeckComposition, JokerObs};
+pub use self::state::{ConsumableObs, DeckCardObs, DeckComposition, JokerObs};
 
 use self::cards::{card_obs, hand_levels};
 use self::convert::stage_key;
 use self::offers::pack_content_obs;
-use self::state::{consumable_obs, joker_obs};
+use self::state::{consumable_obs, deck_cards_obs, joker_obs};
 
 /// Version of the observation JSON schema.
 ///
 /// Version 2 adds the optional [`MicroContextObs`] block. Version 3 adds the
-/// required `deck` and `stake` run-setup strings. Version-1 and version-2
-/// records lack those fields and deserialize as Red Deck / White Stake.
-pub const SCHEMA_VERSION: u32 = 3;
+/// required `deck` and `stake` run-setup strings. Version 4 adds the optional
+/// `deck_cards` public deck set. Version-1 and version-2 records lack the
+/// setup fields and deserialize as Red Deck / White Stake; version-1 to
+/// version-3 records lack `deck_cards` and deserialize with an empty list.
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Stable schema identifier for logs and dataset manifests.
 pub const SCHEMA_NAME: &str = "jimbo.macro.observation";
@@ -179,6 +191,13 @@ pub struct MacroObservation {
     pub shop: ShopObs,
     pub open_pack: Option<OpenPackObs>,
     pub deck_composition: DeckComposition,
+    /// Sorted, run-length encoded public known deck (version 4).
+    ///
+    /// Hidden cards are excluded, and entries carry no ids, positions, pile
+    /// roles, or draw order. Older records without this field deserialize with
+    /// an empty list.
+    #[serde(default)]
+    pub deck_cards: Vec<DeckCardObs>,
     pub hand: Vec<CardObs>,
 
     // --- hidden-information flags ---------------------------------------
@@ -422,6 +441,7 @@ impl MacroObservation {
                     .collect(),
             }),
             deck_composition: DeckComposition::from_game(game),
+            deck_cards: deck_cards_obs(game),
             hand,
             hidden_hand_count,
             hidden_card_count: game.hidden_card_ids().len(),

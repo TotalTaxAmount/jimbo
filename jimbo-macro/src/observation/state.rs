@@ -36,6 +36,21 @@ pub struct ConsumableObs {
     pub negative: bool,
 }
 
+/// One public deck signature and its multiplicity.
+///
+/// `count` is the number of physical cards that share these five identity
+/// axes. The entry carries no card id, draw index, pile position, pile role,
+/// or draw order, so it is safe to log and replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeckCardObs {
+    pub rank: String,
+    pub suit: String,
+    pub enhancement: String,
+    pub edition: String,
+    pub seal: String,
+    pub count: usize,
+}
+
 /// Known deck composition, never order.
 ///
 /// Counts every card whose identity the player can see: draw pile, discard
@@ -54,10 +69,7 @@ pub struct DeckComposition {
 
 impl DeckComposition {
     pub(super) fn from_game(game: &Game) -> Self {
-        let mut cards: Vec<Card> = game.deck.cards();
-        cards.extend(game.available.cards());
-        cards.extend(game.discarded.iter().copied());
-        cards.retain(|card| !game.is_card_hidden(card.id));
+        let cards = known_deck_cards(game);
 
         let mut composition = Self {
             total: cards.len(),
@@ -87,6 +99,52 @@ impl DeckComposition {
         }
         composition
     }
+}
+
+/// The public known deck: remaining draw pile, visible hand, and discard pile.
+///
+/// Any card whose identity is hidden is removed, so hidden cards contribute
+/// only to the hidden counters and never to a deck signature. Both
+/// [`DeckComposition`] and the per-card deck set are built from this one helper
+/// so they cannot drift.
+pub(super) fn known_deck_cards(game: &Game) -> Vec<Card> {
+    let mut cards: Vec<Card> = game.deck.cards();
+    cards.extend(game.available.cards());
+    cards.extend(game.discarded.iter().copied());
+    cards.retain(|card| !game.is_card_hidden(card.id));
+    cards
+}
+
+/// Run-length encoded public deck, sorted by the five identity axes.
+///
+/// Duplicate signatures collapse into one entry with `count` equal to the
+/// number of physical cards. Sorting is deterministic, which keeps corpus
+/// hashes and diffs stable even though the model is permutation-invariant.
+pub(super) fn deck_cards_obs(game: &Game) -> Vec<DeckCardObs> {
+    let mut counts: BTreeMap<(String, String, String, String, String), usize> = BTreeMap::new();
+    for card in known_deck_cards(game) {
+        let signature = (
+            value_key(card.value).to_string(),
+            suit_key(card.suit).to_string(),
+            enhancement_key(card.enhancement).to_string(),
+            edition_key(card.edition).to_string(),
+            seal_key(card.seal).to_string(),
+        );
+        *counts.entry(signature).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(
+            |((rank, suit, enhancement, edition, seal), count)| DeckCardObs {
+                rank,
+                suit,
+                enhancement,
+                edition,
+                seal,
+                count,
+            },
+        )
+        .collect()
 }
 
 pub(super) fn joker_obs(game: &Game) -> Vec<JokerObs> {

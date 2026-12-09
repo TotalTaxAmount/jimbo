@@ -745,6 +745,49 @@ Upgrading changes feature normalization and enables compression, so expect a
 fine-tuning shift even though the model weights load. `--resume` cannot change
 the checkpoint's token schema.
 
+### Per-card deck context (`set_v1`)
+
+Observation schema 4 adds `deck_cards`: the full public known deck (draw pile +
+visible hand + discard, hidden cards excluded) as sorted, run-length encoded
+`(rank, suit, enhancement, edition, seal, count)` entries. The model does not
+put every card in the main entity sequence. It encodes unique signatures with
+32 learned queries and count-weighted cross-attention, then appends the 32 deck
+summary tokens **after** the action tokens. Action positions, action slicing,
+`max_tokens`, action features, and action references are unchanged.
+
+Legacy checkpoints load as `deck_context_mode="none"`. To migrate an unlinked
+checkpoint to the new module for fine-tuning:
+
+```text
+--deck-context-mode set_v1
+```
+
+Migration is not zero-output equivalent because the deck tokens participate in
+attention immediately. Use a fresh optimizer and expect a transient output
+shift. `--resume` preserves the stored mode and rejects an override.
+
+Online deck mode works with a fresh `jimbo-env` that emits observation schema 4.
+Offline deck-mode training needs a corpus with per-card deck data:
+
+```sh
+cd training
+python -m jimbo_rl.prepare_corpus \
+  --data '../datasets/m3/<fresh-schema4-rollouts>/*.jsonl' \
+  --output ../datasets/m3/deck_context_corpus \
+  --require-deck-context \
+  --seed 7 --workers 8 --progress
+
+python -m jimbo_rl.train_entity \
+  --data ../datasets/m3/deck_context_corpus \
+  --deck-context-mode set_v1 \
+  ...
+```
+
+Existing raw logs and prepared corpora are observation v2/v3 and contain only
+aggregate `deck_composition`; they cannot be upgraded in place. They remain
+usable in `none` mode, while `set_v1` rejects a version-0 corpus and a legacy
+`jimbo-env` schema-3 decision with a clear error.
+
 ### Entity-linked action experiment
 
 `--action-link-mode entity_v1` explicitly migrates an unlinked checkpoint: the

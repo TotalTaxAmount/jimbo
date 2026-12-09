@@ -5,6 +5,11 @@ The model consumes the typed entity sequence produced by
 
 ``CLS, GLOBAL, JOKER*, CARD*, CONSUMABLE*, SHOP*, VOUCHER*, TAG*, PACK*, ACTION*``
 
+When ``deck_context_mode="set_v1"`` the model also consumes the public deck as
+unique card signatures with multiplicities and appends a fixed set of learned
+deck summary tokens after the action block. Deck tokens never count toward
+``max_tokens`` and do not shift state or action positions.
+
 The GLOBAL token is projected from the complete existing 2,554-float flat
 feature vector. Entity and action tokens use their own embeddings/features.
 Joker order, hand order, and shop slot order are kept by the tokenizer, so the
@@ -37,8 +42,10 @@ from typing import Any, Mapping, Sequence
 import torch
 from torch import Tensor, nn
 
+from .deck_context import DECK_CONTEXT_VERSION, DECK_SIGNATURE_FIELDS
 from .entities import (
     ACTION_TYPE_ID,
+    CATEGORY_INDEX,
     CLS_TYPE_ID,
     ENTITY_SCHEMA_VERSION,
     GLOBAL_TYPE_ID,
@@ -59,6 +66,59 @@ from .schema import DEPTH_BINS, DEPTH_MIN_ANTE
 
 def _default_category_sizes() -> tuple[int, ...]:
     return EntityVocab().category_sizes
+
+
+DECK_CONTEXT_MODES: tuple[str, ...] = ("none", "set_v1")
+SET_V1_SUMMARY_TOKENS = 32
+SET_V1_ENCODER_LAYERS = 2
+SET_V1_ENCODER_HEADS = 4
+SET_V1_SIGNATURE_VERSION = 1
+_DECK_SIGNATURE_AXES: tuple[int, ...] = tuple(
+    CATEGORY_INDEX[name] for name in DECK_SIGNATURE_FIELDS
+)
+
+
+def _validate_deck_tensor_shapes(
+    signatures: Tensor | None,
+    counts: Tensor | None,
+    mask: Tensor | None,
+    *,
+    batch_size: int,
+    source: str,
+) -> None:
+    """Validate the rectangular deck tensors shared by every ingest path."""
+
+    if signatures is None and counts is None and mask is None:
+        return
+    if signatures is None or counts is None or mask is None:
+        raise ValueError(
+            f"{source} deck tensors must be provided together "
+            "(deck_signatures, deck_counts, deck_mask)"
+        )
+    if signatures.dim() != 3:
+        raise ValueError(
+            f"{source} deck_signatures must be [batch, entries, "
+            f"{len(DECK_SIGNATURE_FIELDS)}]"
+        )
+    if signatures.shape[-1] != len(DECK_SIGNATURE_FIELDS):
+        raise ValueError(
+            f"{source} deck_signatures last dimension must be "
+            f"{len(DECK_SIGNATURE_FIELDS)}, got {signatures.shape[-1]}"
+        )
+    if int(signatures.shape[0]) != batch_size:
+        raise ValueError(
+            f"{source} deck_signatures batch {signatures.shape[0]} does not "
+            f"match {batch_size}"
+        )
+    expected = signatures.shape[:2]
+    if counts.shape != expected:
+        raise ValueError(
+            f"{source} deck_counts must match deck_signatures {tuple(expected)}"
+        )
+    if mask.shape != expected:
+        raise ValueError(
+            f"{source} deck_mask must match deck_signatures {tuple(expected)}"
+        )
 
 
 @dataclass(frozen=True)
@@ -88,6 +148,11 @@ class EntityTransformerConfig:
     hint_count: int = 12
     action_link_mode: str = "none"
     action_secondary_slots: int = 0
+    deck_context_mode: str = "none"
+    deck_summary_tokens: int = 0
+    deck_encoder_layers: int = 2
+    deck_encoder_heads: int = 4
+    deck_signature_version: int = 0
 
     def __post_init__(self) -> None:
         if self.d_model <= 0:
@@ -153,6 +218,37 @@ class EntityTransformerConfig:
             raise ValueError(
                 "action_secondary_slots requires entity_v1 action linking"
             )
+        if self.deck_context_mode not in DECK_CONTEXT_MODES:
+            raise ValueError(
+                f"unknown deck_context_mode {self.deck_context_mode!r}"
+            )
+        if self.deck_encoder_layers <= 0:
+            raise ValueError("deck_encoder_layers must be positive")
+        if self.deck_encoder_heads <= 0:
+            raise ValueError("deck_encoder_heads must be positive")
+        if self.deck_context_mode == "none":
+            if self.deck_summary_tokens != 0:
+                raise ValueError(
+                    "deck_context_mode 'none' requires zero deck_summary_tokens"
+                )
+            if self.deck_signature_version != 0:
+                raise ValueError(
+                    "deck_context_mode 'none' requires "
+                    "deck_signature_version 0"
+                )
+        else:
+            if self.d_model % self.deck_encoder_heads != 0:
+                raise ValueError("deck_encoder_heads must divide d_model")
+            if self.deck_summary_tokens <= 0:
+                raise ValueError(
+                    "deck_context_mode 'set_v1' requires "
+                    "deck_summary_tokens > 0"
+                )
+            if self.deck_signature_version != SET_V1_SIGNATURE_VERSION:
+                raise ValueError(
+                    "deck_context_mode 'set_v1' requires "
+                    f"deck_signature_version {SET_V1_SIGNATURE_VERSION}"
+                )
 
     @classmethod
     def from_vocab(
@@ -180,6 +276,11 @@ class EntityTransformerConfig:
             "hint_count": self.hint_count,
             "action_link_mode": self.action_link_mode,
             "action_secondary_slots": self.action_secondary_slots,
+            "deck_context_mode": self.deck_context_mode,
+            "deck_summary_tokens": self.deck_summary_tokens,
+            "deck_encoder_layers": self.deck_encoder_layers,
+            "deck_encoder_heads": self.deck_encoder_heads,
+            "deck_signature_version": self.deck_signature_version,
         }
 
     @classmethod
@@ -202,6 +303,11 @@ class EntityTransformerConfig:
             "hint_count",
             "action_link_mode",
             "action_secondary_slots",
+            "deck_context_mode",
+            "deck_summary_tokens",
+            "deck_encoder_layers",
+            "deck_encoder_heads",
+            "deck_signature_version",
         }
         values = {key: value for key, value in data.items() if key in known}
         if "category_sizes" in values and values["category_sizes"] is not None:
@@ -229,7 +335,8 @@ class EntityTensorBatch:
     """Already-materialized entity batch for the shard fast path.
 
     Inputs mirror the tensors returned by :func:`entity_batch_to_tensors`, so
-    lazy corpus batches can skip building Python nested tuples.
+    lazy corpus batches can skip building Python nested tuples. The deck
+    tensors are optional and are forwarded only when present.
     """
 
     type_ids: Tensor
@@ -239,6 +346,9 @@ class EntityTensorBatch:
     valid_mask: Tensor
     global_features: Tensor
     token_counts: Tensor
+    deck_signatures: Tensor | None = None
+    deck_counts: Tensor | None = None
+    deck_mask: Tensor | None = None
 
     @property
     def batch_size(self) -> int:
@@ -268,6 +378,9 @@ def _move_tensor_batch(
     positions = batch.positions
     valid_mask = batch.valid_mask
     global_features = batch.global_features
+    deck_signatures = batch.deck_signatures
+    deck_counts = batch.deck_counts
+    deck_mask = batch.deck_mask
 
     if type_ids.dim() != 2:
         raise ValueError("type_ids must be [batch, tokens]")
@@ -281,6 +394,13 @@ def _move_tensor_batch(
         raise ValueError("global_features must be [batch, feature_dim]")
     if type_ids.shape[0] == 0 or type_ids.shape[1] == 0:
         raise ValueError("cannot convert an empty entity batch")
+    _validate_deck_tensor_shapes(
+        deck_signatures,
+        deck_counts,
+        deck_mask,
+        batch_size=int(type_ids.shape[0]),
+        source="EntityTensorBatch",
+    )
 
     tensors = {
         "type_ids": type_ids,
@@ -290,6 +410,10 @@ def _move_tensor_batch(
         "valid_mask": valid_mask,
         "global_features": global_features,
     }
+    if deck_signatures is not None:
+        tensors["deck_signatures"] = deck_signatures
+        tensors["deck_counts"] = deck_counts
+        tensors["deck_mask"] = deck_mask
     if device is None:
         return tensors
     return {key: value.to(device) for key, value in tensors.items()}
@@ -319,6 +443,37 @@ def entity_batch_to_tensors(
     positions = tensor(batch.positions, torch.long)
     valid_mask = tensor(batch.valid_mask, torch.bool)
     global_features = tensor(batch.global_features, torch.float32)
+    has_deck_entries = any(
+        len(row) > 0 for row in batch.deck_signatures
+    )
+    if has_deck_entries:
+        if not (
+            batch.deck_signatures
+            and batch.deck_counts
+            and batch.deck_mask
+        ):
+            raise ValueError(
+                "EntityBatch deck fields must be provided together"
+            )
+        deck_signatures = tensor(batch.deck_signatures, torch.long)
+        deck_counts = tensor(batch.deck_counts, torch.long)
+        deck_mask = tensor(batch.deck_mask, torch.bool)
+    else:
+        deck_signatures = torch.zeros(
+            (len(batch.type_ids), 0, len(DECK_SIGNATURE_FIELDS)),
+            dtype=torch.long,
+            device=device,
+        )
+        deck_counts = torch.zeros(
+            (len(batch.type_ids), 0),
+            dtype=torch.long,
+            device=device,
+        )
+        deck_mask = torch.zeros(
+            (len(batch.type_ids), 0),
+            dtype=torch.bool,
+            device=device,
+        )
 
     if type_ids.dim() != 2:
         raise ValueError("type_ids must be [batch, tokens]")
@@ -330,6 +485,13 @@ def entity_batch_to_tensors(
         raise ValueError("positions/valid_mask must match type_ids")
     if global_features.dim() != 2:
         raise ValueError("global_features must be [batch, feature_dim]")
+    _validate_deck_tensor_shapes(
+        deck_signatures,
+        deck_counts,
+        deck_mask,
+        batch_size=int(type_ids.shape[0]),
+        source="EntityBatch",
+    )
     return {
         "type_ids": type_ids,
         "category_ids": category_ids,
@@ -337,7 +499,79 @@ def entity_batch_to_tensors(
         "positions": positions,
         "valid_mask": valid_mask,
         "global_features": global_features,
+        "deck_signatures": deck_signatures,
+        "deck_counts": deck_counts,
+        "deck_mask": deck_mask,
     }
+
+
+class _DeckEncoderLayer(nn.Module):
+    """Masked cross-attention plus feed-forward over a fixed query set.
+
+    The attention bias carries ``log(count)`` for each key so one unique
+    signature stands in for its duplicate physical cards. ``-inf`` masked keys
+    contribute nothing. A learned null key/value is appended by the caller so
+    an empty deck never produces an all-masked softmax.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        nhead: int,
+        ff: int,
+        dropout: float,
+    ) -> None:
+        super().__init__()
+        self.nhead = nhead
+        self.head_dim = d_model // nhead
+        self.scale = self.head_dim ** -0.5
+        self.attn_query_norm = nn.LayerNorm(d_model)
+        self.query_proj = nn.Linear(d_model, d_model)
+        self.key_proj = nn.Linear(d_model, d_model)
+        self.value_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.ffn_norm = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, ff),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(ff, d_model),
+        )
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        queries: Tensor,
+        keys: Tensor,
+        values: Tensor,
+        key_bias: Tensor,
+    ) -> Tensor:
+        batch_size, query_count, d_model = queries.shape
+        key_count = keys.shape[1]
+
+        projected_queries = self.query_proj(self.attn_query_norm(queries))
+        projected_keys = self.key_proj(keys)
+        projected_values = self.value_proj(values)
+
+        head_shape = (batch_size, query_count, self.nhead, self.head_dim)
+        key_shape = (batch_size, key_count, self.nhead, self.head_dim)
+        q = projected_queries.reshape(head_shape).transpose(1, 2)
+        k = projected_keys.reshape(key_shape).transpose(1, 2)
+        v = projected_values.reshape(key_shape).transpose(1, 2)
+
+        scores = torch.matmul(q, k.transpose(-1, -2)) * self.scale
+        scores = scores + key_bias[:, None, None, :]
+        weights = torch.softmax(scores, dim=-1)
+        weights = self.dropout(weights)
+        attended = torch.matmul(weights, v)
+        attended = attended.transpose(1, 2).reshape(
+            batch_size, query_count, d_model
+        )
+        queries = queries + self.dropout(self.out_proj(attended))
+        queries = queries + self.dropout(
+            self.ffn(self.ffn_norm(queries))
+        )
+        return queries
 
 
 class EntityTransformer(nn.Module):
@@ -427,6 +661,9 @@ class EntityTransformer(nn.Module):
         nn.init.normal_(self.hint_clear_head.weight, std=0.02)
         nn.init.zeros_(self.hint_clear_head.bias)
 
+        if self.config.deck_context_mode == "set_v1":
+            self._build_deck_modules()
+
         self.register_buffer(
             "ante_values",
             torch.arange(
@@ -436,6 +673,97 @@ class EntityTransformer(nn.Module):
             ),
             persistent=False,
         )
+
+    def _build_deck_modules(self) -> None:
+        config = self.config
+        self.deck_queries = nn.Parameter(
+            torch.empty(1, config.deck_summary_tokens, config.d_model)
+        )
+        nn.init.normal_(self.deck_queries, std=0.02)
+        self.deck_count_proj = nn.Linear(2, config.d_model)
+        self.deck_entry_norm = nn.LayerNorm(config.d_model)
+        self.deck_layers = nn.ModuleList(
+            [
+                _DeckEncoderLayer(
+                    d_model=config.d_model,
+                    nhead=config.deck_encoder_heads,
+                    ff=config.ff,
+                    dropout=config.dropout,
+                )
+                for _ in range(config.deck_encoder_layers)
+            ]
+        )
+        self.deck_output_norm = nn.LayerNorm(config.d_model)
+        self.deck_type_embedding = nn.Parameter(
+            torch.empty(1, 1, config.d_model)
+        )
+        nn.init.normal_(self.deck_type_embedding, std=0.02)
+        # Shared null key/value used only when a row has no valid entries.
+        self.deck_null_key = nn.Parameter(torch.empty(1, 1, config.d_model))
+        self.deck_null_value = nn.Parameter(torch.empty(1, 1, config.d_model))
+        nn.init.normal_(self.deck_null_key, std=0.02)
+        nn.init.normal_(self.deck_null_value, std=0.02)
+
+    def _encode_deck(
+        self,
+        deck_signatures: Tensor,
+        deck_counts: Tensor,
+        deck_mask: Tensor,
+    ) -> Tensor:
+        """Encode unique deck signatures into fixed summary tokens."""
+
+        batch_size = int(deck_signatures.shape[0])
+        valid = deck_mask.bool()
+        counts = deck_counts.to(dtype=self.deck_queries.dtype)
+        valid_float = valid.to(dtype=counts.dtype)
+        counts = counts.clamp(min=0.0) * valid_float
+
+        entry = torch.zeros(
+            (batch_size, deck_signatures.shape[1], self.config.d_model),
+            dtype=self.deck_queries.dtype,
+            device=deck_signatures.device,
+        )
+        for field_index, axis in enumerate(_DECK_SIGNATURE_AXES):
+            entry = entry + self.category_embeddings[axis](
+                deck_signatures[..., field_index]
+            )
+
+        known_total = counts.sum(dim=1, keepdim=True)
+        count_fraction = counts / known_total.clamp(min=1.0)
+        count_features = torch.stack(
+            [torch.log1p(counts), count_fraction], dim=-1
+        )
+        entry = entry + self.deck_count_proj(count_features)
+        entry = self.deck_entry_norm(entry)
+        entry = entry * valid.unsqueeze(-1).to(entry.dtype)
+
+        # One learned null key/value, valid only for rows with no deck entry.
+        null_key = self.deck_null_key.expand(batch_size, 1, -1)
+        null_value = self.deck_null_value.expand(batch_size, 1, -1)
+        keys = torch.cat([entry, null_key], dim=1)
+        values = torch.cat([entry, null_value], dim=1)
+
+        log_counts = torch.log(counts.clamp(min=1.0))
+        key_bias = torch.where(
+            valid,
+            log_counts,
+            torch.full_like(log_counts, float("-inf")),
+        )
+        any_valid = valid.any(dim=1)
+        null_bias = torch.where(
+            any_valid,
+            torch.full_like(any_valid.to(dtype=counts.dtype), float("-inf")),
+            torch.zeros_like(any_valid.to(dtype=counts.dtype)),
+        )
+        key_bias = torch.cat([key_bias, null_bias.unsqueeze(1)], dim=1)
+
+        queries = self.deck_queries.expand(
+            batch_size, self.config.deck_summary_tokens, self.config.d_model
+        )
+        for layer in self.deck_layers:
+            queries = layer(queries, keys, values, key_bias)
+        queries = self.deck_output_norm(queries)
+        return queries + self.deck_type_embedding
 
     @property
     def device(self) -> torch.device:
@@ -697,12 +1025,16 @@ class EntityTransformer(nn.Module):
         action_mask: Tensor | None = None,
         action_primary_refs: Tensor | None = None,
         action_secondary_refs: Tensor | None = None,
+        deck_signatures: Tensor | None = None,
+        deck_counts: Tensor | None = None,
+        deck_mask: Tensor | None = None,
     ) -> EntityTransformerOutput:
         """Run value + Q inference.
 
         Pass either an :class:`EntityBatch` as ``batch`` or all six state
         tensors. Action tensors are optional; ``None`` and ``[B, 0, D]`` both
-        produce empty Q outputs.
+        produce empty Q outputs. In ``set_v1`` mode the three deck tensors are
+        required; an empty deck is ``[B, 0, 5]`` / ``[B, 0]`` / ``[B, 0]``.
         """
 
         if batch is not None:
@@ -727,6 +1059,12 @@ class EntityTransformer(nn.Module):
             positions = tensors["positions"]
             valid_mask = tensors["valid_mask"]
             global_features = tensors["global_features"]
+            if deck_signatures is None:
+                deck_signatures = tensors.get("deck_signatures")
+            if deck_counts is None:
+                deck_counts = tensors.get("deck_counts")
+            if deck_mask is None:
+                deck_mask = tensors.get("deck_mask")
         else:
             missing = [
                 name
@@ -805,6 +1143,47 @@ class EntityTransformer(nn.Module):
                 f"{self.config.max_tokens}"
             )
 
+        deck_tokens: Tensor | None
+        if self.config.deck_context_mode == "none":
+            # Legacy mode ignores any supplied deck tensors completely.
+            deck_tokens = None
+        else:
+            if (
+                deck_signatures is None
+                or deck_counts is None
+                or deck_mask is None
+            ):
+                raise ValueError(
+                    "deck_context_mode 'set_v1' requires deck_signatures, "
+                    "deck_counts and deck_mask"
+                )
+            deck_signatures = deck_signatures.to(self.device)
+            deck_counts = deck_counts.to(self.device)
+            deck_mask = deck_mask.to(self.device)
+            if (
+                deck_signatures.dtype.is_floating_point
+                or deck_signatures.dtype.is_complex
+                or deck_signatures.dtype == torch.bool
+            ):
+                raise ValueError("deck_signatures must use an integer dtype")
+            _validate_deck_tensor_shapes(
+                deck_signatures,
+                deck_counts,
+                deck_mask,
+                batch_size=batch_size,
+                source="forward",
+            )
+            if bool(torch.any(deck_counts < 0)):
+                raise ValueError("deck_counts must be non-negative")
+            valid_deck = deck_mask.bool()
+            if bool(torch.any(valid_deck & (deck_counts < 1))):
+                raise ValueError(
+                    "every valid deck entry must have count >= 1"
+                )
+            deck_tokens = self._encode_deck(
+                deck_signatures.long(), deck_counts, valid_deck
+            ).to(state_embedded.dtype)
+
         cls = self.cls_token.expand(batch_size, 1, -1).to(state_embedded.dtype)
         cls = cls + self.token_type_embedding(
             torch.full(
@@ -831,6 +1210,20 @@ class EntityTransformer(nn.Module):
             ],
             dim=1,
         )
+        if deck_tokens is not None:
+            deck_tokens = deck_tokens.to(state_embedded.dtype)
+            sequence = torch.cat([sequence, deck_tokens], dim=1)
+            mask = torch.cat(
+                [
+                    mask,
+                    torch.ones(
+                        (batch_size, deck_tokens.shape[1]),
+                        dtype=torch.bool,
+                        device=state_embedded.device,
+                    ),
+                ],
+                dim=1,
+            )
 
         encoded = self.encoder(sequence, src_key_padding_mask=~mask)
         encoded = self.final_norm(encoded)
@@ -932,7 +1325,11 @@ def save_checkpoint(
     epoch: int | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> None:
-    """Save model, config, and vocab together."""
+    """Save model, config, and vocab together.
+
+    The payload records ``deck_context_version`` (0 for legacy ``none``, 1 for
+    ``set_v1``) alongside the persisted deck config fields.
+    """
 
     config = config or model.config
     if tuple(config.category_sizes) != tuple(vocab.category_sizes):
@@ -947,6 +1344,11 @@ def save_checkpoint(
         "action_feature_version": ACTION_FEATURE_VERSION,
         "action_feature_dim": ACTION_FEATURE_DIM,
         "action_reference_schema_version": ACTION_REFERENCE_SCHEMA_VERSION,
+        "deck_context_version": (
+            0
+            if config.deck_context_mode == "none"
+            else DECK_CONTEXT_VERSION
+        ),
     }
     if optimizer is not None:
         payload["optimizer_state"] = optimizer.state_dict()
@@ -963,6 +1365,7 @@ def load_checkpoint(
     device: torch.device | str = "cpu",
     action_link_mode: str | None = None,
     token_schema_version: int | None = None,
+    deck_context_mode: str | None = None,
 ) -> dict[str, Any]:
     """Load a checkpoint and rebuild its model/config/vocab.
 
@@ -970,6 +1373,10 @@ def load_checkpoint(
     to the linked architecture, zero-initializing only the new link projections.
     ``token_schema_version=2`` upgrades a legacy token layout to the larger
     capacity caps and per-key consumable compression.
+    ``deck_context_mode="set_v1"`` migrates a legacy ``none`` checkpoint by
+    instantiating the deck encoder. The new module is not zero-output
+    equivalent, so a migrated model is meant for fine-tuning with a fresh
+    optimizer.
     """
 
     checkpoint = torch.load(path, map_location=device, weights_only=False)
@@ -1025,6 +1432,49 @@ def load_checkpoint(
             migrating_links = True
             config_data["action_link_mode"] = "entity_v1"
             config_data["action_secondary_slots"] = MAX_ACTION_TARGETS
+
+    stored_deck_mode = str(
+        config_data.get("deck_context_mode", "none")
+    )
+    stored_deck_version = int(checkpoint.get("deck_context_version", 0))
+    migrating_deck = False
+    if deck_context_mode is not None:
+        if deck_context_mode not in DECK_CONTEXT_MODES:
+            raise ValueError(
+                f"unknown requested deck_context_mode {deck_context_mode!r}"
+            )
+        if deck_context_mode != stored_deck_mode:
+            if (
+                stored_deck_mode != "none"
+                or deck_context_mode != "set_v1"
+            ):
+                raise ValueError(
+                    "only none -> set_v1 checkpoint migration is supported"
+                )
+            migrating_deck = True
+            config_data["deck_context_mode"] = "set_v1"
+            config_data["deck_summary_tokens"] = SET_V1_SUMMARY_TOKENS
+            config_data["deck_encoder_layers"] = SET_V1_ENCODER_LAYERS
+            config_data["deck_encoder_heads"] = SET_V1_ENCODER_HEADS
+            config_data["deck_signature_version"] = SET_V1_SIGNATURE_VERSION
+
+    if migrating_deck:
+        if stored_deck_version != 0:
+            raise ValueError(
+                "cannot migrate a checkpoint with a nonzero deck context "
+                "version"
+            )
+    elif stored_deck_mode == "none":
+        if stored_deck_version != 0:
+            raise ValueError(
+                "deck_context_version must be 0 for a 'none' checkpoint"
+            )
+    elif stored_deck_version != DECK_CONTEXT_VERSION:
+        raise ValueError(
+            "checkpoint deck context version "
+            f"{stored_deck_version} does not match {DECK_CONTEXT_VERSION}"
+        )
+
     config = EntityTransformerConfig.from_dict(config_data)
     if config.action_link_mode == "entity_v1":
         reference_version = int(
@@ -1075,6 +1525,12 @@ def load_checkpoint(
                 "action_primary_proj.weight",
                 "action_secondary_proj.weight",
             }
+        )
+    if migrating_deck:
+        allowed_missing.update(
+            key
+            for key in model.state_dict()
+            if key.startswith("deck_")
         )
     unexpected = [key for key in unexpected]
     missing = [key for key in missing if key not in allowed_missing]

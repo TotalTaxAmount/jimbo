@@ -10,6 +10,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.dataset import load_runs  # noqa: E402
+from jimbo_rl.deck_context import (  # noqa: E402
+    DeckContext,
+    deck_context_from_observation,
+)
 from jimbo_rl.entities import (  # noqa: E402
     CATEGORY_INDEX,
     CATEGORY_NAMES,
@@ -353,6 +357,122 @@ class EntityTokenTests(unittest.TestCase):
                 self.assertFalse(padded.valid_mask[row][position])
                 self.assertEqual(padded.type_ids[row][position], PAD_ID)
                 self.assertEqual(padded.positions[row][position], 0)
+
+    def test_legacy_observation_has_empty_deck_context(self) -> None:
+        tokens = tokenize_observation(self.first, self.vocab)
+        self.assertEqual(tokens.deck_context, DeckContext.empty())
+        self.assertTrue(tokens.deck_context.is_empty)
+        self.assertEqual(len(tokens.deck_context), 0)
+        self.assertEqual(tokens.deck_context.known_total, 0)
+        # Direct construction without the new field still works.
+        direct = type(tokens)(
+            tokens=tokens.tokens, global_features=tokens.global_features
+        )
+        self.assertEqual(direct.deck_context, DeckContext.empty())
+
+    def test_tokenizer_fills_deck_context(self) -> None:
+        raw = _raw(self.shop_record)
+        raw["deck_cards"] = [
+            {
+                "rank": "ace",
+                "suit": "spade",
+                "enhancement": "none",
+                "edition": "base",
+                "seal": "none",
+                "count": 4,
+            },
+            {
+                "rank": "two",
+                "suit": "heart",
+                "enhancement": "steel",
+                "edition": "base",
+                "seal": "none",
+                "count": 2,
+            },
+        ]
+        tokens = tokenize_observation(raw, self.vocab)
+        expected = deck_context_from_observation(raw, self.vocab)
+        self.assertEqual(tokens.deck_context, expected)
+        self.assertEqual(tokens.deck_context.known_total, 6)
+        self.assertEqual(len(tokens.deck_context), 2)
+        self.assertEqual(
+            tokens.deck_context.entries[0].signature[0],
+            self.vocab.encode("rank", "two"),
+        )
+
+    def test_collate_pads_variable_deck_entries(self) -> None:
+        first_raw = _raw(self.shop_record)
+        second_raw = _raw(self.shop_record)
+        first_raw["deck_cards"] = [
+            {
+                "rank": "ace",
+                "suit": "spade",
+                "enhancement": "none",
+                "edition": "base",
+                "seal": "none",
+                "count": 4,
+            },
+            {
+                "rank": "two",
+                "suit": "heart",
+                "enhancement": "none",
+                "edition": "base",
+                "seal": "none",
+                "count": 1,
+            },
+        ]
+        second_raw["deck_cards"] = [
+            {
+                "rank": rank,
+                "suit": suit,
+                "enhancement": "none",
+                "edition": "base",
+                "seal": "none",
+                "count": index + 1,
+            }
+            for index, (rank, suit) in enumerate(
+                [
+                    ("two", "club"),
+                    ("three", "club"),
+                    ("four", "club"),
+                    ("five", "club"),
+                ]
+            )
+        ]
+        first = tokenize_observation(first_raw, self.vocab)
+        second = tokenize_observation(second_raw, self.vocab)
+        batch = collate_entity_tokens([first, second])
+
+        self.assertEqual(len(batch.deck_signatures), batch.batch_size)
+        self.assertEqual(len(batch.deck_signatures[0]), 4)
+        self.assertEqual(len(batch.deck_signatures[1]), 4)
+        self.assertEqual(len(batch.deck_signatures[0][0]), 5)
+        self.assertEqual(len(batch.deck_counts[0]), 4)
+        self.assertEqual(len(batch.deck_mask[0]), 4)
+
+        for row, tokens in ((0, first), (1, second)):
+            entries = tokens.deck_context.entries
+            for index, entry in enumerate(entries):
+                self.assertEqual(
+                    batch.deck_signatures[row][index], entry.signature
+                )
+                self.assertEqual(batch.deck_counts[row][index], entry.count)
+                self.assertTrue(batch.deck_mask[row][index])
+            for index in range(len(entries), 4):
+                self.assertEqual(
+                    batch.deck_signatures[row][index], (PAD_ID,) * 5
+                )
+                self.assertEqual(batch.deck_counts[row][index], 0)
+                self.assertFalse(batch.deck_mask[row][index])
+
+    def test_collate_fills_deck_arrays_for_all_empty_contexts(self) -> None:
+        first = tokenize_observation(self.first, self.vocab)
+        second = tokenize_observation(self.second, self.vocab)
+        batch = collate_entity_tokens([first, second])
+        self.assertEqual(batch.deck_signatures, ((), ()))
+        self.assertEqual(batch.deck_counts, ((), ()))
+        self.assertEqual(batch.deck_mask, ((), ()))
+        self.assertEqual(len(batch.deck_signatures), batch.batch_size)
 
 
 if __name__ == "__main__":

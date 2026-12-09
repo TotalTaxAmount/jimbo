@@ -74,6 +74,32 @@ def _write_run(path: Path, run_id: str, *, seed: int, joker_key: str | None) -> 
     path.write_text("\n".join(output) + "\n", encoding="utf-8")
 
 
+def _make_deck_fixture(path: Path) -> None:
+    """Write the sample transitions as schema-4 records with public deck cards."""
+
+    output: list[str] = []
+    for raw in _fixture_lines():
+        raw = copy.deepcopy(raw)
+        for key in ("observation", "next_observation"):
+            observation = raw.get(key)
+            if not observation:
+                continue
+            total = int(observation["deck_composition"]["total"])
+            observation["schema_version"] = 4
+            observation["deck_cards"] = [
+                {
+                    "rank": "two",
+                    "suit": "spade",
+                    "enhancement": "none",
+                    "edition": "base",
+                    "seal": "none",
+                    "count": total,
+                }
+            ]
+        output.append(json.dumps(raw, sort_keys=True))
+    path.write_text("\n".join(output) + "\n", encoding="utf-8")
+
+
 def _add_q_stats(path: Path) -> None:
     """Attach two small search targets to every record in a fixture file."""
 
@@ -124,6 +150,51 @@ class CorpusPreparationTests(unittest.TestCase):
             self.assertEqual(loaded.vocab, corpus.vocab)
             self.assertEqual(loaded.split_ids["train"], corpus.split_ids["train"])
             self.assertEqual(loaded.dataset_summary()["samples"], 4)
+
+    def test_deck_context_corpus_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "run.jsonl"
+            _make_deck_fixture(source)
+            output = Path(directory) / "corpus"
+            corpus = prepare_corpus(
+                [source],
+                output,
+                val_fraction=0.0,
+                test_fraction=0.0,
+                workers=1,
+                require_deck_context=True,
+            )
+            self.assertEqual(corpus.deck_context_version, 1)
+            self.assertEqual(corpus.raw["deck_signature_fields"], [
+                "rank", "suit", "enhancement", "edition", "seal"
+            ])
+            self.assertEqual(corpus.shards[0].samples, 4)
+            self.assertGreater(corpus.raw["shards"][0]["deck_entries"], 0)
+            if not _HAS_TORCH:
+                return
+            dataset = ShardDataset(corpus, "train")
+            batch = dataset.make_training_batch(range(len(dataset)))
+            entity = batch.entity
+            self.assertTrue(entity.deck_signatures is not None)
+            self.assertEqual(entity.deck_signatures.shape[0], len(dataset))
+            self.assertGreater(int(entity.deck_mask.sum()), 0)
+            self.assertTrue(bool((entity.deck_counts > 0).any()))
+
+    def test_require_deck_context_rejects_legacy_observations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "run.jsonl"
+            source.write_text(FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, "no schema-4 deck_cards"
+            ):
+                prepare_corpus(
+                    [source],
+                    Path(directory) / "corpus",
+                    val_fraction=0.0,
+                    test_fraction=0.0,
+                    workers=1,
+                    require_deck_context=True,
+                )
 
     def test_manifest_split_is_run_level_and_vocab_is_train_only(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

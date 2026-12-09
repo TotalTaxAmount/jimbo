@@ -42,6 +42,7 @@ from .corpus import (
     ShardBatchSampler,
     ShardDataset,
     load_corpus,
+    observation_has_deck_cards,
     resolve_corpus_path,
 )
 from .dataset import (
@@ -1038,6 +1039,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=1024,
         help="positional embedding table size; must be >= --max-tokens",
     )
+    parser.add_argument(
+        "--deck-context-mode",
+        choices=("none", "set_v1"),
+        default="none",
+        help=(
+            "enable the per-card deck set encoder; set_v1 requires a corpus "
+            "or JSONL observations carrying schema-4 deck_cards"
+        ),
+    )
+    parser.add_argument(
+        "--deck-summary-tokens",
+        type=int,
+        default=32,
+        help="number of learned deck summary tokens for set_v1",
+    )
+    parser.add_argument(
+        "--deck-encoder-layers",
+        type=int,
+        default=2,
+        help="cross-attention layers in the deck set encoder",
+    )
+    parser.add_argument(
+        "--deck-encoder-heads",
+        type=int,
+        default=4,
+        help="attention heads in the deck set encoder",
+    )
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     parser.add_argument(
         "--output-dir",
@@ -1098,6 +1126,7 @@ class _PreparedTrainingData:
     split_summary: Mapping[str, Mapping[str, Any]]
     split_ids: Mapping[str, Sequence[str]]
     timing: dict[str, float]
+    deck_context_version: int = 0
 
 
 def _prepare_training_data(
@@ -1167,6 +1196,7 @@ def _prepare_training_data(
             split_summary=split_summary,
             split_ids=split_ids,
             timing=timing,
+            deck_context_version=corpus.deck_context_version,
         )
 
     build = load_runs(
@@ -1248,6 +1278,15 @@ def _prepare_training_data(
             progress=progress,
         )
     timing["pre_tokenize_seconds"] = time.perf_counter() - pre_start
+    deck_context_version = (
+        1
+        if all(
+            observation_has_deck_cards(record.observation)
+            for run in build.runs
+            for record in run.records
+        )
+        else 0
+    )
     return _PreparedTrainingData(
         kind="jsonl",
         vocab=vocab,
@@ -1265,20 +1304,32 @@ def _prepare_training_data(
             "test": [run.run_id for run in split.test],
         },
         timing=timing,
+        deck_context_version=deck_context_version,
     )
 
 
 def _model_config(args: argparse.Namespace, vocab: EntityVocab) -> EntityTransformerConfig:
-    return EntityTransformerConfig.from_vocab(
-        vocab,
-        d_model=args.d_model,
-        nhead=args.nhead,
-        layers=args.layers,
-        ff=args.ff,
-        dropout=args.dropout,
-        max_tokens=args.max_tokens,
-        max_positions=args.max_positions,
-    )
+    deck_mode = getattr(args, "deck_context_mode", "none")
+    overrides = {
+        "d_model": args.d_model,
+        "nhead": args.nhead,
+        "layers": args.layers,
+        "ff": args.ff,
+        "dropout": args.dropout,
+        "max_tokens": args.max_tokens,
+        "max_positions": args.max_positions,
+        "deck_context_mode": deck_mode,
+    }
+    if deck_mode == "set_v1":
+        overrides.update(
+            {
+                "deck_summary_tokens": args.deck_summary_tokens,
+                "deck_encoder_layers": args.deck_encoder_layers,
+                "deck_encoder_heads": args.deck_encoder_heads,
+                "deck_signature_version": 1,
+            }
+        )
+    return EntityTransformerConfig.from_vocab(vocab, **overrides)
 
 
 def _smoke_step(
@@ -1323,6 +1374,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     val_data = prepared.val
     timing = prepared.timing
     pin_memory = device.type == "cuda"
+
+    if (
+        getattr(args, "deck_context_mode", "none") == "set_v1"
+        and prepared.deck_context_version != 1
+    ):
+        raise SystemExit(
+            "deck_context_mode 'set_v1' requires schema-4 observations with "
+            "public deck_cards; this data source has no deck context "
+            "(regenerate it with a current jimbo-env)"
+        )
 
     config = _model_config(args, vocab)
     model = EntityTransformer(config).to(device)

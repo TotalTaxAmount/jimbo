@@ -42,14 +42,24 @@ key/edition/rarity/state/cost. Card ids are never read.
 Actions are not tokenized here. They are represented by
 ``jimbo_rl.policy.encode_action`` so the Q interface matches search stats, and
 no chosen action is ever stored as a target.
+
+The public per-card deck is a parallel input, not a token kind. It lives on
+:attr:`EntityTokens.deck_context` and is collated into the padded
+``deck_signatures``/``deck_counts``/``deck_mask`` arrays of
+:class:`EntityBatch`; the main entity sequence is unchanged.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
+from .deck_context import (
+    DECK_SIGNATURE_FIELDS,
+    DeckContext,
+    deck_context_from_observation,
+)
 from .features import (
     BLINDS,
     BOSSES,
@@ -667,6 +677,7 @@ class EntityTokens:
 
     tokens: tuple[EntityToken, ...]
     global_features: tuple[float, ...]
+    deck_context: DeckContext = field(default_factory=DeckContext.empty)
 
     def __post_init__(self) -> None:
         if not self.tokens:
@@ -703,6 +714,11 @@ class EntityBatch:
     model's CLS token; valid state tokens therefore start at ``1``. Padded
     entries have type/category/feature ``0``, position ``0``, and mask
     ``False``.
+
+    ``deck_signatures``/``deck_counts``/``deck_mask`` are the parallel per-card
+    deck input. Rows are right-padded with zero signatures, zero counts, and a
+    ``False`` mask, so an all-legacy batch still produces the same rectangular
+    arrays with ``max_deck_entries == 0``.
     """
 
     type_ids: tuple[tuple[int, ...], ...]
@@ -712,6 +728,9 @@ class EntityBatch:
     valid_mask: tuple[tuple[bool, ...], ...]
     global_features: tuple[tuple[float, ...], ...]
     token_counts: tuple[int, ...]
+    deck_signatures: tuple[tuple[tuple[int, ...], ...], ...] = ()
+    deck_counts: tuple[tuple[int, ...], ...] = ()
+    deck_mask: tuple[tuple[bool, ...], ...] = ()
 
     @property
     def batch_size(self) -> int:
@@ -1221,7 +1240,11 @@ def tokenize_observation(
             _pack_content_token(vocab, content, slot, picks_remaining)
         )
 
-    return EntityTokens(tokens=tuple(tokens), global_features=flat)
+    return EntityTokens(
+        tokens=tuple(tokens),
+        global_features=flat,
+        deck_context=deck_context_from_observation(observation, vocab),
+    )
 
 
 def tokenize_observations(
@@ -1247,6 +1270,7 @@ def collate_entity_tokens(items: Sequence[EntityTokens]) -> EntityBatch:
 
     lengths = [len(item) for item in items]
     max_tokens = max(lengths)
+    max_deck_entries = max(len(item.deck_context) for item in items)
 
     type_ids: list[tuple[int, ...]] = []
     category_ids: list[tuple[tuple[int, ...], ...]] = []
@@ -1254,6 +1278,9 @@ def collate_entity_tokens(items: Sequence[EntityTokens]) -> EntityBatch:
     positions: list[tuple[int, ...]] = []
     masks: list[tuple[bool, ...]] = []
     global_features: list[tuple[float, ...]] = []
+    deck_signatures: list[tuple[tuple[int, ...], ...]] = []
+    deck_counts: list[tuple[int, ...]] = []
+    deck_masks: list[tuple[bool, ...]] = []
 
     for item in items:
         row_types: list[int] = []
@@ -1276,12 +1303,26 @@ def collate_entity_tokens(items: Sequence[EntityTokens]) -> EntityBatch:
         row_positions.extend([0] * pad)
         row_mask.extend([False] * pad)
 
+        entries = item.deck_context.entries
+        row_deck_signatures = [entry.signature for entry in entries]
+        row_deck_counts = [entry.count for entry in entries]
+        row_deck_mask = [True] * len(entries)
+        deck_pad = max_deck_entries - len(entries)
+        row_deck_signatures.extend(
+            [(PAD_ID,) * len(DECK_SIGNATURE_FIELDS)] * deck_pad
+        )
+        row_deck_counts.extend([0] * deck_pad)
+        row_deck_mask.extend([False] * deck_pad)
+
         type_ids.append(tuple(row_types))
         category_ids.append(tuple(row_categories))
         features.append(tuple(row_features))
         positions.append(tuple(row_positions))
         masks.append(tuple(row_mask))
         global_features.append(item.global_features)
+        deck_signatures.append(tuple(row_deck_signatures))
+        deck_counts.append(tuple(row_deck_counts))
+        deck_masks.append(tuple(row_deck_mask))
 
     return EntityBatch(
         type_ids=tuple(type_ids),
@@ -1291,6 +1332,9 @@ def collate_entity_tokens(items: Sequence[EntityTokens]) -> EntityBatch:
         valid_mask=tuple(masks),
         global_features=tuple(global_features),
         token_counts=tuple(lengths),
+        deck_signatures=tuple(deck_signatures),
+        deck_counts=tuple(deck_counts),
+        deck_mask=tuple(deck_masks),
     )
 
 
