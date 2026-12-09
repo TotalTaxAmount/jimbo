@@ -116,6 +116,7 @@ class DecisionItemsTest(unittest.TestCase):
         self.assertEqual(event["shop_jokers"][0]["price"], 10.0)
         self.assertEqual(event["shop_packs"][0]["name"], "Buffoon Pack")
         self.assertEqual(event["pack_items"][0]["name"], "Jolly Joker")
+        self.assertEqual(event["pack_items"][0]["kind"], "joker")
 
     def test_buy_action_resolves_to_the_shop_item(self) -> None:
         chosen = payload("buy_joker:0")["chosen_item"]
@@ -143,7 +144,7 @@ class DecisionItemsTest(unittest.TestCase):
     def test_pack_pick_ignores_target_suffix(self) -> None:
         chosen = payload("pick_pack_card:0:0-1")["chosen_item"]
         self.assertEqual(chosen["action"], "pick")
-        self.assertEqual(chosen["kind"], "pack_card")
+        self.assertEqual(chosen["kind"], "joker")
         self.assertEqual(chosen["name"], "Jolly Joker")
         self.assertEqual(chosen["slot"], 0)
 

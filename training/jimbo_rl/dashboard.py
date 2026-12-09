@@ -763,6 +763,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
             )
             return
+        if parsed.path == "/api/synergy":
+            query = parse_qs(parsed.query)
+            source_kind = (query.get("source_kind") or [""])[0]
+            source_key = (query.get("source_key") or [""])[0]
+            if not source_kind or not source_key:
+                self._send_json(
+                    {"error": "missing source_kind or source_key"}, status=400
+                )
+                return
+            target_kind = (query.get("target_kind") or [""])[0] or None
+            if target_kind in ("all", "any"):
+                target_kind = None
+            sort = (query.get("sort") or ["episode_lift"])[0]
+            if sort not in (
+                "episode_lift",
+                "offer_lift",
+                "episodes_after",
+                "picks_after",
+                "offers_after",
+                "bought_after",
+            ):
+                sort = "episode_lift"
+            self._send_json(
+                build_synergy(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    source_kind=source_kind,
+                    source_key=source_key,
+                    target_kind=target_kind,
+                    min_targets=_query_int(query, "min_targets", 2) or 0,
+                    sort=sort,
+                    limit=_query_limit(query, "limit", 300, 1000),
+                )
+            )
+            return
         if parsed.path == "/api/decisions":
             query = parse_qs(parsed.query)
             episode = _query_int(query, "episode")
@@ -1165,6 +1200,41 @@ def build_item_detail(
     try:
         return run_db.item_detail(
             conn, kind=kind, key=key, limit=max(1, min(1000, int(limit)))
+        )
+    finally:
+        conn.close()
+
+
+def build_synergy(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    source_kind: str,
+    source_key: str,
+    target_kind: str | None = None,
+    min_targets: int = 2,
+    sort: str = "episode_lift",
+    limit: int = 300,
+) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {
+            "source": {"kind": source_kind, "key": source_key, "name": source_key},
+            "targets": [],
+            "total_episodes": 0,
+            "sightings_available": False,
+        }
+    conn = run_db.connect_readonly(target)
+    try:
+        return run_db.synergy(
+            conn,
+            source_kind=source_kind,
+            source_key=source_key,
+            target_kind=target_kind,
+            min_targets=max(0, int(min_targets)),
+            sort=sort,
+            limit=max(1, min(1000, int(limit))),
         )
     finally:
         conn.close()
@@ -1601,6 +1671,7 @@ tr.selected td { background: var(--accent-soft); }
 <nav class="tabs" id="tabs" aria-label="Dashboard sections">
   <button type="button" data-tab="general" class="active">General</button>
   <button type="button" data-tab="items">Items</button>
+  <button type="button" data-tab="synergy">Synergy</button>
 </nav>
 <main>
   <div id="panel-general" class="panel">
@@ -1782,6 +1853,47 @@ tr.selected td { background: var(--accent-soft); }
       </article>
     </section>
   </div>
+
+  <div id="panel-synergy" class="panel" hidden>
+    <section id="synergy-kpis" class="kpis"></section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Picks after an item</h2>
+        <div class="toolbar">
+          <select id="synergy-source" aria-label="Source item"></select>
+          <select id="synergy-target-kind" aria-label="Target kind">
+            <option value="joker">targets: jokers</option>
+            <option value="consumable">targets: consumables</option>
+            <option value="">targets: all</option>
+          </select>
+          <select id="synergy-sort" aria-label="Sort synergy">
+            <option value="episode_lift">episode lift</option>
+            <option value="offer_lift">offer lift</option>
+            <option value="episodes_after">picked after</option>
+            <option value="offers_after">offered after</option>
+            <option value="bought_after">bought after</option>
+          </select>
+          <label class="toggle">min picks
+            <input id="synergy-min" type="number" min="0" value="2">
+          </label>
+        </div>
+      </div>
+      <div id="synergy-note" class="muted"></div>
+      <div id="synergy-table" class="table-wrap"></div>
+    </section>
+
+    <section class="grid">
+      <article class="card">
+        <div class="card-head"><h2>Top lifts</h2><span id="synergy-chart-meta" class="muted"></span></div>
+        <div id="chart-synergy"></div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Source detail</h2><span class="muted">episode and offer rates</span></div>
+        <div id="synergy-source-info"></div>
+      </article>
+    </section>
+  </div>
 </main>
 <footer class="footer">
   Reads <code>telemetry.sqlite3</code> (imported from <code>metrics.jsonl</code>
@@ -1842,7 +1954,14 @@ const ui = {
   itemMin: 0,
   itemSearch: "",
   itemSelection: null,
-  itemDetail: null
+  itemDetail: null,
+  synergySourcesLoaded: false,
+  synergySource: null,
+  synergyTargetKind: "joker",
+  synergySort: "episode_lift",
+  synergyMin: 2,
+  synergyData: null,
+  relatedPicks: []
 };
 const EPISODE_LIMIT = 100;
 const CHART_SPECS = [
@@ -3075,6 +3194,7 @@ async function loadItems() {
 }
 async function loadItemDetail(kind, key) {
   ui.itemSelection = {kind, key};
+  ui.relatedPicks = [];
   renderItemTable();
   try {
     const response = await fetch(
@@ -3087,6 +3207,7 @@ async function loadItemDetail(kind, key) {
     ui.itemDetail = null;
   }
   renderItemDetail();
+  if (ui.itemDetail) loadRelatedPicks(kind, key);
 }
 function renderItemDetail() {
   const host = byId("item-detail");
@@ -3099,6 +3220,7 @@ function renderItemDetail() {
     return;
   }
   host.className = "decision-body";
+  host.replaceChildren();
   const label = itemLabel({kind: data.kind, key: data.key, name: data.name});
   meta.textContent = data.kind + " · " + (data.key || data.name || "");
   const episodes = data.episodes || [];
@@ -3140,6 +3262,57 @@ function renderItemDetail() {
   });
   table.append(thead, tbody);
   host.append(table);
+
+  const related = el("div");
+  related.append(el("h3", null, "Related picks"));
+  const picks = (ui.relatedPicks || [])
+    .filter((item) => item.episode_lift !== null && item.episode_lift !== undefined)
+    .slice(0, 5);
+  if (picks.length) {
+    const relTable = el("table", "item-table");
+    const relHead = el("tr");
+    ["target", "picked after", "rate", "baseline", "lift"].forEach(
+      (label, index) => relHead.append(el("th", index ? "num" : null, label))
+    );
+    const relThead = el("thead");
+    relThead.append(relHead);
+    const relBody = el("tbody");
+    picks.forEach((item) => {
+      const row = el("tr");
+      row.addEventListener("click", () => {
+        ui.synergySource = {kind: item.kind, key: item.key};
+        const select = byId("synergy-source");
+        const value = item.kind + "|" + item.key;
+        if ([...select.options].some((option) => option.value === value)) {
+          select.value = value;
+        }
+        showTab("synergy");
+      });
+      row.append(el("td", "name", itemLabel(item)));
+      row.append(el("td", "num", fmtInt(item.episodes_after)));
+      row.append(el("td", "num", pct(item.episode_rate, 1)));
+      row.append(el("td", "num", pct(item.baseline_episode_rate, 1)));
+      row.append(el("td", "num", item.episode_lift === null ? "–" : "×" + fmt(item.episode_lift, 2)));
+      relBody.append(row);
+    });
+    relTable.append(relThead, relBody);
+    related.append(relTable);
+  } else {
+    related.append(el("div", "muted", "Not enough related picks yet."));
+  }
+  const openButton = el("button", null, "Open in Synergy");
+  openButton.type = "button";
+  openButton.addEventListener("click", () => {
+    ui.synergySource = {kind: data.kind, key: data.key};
+    const select = byId("synergy-source");
+    const value = data.kind + "|" + data.key;
+    if ([...select.options].some((option) => option.value === value)) {
+      select.value = value;
+    }
+    showTab("synergy");
+  });
+  related.append(openButton);
+  host.append(related);
 }
 function renderCurrentItems() {
   const host = byId("current-items");
@@ -3216,20 +3389,251 @@ function renderCurrentItems() {
   table.append(thead, tbody);
   host.append(table);
 }
+/* --- synergy tab --------------------------------------------------------- */
+function synergyValue(item) {
+  return item.kind + "|" + item.key;
+}
+function synergySourceLabel(item) {
+  return itemLabel(item) + " (" + item.kind + ")";
+}
+async function loadSynergySources() {
+  try {
+    const response = await fetch("/api/items?limit=1000", {cache: "no-store"});
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const payload = await response.json();
+    const rows = (payload.items || []).filter(
+      (item) =>
+        (num(item.bought) || 0) > 0 ||
+        (num(item.picked) || 0) > 0 ||
+        (num(item.sold) || 0) > 0
+    );
+    ui.synergySourcesLoaded = true;
+    const select = byId("synergy-source");
+    const previous = ui.synergySource ? synergyValue(ui.synergySource) : "";
+    select.replaceChildren();
+    const groups = new Map();
+    rows.forEach((item) => {
+      const groupKey = item.kind || "other";
+      if (!groups.has(groupKey)) groups.set(groupKey, []);
+      groups.get(groupKey).push(item);
+    });
+    [...groups.keys()].sort().forEach((kind) => {
+      const group = document.createElement("optgroup");
+      group.label = kind;
+      groups.get(kind)
+        .sort((left, right) => (num(right.bought) || 0) - (num(left.bought) || 0) || itemLabel(left).localeCompare(itemLabel(right)))
+        .forEach((item) => {
+          const option = el("option", null, synergySourceLabel(item));
+          option.value = synergyValue(item);
+          group.append(option);
+        });
+      select.append(group);
+    });
+    let selected = previous;
+    if (!selected || !rows.some((item) => synergyValue(item) === selected)) {
+      const preferred = rows.find((item) => item.kind === "joker") || rows[0];
+      selected = preferred ? synergyValue(preferred) : "";
+    }
+    if (selected) {
+      select.value = selected;
+      const [kind, ...rest] = selected.split("|");
+      ui.synergySource = {kind, key: rest.join("|")};
+    } else {
+      ui.synergySource = null;
+    }
+  } catch (error) {
+    ui.synergySourcesLoaded = false;
+  }
+}
+async function loadSynergy() {
+  if (!ui.synergySource) {
+    byId("synergy-table").replaceChildren(el("div", "empty", "No acquired items yet."));
+    return;
+  }
+  const params = new URLSearchParams({
+    source_kind: ui.synergySource.kind,
+    source_key: ui.synergySource.key,
+    target_kind: ui.synergyTargetKind || "",
+    min_targets: String(ui.synergyMin || 0),
+    sort: ui.synergySort || "episode_lift"
+  });
+  try {
+    const response = await fetch("/api/synergy?" + params, {cache: "no-store"});
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    ui.synergyData = await response.json();
+  } catch (error) {
+    ui.synergyData = null;
+  }
+  renderSynergy();
+}
+function renderSynergyKpis() {
+  const host = byId("synergy-kpis");
+  host.replaceChildren();
+  const data = ui.synergyData || {};
+  const source = data.source || {};
+  host.append(
+    kpi("Source", source.name || source.key || "–", source.kind || ""),
+    kpi("Source episodes", fmtInt(source.episodes), "with at least one acquisition"),
+    kpi("Acquisitions", fmtInt(source.acquisitions), "buys and picks"),
+    kpi("Win rate with source", pct(source.win_rate, 1), "baseline " + pct(source.baseline_win_rate, 1)),
+    kpi("Targets", fmtInt((data.targets || []).length), "after sample filter"),
+    kpi("Total episodes", fmtInt(data.total_episodes), "run history"),
+    kpi("Offer data", data.sightings_available ? "on" : "collecting", data.sightings_available ? "offer-conditioned columns" : "new runs only")
+  );
+}
+function renderSynergyTable() {
+  const host = byId("synergy-table");
+  const data = ui.synergyData || {};
+  const rows = data.targets || [];
+  byId("synergy-note").textContent = data.sightings_available
+    ? "Episode rates use acquisitions after the source; offer rates use shop/pack sightings after the source."
+    : "Offer-conditioned columns appear after a new run records sightings.";
+  if (!rows.length) {
+    host.replaceChildren(el("div", "empty", "Not enough picks after this item yet."));
+    return;
+  }
+  const table = el("table", "item-table");
+  const thead = el("thead");
+  const head1 = el("tr");
+  ["target", "picked after", "episode rate", "baseline", "episode lift",
+   "offered after", "bought after", "offer rate", "baseline", "offer lift"].forEach(
+    (label, index) => head1.append(el("th", index ? "num" : null, label))
+  );
+  thead.append(head1);
+  const tbody = el("tbody");
+  rows.forEach((item) => {
+    const row = el("tr");
+    row.addEventListener("click", () => {
+      ui.synergySource = {kind: item.kind, key: item.key};
+      const select = byId("synergy-source");
+      const value = item.kind + "|" + item.key;
+      if ([...select.options].some((option) => option.value === value)) {
+        select.value = value;
+      }
+      loadSynergy();
+    });
+    const name = el("td", "name", itemLabel(item));
+    name.title = item.key || item.name;
+    row.append(name);
+    row.append(el("td", "num", fmtInt(item.episodes_after)));
+    row.append(el("td", "num", pct(item.episode_rate, 1)));
+    row.append(el("td", "num", pct(item.baseline_episode_rate, 1)));
+    row.append(el("td", "num", item.episode_lift === null ? "–" : "×" + fmt(item.episode_lift, 2)));
+    row.append(el("td", "num", fmtInt(item.offers_after)));
+    row.append(el("td", "num", fmtInt(item.bought_after)));
+    row.append(el("td", "num", pct(item.offer_rate, 1)));
+    row.append(el("td", "num", pct(item.baseline_offer_rate, 1)));
+    row.append(el("td", "num", item.offer_lift === null ? "–" : "×" + fmt(item.offer_lift, 2)));
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  host.replaceChildren(table);
+}
+function renderSynergyChart() {
+  const host = byId("chart-synergy");
+  host.replaceChildren();
+  const data = ui.synergyData || {};
+  const rows = (data.targets || []).slice();
+  const metric = ui.synergySort === "offer_lift" ? "offer_lift" : "episode_lift";
+  byId("synergy-chart-meta").textContent = metric === "offer_lift" ? "offer lift" : "episode lift";
+  const usable = rows
+    .filter((item) => item[metric] !== null && item[metric] !== undefined)
+    .sort((left, right) => right[metric] - left[metric])
+    .slice(0, 12);
+  if (!usable.length) {
+    host.append(el("div", "empty", "No lift samples yet."));
+    return;
+  }
+  const max = Math.max(1, ...usable.map((item) => item[metric]));
+  const list = el("div", "item-bars");
+  usable.forEach((item) => {
+    const line = el("div", "item-bar-row");
+    const label = el("span", "item-bar-label", itemLabel(item));
+    label.title = item.key || item.name;
+    const track = el("div", "item-bar-track");
+    const fill = el("span", "bought");
+    fill.style.width = Math.min(100, (item[metric] / max) * 100) + "%";
+    track.append(fill);
+    line.append(label, track, el("span", "item-bar-values", "×" + fmt(item[metric], 2)));
+    list.append(line);
+  });
+  host.append(list);
+}
+function renderSynergySourceInfo() {
+  const host = byId("synergy-source-info");
+  const data = ui.synergyData || {};
+  const source = data.source || {};
+  const targets = data.targets || [];
+  const best = targets
+    .filter((item) => item.episode_lift !== null && item.episode_lift !== undefined)
+    .sort((left, right) => right.episode_lift - left.episode_lift)
+    .slice(0, 5);
+  if (!source.episodes) {
+    host.replaceChildren(el("div", "muted", "This item has not been acquired in the run yet."));
+    return;
+  }
+  const facts = el("div", "facts");
+  const addFact = (label, value) => {
+    const node = el("div", "fact");
+    node.append(el("div", "k", label), el("div", "v", value));
+    facts.append(node);
+  };
+  addFact("source", source.name || source.key || "–");
+  addFact("source episodes", fmtInt(source.episodes));
+  addFact("acquisitions", fmtInt(source.acquisitions));
+  addFact("win rate", pct(source.win_rate, 1));
+  addFact("baseline", pct(source.baseline_win_rate, 1));
+  if (best.length) {
+    addFact("top related", best.map((item) => itemLabel(item) + " ×" + fmt(item.episode_lift, 2)).join(" · "));
+  }
+  host.replaceChildren(facts);
+}
+function renderSynergy() {
+  renderSynergyKpis();
+  renderSynergyTable();
+  renderSynergyChart();
+  renderSynergySourceInfo();
+}
+async function loadRelatedPicks(kind, key) {
+  try {
+    const params = new URLSearchParams({
+      source_kind: kind,
+      source_key: key,
+      target_kind: "joker",
+      min_targets: "1",
+      sort: "episode_lift",
+      limit: "8"
+    });
+    const response = await fetch("/api/synergy?" + params, {cache: "no-store"});
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    ui.relatedPicks = (await response.json()).targets || [];
+  } catch (error) {
+    ui.relatedPicks = [];
+  }
+  renderItemDetail();
+}
+
 function applyTab() {
   document.querySelectorAll("#tabs button").forEach((button) => {
     button.classList.toggle("active", button.dataset.tab === ui.tab);
   });
   byId("panel-general").hidden = ui.tab !== "general";
   byId("panel-items").hidden = ui.tab !== "items";
+  byId("panel-synergy").hidden = ui.tab !== "synergy";
 }
 function showTab(name, options) {
-  ui.tab = name === "items" ? "items" : "general";
+  ui.tab = name === "items" || name === "synergy" ? name : "general";
   applyTab();
   if (!options || options.hash !== false) setHash({tab: ui.tab});
   if (ui.tab === "items") {
     renderCurrentItems();
     if (!ui.itemsLoaded || ui.itemsDirty) loadItems();
+  } else if (ui.tab === "synergy") {
+    if (!ui.synergySourcesLoaded) {
+      loadSynergySources().then(loadSynergy);
+    } else {
+      loadSynergy();
+    }
   } else {
     resizeCharts();
   }
@@ -3257,6 +3661,8 @@ function render() {
   if (ui.tab === "items") {
     renderCurrentItems();
     if (ui.itemsLoaded) renderItemCharts();
+  } else if (ui.tab === "synergy" && ui.synergyData) {
+    renderSynergy();
   }
 }
 
@@ -3361,6 +3767,9 @@ async function loadBootstrap() {
   if (ui.tab === "items") {
     applyTab();
     loadItems();
+  } else if (ui.tab === "synergy") {
+    applyTab();
+    loadSynergySources().then(loadSynergy);
   }
 }
 async function loadUpdate() {
@@ -3392,6 +3801,8 @@ async function loadUpdate() {
     if (ui.tab === "items") {
       ui.itemsDirty = true;
       loadItems();
+    } else if (ui.tab === "synergy") {
+      loadSynergy();
     }
   }
   ui.decisions = mergeRows(ui.decisions, data.decisions || [], 200);
@@ -3498,13 +3909,31 @@ byId("item-search").addEventListener("input", (event) => {
   ui.itemSearch = event.target.value;
   renderItemTable();
 });
+byId("synergy-source").addEventListener("change", (event) => {
+  const [kind, ...rest] = event.target.value.split("|");
+  ui.synergySource = {kind, key: rest.join("|")};
+  loadSynergy();
+});
+byId("synergy-target-kind").addEventListener("change", (event) => {
+  ui.synergyTargetKind = event.target.value;
+  loadSynergy();
+});
+byId("synergy-sort").addEventListener("change", (event) => {
+  ui.synergySort = event.target.value;
+  loadSynergy();
+});
+byId("synergy-min").addEventListener("change", (event) => {
+  ui.synergyMin = Math.max(0, Number(event.target.value) || 0);
+  loadSynergy();
+});
 window.addEventListener("resize", () => {
   resizeCharts();
   if (ui.tab === "items" && ui.itemsLoaded) renderItemCharts();
 });
 window.addEventListener("mouseup", () => { ui.dragging = false; });
 
-ui.tab = hashState().get("tab") === "items" ? "items" : "general";
+const initialTab = hashState().get("tab");
+ui.tab = initialTab === "items" || initialTab === "synergy" ? initialTab : "general";
 applyTab();
 
 schedule();

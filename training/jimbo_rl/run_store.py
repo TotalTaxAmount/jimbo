@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DB_FILENAME = "telemetry.sqlite3"
 DEFAULT_RETENTION = 10_000
 DEFAULT_BATCH_SECONDS = 0.2
@@ -128,6 +128,24 @@ CREATE INDEX IF NOT EXISTS idx_shop_offers_episode
     ON shop_offers(episode);
 CREATE INDEX IF NOT EXISTS idx_shop_offers_agg
     ON shop_offers(offer_kind, key, name, bought, cost);
+
+CREATE TABLE IF NOT EXISTS offer_sightings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id INTEGER NOT NULL,
+    episode INTEGER,
+    ts REAL NOT NULL,
+    ante INTEGER,
+    offer_kind TEXT NOT NULL,
+    slot INTEGER,
+    key TEXT,
+    name TEXT,
+    cost REAL,
+    bought INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_offer_sightings_episode
+    ON offer_sightings(episode, decision_id);
+CREATE INDEX IF NOT EXISTS idx_offer_sightings_agg
+    ON offer_sightings(offer_kind, key, name, bought);
 
 CREATE TABLE IF NOT EXISTS owned_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -546,7 +564,7 @@ class RunStore:
                     ),
                 )
 
-        for field, kind in (
+        for field, default_kind in (
             ("shop_jokers", "joker"),
             ("shop_consumables", "consumable"),
             ("shop_vouchers", "voucher"),
@@ -557,6 +575,11 @@ class RunStore:
             for entry in event.get(field) or []:
                 if not isinstance(entry, Mapping):
                     continue
+                kind = default_kind
+                if field == "pack_items" and isinstance(
+                    entry.get("kind"), str
+                ):
+                    kind = entry["kind"]
                 self._insert_offer(
                     decision_id,
                     ts,
@@ -613,7 +636,7 @@ class RunStore:
                 hold,
             ),
         )
-        if action == "buy":
+        if action in ("buy", "pick"):
             self._conn.execute(
                 """
                 UPDATE shop_offers SET bought = 1
@@ -626,6 +649,24 @@ class RunStore:
                     _optional_int(chosen.get("slot")),
                     key,
                     name,
+                ),
+            )
+            self._conn.execute(
+                """
+                UPDATE offer_sightings SET bought = 1
+                WHERE id = (
+                    SELECT id FROM offer_sightings
+                    WHERE episode IS ? AND offer_kind = ? AND key IS ?
+                      AND name IS ? AND decision_id <= ?
+                    ORDER BY decision_id DESC, id DESC LIMIT 1
+                )
+                """,
+                (
+                    episode,
+                    kind,
+                    key,
+                    name,
+                    decision_id,
                 ),
             )
 
@@ -641,6 +682,25 @@ class RunStore:
         self._conn.execute(
             """
             INSERT OR IGNORE INTO shop_offers(
+                decision_id, episode, ts, ante, offer_kind, slot, key, name,
+                cost
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                decision_id,
+                episode,
+                ts,
+                ante,
+                kind,
+                _optional_int(entry.get("slot")),
+                entry.get("key") or "",
+                entry.get("name") or "",
+                _optional_float(entry.get("price")),
+            ),
+        )
+        self._conn.execute(
+            """
+            INSERT INTO offer_sightings(
                 decision_id, episode, ts, ante, offer_kind, slot, key, name,
                 cost
             ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -723,6 +783,7 @@ class RunStore:
             for table in (
                 "decisions",
                 "shop_offers",
+                "offer_sightings",
                 "owned_items",
                 "item_events",
             ):
@@ -1387,6 +1448,237 @@ def item_detail(
         "name": name,
         "events": list(reversed(events)),
         "episodes": sorted(episodes.values(), key=lambda item: item["episode"]),
+    }
+
+
+def synergy(
+    conn: sqlite3.Connection,
+    *,
+    source_kind: str,
+    source_key: str,
+    target_kind: str | None = None,
+    min_targets: int = 2,
+    sort: str = "episode_lift",
+    limit: int = 300,
+) -> dict[str, Any]:
+    """Conditional acquisition rates for targets after a source is picked up."""
+
+    source_sql = """
+        WITH source AS (
+            SELECT episode, MIN(decision_id) AS first_id,
+                   COUNT(*) AS acquisitions
+            FROM item_events
+            WHERE action IN ('buy', 'pick') AND kind = ? AND key = ?
+            GROUP BY episode
+        )
+    """
+    source_rows = conn.execute(
+        source_sql + "SELECT episode, first_id, acquisitions FROM source",
+        (source_kind, source_key),
+    ).fetchall()
+    source_episodes = len(source_rows)
+    total_episodes = int(
+        conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] or 0
+    )
+    source_name = conn.execute(
+        """
+        SELECT name FROM item_events
+        WHERE kind = ? AND key = ? ORDER BY id DESC LIMIT 1
+        """,
+        (source_kind, source_key),
+    ).fetchone()
+    source_win = conn.execute(
+        source_sql
+        + """
+        SELECT AVG(ep.win) AS win FROM episodes ep
+        JOIN source s ON s.episode = ep.episode
+        """,
+        (source_kind, source_key),
+    ).fetchone()
+    baseline_win = conn.execute("SELECT AVG(win) FROM episodes").fetchone()[0]
+    sightings_available = bool(
+        conn.execute("SELECT COUNT(*) FROM offer_sightings").fetchone()[0]
+    )
+
+    rows: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def entry(kind: Any, key: Any, name: Any) -> dict[str, Any] | None:
+        if not isinstance(kind, str) or not kind:
+            return None
+        key_text = key if isinstance(key, str) else ""
+        name_text = name if isinstance(name, str) else ""
+        if not key_text and not name_text:
+            return None
+        identity = (kind, key_text or name_text)
+        item = rows.get(identity)
+        if item is None:
+            item = rows[identity] = {
+                "kind": kind,
+                "key": key_text,
+                "name": name_text or key_text,
+                "episodes_after": 0,
+                "picks_after": 0,
+                "baseline_episodes": 0,
+                "baseline_picks": 0,
+                "offers_after": 0,
+                "bought_after": 0,
+                "baseline_offers": 0,
+                "baseline_bought": 0,
+            }
+        return item
+
+    target_clause = " AND e.kind = ?" if target_kind else ""
+    target_params: list[Any] = [target_kind] if target_kind else []
+    for row in conn.execute(
+        source_sql
+        + f"""
+        SELECT e.kind, e.key, e.name,
+               COUNT(DISTINCT e.episode) AS episodes,
+               COUNT(*) AS picks
+        FROM item_events e
+        JOIN source s ON s.episode = e.episode AND e.decision_id > s.first_id
+        WHERE e.action IN ('buy', 'pick')
+          AND NOT (e.kind = ? AND e.key = ?) {target_clause}
+        GROUP BY e.kind, e.key, e.name
+        """,
+        (source_kind, source_key, source_kind, source_key, *target_params),
+    ).fetchall():
+        item = entry(row["kind"], row["key"], row["name"])
+        if item is not None:
+            item["episodes_after"] = int(row["episodes"] or 0)
+            item["picks_after"] = int(row["picks"] or 0)
+
+    for row in conn.execute(
+        f"""
+        SELECT kind, key, name, COUNT(DISTINCT episode) AS episodes,
+               COUNT(*) AS picks
+        FROM item_events WHERE action IN ('buy', 'pick')
+        {('AND kind = ?' if target_kind else '')}
+        GROUP BY kind, key, name
+        """,
+        target_params,
+    ).fetchall():
+        item = entry(row["kind"], row["key"], row["name"])
+        if item is not None:
+            item["baseline_episodes"] = int(row["episodes"] or 0)
+            item["baseline_picks"] = int(row["picks"] or 0)
+
+    offer_clause = " AND o.offer_kind = ?" if target_kind else ""
+    for row in conn.execute(
+        source_sql
+        + f"""
+        SELECT o.offer_kind, o.key, o.name, COUNT(*) AS sightings,
+               COALESCE(SUM(o.bought), 0) AS bought
+        FROM offer_sightings o
+        JOIN source s ON s.episode = o.episode AND o.decision_id > s.first_id
+        WHERE NOT (o.offer_kind = ? AND o.key = ?) {offer_clause}
+        GROUP BY o.offer_kind, o.key, o.name
+        """,
+        (source_kind, source_key, source_kind, source_key, *target_params),
+    ).fetchall():
+        item = entry(row["offer_kind"], row["key"], row["name"])
+        if item is not None:
+            item["offers_after"] = int(row["sightings"] or 0)
+            item["bought_after"] = int(row["bought"] or 0)
+
+    for row in conn.execute(
+        f"""
+        SELECT offer_kind, key, name, COUNT(*) AS sightings,
+               COALESCE(SUM(bought), 0) AS bought
+        FROM offer_sightings
+        {('WHERE offer_kind = ?' if target_kind else '')}
+        GROUP BY offer_kind, key, name
+        """,
+        target_params,
+    ).fetchall():
+        item = entry(row["offer_kind"], row["key"], row["name"])
+        if item is not None:
+            item["baseline_offers"] = int(row["sightings"] or 0)
+            item["baseline_bought"] = int(row["bought"] or 0)
+
+    def rate(numerator: Any, denominator: Any) -> float | None:
+        if not denominator:
+            return None
+        return float(numerator or 0) / float(denominator)
+
+    output: list[dict[str, Any]] = []
+    for item in rows.values():
+        if (
+            item["episodes_after"] < int(min_targets)
+            and item["offers_after"] < int(min_targets)
+        ):
+            continue
+        episode_rate = rate(item["episodes_after"], source_episodes)
+        baseline_episode_rate = rate(item["baseline_episodes"], total_episodes)
+        offer_rate = rate(item["bought_after"], item["offers_after"])
+        baseline_offer_rate = rate(
+            item["baseline_bought"], item["baseline_offers"]
+        )
+        output.append(
+            {
+                **item,
+                "episode_rate": episode_rate,
+                "baseline_episode_rate": baseline_episode_rate,
+                "episode_lift": (
+                    episode_rate / baseline_episode_rate
+                    if episode_rate is not None and baseline_episode_rate
+                    else None
+                ),
+                "offer_rate": offer_rate,
+                "baseline_offer_rate": baseline_offer_rate,
+                "offer_lift": (
+                    offer_rate / baseline_offer_rate
+                    if offer_rate is not None and baseline_offer_rate
+                    else None
+                ),
+            }
+        )
+
+    sort_key = {
+        "episode_lift": "episode_lift",
+        "offer_lift": "offer_lift",
+        "episodes_after": "episodes_after",
+        "picks_after": "picks_after",
+        "offers_after": "offers_after",
+        "bought_after": "bought_after",
+    }.get(sort, "episode_lift")
+    if sort_key == "episode_lift" or sort_key == "offer_lift":
+        output.sort(
+            key=lambda item: (
+                item.get(sort_key) is None,
+                -(item.get(sort_key) or 0),
+                -item["episodes_after"],
+                item["name"].lower(),
+            )
+        )
+    else:
+        output.sort(
+            key=lambda item: (
+                -(item.get(sort_key) or 0),
+                item["name"].lower(),
+            )
+        )
+    return {
+        "source": {
+            "kind": source_kind,
+            "key": source_key,
+            "name": (
+                source_name["name"]
+                if source_name is not None and source_name["name"]
+                else source_key
+            ),
+            "episodes": source_episodes,
+            "acquisitions": sum(
+                int(row["acquisitions"] or 0) for row in source_rows
+            ),
+            "win_rate": source_win["win"] if source_win is not None else None,
+            "baseline_win_rate": baseline_win,
+        },
+        "targets": output[: max(1, min(1000, int(limit)))],
+        "total_episodes": total_episodes,
+        "sightings_available": sightings_available,
+        "min_targets": int(min_targets),
+        "sort": sort,
     }
 
 

@@ -1454,6 +1454,17 @@ def _offer_item(entry: Mapping[str, Any], kind: str) -> dict[str, Any] | None:
     }
 
 
+def _pack_item_kind(entry: Mapping[str, Any]) -> str:
+    kind = entry.get("kind")
+    if not isinstance(kind, str):
+        return "pack_card"
+    if kind in ("tarot", "planet", "spectral"):
+        return "consumable"
+    if kind in ("joker", "consumable", "playing_card", "voucher", "pack"):
+        return kind
+    return "pack_card"
+
+
 def _public_items(
     observation: Mapping[str, Any],
     stage: str,
@@ -1513,7 +1524,7 @@ def _public_items(
             item
             for entry in pack.get("contents") or []
             if isinstance(entry, Mapping)
-            for item in [_offer_item(entry, "pack_card")]
+            for item in [_offer_item(entry, _pack_item_kind(entry))]
             if item is not None
         ][:8]
 
@@ -1571,10 +1582,15 @@ def _resolve_chosen_item(
             "price": None,
             "hidden": False,
         }
+    matched_kind = match.get("kind")
     return {
         "action": normalized,
         "source": action,
-        "kind": kind,
+        "kind": (
+            matched_kind
+            if action == "pick_pack_card" and isinstance(matched_kind, str)
+            else kind
+        ),
         "slot": slot,
         "key": match.get("key"),
         "name": match.get("name"),

@@ -30,6 +30,7 @@ from jimbo_rl.run_store import (  # noqa: E402
     run_start,
     runs,
     series,
+    synergy,
 )
 
 
@@ -355,6 +356,106 @@ class ItemStoreTest(unittest.TestCase):
                     conn.execute("SELECT COUNT(*) FROM item_events").fetchone()[0],
                     0,
                 )
+            finally:
+                conn.close()
+
+
+def shop_buy(
+    episode: int,
+    offers: list[dict],
+    chosen: dict,
+) -> dict:
+    return {
+        "event": "decision",
+        "ts": 10.0 + episode,
+        "episode": episode,
+        "seed": 7,
+        "stage": "shop",
+        "ante": 2,
+        "chosen_key": chosen["source"] + ":" + str(chosen["slot"]),
+        "owned_jokers": [],
+        "owned_consumables": [],
+        "shop_jokers": offers,
+        "shop_consumables": [],
+        "shop_vouchers": [],
+        "shop_packs": [],
+        "shop_playing_cards": [],
+        "pack_items": [],
+        "chosen_item": chosen,
+    }
+
+
+class SynergyTest(unittest.TestCase):
+    def test_episode_and_offer_conditioned_lift(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.sqlite3"
+            store = RunStore(path, retention=100, batch_seconds=0.01)
+            blueprint_offer = {
+                "slot": 0, "kind": "joker", "key": "blueprint",
+                "name": "Blueprint", "price": 10.0,
+            }
+            photograph_offer = {
+                "slot": 1, "kind": "joker", "key": "photograph",
+                "name": "Photograph", "price": 5.0,
+            }
+            blueprint = {
+                "action": "buy", "source": "buy_joker", "kind": "joker",
+                "slot": 0, "key": "blueprint", "name": "Blueprint",
+                "price": 10.0, "hidden": False,
+            }
+            photograph = {
+                "action": "buy", "source": "buy_joker", "kind": "joker",
+                "slot": 1, "key": "photograph", "name": "Photograph",
+                "price": 5.0, "hidden": False,
+            }
+            store.emit(shop_buy(0, [blueprint_offer, photograph_offer], blueprint))
+            store.emit(shop_buy(0, [dict(photograph_offer, slot=0)], photograph))
+            store.emit(shop_buy(1, [dict(photograph_offer, slot=0)], photograph))
+            store.emit(episode_event(0, win=True))
+            store.emit(episode_event(1, win=False))
+            store.flush()
+            store.close()
+
+            conn = connect_readonly(path)
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM offer_sightings").fetchone()[0],
+                    4,
+                )
+                self.assertEqual(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) FROM offer_sightings
+                        WHERE key = 'blueprint' AND bought = 1
+                        """
+                    ).fetchone()[0],
+                    1,
+                )
+                data = synergy(
+                    conn,
+                    source_kind="joker",
+                    source_key="blueprint",
+                    target_kind="joker",
+                    min_targets=1,
+                )
+                self.assertEqual(data["source"]["episodes"], 1)
+                self.assertTrue(data["sightings_available"])
+                photograph_row = next(
+                    item
+                    for item in data["targets"]
+                    if item["key"] == "photograph"
+                )
+                self.assertEqual(photograph_row["episodes_after"], 1)
+                self.assertEqual(photograph_row["episode_rate"], 1.0)
+                self.assertEqual(photograph_row["baseline_episode_rate"], 1.0)
+                self.assertEqual(photograph_row["episode_lift"], 1.0)
+                self.assertEqual(photograph_row["offers_after"], 1)
+                self.assertEqual(photograph_row["bought_after"], 1)
+                self.assertEqual(photograph_row["offer_rate"], 1.0)
+                self.assertAlmostEqual(
+                    photograph_row["baseline_offer_rate"], 2 / 3
+                )
+                self.assertAlmostEqual(photograph_row["offer_lift"], 1.5)
             finally:
                 conn.close()
 

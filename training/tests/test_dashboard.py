@@ -553,6 +553,120 @@ class SqliteApiTest(unittest.TestCase):
                 thread.join(timeout=5)
 
 
+class SynergyApiTest(unittest.TestCase):
+    def test_synergy_endpoint_returns_conditional_rates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_jsonl(
+                root / "metrics.jsonl",
+                [
+                    {"episode": 0, "seed": 11, "win": True, "final_ante": 4},
+                    {"episode": 1, "seed": 12, "win": False, "final_ante": 2},
+                ],
+            )
+            (root / "summary.json").write_text(
+                json.dumps({"episodes_run": 2, "next_episode": 2}),
+                encoding="utf-8",
+            )
+            blueprint_offer = {
+                "slot": 0,
+                "kind": "joker",
+                "key": "blueprint",
+                "name": "Blueprint",
+                "price": 10.0,
+            }
+            photograph_offer = {
+                "slot": 1,
+                "kind": "joker",
+                "key": "photograph",
+                "name": "Photograph",
+                "price": 5.0,
+            }
+            blueprint = {
+                "action": "buy",
+                "source": "buy_joker",
+                "kind": "joker",
+                "slot": 0,
+                "key": "blueprint",
+                "name": "Blueprint",
+                "price": 10.0,
+                "hidden": False,
+            }
+            photograph = {
+                "action": "buy",
+                "source": "buy_joker",
+                "kind": "joker",
+                "slot": 1,
+                "key": "photograph",
+                "name": "Photograph",
+                "price": 5.0,
+                "hidden": False,
+            }
+            write_jsonl(
+                root / "events.jsonl",
+                [
+                    {
+                        "event": "decision",
+                        "ts": 1.0,
+                        "episode": 0,
+                        "seed": 11,
+                        "stage": "shop",
+                        "chosen_key": "buy_joker:0",
+                        "shop_jokers": [blueprint_offer, photograph_offer],
+                        "shop_consumables": [],
+                        "shop_vouchers": [],
+                        "shop_packs": [],
+                        "shop_playing_cards": [],
+                        "pack_items": [],
+                        "owned_jokers": [],
+                        "owned_consumables": [],
+                        "chosen_item": blueprint,
+                    },
+                    {
+                        "event": "decision",
+                        "ts": 2.0,
+                        "episode": 0,
+                        "seed": 11,
+                        "stage": "shop",
+                        "chosen_key": "buy_joker:0",
+                        "shop_jokers": [dict(photograph_offer, slot=0)],
+                        "shop_consumables": [],
+                        "shop_vouchers": [],
+                        "shop_packs": [],
+                        "shop_playing_cards": [],
+                        "pack_items": [],
+                        "owned_jokers": [],
+                        "owned_consumables": [],
+                        "chosen_item": dict(photograph, slot=0),
+                    },
+                ],
+            )
+            server = create_server(root, host="127.0.0.1", port=0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                data = fetch_json(
+                    port,
+                    "/api/synergy?source_kind=joker&source_key=blueprint"
+                    "&target_kind=joker&min_targets=1",
+                )
+                self.assertEqual(data["source"]["episodes"], 1)
+                target = next(
+                    item
+                    for item in data["targets"]
+                    if item["key"] == "photograph"
+                )
+                self.assertEqual(target["episodes_after"], 1)
+                self.assertEqual(target["episode_lift"], 2.0)
+                self.assertEqual(target["offers_after"], 1)
+                self.assertEqual(target["bought_after"], 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+
 class HttpServerTest(unittest.TestCase):
     def test_api_state_and_index_are_served(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -597,6 +711,8 @@ class HttpServerTest(unittest.TestCase):
                 self.assertIn("Selected run", html)
                 self.assertIn("Runs", html)
                 self.assertIn("panel-items", html)
+                self.assertIn("panel-synergy", html)
+                self.assertIn("Synergy", html)
                 self.assertIn("Items", html)
                 self.assertIn("/static/uplot.js", html)
                 with urllib.request.urlopen(
