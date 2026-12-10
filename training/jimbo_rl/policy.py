@@ -27,12 +27,19 @@ from .schema import DEPTH_BINS, DEPTH_MIN_ANTE
 
 # Version of the deterministic action feature layout. Bump this whenever
 # ACTION_FEATURE_NAMES changes meaning or order.
-ACTION_FEATURE_VERSION = 3
+ACTION_FEATURE_VERSION = 4
 
-# Order is part of the feature schema. The first 16 entries mirror the kind
-# names emitted by the Rust ``MacroAction`` serde representation. The final
-# ``BlindIntent`` entry is a Python-only pseudo-action used for behavior
-# cloning of Micro's serialized intent.
+# Legacy v3 layout metadata. The v4 layout appends ``BuyAndUseConsumable`` at
+# one-hot index 17, so every old column from 17 onward shifts right by one.
+ACTION_FEATURE_V3_VERSION = 3
+ACTION_FEATURE_V3_DIM = 51
+ACTION_FEATURE_V3_TO_V4_INSERT_INDEX = 17
+
+# Order is part of the feature schema. All entries except the Python-only
+# ``BlindIntent`` pseudo-action mirror the kind names emitted by the Rust
+# ``MacroAction`` serde representation. ``BlindIntent`` is used for behavior
+# cloning of Micro's serialized intent; ``BuyAndUseConsumable`` was appended
+# after it to preserve every old one-hot index.
 ACTION_KINDS: tuple[str, ...] = (
     "SelectBlind",
     "SkipBlind",
@@ -51,6 +58,7 @@ ACTION_KINDS: tuple[str, ...] = (
     "CashOut",
     "ContinueBlind",
     "BlindIntent",
+    "BuyAndUseConsumable",
 )
 
 # Serialized ``BlindIntent`` variant names. The order is the fixed order of
@@ -65,6 +73,7 @@ SLOT_ACTION_KINDS = frozenset(
     {
         "BuyJoker",
         "BuyConsumable",
+        "BuyAndUseConsumable",
         "BuyVoucher",
         "BuyPlayingCard",
         "BuyPack",
@@ -608,6 +617,9 @@ __all__ = [
     "ACTION_FEATURE_DIM",
     "ACTION_FEATURE_NAMES",
     "ACTION_FEATURE_VERSION",
+    "ACTION_FEATURE_V3_DIM",
+    "ACTION_FEATURE_V3_TO_V4_INSERT_INDEX",
+    "ACTION_FEATURE_V3_VERSION",
     "ACTION_KINDS",
     "BLIND_VALUES",
     "INTENT_FEATURE_NAMES",

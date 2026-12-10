@@ -142,7 +142,7 @@ class ChooseActionTest(unittest.TestCase):
         }
         features = encode_action(entry)
         self.assertEqual(len(features), ACTION_FEATURE_DIM)
-        self.assertEqual(ACTION_FEATURE_DIM, 51)
+        self.assertEqual(ACTION_FEATURE_DIM, 52)
         self.assertTrue(all(math.isfinite(value) for value in features))
 
 

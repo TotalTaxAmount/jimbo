@@ -60,7 +60,14 @@ from .action_refs import (
     ActionEntityRefs,
 )
 from .features import FEATURE_DIM, FEATURE_VERSION
-from .policy import ACTION_FEATURE_DIM, ACTION_FEATURE_VERSION, MAX_ACTION_TARGETS
+from .policy import (
+    ACTION_FEATURE_DIM,
+    ACTION_FEATURE_V3_DIM,
+    ACTION_FEATURE_V3_TO_V4_INSERT_INDEX,
+    ACTION_FEATURE_V3_VERSION,
+    ACTION_FEATURE_VERSION,
+    MAX_ACTION_TARGETS,
+)
 from .schema import DEPTH_BINS, DEPTH_MIN_ANTE
 
 
@@ -1315,6 +1322,44 @@ def _atomic_torch_save(payload: Any, path: Path) -> None:
     os.replace(temporary, path)
 
 
+def _migrate_action_feature_state(
+    state: Mapping[str, Any], *, source_dim: int
+) -> dict[str, Any]:
+    """Insert the v4 zero column into a legacy action-feature projection.
+
+    Only the v3 ``51 -> 52`` layout is supported. Old columns 0..16 keep their
+    position, the new ``BuyAndUseConsumable`` one-hot is a zero column at 17,
+    and old columns 17..50 move to 18..51. The bias is unchanged.
+    """
+
+    key = "action_feature_proj.0.weight"
+    weight = state.get(key)
+    if not torch.is_tensor(weight) or weight.ndim != 2:
+        raise ValueError(
+            "checkpoint action feature projection is missing or malformed"
+        )
+    if int(weight.shape[1]) != source_dim:
+        raise ValueError(
+            "checkpoint action feature projection has dimension "
+            f"{int(weight.shape[1])}, expected {source_dim}"
+        )
+    if source_dim == ACTION_FEATURE_DIM:
+        return dict(state)
+    if source_dim != ACTION_FEATURE_V3_DIM:
+        raise ValueError(
+            f"unsupported legacy action feature dimension {source_dim}"
+        )
+
+    insert_index = ACTION_FEATURE_V3_TO_V4_INSERT_INDEX
+    migrated = weight.new_zeros((weight.shape[0], ACTION_FEATURE_DIM))
+    migrated[:, :insert_index] = weight[:, :insert_index]
+    migrated[:, insert_index + 1 :] = weight[:, insert_index:]
+
+    migrated_state = dict(state)
+    migrated_state[key] = migrated
+    return migrated_state
+
+
 def save_checkpoint(
     path: str | Path,
     *,
@@ -1371,6 +1416,9 @@ def load_checkpoint(
 
     ``action_link_mode="entity_v1"`` explicitly migrates an unlinked checkpoint
     to the linked architecture, zero-initializing only the new link projections.
+    A legacy action feature v3/51 checkpoint is migrated to v4/52 by inserting a
+    zero column for ``BuyAndUseConsumable`` at index 17; its optimizer state is
+    dropped because it is shaped for the old projection.
     ``token_schema_version=2`` upgrades a legacy token layout to the larger
     capacity caps and per-key consumable compression.
     ``deck_context_mode="set_v1"`` migrates a legacy ``none`` checkpoint by
@@ -1394,16 +1442,27 @@ def load_checkpoint(
         raise ValueError(
             "checkpoint entity schema version does not match this tokenizer"
         )
-    if (
-        int(checkpoint.get("action_feature_version", -1))
-        != ACTION_FEATURE_VERSION
+    stored_action_version = int(
+        checkpoint.get("action_feature_version", -1)
+    )
+    stored_action_dim = int(checkpoint.get("action_feature_dim", -1))
+    if (stored_action_version, stored_action_dim) == (
+        ACTION_FEATURE_VERSION,
+        ACTION_FEATURE_DIM,
     ):
+        migrating_action_features = False
+    elif (stored_action_version, stored_action_dim) == (
+        ACTION_FEATURE_V3_VERSION,
+        ACTION_FEATURE_V3_DIM,
+    ):
+        migrating_action_features = True
+    else:
         raise ValueError(
-            "checkpoint action feature version does not match this encoder"
-        )
-    if int(checkpoint.get("action_feature_dim", -1)) != ACTION_FEATURE_DIM:
-        raise ValueError(
-            "checkpoint action feature dimension does not match this encoder"
+            "checkpoint action feature version/dimension does not match "
+            "this encoder "
+            f"({stored_action_version}/{stored_action_dim} is not "
+            f"{ACTION_FEATURE_VERSION}/{ACTION_FEATURE_DIM} or "
+            f"{ACTION_FEATURE_V3_VERSION}/{ACTION_FEATURE_V3_DIM})"
         )
 
     config_data = checkpoint.get("model_config")
@@ -1411,6 +1470,17 @@ def load_checkpoint(
     if not isinstance(config_data, Mapping) or not isinstance(vocab_data, Mapping):
         raise ValueError("checkpoint is missing model_config or vocab")
     config_data = dict(config_data)
+    if migrating_action_features:
+        config_action_dim = config_data.get("action_feature_dim")
+        if (
+            config_action_dim is not None
+            and int(config_action_dim) != ACTION_FEATURE_V3_DIM
+        ):
+            raise ValueError(
+                "checkpoint model config disagrees with the legacy action "
+                f"feature dimension: {config_action_dim!r}"
+            )
+        config_data["action_feature_dim"] = ACTION_FEATURE_DIM
     checkpoint_mode = str(
         config_data.get("action_link_mode", "none")
     )
@@ -1510,6 +1580,11 @@ def load_checkpoint(
     state = checkpoint["model_state"]
     if not isinstance(state, Mapping):
         raise ValueError("checkpoint model_state is not a mapping")
+    state = dict(state)
+    if migrating_action_features:
+        state = _migrate_action_feature_state(
+            state, source_dim=ACTION_FEATURE_V3_DIM
+        )
     missing, unexpected = model.load_state_dict(state, strict=False)
     allowed_missing = {
         "q_return_head.weight",
@@ -1543,6 +1618,16 @@ def load_checkpoint(
     model.eval()
 
     result = dict(checkpoint)
+    if migrating_action_features:
+        # The optimizer state contains tensors shaped for the old projection,
+        # so restoring it would corrupt the migrated weights. Callers resume
+        # with a fresh optimizer instead.
+        result.pop("optimizer_state", None)
+        result["action_feature_migrated"] = True
+        result["model_state"] = state
+        result["model_config"] = config.to_dict()
+    result["action_feature_version"] = ACTION_FEATURE_VERSION
+    result["action_feature_dim"] = ACTION_FEATURE_DIM
     result["model"] = model
     result["config"] = config
     result["vocab"] = vocab

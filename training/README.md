@@ -202,15 +202,30 @@ of hidden cards.
 
 ### Action features and Q targets
 
-`jimbo_rl/policy.py` turns one legal action or blind intent into a **51-float**
-feature vector (`ACTION_FEATURE_VERSION = 3`): 17 action-kind one-hots
-(including the blind-stage `ContinueBlind` control and the Python-only
-`BlindIntent` pseudo-action), `has_slot`/`slot_norm`,
+`jimbo_rl/policy.py` turns one legal action or blind intent into a **52-float**
+feature vector (`ACTION_FEATURE_VERSION = 4`): 18 action-kind one-hots
+(including the blind-stage `ContinueBlind` control, the Python-only
+`BlindIntent` pseudo-action, and `BuyAndUseConsumable`), `has_slot`/`slot_norm`,
 `has_blind` plus four blind one-hots, `target_count / 8`, eight target slots with
 `present` and `index / 8`, and a fixed 10-float intent block (`has_intent`, the
 Clear/Farm/Dig/Setup one-hots, `play_count / 8`, `discard_count / 8`,
 `risk_floor`, `max_discards / 8`, and `max_hands / 8`). Card identities and
 hidden information are never read.
+
+`BuyAndUseConsumable` is a separate shop action for a targetless consumable
+(planets, The Hermit, Temperance, etc.). It pays for and applies the item
+without occupying a consumable slot. Eligibility also checks that the effect
+has somewhere to go: The Fool requires a last Tarot/Planet and one free
+consumable slot; High Priestess/Emperor require one free slot; Judgement, Soul,
+and Wraith require a free Joker slot; Wheel/Ectoplasm/Ankh/Hex require at least
+one Joker. Target-bearing Tarots/Spectrals and hand-touching Spectrals are not
+eligible. The existing `BuyConsumable` action remains available for holding the
+item for later.
+
+Legacy v3 action-feature checkpoints (51 floats) load by inserting a zero
+column for `BuyAndUseConsumable` at index 17 and shifting old columns 17..50 to
+18..51, preserving the old action outputs. Legacy v3 prepared corpora are
+padded the same way at load time. New checkpoints/corpora use v4/52.
 
 `build_q_target` reads `record.search.stats` and keeps one target per evaluated
 action:

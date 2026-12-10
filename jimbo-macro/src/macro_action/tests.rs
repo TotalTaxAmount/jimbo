@@ -71,6 +71,39 @@ fn buys_and_sells_a_consumable() {
 }
 
 #[test]
+fn buys_and_uses_targetless_consumable_with_full_slots() {
+    let mut game = shop_game(20);
+    let slots = game.consumable_slots();
+    game.consumables = (0..slots)
+        .map(|_| Consumable::Planet(balatro_rs::planet::Planets::Mars))
+        .collect();
+    game.shop.consumables.push(ShopOffer::with_cost(
+        Consumable::Planet(balatro_rs::planet::Planets::Mercury),
+        3,
+        false,
+    ));
+    let before = game
+        .planetarium
+        .level(balatro_rs::planet::Planets::Mercury.hand_rank())
+        .chips;
+    let held = game.consumables.len();
+
+    MacroAction::BuyAndUseConsumable(0)
+        .execute_sim(&mut game)
+        .expect("buy and use planet");
+
+    assert_eq!(game.money, 17);
+    assert_eq!(game.consumables.len(), held);
+    assert!(game.shop.consumables.is_empty());
+    assert!(
+        game.planetarium
+            .level(balatro_rs::planet::Planets::Mercury.hand_rank())
+            .chips
+            > before
+    );
+}
+
+#[test]
 fn buys_a_voucher_and_a_playing_card() {
     let mut game = shop_game(30);
     game.shop

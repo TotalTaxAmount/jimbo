@@ -61,6 +61,55 @@ impl ExecuteLive for MacroAction {
                 )?)
                 .await
             }
+            Self::BuyAndUseConsumable(index) => {
+                require_stage(game, "buy and use consumable", |stage| {
+                    matches!(stage, Stage::Shop())
+                })?;
+                let consumable = game
+                    .shop
+                    .consumables
+                    .get(*index)
+                    .ok_or_else(|| {
+                        bot_error_string(format!(
+                            "buy and use consumable: shelf index {index} does not exist"
+                        ))
+                    })?
+                    .item;
+                validate_targets(0, consumable_target_range(&consumable), &[]).map_err(
+                    |reason| bot_error_string(format!("buy and use consumable: {reason}")),
+                )?;
+                if matches!(
+                    &consumable,
+                    balatro_rs::consumable::Consumable::Spectral(spectral)
+                        if spectral.requires_hand()
+                ) {
+                    return Err(bot_error_string(
+                        "buy and use consumable: spectral requires a hand".to_string(),
+                    ));
+                }
+                if !game.consumable_effect_space_ok(&consumable) {
+                    return Err(bot_error_string(
+                        "buy and use consumable: effect has no space".to_string(),
+                    ));
+                }
+                let client_index = live_shop_index(&game.shop.consumables, *index, "consumable")?;
+                if game.consumables.len() < game.consumable_slots() {
+                    let after_buy = bot.buy_consumable(client_index).await?;
+                    let held_index = after_buy
+                        .consumables
+                        .iter()
+                        .rposition(|held| *held == consumable)
+                        .ok_or_else(|| {
+                            bot_error_string(
+                                "buy and use consumable: purchased item is not in inventory"
+                                    .to_string(),
+                            )
+                        })?;
+                    bot.use_consumable(held_index, &[]).await
+                } else {
+                    bot.buy_and_use_consumable(client_index).await
+                }
+            }
             Self::BuyVoucher(index) => {
                 require_stage(game, "buy voucher", |stage| matches!(stage, Stage::Shop()))?;
                 let offer = game.shop.vouchers.get(*index).ok_or_else(|| {

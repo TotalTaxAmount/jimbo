@@ -65,6 +65,7 @@ pub enum MacroAction {
     // --- shop shelf purchases (model shelf indices) ----------------------
     BuyJoker(usize),
     BuyConsumable(usize),
+    BuyAndUseConsumable(usize),
     BuyVoucher(usize),
     BuyPlayingCard(usize),
     BuyPack(usize),
@@ -128,6 +129,9 @@ impl MacroAction {
             Self::SkipBlind(blind) => format!("skip_blind:{}", blind_key(*blind)),
             Self::BuyJoker(index) => format!("buy_joker:{index}"),
             Self::BuyConsumable(index) => format!("buy_consumable:{index}"),
+            Self::BuyAndUseConsumable(index) => {
+                format!("buy_and_use_consumable:{index}")
+            }
             Self::BuyVoucher(index) => format!("buy_voucher:{index}"),
             Self::BuyPlayingCard(index) => format!("buy_playing_card:{index}"),
             Self::BuyPack(index) => format!("buy_pack:{index}"),
@@ -177,6 +181,15 @@ impl MacroAction {
                     .ok_or(GameError::InvalidAction)?
                     .item;
                 game.handle_action(Action::BuyConsumable(consumable))
+            }
+            Self::BuyAndUseConsumable(index) => {
+                let consumable = game
+                    .shop
+                    .consumables
+                    .get(*index)
+                    .ok_or(GameError::InvalidAction)?
+                    .item;
+                game.handle_action(Action::BuyAndUseConsumable(consumable))
             }
             Self::BuyVoucher(index) => {
                 let voucher = game

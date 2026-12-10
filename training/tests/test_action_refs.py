@@ -134,6 +134,18 @@ class ActionEntityRefsTest(unittest.TestCase):
         )
         self.assertNotEqual(buy_voucher.primary, owned_voucher_start)
 
+    def test_buy_and_use_consumable_references_the_shop_offer(self) -> None:
+        refs = self._refs({"BuyAndUseConsumable": 0})
+        self._assert_token(refs, "SHOP", position=0)
+        self.assertEqual(refs.primary, self._refs({"BuyConsumable": 0}).primary)
+        self.assertEqual(refs.secondary, ())
+        self.assertEqual(refs.unresolved, 0)
+
+        missing = self._refs({"BuyAndUseConsumable": 9})
+        self.assertEqual(missing.primary, -1)
+        self.assertEqual(missing.secondary, ())
+        self.assertGreaterEqual(missing.unresolved, 1)
+
     def test_targets_resolve_to_hand_positions(self) -> None:
         use = self._refs(
             {"UseConsumable": {"index": 1, "targets": [0, 2]}}

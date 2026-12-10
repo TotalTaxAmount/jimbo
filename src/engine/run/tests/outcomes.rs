@@ -22,6 +22,7 @@ fn macro_counts_cover_every_action_kind() {
         MacroAction::SkipBlind(Blind::Small),
         MacroAction::BuyJoker(0),
         MacroAction::BuyConsumable(0),
+        MacroAction::BuyAndUseConsumable(0),
         MacroAction::BuyVoucher(0),
         MacroAction::BuyPlayingCard(0),
         MacroAction::BuyPack(0),

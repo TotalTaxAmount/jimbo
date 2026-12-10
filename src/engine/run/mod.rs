@@ -184,6 +184,7 @@ pub struct MacroCounts {
     pub skip_blind: usize,
     pub buy_joker: usize,
     pub buy_consumable: usize,
+    pub buy_and_use_consumable: usize,
     pub buy_voucher: usize,
     pub buy_playing_card: usize,
     pub buy_pack: usize,
@@ -206,6 +207,9 @@ impl MacroCounts {
             MacroAction::SkipBlind(_) => self.skip_blind += 1,
             MacroAction::BuyJoker(_) => self.buy_joker += 1,
             MacroAction::BuyConsumable(_) => self.buy_consumable += 1,
+            MacroAction::BuyAndUseConsumable(_) => {
+                self.buy_and_use_consumable += 1;
+            }
             MacroAction::BuyVoucher(_) => self.buy_voucher += 1,
             MacroAction::BuyPlayingCard(_) => self.buy_playing_card += 1,
             MacroAction::BuyPack(_) => self.buy_pack += 1,
@@ -222,12 +226,13 @@ impl MacroCounts {
     }
 
     /// Every counter in a stable order, for summaries and merge tests.
-    pub fn entries(&self) -> [(&'static str, usize); 16] {
+    pub fn entries(&self) -> [(&'static str, usize); 17] {
         [
             ("select_blind", self.select_blind),
             ("skip_blind", self.skip_blind),
             ("buy_joker", self.buy_joker),
             ("buy_consumable", self.buy_consumable),
+            ("buy_and_use_consumable", self.buy_and_use_consumable),
             ("buy_voucher", self.buy_voucher),
             ("buy_playing_card", self.buy_playing_card),
             ("buy_pack", self.buy_pack),
@@ -253,6 +258,7 @@ impl MacroCounts {
         self.skip_blind += other.skip_blind;
         self.buy_joker += other.buy_joker;
         self.buy_consumable += other.buy_consumable;
+        self.buy_and_use_consumable += other.buy_and_use_consumable;
         self.buy_voucher += other.buy_voucher;
         self.buy_playing_card += other.buy_playing_card;
         self.buy_pack += other.buy_pack;

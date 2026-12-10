@@ -232,7 +232,7 @@ def resolve_action_refs(
             unresolved += 1
         else:
             primary = offsets.shop[("jokers", index)]
-    elif kind == "BuyConsumable":
+    elif kind in ("BuyConsumable", "BuyAndUseConsumable"):
         if index is None or ("consumables", index) not in offsets.shop:
             unresolved += 1
         else:

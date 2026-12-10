@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.corpus import (
@@ -22,6 +24,11 @@ from jimbo_rl.corpus import (
 )
 from jimbo_rl.dataset import load_runs, split_run_ids
 from jimbo_rl.entities import EntityVocab
+from jimbo_rl.policy import (
+    ACTION_FEATURE_DIM,
+    ACTION_FEATURE_V3_DIM,
+    ACTION_FEATURE_V3_VERSION,
+)
 
 try:
     import torch
@@ -150,6 +157,39 @@ class CorpusPreparationTests(unittest.TestCase):
             self.assertEqual(loaded.vocab, corpus.vocab)
             self.assertEqual(loaded.split_ids["train"], corpus.split_ids["train"])
             self.assertEqual(loaded.dataset_summary()["samples"], 4)
+            self.assertEqual(loaded.action_feature_version, 4)
+            self.assertEqual(loaded.action_feature_dim, ACTION_FEATURE_DIM)
+            self.assertEqual(loaded.action_feature_dim, 52)
+
+    def test_manifest_rejects_unknown_action_feature_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "run.jsonl"
+            source.write_text(FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
+            output = Path(directory) / "corpus"
+            prepare_corpus(
+                [source],
+                output,
+                val_fraction=0.0,
+                test_fraction=0.0,
+                workers=1,
+            )
+            manifest_path = output / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for version, dim in (
+                (ACTION_FEATURE_V3_VERSION, ACTION_FEATURE_DIM),
+                (4, ACTION_FEATURE_V3_DIM),
+                (2, ACTION_FEATURE_V3_DIM),
+            ):
+                broken = copy.deepcopy(manifest)
+                broken["schema"]["action_feature_version"] = version
+                broken["schema"]["action_feature_dim"] = dim
+                manifest_path.write_text(
+                    json.dumps(broken), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "action feature schema mismatch"
+                ):
+                    load_corpus(output)
 
     def test_deck_context_corpus_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -351,6 +391,54 @@ class ShardDatasetTests(unittest.TestCase):
 
             self.assertEqual(dataset.q_sample_count, eager.q_sample_count)
             self.assertGreater(dataset.q_sample_count, 0)
+
+    def test_legacy_v3_shard_is_padded_to_v4(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _, output = self._corpus(Path(directory))
+            corpus = load_corpus(output)
+            dataset = ShardDataset(corpus, "train")
+            expected = dataset.make_training_batch(range(len(dataset)))
+            self.assertEqual(
+                expected.action_features.shape[-1], ACTION_FEATURE_DIM
+            )
+
+            manifest_path = output / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["schema"]["action_feature_version"] = (
+                ACTION_FEATURE_V3_VERSION
+            )
+            manifest["schema"]["action_feature_dim"] = ACTION_FEATURE_V3_DIM
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            for entry in manifest["shards"]:
+                shard_path = output / entry["path"]
+                with np.load(shard_path) as data:
+                    arrays = {key: data[key] for key in data.files}
+                features = arrays["action_features"].copy()
+                self.assertEqual(features.shape[-1], ACTION_FEATURE_DIM)
+                features[:, 17] = 0.0
+                arrays["action_features"] = np.delete(features, 17, axis=1)
+                np.savez(shard_path, **arrays)
+
+            legacy = load_corpus(output)
+            self.assertEqual(legacy.action_feature_version, 3)
+            self.assertEqual(legacy.action_feature_dim, 51)
+            self.assertEqual(
+                legacy.shards_for_split("train")[0].actions,
+                corpus.shards_for_split("train")[0].actions,
+            )
+            legacy_dataset = ShardDataset(legacy, "train")
+            actual = legacy_dataset.make_training_batch(
+                range(len(legacy_dataset))
+            )
+            self.assertEqual(
+                actual.action_features.shape,
+                expected.action_features.shape,
+            )
+            expected_features = expected.action_features.clone()
+            expected_features[:, :, 17] = 0.0
+            self.assertTrue(
+                torch.equal(actual.action_features, expected_features)
+            )
 
     def test_evaluate_matches_eager_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

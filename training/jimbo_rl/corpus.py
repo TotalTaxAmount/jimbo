@@ -29,7 +29,7 @@ import shutil
 import sys
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -53,7 +53,13 @@ from .entities import (
     tokenize_observation,
 )
 from .features import FEATURE_DIM, FEATURE_VERSION
-from .policy import ACTION_FEATURE_DIM, ACTION_FEATURE_VERSION
+from .policy import (
+    ACTION_FEATURE_DIM,
+    ACTION_FEATURE_V3_DIM,
+    ACTION_FEATURE_V3_TO_V4_INSERT_INDEX,
+    ACTION_FEATURE_V3_VERSION,
+    ACTION_FEATURE_VERSION,
+)
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET, DEPTH_MAX_ANTE, DEPTH_MIN_ANTE
 
 CORPUS_FORMAT_VERSION = 1
@@ -720,6 +726,20 @@ class CorpusManifest:
     def deck_context_version(self) -> int:
         return int(self.raw.get("deck_context_version", 0))
 
+    @property
+    def action_feature_version(self) -> int:
+        schema = self.raw.get("schema", {})
+        if not isinstance(schema, Mapping):
+            return -1
+        return int(schema.get("action_feature_version", -1))
+
+    @property
+    def action_feature_dim(self) -> int:
+        schema = self.raw.get("schema", {})
+        if not isinstance(schema, Mapping):
+            return -1
+        return int(schema.get("action_feature_dim", -1))
+
 
 def _schema_payload() -> dict[str, Any]:
     return {
@@ -770,6 +790,26 @@ def load_corpus(path: str | Path | CorpusManifest) -> CorpusManifest:
     schema = payload.get("schema")
     if not isinstance(schema, Mapping):
         raise ValueError("corpus manifest is missing its schema block")
+    current_action_pair = (ACTION_FEATURE_VERSION, ACTION_FEATURE_DIM)
+    legacy_action_pair = (ACTION_FEATURE_V3_VERSION, ACTION_FEATURE_V3_DIM)
+    try:
+        manifest_action_version = int(schema.get("action_feature_version", -1))
+        manifest_action_dim = int(schema.get("action_feature_dim", -1))
+    except (TypeError, ValueError):
+        manifest_action_version = -1
+        manifest_action_dim = -1
+    if (manifest_action_version, manifest_action_dim) not in (
+        current_action_pair,
+        legacy_action_pair,
+    ):
+        raise ValueError(
+            "corpus action feature schema mismatch: "
+            f"manifest={manifest_action_version}/{manifest_action_dim}, "
+            f"expected={current_action_pair[0]}/{current_action_pair[1]} "
+            f"or legacy {legacy_action_pair[0]}/{legacy_action_pair[1]}"
+        )
+    expected.pop("action_feature_version")
+    expected.pop("action_feature_dim")
     for key, value in expected.items():
         try:
             actual = int(schema.get(key, -1))
@@ -1292,7 +1332,33 @@ class _ShardArrays:
     deck_counts: np.ndarray
 
 
-def _load_shard_arrays(path: Path) -> _ShardArrays:
+def _pad_legacy_action_features(
+    features: np.ndarray, *, source_dim: int
+) -> np.ndarray:
+    """Upgrade v3 action feature rows to the current v4 layout.
+
+    The new ``BuyAndUseConsumable`` one-hot is a zero column at index 17; old
+    columns 0..16 are unchanged and old columns 17..50 move to 18..51.
+    """
+
+    if source_dim == ACTION_FEATURE_DIM:
+        return features
+    if source_dim != ACTION_FEATURE_V3_DIM:
+        raise ValueError(
+            f"unsupported action feature dimension {source_dim}"
+        )
+    insert_index = ACTION_FEATURE_V3_TO_V4_INSERT_INDEX
+    padded = np.zeros(
+        (features.shape[0], ACTION_FEATURE_DIM), dtype=np.float32
+    )
+    padded[:, :insert_index] = features[:, :insert_index]
+    padded[:, insert_index + 1 :] = features[:, insert_index:]
+    return padded
+
+
+def _load_shard_arrays(
+    path: Path, *, action_feature_dim: int | None = None
+) -> _ShardArrays:
     with np.load(path, allow_pickle=False) as data:
         missing = [key for key in _REQUIRED_SHARD_KEYS if key not in data.files]
         if missing:
@@ -1353,8 +1419,24 @@ def _load_shard_arrays(path: Path) -> _ShardArrays:
     if arrays.action_offsets.shape != (sample_count + 1,):
         raise ValueError(f"shard {path} has inconsistent action offsets")
     action_count = int(arrays.action_offsets[-1])
-    if arrays.action_features.shape != (action_count, ACTION_FEATURE_DIM):
-        raise ValueError(f"shard {path} has inconsistent action features")
+    if action_feature_dim is None:
+        if arrays.action_features.ndim != 2:
+            raise ValueError(
+                f"shard {path} has malformed action features"
+            )
+        action_feature_dim = int(arrays.action_features.shape[1])
+    if arrays.action_features.shape != (action_count, action_feature_dim):
+        raise ValueError(
+            f"shard {path} has inconsistent action features for the "
+            f"source dimension {action_feature_dim}"
+        )
+    if action_feature_dim != ACTION_FEATURE_DIM:
+        arrays = replace(
+            arrays,
+            action_features=_pad_legacy_action_features(
+                arrays.action_features, source_dim=action_feature_dim
+            ),
+        )
     if arrays.q_depth_targets.shape != (action_count, DEPTH_BINS):
         raise ValueError(f"shard {path} has inconsistent Q depth targets")
     for name in (
@@ -1509,7 +1591,10 @@ class ShardDataset:
         shard = self._shard_by_index.get(index)
         if shard is None:
             raise KeyError(f"shard {index} is not part of split {self.split!r}")
-        arrays = _load_shard_arrays(self.corpus.root / shard.path)
+        arrays = _load_shard_arrays(
+            self.corpus.root / shard.path,
+            action_feature_dim=self.corpus.action_feature_dim,
+        )
         self._cache[index] = arrays
         if len(self._cache) > self._cache_limit:
             self._cache.popitem(last=False)

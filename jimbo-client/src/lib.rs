@@ -167,6 +167,15 @@ impl BalatroBot {
         self.buy_at("card", index).await
     }
 
+    /// Buy a targetless consumable and use it immediately.
+    pub async fn buy_and_use_consumable(&self, index: usize) -> BotResult<Game> {
+        let live = self.live_state().await?;
+        let offer = live.require_card("shop", index)?;
+        Self::require_offer_kind(offer, index, "consumable")?;
+        self.game_call("buy_and_use", serde_json::json!({ "card": index }))
+            .await
+    }
+
     /// Buy the playing card at the client's mixed `shop.cards` index.
     pub async fn buy_playing_card(&self, index: usize) -> BotResult<Game> {
         let live = self.live_state().await?;

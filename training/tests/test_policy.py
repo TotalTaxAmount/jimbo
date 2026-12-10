@@ -77,12 +77,15 @@ def _record(
 
 class ActionFeatureTestCase(unittest.TestCase):
     def test_feature_manifest_is_consistent(self) -> None:
-        self.assertEqual(ACTION_FEATURE_VERSION, 3)
+        self.assertEqual(ACTION_FEATURE_VERSION, 4)
         self.assertEqual(ACTION_FEATURE_DIM, len(ACTION_FEATURE_NAMES))
-        self.assertEqual(ACTION_FEATURE_DIM, 51)
+        self.assertEqual(ACTION_FEATURE_DIM, 52)
         self.assertEqual(len(set(ACTION_FEATURE_NAMES)), ACTION_FEATURE_DIM)
-        self.assertEqual(len(ACTION_KINDS), 17)
-        self.assertEqual(ACTION_KINDS[-2:], ("ContinueBlind", "BlindIntent"))
+        self.assertEqual(len(ACTION_KINDS), 18)
+        self.assertEqual(
+            ACTION_KINDS[-3:],
+            ("ContinueBlind", "BlindIntent", "BuyAndUseConsumable"),
+        )
         self.assertEqual(len(INTENT_FEATURE_NAMES), 10)
         self.assertEqual(INTENT_KINDS, ("Clear", "Farm", "Dig", "Setup"))
         self.assertEqual(MAX_ACTION_TARGETS, 8)
@@ -90,6 +93,30 @@ class ActionFeatureTestCase(unittest.TestCase):
         features = encode_action({"action": "CashOut"})
         self.assertEqual(len(features), ACTION_FEATURE_DIM)
         self.assertEqual(len(ACTION_FEATURE_NAMES), len(features))
+
+    def test_buy_and_use_consumable_encodes_as_a_slot_action(self) -> None:
+        features = encode_action({"BuyAndUseConsumable": 2})
+        self.assertEqual(
+            features[ACTION_KINDS.index("BuyAndUseConsumable")], 1.0
+        )
+        self.assertEqual(ACTION_KINDS.index("BuyAndUseConsumable"), 17)
+        self.assertEqual(_at(features, "slot/has_slot"), 1.0)
+        self.assertEqual(_at(features, "slot/slot_norm"), 2.0 / 8.0)
+        self.assertEqual(_at(features, "blind/has_blind"), 0.0)
+        self.assertEqual(_at(features, "targets/target_count"), 0.0)
+        self.assertEqual(sum(_at(features, name) for name in INTENT_FEATURE_NAMES), 0.0)
+
+    def test_old_kind_columns_keep_their_v3_values(self) -> None:
+        # The v4 layout inserts BuyAndUseConsumable at 17, so every old column
+        # from slot/has_slot (17) onward is now one position later.
+        self.assertEqual(ACTION_FEATURE_NAMES[16], "action_kind/BlindIntent")
+        self.assertEqual(ACTION_FEATURE_NAMES[17], "action_kind/BuyAndUseConsumable")
+        self.assertEqual(ACTION_FEATURE_NAMES[18], "slot/has_slot")
+        features = encode_action({"BuyJoker": 1})
+        self.assertEqual(features[ACTION_KINDS.index("BuyJoker")], 1.0)
+        self.assertEqual(features[17], 0.0)
+        self.assertEqual(features[18], 1.0)
+        self.assertEqual(features[19], 1.0 / 8.0)
 
     def test_unit_variant_encodes_only_the_kind(self) -> None:
         for kind in ("CashOut", "Reroll", "LeaveShop", "SkipPack", "ContinueBlind"):

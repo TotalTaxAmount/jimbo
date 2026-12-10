@@ -144,6 +144,7 @@ impl MacroFlags {
             Step::Macro(action) => match action {
                 MacroAction::BuyJoker(_)
                 | MacroAction::BuyConsumable(_)
+                | MacroAction::BuyAndUseConsumable(_)
                 | MacroAction::BuyVoucher(_)
                 | MacroAction::BuyPlayingCard(_)
                 | MacroAction::BuyPack(_) => {

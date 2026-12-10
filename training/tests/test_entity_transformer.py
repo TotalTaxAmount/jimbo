@@ -15,7 +15,12 @@ from jimbo_rl.entities import (  # noqa: E402
     collate_entity_tokens,
     tokenize_observation,
 )
-from jimbo_rl.policy import ACTION_FEATURE_DIM  # noqa: E402
+from jimbo_rl.policy import (  # noqa: E402
+    ACTION_FEATURE_DIM,
+    ACTION_FEATURE_V3_DIM,
+    ACTION_FEATURE_V3_VERSION,
+    ACTION_FEATURE_VERSION,
+)
 
 try:  # Torch is optional in this environment.
     import torch
@@ -385,16 +390,104 @@ class EntityTransformerTests(unittest.TestCase):
             path = Path(directory) / "entity.pt"
             save_checkpoint(path, model=model, vocab=self.vocab)
             payload = torch.load(path, map_location="cpu", weights_only=False)
-            for key, value in (
-                ("action_feature_version", 999),
-                ("action_feature_dim", 1),
+            for version, dim in (
+                (999, ACTION_FEATURE_DIM),
+                (ACTION_FEATURE_VERSION, 1),
+                (ACTION_FEATURE_V3_VERSION, ACTION_FEATURE_DIM),
+                (ACTION_FEATURE_VERSION, ACTION_FEATURE_V3_DIM),
+                (2, ACTION_FEATURE_V3_DIM),
             ):
                 broken = dict(payload)
-                broken[key] = value
-                broken_path = Path(directory) / f"broken-{key}.pt"
+                broken["action_feature_version"] = version
+                broken["action_feature_dim"] = dim
+                broken_path = (
+                    Path(directory)
+                    / f"broken-{version}-{dim}.pt"
+                )
                 torch.save(broken, broken_path)
                 with self.assertRaises(ValueError):
                     load_checkpoint(broken_path, device="cpu")
+
+    def test_legacy_action_feature_checkpoint_is_migrated(self) -> None:
+        model = self._model()
+        insert_index = 17
+        with torch.no_grad():
+            model.action_feature_proj[0].weight[:, insert_index].zero_()
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        tensors = entity_batch_to_tensors(
+            collate_entity_tokens(self.tokens)
+        )
+        actions = torch.randn(len(self.tokens), 2, ACTION_FEATURE_DIM)
+        actions[:, :, insert_index] = 0.0
+        action_mask = torch.ones(len(self.tokens), 2, dtype=torch.bool)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "entity.pt"
+            save_checkpoint(
+                path,
+                model=model,
+                vocab=self.vocab,
+                optimizer=optimizer,
+            )
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            legacy = dict(payload)
+            state = dict(payload["model_state"])
+            weight = state["action_feature_proj.0.weight"]
+            state["action_feature_proj.0.weight"] = torch.cat(
+                (
+                    weight[:, :insert_index],
+                    weight[:, insert_index + 1 :],
+                ),
+                dim=1,
+            )
+            legacy["model_state"] = state
+            legacy["action_feature_version"] = ACTION_FEATURE_V3_VERSION
+            legacy["action_feature_dim"] = ACTION_FEATURE_V3_DIM
+            config = dict(payload["model_config"])
+            config["action_feature_dim"] = ACTION_FEATURE_V3_DIM
+            legacy["model_config"] = config
+            legacy_path = Path(directory) / "legacy-v3.pt"
+            torch.save(legacy, legacy_path)
+
+            loaded = load_checkpoint(legacy_path, device="cpu")
+
+        self.assertEqual(loaded["config"].action_feature_dim, ACTION_FEATURE_DIM)
+        self.assertEqual(
+            loaded["action_feature_version"], ACTION_FEATURE_VERSION
+        )
+        self.assertTrue(loaded["action_feature_migrated"])
+        self.assertNotIn("optimizer_state", loaded)
+        migrated = loaded["model"]
+        torch.testing.assert_close(
+            migrated.action_feature_proj[0].weight,
+            model.action_feature_proj[0].weight,
+        )
+        torch.testing.assert_close(
+            migrated.action_feature_proj[0].bias,
+            model.action_feature_proj[0].bias,
+        )
+
+        with torch.no_grad():
+            expected = model(
+                **tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            actual = migrated(
+                **tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+        for left, right in (
+            (actual.win_logits, expected.win_logits),
+            (actual.depth_logits, expected.depth_logits),
+            (actual.hint_win_logits, expected.hint_win_logits),
+            (actual.hint_clear_logits, expected.hint_clear_logits),
+            (actual.q_win_logits, expected.q_win_logits),
+            (actual.q_depth_logits, expected.q_depth_logits),
+            (actual.q_return, expected.q_return),
+        ):
+            torch.testing.assert_close(left, right)
 
     def test_linked_zero_init_matches_legacy_outputs(self) -> None:
         legacy = self._model()

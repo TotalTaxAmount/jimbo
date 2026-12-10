@@ -52,6 +52,7 @@ fn shop_enumerates_buys_sells_uses_and_transitions() {
     for expected in [
         MacroAction::BuyJoker(0),
         MacroAction::BuyConsumable(0),
+        MacroAction::BuyAndUseConsumable(0),
         MacroAction::BuyVoucher(0),
         MacroAction::BuyPlayingCard(0),
         MacroAction::BuyPack(0),
@@ -72,6 +73,7 @@ fn shop_enumerates_buys_sells_uses_and_transitions() {
     assert!(actions.iter().all(|action| match action {
         MacroAction::BuyJoker(index)
         | MacroAction::BuyConsumable(index)
+        | MacroAction::BuyAndUseConsumable(index)
         | MacroAction::BuyVoucher(index)
         | MacroAction::BuyPlayingCard(index)
         | MacroAction::BuyPack(index) => *index == 0,
@@ -81,6 +83,71 @@ fn shop_enumerates_buys_sells_uses_and_transitions() {
         }
         _ => true,
     }));
+}
+
+#[test]
+fn shop_exposes_buy_and_use_for_targetless_consumables_when_full() {
+    let mut game = shop_game(100);
+    let slots = game.consumable_slots();
+    game.consumables = (0..slots)
+        .map(|_| Consumable::Planet(balatro_rs::planet::Planets::Mars))
+        .collect();
+    game.shop.consumables.push(ShopOffer::with_cost(
+        Consumable::Planet(balatro_rs::planet::Planets::Mercury),
+        3,
+        false,
+    ));
+    game.shop.consumables.push(ShopOffer::with_cost(
+        Consumable::Tarot(Tarot::Lovers),
+        3,
+        false,
+    ));
+
+    let actions = legal_macro_actions(&game);
+    assert!(actions.contains(&MacroAction::BuyAndUseConsumable(0)));
+    assert!(!actions.contains(&MacroAction::BuyConsumable(0)));
+    assert!(!actions.contains(&MacroAction::BuyAndUseConsumable(1)));
+}
+
+#[test]
+fn shop_filters_buy_and_use_when_effect_has_no_space() {
+    let mut game = shop_game(100);
+    let slots = game.consumable_slots();
+    game.consumables = (0..slots)
+        .map(|_| Consumable::Planet(balatro_rs::planet::Planets::Mars))
+        .collect();
+    game.last_consumable_used = Some(Consumable::Planet(balatro_rs::planet::Planets::Mercury));
+    game.shop.consumables.extend([
+        ShopOffer::with_cost(Consumable::Tarot(Tarot::Fool), 3, false),
+        ShopOffer::with_cost(Consumable::Tarot(Tarot::HighPriestess), 3, false),
+        ShopOffer::with_cost(Consumable::Tarot(Tarot::Emperor), 3, false),
+    ]);
+    let full = legal_macro_actions(&game);
+    for index in 0..3 {
+        assert!(!full.contains(&MacroAction::BuyAndUseConsumable(index)));
+    }
+
+    game.consumables.pop();
+    let one_free = legal_macro_actions(&game);
+    for index in 0..3 {
+        assert!(one_free.contains(&MacroAction::BuyAndUseConsumable(index)));
+    }
+}
+
+#[test]
+fn shop_omits_owned_fool_when_full() {
+    let mut game = shop_game(100);
+    let slots = game.consumable_slots();
+    game.consumables = (0..slots - 1)
+        .map(|_| Consumable::Planet(balatro_rs::planet::Planets::Mars))
+        .collect();
+    game.consumables.push(Consumable::Tarot(Tarot::Fool));
+    game.last_consumable_used = Some(Consumable::Planet(balatro_rs::planet::Planets::Mercury));
+    let actions = legal_macro_actions(&game);
+    assert!(!actions.iter().any(|action| matches!(
+        action,
+        MacroAction::UseConsumable { index, .. } if *index == slots - 1
+    )));
 }
 
 #[test]
@@ -463,7 +530,7 @@ fn enumeration_is_deterministic_and_indices_are_in_range() {
     for action in &first {
         match action {
             MacroAction::BuyJoker(index) => assert!(*index < game.shop.jokers.len()),
-            MacroAction::BuyConsumable(index) => {
+            MacroAction::BuyConsumable(index) | MacroAction::BuyAndUseConsumable(index) => {
                 assert!(*index < game.shop.consumables.len())
             }
             MacroAction::BuyVoucher(index) => assert!(*index < game.shop.vouchers.len()),

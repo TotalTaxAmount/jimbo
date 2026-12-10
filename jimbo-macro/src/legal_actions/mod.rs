@@ -114,6 +114,25 @@ fn shop_actions(game: &Game) -> Vec<MacroAction> {
             actions.push(MacroAction::BuyConsumable(index));
         }
     }
+    for (index, offer) in game.shop.consumables.iter().enumerate() {
+        // Targetless consumables can be bought and used immediately even when
+        // the consumable slots are full. Keep this action available alongside
+        // BuyConsumable so the policy can choose to hold the item instead.
+        let (min_targets, max_targets) = consumable_target_range(&offer.item);
+        let requires_hand = matches!(
+            &offer.item,
+            Consumable::Spectral(spectral) if spectral.requires_hand()
+        );
+        let cost = consumable_cost(game, index, discount);
+        if min_targets == 0
+            && max_targets == 0
+            && !requires_hand
+            && game.consumable_effect_space_ok(&offer.item)
+            && can_afford(game, cost)
+        {
+            actions.push(MacroAction::BuyAndUseConsumable(index));
+        }
+    }
 
     for (index, offer) in game.shop.vouchers.iter().enumerate() {
         // Vouchers are never discounted and cannot be bought into debt.
@@ -145,7 +164,7 @@ fn shop_actions(game: &Game) -> Vec<MacroAction> {
         actions.push(MacroAction::SellConsumable(index));
     }
     for (index, consumable) in game.consumables.iter().enumerate() {
-        if let Some(action) = usable_consumable(index, consumable) {
+        if let Some(action) = usable_consumable(game, index, consumable) {
             actions.push(action);
         }
     }
@@ -185,7 +204,8 @@ fn blind_actions(game: &Game) -> Vec<MacroAction> {
         if !matches!(
             consumable,
             Consumable::Tarot(_) | Consumable::Spectral(_) | Consumable::Planet(_)
-        ) {
+        ) || !game.consumable_effect_space_ok(consumable)
+        {
             continue;
         }
         let (min_targets, max_targets) = consumable_target_range(consumable);
@@ -257,7 +277,7 @@ fn target_combinations(
     }
 }
 
-fn usable_consumable(index: usize, consumable: &Consumable) -> Option<MacroAction> {
+fn usable_consumable(game: &Game, index: usize, consumable: &Consumable) -> Option<MacroAction> {
     // Shop use is outside a blind: hand-touching Tarots/Spectrals are illegal
     // there. Planets and non-hand Tarots are legal and take no targets.
     let requires_hand = match consumable {
@@ -265,7 +285,7 @@ fn usable_consumable(index: usize, consumable: &Consumable) -> Option<MacroActio
         Consumable::Tarot(tarot) => tarot.requires_hand(),
         Consumable::Spectral(spectral) => spectral.requires_hand(),
     };
-    if requires_hand {
+    if requires_hand || !game.consumable_effect_space_ok(consumable) {
         return None;
     }
     let (min_targets, max_targets) = consumable_target_range(consumable);
