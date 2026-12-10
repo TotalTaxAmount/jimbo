@@ -630,26 +630,40 @@ legacy `q_win` selector.
 
 ### q_win target modes and the cap curriculum
 
-`--q-win-target` supports four modes:
+`--q-win-target` supports five modes:
 
 - `mc`: the episode outcome is copied onto the chosen action.
-- `win-td`: the safe mode. Targets are n-step by default
-  (`--win-td-steps 5`). A genuine terminal within the window contributes
-  `1`/`0`; truncation within the window masks the sample; otherwise the target
-  bootstraps from the state after the window, with online action selection and
-  target-network evaluation. The bootstrap is undiscounted.
+- `win-td`: fixed n-step targets (`--win-td-steps`, default 5). A genuine
+  terminal within the window contributes `1`/`0`; truncation within the window
+  masks the sample; otherwise the target bootstraps from the state after the
+  window, with online action selection and target-network evaluation. The
+  bootstrap is undiscounted.
+- `win-td-event`: bounded blind-event targets. The target crosses
+  `--win-td-event-count` public blind boundaries (`--win-td-event-kind
+  boundary` counts entry or exit; `exit` counts only leaving a blind), capped
+  by `--win-td-event-max-steps` actual transitions. Genuine terminals give
+  `1`/`0`; truncation, missing references, and horizon overflow mask. At the
+  boundary it bootstraps from the successor state with online action selection
+  and target-network evaluation.
 - `probe-v`: one-step probes every effective legal action and regresses on
   `V_win(s')`.
 - `probe-q`: one-step probes use
   `max_a q_win_target(next_state, a)` with the target network.
 
+`win-td-event` uses `--win-td-event-cut-nongreedy watkins` by default. Before
+bootstrapping at the blind boundary, it scans intervening behavior actions and
+cuts at the first one that is non-greedy under the current online network
+(beyond `--win-td-event-cut-tolerance`), bootstrapping from that decision
+state. The sampled starting action is never cut. Use `off` for an uncorrected
+ablation.
+
 `probe-v`/`probe-q` currently require `--allow-unsafe-probes`. The Rust probe
 path advances Micro with `Micro::decide`, which derives a simulation belief
 from the true hidden hand; it is not a public-information rollout. Probe modes
-are offline diagnostics only until a public-belief probe path exists. `mc` and
-`win-td` never request probes.
+are offline diagnostics only until a public-belief probe path exists. `mc`,
+`win-td`, and `win-td-event` never request probes.
 
-Win-TD keeps a bounded episode-reference cache
+Win-TD and win-TD-event keep a bounded episode-reference cache
 (`--win-td-episode-capacity 4000`) so n-step targets can be recomputed at
 training time from stored successor observations/actions/masks. Missing or
 evicted episode references are masked, not filled with invented targets.
@@ -684,8 +698,11 @@ python -m jimbo_rl.online_q \
   --count-bonus 0.05 \
   --train-q-head win --eval-q-head win \
   --hint-mode off \
-  --q-win-target win-td \
-  --win-td-steps 5 --win-td-episode-capacity 4000 \
+  --q-win-target win-td-event \
+  --win-td-event-kind boundary --win-td-event-count 1 \
+  --win-td-event-max-steps 64 \
+  --win-td-event-cut-nongreedy watkins \
+  --win-td-episode-capacity 4000 \
   --q-win-weight 1.0 --q-return-weight 0.1 --q-depth-weight 0.15 \
   --positive-class-weight 1.0 --win-replay-extra 0 \
   --warmup 1000 --train-every 1 \
@@ -697,7 +714,10 @@ python -m jimbo_rl.online_q \
 `metrics.jsonl` records `q_win_target_mean`, `q_win_positive_rate`,
 `q_win_labels`, `q_win_prob_spread`, `q_win_chosen_rank`, and, in win-TD,
 `q_win_td_error_abs_mean`, `q_win_td_error_p90`, and
-`q_win_td_missing_episode`. Per-episode pre-update diagnostics include
+`q_win_td_missing_episode`. Win-TD-event additionally records
+`q_win_event_boundary`, `q_win_event_terminal`, `q_win_event_bootstrap`,
+`q_win_event_cut`, `q_win_event_cap`, `q_win_event_steps_mean`,
+`q_win_event_count_mean`, and `q_win_event_candidate_states`. Per-episode pre-update diagnostics include
 `q_win_initial_state_mean`, `q_win_initial_state_actual`,
 `q_win_initial_state_abs_error`, `q_win_terminal_win_prob`,
 `q_win_terminal_loss_prob`, `q_win_shop_prob_spread`,

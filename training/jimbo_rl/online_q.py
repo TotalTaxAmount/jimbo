@@ -769,7 +769,13 @@ def collect_episode(
 ) -> CollectedEpisode:
     """Run one shaped-reward episode and capture every visited decision."""
 
-    if q_win_target_mode not in ("mc", "win-td", "probe-v", "probe-q"):
+    if q_win_target_mode not in (
+        "mc",
+        "win-td",
+        "win-td-event",
+        "probe-v",
+        "probe-q",
+    ):
         raise ValueError(f"unsupported q_win target mode {q_win_target_mode!r}")
     if q_win_target_mode in ("probe-v", "probe-q") and probe_win_scorer is None:
         raise ValueError("probe q_win targets need a probe win scorer")
@@ -2356,6 +2362,410 @@ def q_win_ranking_diagnostics(
     return q_win_ranking_metrics(predicted_rows, target_rows, mask_rows)
 
 
+def _sigmoid(value: float) -> float:
+    if value >= 0.0:
+        return 1.0 / (1.0 + math.exp(-value))
+    exp_value = math.exp(value)
+    return exp_value / (1.0 + exp_value)
+
+
+def _q_win_rows(
+    model: EntityTransformer,
+    transitions: Sequence[Transition],
+    *,
+    use_next: bool,
+    device: torch.device,
+    chunk_size: int = 64,
+) -> list[list[float] | None]:
+    """Score a list of transition states with q_win, in bounded chunks."""
+
+    if not transitions:
+        return []
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    result: list[list[float] | None] = [None] * len(transitions)
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            for start in range(0, len(transitions), chunk_size):
+                chunk = transitions[start : start + chunk_size]
+                observations: list[EntityTokens] = []
+                action_rows: list[tuple[tuple[float, ...], ...]] = []
+                action_masks: list[tuple[bool, ...]] = []
+                valid_transitions: list[Transition] = []
+                valid_locals: list[int] = []
+                for local, transition in enumerate(chunk):
+                    if use_next:
+                        observation = transition.next_observation
+                        rows = transition.next_action_features
+                        mask = transition.next_action_mask
+                    else:
+                        observation = transition.observation
+                        rows = transition.action_features
+                        mask = transition.action_mask
+                    if observation is None or not rows:
+                        continue
+                    observations.append(observation)
+                    action_rows.append(rows)
+                    action_masks.append(mask)
+                    valid_transitions.append(transition)
+                    valid_locals.append(local)
+                if not observations:
+                    continue
+                state_tensors = entity_batch_to_tensors(
+                    collate_entity_tokens(observations), device=device
+                )
+                actions, action_mask = _pad_action_features(
+                    action_rows, action_masks, device=device
+                )
+                primary_refs, secondary_refs = _action_reference_tensors(
+                    model,
+                    valid_transitions,
+                    attribute=(
+                        "next_action_refs" if use_next else "action_refs"
+                    ),
+                    device=device,
+                )
+                output = model(
+                    **state_tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                    action_primary_refs=primary_refs,
+                    action_secondary_refs=secondary_refs,
+                )
+                rows_output = output.q_win_logits.detach().cpu().tolist()
+                for local, rows in zip(valid_locals, rows_output):
+                    result[start + local] = [float(value) for value in rows]
+    finally:
+        model.train(was_training)
+    return result
+
+
+def _win_bootstrap_probabilities(
+    model: EntityTransformer,
+    target_model: EntityTransformer,
+    transitions: Sequence[Transition],
+    *,
+    use_next: bool,
+    device: torch.device,
+) -> list[float | None]:
+    """Bootstrap win probabilities from the selected successor states."""
+
+    online_rows = _q_win_rows(
+        model, transitions, use_next=use_next, device=device
+    )
+    target_rows = _q_win_rows(
+        target_model, transitions, use_next=use_next, device=device
+    )
+    probabilities: list[float | None] = []
+    for transition, online, target in zip(
+        transitions, online_rows, target_rows
+    ):
+        if online is None or target is None:
+            probabilities.append(None)
+            continue
+        mask = (
+            transition.next_action_mask
+            if use_next
+            else transition.action_mask
+        )
+        positions = [index for index, valid in enumerate(mask) if valid]
+        if not positions or len(online) < len(mask) or len(target) < len(mask):
+            probabilities.append(None)
+            continue
+        best = max(positions, key=lambda position: online[position])
+        value = target[best]
+        if not math.isfinite(value):
+            probabilities.append(None)
+        else:
+            probabilities.append(_sigmoid(value))
+    return probabilities
+
+
+def _blind_event_boundary(
+    stage: str | None,
+    next_stage: str | None,
+    kind: str,
+) -> bool:
+    """Whether a transition crosses a blind boundary of the requested kind."""
+
+    if kind not in ("boundary", "exit"):
+        raise ValueError(f"unknown win-td event kind {kind!r}")
+    if stage == "blind" and next_stage != "blind":
+        return True
+    if kind == "boundary" and stage == "pre_blind" and next_stage == "blind":
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class _WinEventPlan:
+    index: int
+    start: int
+    status: str
+    terminal_target: float | None = None
+    boundary_position: int | None = None
+    steps: int = 0
+    events: int = 0
+    cut_position: int | None = None
+
+
+def compute_win_event_targets(
+    model: EntityTransformer,
+    target_model: EntityTransformer,
+    batch: Sequence[Transition],
+    episodes: EpisodeReplay,
+    *,
+    event_count: int = 1,
+    max_steps: int = 64,
+    event_kind: str = "boundary",
+    cut_nongreedy: str = "watkins",
+    cut_tolerance: float = 1e-6,
+    device: torch.device,
+) -> tuple[tuple[float, ...], tuple[bool, ...], int, dict[str, float]]:
+    """Compute bounded blind-event win-TD targets.
+
+    A target crosses ``event_count`` public blind boundaries (entry, exit, or
+    both, per ``event_kind``), bounded by ``max_steps`` actual transitions.
+    Genuine terminals contribute 1/0; truncation, missing references, and
+    horizon overflow mask the sample. With ``cut_nongreedy="watkins"``, the
+    first intervening behavior action that is non-greedy under the current
+    online network is cut before consumption and the target bootstraps from its
+    decision state. The sampled starting action itself is never cut.
+    """
+
+    if event_count < 1:
+        raise ValueError("event_count must be at least 1")
+    if max_steps < 1:
+        raise ValueError("max_steps must be at least 1")
+    if cut_nongreedy not in ("off", "watkins"):
+        raise ValueError(
+            f"unknown nongreedy cut mode {cut_nongreedy!r}"
+        )
+    if not math.isfinite(cut_tolerance) or cut_tolerance < 0.0:
+        raise ValueError("cut_tolerance must be finite and non-negative")
+
+    count = len(batch)
+    targets = [0.0] * count
+    valid = [False] * count
+    missing_episodes = 0
+    plans: list[_WinEventPlan] = []
+    terminal_plans = 0
+    boundary_plans = 0
+    cut_plans = 0
+    cap_plans = 0
+    end_plans = 0
+    step_values: list[float] = []
+    event_values: list[float] = []
+    candidates: list[Transition] = []
+    candidate_plan: list[_WinEventPlan] = []
+
+    for index, transition in enumerate(batch):
+        if (
+            transition.episode_id is None
+            or transition.episode_position is None
+        ):
+            missing_episodes += 1
+            continue
+        episode = episodes.episode(transition.episode_id)
+        if episode is None:
+            missing_episodes += 1
+            continue
+        position = transition.episode_position
+        if position < 0 or position >= len(episode):
+            missing_episodes += 1
+            continue
+
+        limit = min(position + max_steps, len(episode))
+        status = "cap" if limit < len(episode) else "end"
+        boundary_position: int | None = None
+        terminal_target: float | None = None
+        steps = 0
+        events = 0
+        for window_position in range(position, limit):
+            candidate = episode[window_position]
+            steps = window_position - position + 1
+            if candidate.truncated:
+                status = "truncated"
+                break
+            if candidate.done:
+                if candidate.win_target is None:
+                    status = "masked_terminal"
+                else:
+                    terminal_target = 1.0 if candidate.win_target else 0.0
+                    status = "terminal"
+                break
+            next_stage = (
+                episode[window_position + 1].stage
+                if window_position + 1 < len(episode)
+                else None
+            )
+            if _blind_event_boundary(
+                candidate.stage, next_stage, event_kind
+            ):
+                events += 1
+                if events >= event_count:
+                    boundary_position = window_position
+                    status = "boundary"
+                    break
+        plan = _WinEventPlan(
+            index=index,
+            start=position,
+            status=status,
+            terminal_target=terminal_target,
+            boundary_position=boundary_position,
+            steps=steps,
+            events=events,
+        )
+        plans.append(plan)
+        step_values.append(float(steps))
+        event_values.append(float(events))
+        if status == "terminal":
+            terminal_plans += 1
+            assert terminal_target is not None
+            targets[index] = terminal_target
+            valid[index] = True
+        elif status == "boundary":
+            boundary_plans += 1
+            if cut_nongreedy == "watkins" and boundary_position is not None:
+                for candidate_position in range(
+                    position + 1, boundary_position + 1
+                ):
+                    candidate = episode[candidate_position]
+                    candidates.append(candidate)
+                    candidate_plan.append(plan)
+        elif status == "cap":
+            cap_plans += 1
+        elif status in ("truncated", "masked_terminal", "end"):
+            end_plans += 1
+
+    if candidates:
+        candidate_rows = _q_win_rows(
+            model, candidates, use_next=False, device=device
+        )
+        first_cut: dict[int, int] = {}
+        for position, (candidate, plan, rows) in enumerate(
+            zip(candidates, candidate_plan, candidate_rows)
+        ):
+            if plan.index in first_cut:
+                continue
+            if rows is None or not candidate.action_mask:
+                continue
+            action_index = candidate.action_index
+            positions = [
+                row
+                for row, enabled in enumerate(candidate.action_mask)
+                if enabled
+            ]
+            if (
+                not positions
+                or not 0 <= action_index < len(rows)
+                or action_index not in positions
+            ):
+                continue
+            try:
+                actual = float(rows[action_index])
+                best = max(float(rows[row]) for row in positions)
+            except (IndexError, TypeError, ValueError):
+                continue
+            if (
+                not math.isfinite(actual)
+                or not math.isfinite(best)
+                or actual < best - cut_tolerance
+            ):
+                first_cut[plan.index] = position
+
+        updated: list[_WinEventPlan] = []
+        for plan in plans:
+            position = first_cut.get(plan.index)
+            if position is None:
+                updated.append(plan)
+            else:
+                cut_plans += 1
+                updated.append(
+                    replace(
+                        plan,
+                        cut_position=candidates[position].episode_position,
+                    )
+                )
+        plans = updated
+
+    cut_transitions: list[Transition] = []
+    cut_indices: list[int] = []
+    next_transitions: list[Transition] = []
+    next_indices: list[int] = []
+    for plan in plans:
+        if plan.status != "boundary":
+            continue
+        episode = episodes.episode(batch[plan.index].episode_id)  # type: ignore[arg-type]
+        if episode is None:
+            continue
+        if plan.cut_position is not None:
+            candidate = episode[plan.cut_position]
+            if candidate.observation is not None and candidate.action_features:
+                cut_transitions.append(candidate)
+                cut_indices.append(plan.index)
+                continue
+            # A malformed cut state must not consume the boundary fallback.
+        assert plan.boundary_position is not None
+        candidate = episode[plan.boundary_position]
+        if (
+            candidate.next_observation is not None
+            and candidate.next_action_features
+        ):
+            next_transitions.append(candidate)
+            next_indices.append(plan.index)
+
+    bootstrap_count = 0
+    for group, indices, use_next in (
+        (cut_transitions, cut_indices, False),
+        (next_transitions, next_indices, True),
+    ):
+        if not group:
+            continue
+        probabilities = _win_bootstrap_probabilities(
+            model,
+            target_model,
+            group,
+            use_next=use_next,
+            device=device,
+        )
+        for sample_index, probability in zip(indices, probabilities):
+            if probability is None:
+                continue
+            number = float(probability)
+            if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+                raise OnlineQError(
+                    "win-event bootstrap target must be in [0, 1]"
+                )
+            targets[sample_index] = number
+            valid[sample_index] = True
+            bootstrap_count += 1
+
+    n = len(batch)
+    metrics = {
+        "q_win_event_missing_episode": float(missing_episodes),
+        "q_win_event_terminal": float(terminal_plans),
+        "q_win_event_boundary": float(boundary_plans),
+        "q_win_event_cut": float(cut_plans),
+        "q_win_event_cap": float(cap_plans),
+        "q_win_event_end": float(end_plans),
+        "q_win_event_bootstrap": float(bootstrap_count),
+        "q_win_event_valid_fraction": (
+            float(sum(valid)) / n if n else 0.0
+        ),
+        "q_win_event_steps_mean": (
+            sum(step_values) / len(step_values) if step_values else 0.0
+        ),
+        "q_win_event_count_mean": (
+            sum(event_values) / len(event_values) if event_values else 0.0
+        ),
+        "q_win_event_candidate_states": float(len(candidates)),
+    }
+    return tuple(targets), tuple(valid), missing_episodes, metrics
+
+
 def compute_win_td_targets(
     model: EntityTransformer,
     target_model: EntityTransformer,
@@ -2810,7 +3220,13 @@ class QLearner:
                 raise ValueError(f"{name} must be finite and non-negative")
         if not math.isfinite(positive_class_weight) or positive_class_weight <= 0.0:
             raise ValueError("positive_class_weight must be positive")
-        if q_win_target_mode not in ("mc", "win-td", "probe-v", "probe-q"):
+        if q_win_target_mode not in (
+            "mc",
+            "win-td",
+            "win-td-event",
+            "probe-v",
+            "probe-q",
+        ):
             raise ValueError(
                 f"unsupported q_win target mode {q_win_target_mode!r}"
             )
@@ -3123,7 +3539,7 @@ class QLearner:
         else:
             q_return_loss = q_return_chosen.sum() * 0.0
 
-        if self.q_win_target_mode == "win-td":
+        if self.q_win_target_mode in ("win-td", "win-td-event"):
             probe_rows: list[int] = []
             mc_rows: list[int] = []
         else:
@@ -3200,13 +3616,13 @@ class QLearner:
             q_win_loss = q_win_loss + mc_loss * count
         q_win_td_error_abs_mean = 0.0
         q_win_td_error_p90 = 0.0
-        if self.q_win_target_mode == "win-td":
+        if self.q_win_target_mode in ("win-td", "win-td-event"):
             if any(
                 transition.q_win_targets is not None
                 for transition in batch
             ):
                 raise OnlineQError(
-                    "win-td batches must not contain probe q_win targets"
+                    "win-TD batches must not contain probe q_win targets"
                 )
             if win_td_targets is not None:
                 win_td_target_tensor = torch.tensor(
@@ -3241,7 +3657,7 @@ class QLearner:
                 if next_indices:
                     if next_win_probability is None:  # pragma: no cover
                         raise OnlineQError(
-                            "win-td next-state probability is missing"
+                            "win-TD next-state probability is missing"
                         )
                     for position, index in enumerate(next_indices):
                         win_td_target_tensor[index] = (
@@ -3279,7 +3695,7 @@ class QLearner:
                 q_win_positive_total = 0.0
         if (
             q_win_label_count
-            and self.q_win_target_mode != "win-td"
+            and self.q_win_target_mode not in ("win-td", "win-td-event")
         ):
             q_win_loss = q_win_loss / q_win_label_count
 
@@ -3378,7 +3794,7 @@ class QLearner:
             ),
             "q_win_mc_outcome_mean": q_win_mc_outcome_mean,
         }
-        if self.q_win_target_mode == "win-td":
+        if self.q_win_target_mode in ("win-td", "win-td-event"):
             result["q_win_td_error_abs_mean"] = q_win_td_error_abs_mean
             result["q_win_td_error_p90"] = q_win_td_error_p90
         result.update(link_stats)
@@ -4302,14 +4718,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--q-depth-weight", type=float, default=0.1)
     parser.add_argument(
         "--q-win-target",
-        choices=("mc", "win-td", "probe-v", "probe-q"),
+        choices=(
+            "mc",
+            "win-td",
+            "win-td-event",
+            "probe-v",
+            "probe-q",
+        ),
         default="mc",
         help=(
             "q_win label source: 'mc' copies the episode outcome onto the "
-            "chosen action; 'win-td' uses observed successors with online "
-            "selection and target-network evaluation; 'probe-v' regresses "
-            "every legal action on the terminal result or V_win(next state); "
-            "'probe-q' uses max q_win_target(next state, next legal action)"
+            "chosen action; 'win-td' uses a fixed observed-transition horizon "
+            "with online selection and target-network evaluation; "
+            "'win-td-event' bootstraps at blind boundaries; 'probe-v' "
+            "regresses every legal action on the terminal result or "
+            "V_win(next state); 'probe-q' uses max q_win_target(next state, "
+            "next legal action)"
         ),
     )
     parser.add_argument(
@@ -4319,18 +4743,55 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="n-step horizon for win-td targets (1 reproduces one-step TD)",
     )
     parser.add_argument(
+        "--win-td-event-kind",
+        choices=("boundary", "exit"),
+        default="boundary",
+        help=(
+            "blind event for win-td-event: 'boundary' counts blind entry or "
+            "exit, 'exit' counts only leaving a blind"
+        ),
+    )
+    parser.add_argument(
+        "--win-td-event-count",
+        type=int,
+        default=1,
+        help="number of blind events to cross before bootstrapping",
+    )
+    parser.add_argument(
+        "--win-td-event-max-steps",
+        type=int,
+        default=64,
+        help="hard transition bound for one win-td-event target",
+    )
+    parser.add_argument(
+        "--win-td-event-cut-nongreedy",
+        choices=("off", "watkins"),
+        default="watkins",
+        help=(
+            "Watkins-style cut at the first intervening behavior action that "
+            "is non-greedy under the current online network; 'off' disables "
+            "the correction"
+        ),
+    )
+    parser.add_argument(
+        "--win-td-event-cut-tolerance",
+        type=float,
+        default=1e-6,
+        help="Q-value tolerance for treating an intervening action as greedy",
+    )
+    parser.add_argument(
         "--win-td-episode-capacity",
         type=int,
         default=4000,
-        help="maximum episodes retained for n-step win-td targets",
+        help="maximum episodes retained for win-TD targets",
     )
     parser.add_argument(
         "--win-td-episode-transition-capacity",
         type=int,
         default=0,
         help=(
-            "maximum referenced transitions retained for n-step win-td "
-            "targets (0 uses --replay-capacity)"
+            "maximum referenced transitions retained for win-TD targets "
+            "(0 uses --replay-capacity)"
         ),
     )
     parser.add_argument(
@@ -4515,6 +4976,17 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--skip-min-ante must be non-negative")
     if args.win_td_steps < 1:
         raise OnlineQError("--win-td-steps must be at least 1")
+    if args.win_td_event_count < 1:
+        raise OnlineQError("--win-td-event-count must be at least 1")
+    if args.win_td_event_max_steps < 1:
+        raise OnlineQError("--win-td-event-max-steps must be at least 1")
+    if (
+        not math.isfinite(args.win_td_event_cut_tolerance)
+        or args.win_td_event_cut_tolerance < 0.0
+    ):
+        raise OnlineQError(
+            "--win-td-event-cut-tolerance must be finite and non-negative"
+        )
     if args.win_td_episode_capacity < 1:
         raise OnlineQError("--win-td-episode-capacity must be at least 1")
     if args.win_td_episode_transition_capacity < 0:
@@ -5397,7 +5869,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 continue
 
             transitions = episode.transitions
-            if args.q_win_target == "win-td":
+            if args.q_win_target in ("win-td", "win-td-event"):
                 transitions = tuple(
                     replace(
                         transition,
@@ -5484,6 +5956,37 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                             step_metrics[
                                 "q_win_td_missing_episode"
                             ] = float(missing_episodes)
+                        elif args.q_win_target == "win-td-event":
+                            (
+                                win_td_targets,
+                                win_td_mask,
+                                missing_episodes,
+                                event_metrics,
+                            ) = compute_win_event_targets(
+                                model,
+                                target_model,
+                                sample,
+                                win_td_episodes,
+                                event_count=args.win_td_event_count,
+                                max_steps=args.win_td_event_max_steps,
+                                event_kind=args.win_td_event_kind,
+                                cut_nongreedy=(
+                                    args.win_td_event_cut_nongreedy
+                                ),
+                                cut_tolerance=(
+                                    args.win_td_event_cut_tolerance
+                                ),
+                                device=device,
+                            )
+                            step_metrics = learner.train_step(
+                                sample,
+                                win_td_targets=win_td_targets,
+                                win_td_mask=win_td_mask,
+                            )
+                            step_metrics[
+                                "q_win_td_missing_episode"
+                            ] = float(missing_episodes)
+                            step_metrics.update(event_metrics)
                         else:
                             step_metrics = learner.train_step(sample)
                         batch_metrics.append(step_metrics)

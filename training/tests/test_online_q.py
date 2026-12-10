@@ -51,6 +51,7 @@ from jimbo_rl.online_q import (  # noqa: E402
     ante_histogram,
     build_arg_parser,
     collect_episode,
+    compute_win_event_targets,
     compute_win_td_targets,
     cumulative_episode_stats,
     effective_legal_positions,
@@ -1867,6 +1868,17 @@ class QLearnerTruncationAndTargetTest(unittest.TestCase):
         self.assertAlmostEqual(metrics["q_win_mc_outcome_mean"], 0.5)
         self.assertEqual(metrics["q_win_labels"], 2.0)
 
+    def test_win_event_accepts_supplied_event_targets(self) -> None:
+        learner, _, _ = self._learner(q_win_target_mode="win-td-event")
+        metrics = learner.train_step(
+            [self._terminal(), self._loss()],
+            win_td_targets=(1.0, 0.0),
+            win_td_mask=(True, True),
+        )
+        self.assertEqual(metrics["q_win_labels"], 2.0)
+        self.assertAlmostEqual(metrics["q_win_target_mean"], 0.5)
+        self.assertTrue(math.isfinite(metrics["q_win_loss"]))
+
     def test_win_td_bootstraps_from_an_observed_successor(self) -> None:
         learner, _, _ = self._learner(q_win_target_mode="win-td")
         transition = Transition(
@@ -2200,6 +2212,56 @@ class EntityLinkedOnlineQTest(unittest.TestCase):
         self.assertTrue(model.action_secondary_proj.weight.requires_grad)
 
 
+class WinEventCLITest(unittest.TestCase):
+    def test_win_event_flags_and_validation(self) -> None:
+        parser = build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--checkpoint",
+                "unused.pt",
+                "--q-win-target",
+                "win-td-event",
+                "--win-td-event-kind",
+                "exit",
+                "--win-td-event-count",
+                "2",
+                "--win-td-event-max-steps",
+                "32",
+                "--win-td-event-cut-nongreedy",
+                "off",
+                "--win-td-event-cut-tolerance",
+                "1e-4",
+            ]
+        )
+        _validate_args(args)
+        self.assertEqual(args.q_win_target, "win-td-event")
+        self.assertEqual(args.win_td_event_kind, "exit")
+        self.assertEqual(args.win_td_event_count, 2)
+        self.assertEqual(args.win_td_event_max_steps, 32)
+        self.assertEqual(args.win_td_event_cut_nongreedy, "off")
+        self.assertEqual(args.win_td_event_cut_tolerance, 1e-4)
+
+        for flag, value in (
+            ("--win-td-event-count", "0"),
+            ("--win-td-event-max-steps", "0"),
+            ("--win-td-event-cut-tolerance", "-1"),
+        ):
+            with self.subTest(flag=flag):
+                with self.assertRaises(OnlineQError):
+                    _validate_args(
+                        parser.parse_args(
+                            [
+                                "--checkpoint",
+                                "unused.pt",
+                                "--q-win-target",
+                                "win-td-event",
+                                flag,
+                                value,
+                            ]
+                        )
+                    )
+
+
 class ProbeSafetyGateTest(unittest.TestCase):
     def test_probe_modes_require_explicit_opt_in(self) -> None:
         parser = build_arg_parser()
@@ -2531,6 +2593,285 @@ class WinTDReplayTest(unittest.TestCase):
         )
         self.assertTrue(mask[0])
         self.assertGreater(targets[0], 0.9)
+
+
+class WinEventTargetTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _transition(
+        self,
+        position: int,
+        stage: str,
+        *,
+        done: bool = False,
+        truncated: bool = False,
+        win: bool | None = None,
+        action_index: int = 1,
+        episode_id: int = 1,
+    ) -> Transition:
+        if done:
+            return Transition(
+                observation=self.tokens,
+                action_features=(self.row, self.row),
+                action_mask=(True, True),
+                action_index=action_index,
+                reward=0.0,
+                next_observation=None,
+                next_action_features=(),
+                next_action_mask=(),
+                done=True,
+                truncated=truncated,
+                win_target=None if truncated else win,
+                win_mask=not truncated,
+                stage=stage,
+                episode_id=episode_id,
+                episode_position=position,
+            )
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=action_index,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            win_target=None,
+            win_mask=True,
+            stage=stage,
+            episode_id=episode_id,
+            episode_position=position,
+        )
+
+    def _run(
+        self,
+        episode: list[Transition],
+        positions: list[int],
+        *,
+        event_count: int = 1,
+        max_steps: int = 64,
+        event_kind: str = "boundary",
+        cut_nongreedy: str = "watkins",
+        online_values: list[float] | None = None,
+        replay_episode_id: int = 1,
+    ):
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        replay.add(1, episode)
+        values = online_values or [0.0, 10.0]
+        return compute_win_event_targets(
+            _StaticQModel(values),  # type: ignore[arg-type]
+            _StaticQModel(values),  # type: ignore[arg-type]
+            [episode[position] for position in positions],
+            replay,
+            event_count=event_count,
+            max_steps=max_steps,
+            event_kind=event_kind,
+            cut_nongreedy=cut_nongreedy,
+            device=torch.device("cpu"),
+        )
+
+    def test_shop_to_blind_entry_bootstraps_at_boundary(self) -> None:
+        episode = [
+            self._transition(0, "shop"),
+            self._transition(1, "pre_blind"),
+            self._transition(2, "blind"),
+            self._transition(3, "blind"),
+        ]
+        targets, mask, missing, metrics = self._run(
+            episode, [0], cut_nongreedy="off"
+        )
+        self.assertEqual(missing, 0)
+        self.assertTrue(mask[0])
+        self.assertGreater(targets[0], 0.9)
+        self.assertEqual(metrics["q_win_event_boundary"], 1.0)
+        self.assertEqual(metrics["q_win_event_bootstrap"], 1.0)
+
+    def test_blind_exit_bootstraps_from_post_blind(self) -> None:
+        episode = [
+            self._transition(0, "blind"),
+            self._transition(1, "post_blind"),
+        ]
+        targets, mask, _, metrics = self._run(
+            episode, [0], cut_nongreedy="off"
+        )
+        self.assertTrue(mask[0])
+        self.assertGreater(targets[0], 0.9)
+        self.assertEqual(metrics["q_win_event_boundary"], 1.0)
+
+    def test_two_events_include_entry_and_exit(self) -> None:
+        episode = [
+            self._transition(0, "pre_blind"),
+            self._transition(1, "blind"),
+            self._transition(2, "blind"),
+            self._transition(3, "post_blind"),
+        ]
+        targets, mask, _, metrics = self._run(
+            episode, [0], event_count=2, cut_nongreedy="off"
+        )
+        self.assertTrue(mask[0])
+        self.assertGreater(targets[0], 0.9)
+        self.assertEqual(metrics["q_win_event_boundary"], 1.0)
+        self.assertEqual(metrics["q_win_event_count_mean"], 2.0)
+
+    def test_terminal_before_boundary_uses_outcome(self) -> None:
+        episode = [
+            self._transition(0, "shop"),
+            self._transition(1, "blind", done=True, win=True),
+        ]
+        targets, mask, _, metrics = self._run(
+            episode, [0], cut_nongreedy="off"
+        )
+        self.assertEqual(targets, (1.0,))
+        self.assertEqual(mask, (True,))
+        self.assertEqual(metrics["q_win_event_terminal"], 1.0)
+
+    def test_truncation_masks_event_target(self) -> None:
+        episode = [
+            self._transition(0, "blind"),
+            self._transition(1, "blind", done=True, truncated=True),
+        ]
+        targets, mask, _, metrics = self._run(
+            episode, [0], cut_nongreedy="off"
+        )
+        self.assertEqual(mask, (False,))
+        self.assertEqual(metrics["q_win_event_end"], 1.0)
+
+    def test_event_horizon_cap_masks(self) -> None:
+        episode = [
+            self._transition(0, "shop"),
+            self._transition(1, "shop"),
+            self._transition(2, "shop"),
+        ]
+        _, mask, _, metrics = self._run(
+            episode, [0], max_steps=2, cut_nongreedy="off"
+        )
+        self.assertEqual(mask, (False,))
+        self.assertEqual(metrics["q_win_event_cap"], 1.0)
+
+    def test_exit_kind_skips_entry_boundary(self) -> None:
+        episode = [
+            self._transition(0, "shop"),
+            self._transition(1, "pre_blind"),
+            self._transition(2, "blind"),
+            self._transition(3, "post_blind"),
+        ]
+        _, mask, _, metrics = self._run(
+            episode,
+            [0],
+            event_kind="exit",
+            cut_nongreedy="off",
+        )
+        self.assertTrue(mask[0])
+        self.assertEqual(metrics["q_win_event_boundary"], 1.0)
+        self.assertEqual(metrics["q_win_event_steps_mean"], 3.0)
+
+    def test_watkins_cuts_before_first_nongreedy_action(self) -> None:
+        episode = [
+            self._transition(0, "shop", action_index=0),
+            self._transition(1, "shop", action_index=0),
+            self._transition(2, "pre_blind", action_index=0),
+            self._transition(3, "blind"),
+        ]
+        targets, mask, _, metrics = self._run(episode, [0])
+        self.assertTrue(mask[0])
+        self.assertGreater(targets[0], 0.9)
+        self.assertEqual(metrics["q_win_event_cut"], 1.0)
+        self.assertEqual(metrics["q_win_event_bootstrap"], 1.0)
+        self.assertEqual(metrics["q_win_event_candidate_states"], 2.0)
+
+    def test_all_greedy_interventions_use_boundary(self) -> None:
+        episode = [
+            self._transition(0, "shop", action_index=0),
+            self._transition(1, "shop", action_index=1),
+            self._transition(2, "pre_blind", action_index=1),
+            self._transition(3, "blind"),
+        ]
+        _, mask, _, metrics = self._run(episode, [0])
+        self.assertTrue(mask[0])
+        self.assertEqual(metrics["q_win_event_cut"], 0.0)
+        self.assertEqual(metrics["q_win_event_bootstrap"], 1.0)
+
+    def test_start_action_is_never_cut(self) -> None:
+        episode = [
+            self._transition(0, "shop", action_index=0),
+            self._transition(1, "shop", action_index=1),
+            self._transition(2, "pre_blind", action_index=1),
+            self._transition(3, "blind"),
+        ]
+        _, mask, _, metrics = self._run(episode, [0])
+        self.assertTrue(mask[0])
+        self.assertEqual(metrics["q_win_event_cut"], 0.0)
+
+    def test_cut_off_disables_correction(self) -> None:
+        episode = [
+            self._transition(0, "shop", action_index=0),
+            self._transition(1, "shop", action_index=0),
+            self._transition(2, "pre_blind", action_index=0),
+            self._transition(3, "blind"),
+        ]
+        _, mask, _, metrics = self._run(
+            episode, [0], cut_nongreedy="off"
+        )
+        self.assertTrue(mask[0])
+        self.assertEqual(metrics["q_win_event_cut"], 0.0)
+
+    def test_real_transformer_event_bootstrap_is_finite(self) -> None:
+        torch.manual_seed(4)
+        config = EntityTransformerConfig(
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            category_sizes=self.vocab.category_sizes,
+        )
+        online = EntityTransformer(config).eval()
+        target = EntityTransformer(config).eval()
+        target.load_state_dict(online.state_dict())
+        episode = [
+            self._transition(0, "shop", action_index=0),
+            self._transition(1, "pre_blind"),
+            self._transition(2, "blind"),
+        ]
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        replay.add(1, episode)
+        targets, mask, missing, metrics = compute_win_event_targets(
+            online,
+            target,
+            [episode[0]],
+            replay,
+            event_count=1,
+            max_steps=64,
+            event_kind="boundary",
+            cut_nongreedy="off",
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(missing, 0)
+        self.assertTrue(mask[0])
+        self.assertTrue(math.isfinite(targets[0]))
+        self.assertEqual(metrics["q_win_event_boundary"], 1.0)
+
+    def test_missing_episode_masks(self) -> None:
+        episode = [self._transition(0, "blind")]
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        targets, mask, missing, metrics = compute_win_event_targets(
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            _StaticQModel([0.0, 10.0]),  # type: ignore[arg-type]
+            [episode[0]],
+            replay,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(mask, (False,))
+        self.assertEqual(targets, (0.0,))
+        self.assertEqual(missing, 1)
+        self.assertEqual(metrics["q_win_event_missing_episode"], 1.0)
 
 
 class QWinEpisodeDiagnosticsTest(unittest.TestCase):
