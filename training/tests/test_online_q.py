@@ -37,15 +37,18 @@ from jimbo_rl.online_q import (  # noqa: E402
     EpisodeReplay,
     OnlineQError,
     QLearner,
+    StratifiedReplay,
     RewardConfig,
     StepMetrics,
     Transition,
     HintSample,
     _EpisodeReward,
+    _epsilon_at,
     _eval_improves,
     _fixture_start_ante,
     _probe_legal_rows,
     _resolve_fixtures,
+    _stage_epsilon_schedule,
     _validate_args,
     action_kind_counts,
     ante_histogram,
@@ -2260,6 +2263,199 @@ class WinEventCLITest(unittest.TestCase):
                             ]
                         )
                     )
+
+
+class StageEpsilonTest(unittest.TestCase):
+    def test_stage_schedule_and_choice_clock(self) -> None:
+        parser = build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--checkpoint",
+                "unused.pt",
+                "--epsilon-start",
+                "0.30",
+                "--epsilon-end",
+                "0.05",
+                "--epsilon-decay-decisions",
+                "100",
+                "--epsilon-clock",
+                "choice",
+                "--blind-epsilon-start",
+                "0.02",
+                "--blind-epsilon-end",
+                "0.005",
+                "--pre-blind-epsilon-start",
+                "0.05",
+                "--pre-blind-epsilon-end",
+                "0.02",
+            ]
+        )
+        _validate_args(args)
+        self.assertEqual(_epsilon_at(args, 10000, 0), 0.30)
+        self.assertAlmostEqual(_epsilon_at(args, 0, 50), 0.175)
+        schedule = _stage_epsilon_schedule(args, 0, 50)
+        self.assertAlmostEqual(schedule["blind"], 0.0125)
+        self.assertAlmostEqual(schedule["pre_blind"], 0.035)
+
+    def test_stage_overrides_must_be_complete_and_valid(self) -> None:
+        parser = build_arg_parser()
+        for values in (
+            ["--blind-epsilon-start", "0.02"],
+            ["--pre-blind-epsilon-end", "0.02"],
+            ["--blind-epsilon-start", "1.5", "--blind-epsilon-end", "0.2"],
+        ):
+            with self.subTest(values=values):
+                with self.assertRaises(OnlineQError):
+                    _validate_args(
+                        parser.parse_args(
+                            ["--checkpoint", "unused.pt", *values]
+                        )
+                    )
+
+
+class StratifiedReplayTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _transition(
+        self,
+        stage: str,
+        kind: str | None,
+        *,
+        episode_id: int = 1,
+        position: int = 0,
+    ) -> Transition:
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=0,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            stage=stage,
+            action_kind=kind,
+            episode_id=episode_id,
+            episode_position=position,
+        )
+
+    def test_bucket_classification_and_sampling(self) -> None:
+        replay = StratifiedReplay(
+            100,
+            shop_fraction=0.5,
+            blind_intervention_fraction=0.2,
+            continue_fraction=0.2,
+        )
+        replay.add_many(
+            [
+                self._transition("shop", "leave_shop", position=0),
+                self._transition("pack_open", "pick_pack_card", position=1),
+                self._transition("blind", "sell_joker", position=2),
+                self._transition("blind", "continue_blind", position=3),
+                self._transition("pre_blind", "select_blind", position=4),
+            ]
+        )
+        self.assertEqual(replay.live_counts(), {
+            "shop_pack": 2,
+            "blind_intervention": 1,
+            "blind_continue": 1,
+            "other": 1,
+        })
+        items = replay.sample(10, random.Random(7))
+        self.assertEqual(len(items), 10)
+        self.assertTrue(all(isinstance(item, Transition) for item in items))
+
+    def test_unknown_blind_kind_is_rejected(self) -> None:
+        replay = StratifiedReplay(10)
+        with self.assertRaisesRegex(ValueError, "blind action kind"):
+            replay.add_many([self._transition("blind", None)])
+
+    def test_remove_episode_clears_all_sampled_rows(self) -> None:
+        replay = StratifiedReplay(100)
+        replay.add_many(
+            [
+                self._transition("shop", "cash_out", episode_id=1),
+                self._transition("blind", "sell_joker", episode_id=1, position=1),
+                self._transition("blind", "continue_blind", episode_id=2, position=0),
+            ]
+        )
+        replay.remove_episode(1)
+        self.assertEqual(sum(replay.live_counts().values()), 1)
+        for _ in range(20):
+            items = replay.sample(1, random.Random(3))
+            self.assertEqual(items[0].episode_id, 2)
+
+    def test_episode_eviction_reports_ids(self) -> None:
+        episodes = EpisodeReplay(max_episodes=1, max_transitions=10)
+        first = [self._transition("shop", "cash_out", episode_id=1)]
+        second = [self._transition("shop", "cash_out", episode_id=2)]
+        self.assertEqual(episodes.add(1, first), ())
+        self.assertEqual(episodes.add(2, second), (1,))
+        self.assertIsNone(episodes.episode(1))
+        self.assertIsNotNone(episodes.episode(2))
+
+    def test_cli_per_hand_replay_validation(self) -> None:
+        parser = build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--checkpoint",
+                "unused.pt",
+                "--replay-stratification",
+                "per_hand",
+                "--shop-replay-fraction",
+                "0.5",
+                "--blind-intervention-replay-fraction",
+                "0.2",
+                "--continue-replay-fraction",
+                "0.2",
+            ]
+        )
+        _validate_args(args)
+        with self.assertRaisesRegex(OnlineQError, "must sum to at most 1"):
+            _validate_args(
+                parser.parse_args(
+                    [
+                        "--checkpoint",
+                        "unused.pt",
+                        "--replay-stratification",
+                        "per_hand",
+                        "--shop-replay-fraction",
+                        "0.8",
+                        "--blind-intervention-replay-fraction",
+                        "0.3",
+                    ]
+                )
+            )
+        with self.assertRaisesRegex(OnlineQError, "win-replay-extra"):
+            _validate_args(
+                parser.parse_args(
+                    [
+                        "--checkpoint",
+                        "unused.pt",
+                        "--replay-stratification",
+                        "per_hand",
+                        "--win-replay-extra",
+                        "1",
+                    ]
+                )
+            )
+
+    def test_oversized_episode_is_not_live(self) -> None:
+        episodes = EpisodeReplay(max_episodes=10, max_transitions=2)
+        transitions = [
+            self._transition("shop", "cash_out", episode_id=1, position=position)
+            for position in range(3)
+        ]
+        evicted = episodes.add(1, transitions)
+        self.assertEqual(evicted, (1,))
+        self.assertIsNone(episodes.episode(1))
 
 
 class ProbeSafetyGateTest(unittest.TestCase):

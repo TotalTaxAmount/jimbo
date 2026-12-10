@@ -194,6 +194,7 @@ class Transition:
     truncated: bool = False
     step: int | None = None
     stage: str | None = None
+    action_kind: str | None = None
     seed: int | None = None
     money: float | None = None
     win_target: bool | None = None
@@ -227,6 +228,10 @@ class Transition:
             raise ValueError("a truncated transition must be done")
         if self.truncated and self.win_mask:
             raise ValueError("a truncated transition must not carry a win label")
+        if self.action_kind is not None and (
+            not isinstance(self.action_kind, str) or not self.action_kind
+        ):
+            raise ValueError("action_kind must be a non-empty string or None")
         if len(self.next_action_features) != len(self.next_action_mask):
             raise ValueError("next action feature rows and mask disagree")
         if self.done:
@@ -332,6 +337,7 @@ class _PendingTransition:
     step: int | None
     stage: str | None
     seed: int | None
+    action_kind: str | None = None
     action_refs: tuple[ActionEntityRefs, ...] | None = None
     q_win_targets: tuple[float, ...] | None = None
     q_win_target_mask: tuple[bool, ...] | None = None
@@ -361,6 +367,7 @@ class _PendingTransition:
             win_mask=not truncated,
             step=self.step,
             stage=self.stage,
+            action_kind=self.action_kind,
             seed=self.seed,
             money=self.metrics.money,
             action_refs=self.action_refs,
@@ -1020,6 +1027,7 @@ def collect_episode(
             action_index=chosen,
             step=step if isinstance(step, int) and not isinstance(step, bool) else None,
             stage=stage if isinstance(stage, str) else metrics.stage,
+            action_kind=kind,
             seed=seed,
             action_refs=action_refs,
             q_win_targets=q_win_targets,
@@ -1757,6 +1765,7 @@ def make_select_action(
     shop_explore: float,
     blind_explore: float,
     count_bonus: float,
+    stage_epsilons: Mapping[str, float] | None = None,
     skip_min_ante: int = 0,
     q_head: str = "return",
     on_select: Callable[[Mapping[str, Any]], None] | None = None,
@@ -1783,6 +1792,11 @@ def make_select_action(
             raise EpisodeFailure("legal actions and encoded rows disagree")
         stage = decision.get("stage")
         stage_key = stage if isinstance(stage, str) else "unknown"
+        decision_epsilon = (
+            stage_epsilons.get(stage_key, epsilon)
+            if stage_epsilons is not None
+            else epsilon
+        )
         kinds = [_action_kind(entry.get("key")) for entry in legal]
 
         ante = _as_int(decision.get("ante"), 1)
@@ -1818,7 +1832,7 @@ def make_select_action(
                     greedy_index=greedy_index,
                     exploration=exploration,
                     exploration_branch=branch,
-                    epsilon=epsilon,
+                    epsilon=decision_epsilon,
                     active_count=len(active_positions),
                     latency_ms=(time.perf_counter() - started) * 1000.0,
                 )
@@ -1910,9 +1924,15 @@ def make_select_action(
                 bonus = count_bonus / math.sqrt(1.0 + counts.bonus(stage_key, kinds[position]))
                 values[position] += bonus
 
-        chosen = epsilon_greedy_action(
-            values, active_positions, epsilon=epsilon, rng=rng
-        )
+        if len(active_positions) == 1:
+            chosen = active_positions[0]
+        else:
+            chosen = epsilon_greedy_action(
+                values,
+                active_positions,
+                epsilon=decision_epsilon,
+                rng=rng,
+            )
         if 0 <= chosen < len(kinds):
             counts.add(stage_key, kinds[chosen])
         greedy_index = max(active_positions, key=lambda item: values[item])
@@ -2038,6 +2058,246 @@ class QReplay:
         return self.shop.size + self.other.size
 
 
+def _largest_remainder(
+    total: int,
+    fractions: Mapping[str, float],
+    order: Sequence[str],
+) -> dict[str, int]:
+    """Allocate ``total`` integer slots by stable largest-remainder rounding."""
+
+    if total < 0:
+        raise ValueError("total must be non-negative")
+    raw = {name: float(total) * float(fractions[name]) for name in order}
+    counts = {name: int(math.floor(raw[name])) for name in order}
+    remainder = total - sum(counts.values())
+    ranking = sorted(
+        (name for name in order if raw[name] - counts[name] > 0.0),
+        key=lambda name: (-(raw[name] - counts[name]), order.index(name)),
+    )
+    for name in ranking[:remainder]:
+        counts[name] += 1
+    return counts
+
+
+class _IndexedReplayBucket:
+    """Bounded FIFO bucket with O(1) indexed removal by row id."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity < 0:
+            raise ValueError("bucket capacity must be non-negative")
+        self.capacity = capacity
+        self._items: dict[int, Transition] = {}
+        self._keys: list[int] = []
+        self._key_positions: dict[int, int] = {}
+        self._order: deque[int] = deque()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def add(self, row_id: int, transition: Transition) -> list[int]:
+        evicted: list[int] = []
+        if self.capacity <= 0:
+            return evicted
+        self._items[row_id] = transition
+        self._keys.append(row_id)
+        self._key_positions[row_id] = len(self._keys) - 1
+        self._order.append(row_id)
+        while len(self._items) > self.capacity:
+            old = self._order.popleft()
+            if old in self._items:
+                self.remove(old)
+                evicted.append(old)
+        return evicted
+
+    def remove(self, row_id: int) -> Transition | None:
+        transition = self._items.pop(row_id, None)
+        if transition is None:
+            return None
+        position = self._key_positions.pop(row_id, None)
+        if position is not None:
+            last = self._keys[-1]
+            if position != len(self._keys) - 1:
+                self._keys[position] = last
+                self._key_positions[last] = position
+            self._keys.pop()
+        return transition
+
+    def compact_order(self) -> None:
+        if len(self._order) > max(2 * len(self._items), 2 * self.capacity):
+            self._order = deque(
+                row_id
+                for row_id in self._order
+                if row_id in self._items
+            )
+
+    def sample(self, count: int, rng: random.Random) -> list[Transition]:
+        if count <= 0 or not self._keys:
+            return []
+        if count <= len(self._keys):
+            ids = rng.sample(self._keys, count)
+        else:
+            ids = rng.choices(self._keys, k=count)
+        return [self._items[row_id] for row_id in ids]
+
+
+class StratifiedReplay:
+    """Per-hand replay with coherent episode-scoped eviction.
+
+    Buckets: shop/pack, blind interventions, blind continues, and other. Every
+    sampled row is tied to an episode id; ``remove_episode`` removes all live
+    rows for an evicted episode without scanning the whole buffer.
+    """
+
+    BUCKET_ORDER: tuple[str, ...] = (
+        "shop_pack",
+        "blind_intervention",
+        "blind_continue",
+        "other",
+    )
+
+    def __init__(
+        self,
+        capacity: int,
+        *,
+        shop_fraction: float = 0.35,
+        blind_intervention_fraction: float = 0.20,
+        continue_fraction: float = 0.20,
+    ) -> None:
+        if capacity < 1:
+            raise ValueError("replay capacity must be positive")
+        fractions = {
+            "shop_pack": float(shop_fraction),
+            "blind_intervention": float(blind_intervention_fraction),
+            "blind_continue": float(continue_fraction),
+        }
+        fractions["other"] = max(0.0, 1.0 - sum(fractions.values()))
+        for name in self.BUCKET_ORDER:
+            value = fractions[name]
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"replay fraction {name} must be non-negative")
+        if sum(fractions.values()) > 1.0 + 1e-9:
+            raise ValueError("replay fractions must sum to at most 1")
+        enabled = [name for name in self.BUCKET_ORDER if fractions[name] > 0.0]
+        if len(enabled) > capacity:
+            raise ValueError(
+                "replay capacity is too small for the enabled strata"
+            )
+        capacities = _largest_remainder(
+            capacity, fractions, self.BUCKET_ORDER
+        )
+        self.fractions = fractions
+        self._buckets = {
+            name: _IndexedReplayBucket(capacities[name])
+            for name in self.BUCKET_ORDER
+        }
+        self._by_episode: dict[int, set[int]] = {}
+        self._row_bucket: dict[int, str] = {}
+        self._row_episode: dict[int, int] = {}
+        self._next_row_id = 0
+
+    def _bucket_for(self, transition: Transition) -> str:
+        stage = transition.stage
+        if stage in ("shop", "pack_open"):
+            return "shop_pack"
+        if stage == "blind":
+            kind = transition.action_kind
+            if not isinstance(kind, str) or not kind or kind == "unknown":
+                raise ValueError(
+                    "per_hand replay requires a known blind action kind"
+                )
+            if kind == "continue_blind":
+                return "blind_continue"
+            return "blind_intervention"
+        return "other"
+
+    def add_many(self, transitions: Sequence[Transition]) -> None:
+        for transition in transitions:
+            bucket_name = self._bucket_for(transition)
+            bucket = self._buckets[bucket_name]
+            if bucket.capacity <= 0:
+                continue
+            row_id = self._next_row_id
+            self._next_row_id += 1
+            self._row_bucket[row_id] = bucket_name
+            episode_id = transition.episode_id
+            if episode_id is not None:
+                self._by_episode.setdefault(episode_id, set()).add(row_id)
+                self._row_episode[row_id] = episode_id
+            evicted = bucket.add(row_id, transition)
+            for old_row in evicted:
+                self._forget_row(old_row)
+
+    def _forget_row(self, row_id: int) -> None:
+        self._row_bucket.pop(row_id, None)
+        episode_id = self._row_episode.pop(row_id, None)
+        if episode_id is None:
+            return
+        rows = self._by_episode.get(episode_id)
+        if rows is None:
+            return
+        rows.discard(row_id)
+        if not rows:
+            self._by_episode.pop(episode_id, None)
+
+    def remove_episode(self, episode_id: int) -> None:
+        for row_id in tuple(self._by_episode.pop(episode_id, ())):
+            self._row_episode.pop(row_id, None)
+            bucket_name = self._row_bucket.pop(row_id, None)
+            if bucket_name is not None:
+                self._buckets[bucket_name].remove(row_id)
+        for bucket in self._buckets.values():
+            bucket.compact_order()
+
+    def live_counts(self) -> dict[str, int]:
+        return {
+            name: len(bucket) for name, bucket in self._buckets.items()
+        }
+
+    def __len__(self) -> int:
+        return sum(len(bucket) for bucket in self._buckets.values())
+
+    def sample(self, batch_size: int, rng: random.Random) -> list[Transition]:
+        if batch_size < 1:
+            raise ValueError("batch size must be positive")
+        total_live = len(self)
+        if total_live == 0:
+            raise ValueError("cannot sample from an empty replay buffer")
+        desired = _largest_remainder(
+            batch_size, self.fractions, self.BUCKET_ORDER
+        )
+        counts = {
+            name: min(desired[name], len(self._buckets[name]))
+            for name in self.BUCKET_ORDER
+        }
+        remaining = batch_size - sum(counts.values())
+        while remaining > 0:
+            progressed = False
+            for name in self.BUCKET_ORDER:
+                if remaining <= 0:
+                    break
+                if counts[name] < len(self._buckets[name]):
+                    counts[name] += 1
+                    remaining -= 1
+                    progressed = True
+            if not progressed:
+                break
+        items: list[Transition] = []
+        for name in self.BUCKET_ORDER:
+            if counts[name] > 0:
+                items.extend(self._buckets[name].sample(counts[name], rng))
+        if len(items) < batch_size:
+            all_items = [
+                transition
+                for bucket in self._buckets.values()
+                for transition in bucket._items.values()
+            ]
+            if all_items:
+                items.extend(
+                    rng.choices(all_items, k=batch_size - len(items))
+                )
+        return items
+
+
 class EpisodeReplay:
     """Bounded episode-reference cache for n-step win-TD targets.
 
@@ -2064,12 +2324,14 @@ class EpisodeReplay:
         self,
         episode_id: int,
         transitions: Sequence[Transition],
-    ) -> None:
+    ) -> tuple[int, ...]:
         if not transitions:
-            return
+            return ()
+        evicted: list[int] = []
         episode = tuple(transitions)
         existing = self._by_id.pop(episode_id, None)
         if existing is not None:
+            evicted.append(episode_id)
             self._transitions -= len(existing)
             self._episodes = deque(
                 item for item in self._episodes if item[0] != episode_id
@@ -2084,7 +2346,9 @@ class EpisodeReplay:
             old_id, old_episode = self._episodes.popleft()
             if self._by_id.get(old_id) is old_episode:
                 self._by_id.pop(old_id, None)
+                evicted.append(old_id)
             self._transitions -= len(old_episode)
+        return tuple(dict.fromkeys(evicted))
 
     def episode(self, episode_id: int) -> tuple[Transition, ...] | None:
         return self._by_id.get(episode_id)
@@ -4657,7 +4921,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="parameter scope for offline Q pretraining (default: last_block)",
     )
     parser.add_argument("--replay-capacity", type=int, default=DEFAULT_REPLAY_CAPACITY)
+    parser.add_argument(
+        "--replay-stratification",
+        choices=("legacy", "per_hand"),
+        default="legacy",
+        help=(
+            "legacy keeps the shop/other rings; per_hand adds separate blind "
+            "intervention and continue strata with coherent episode eviction"
+        ),
+    )
     parser.add_argument("--shop-replay-fraction", type=float, default=0.35)
+    parser.add_argument(
+        "--blind-intervention-replay-fraction",
+        type=float,
+        default=0.20,
+    )
+    parser.add_argument(
+        "--continue-replay-fraction",
+        type=float,
+        default=0.20,
+    )
     parser.add_argument("--hint-replay-capacity", type=int, default=50_000)
     parser.add_argument("--hint-epsilon", type=float, default=0.2)
     parser.add_argument("--hint-clear-weight", type=float, default=0.25)
@@ -4820,6 +5103,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--epsilon-start", type=float, default=0.30)
     parser.add_argument("--epsilon-end", type=float, default=0.05)
     parser.add_argument("--epsilon-decay-decisions", type=int, default=20_000)
+    parser.add_argument(
+        "--epsilon-clock",
+        choices=("all", "choice"),
+        default="all",
+        help=(
+            "epsilon decay clock: 'all' counts raw macro decisions; 'choice' "
+            "counts multi-choice decisions only"
+        ),
+    )
+    parser.add_argument(
+        "--blind-epsilon-start",
+        type=float,
+        default=None,
+        help="in-blind epsilon start override; requires --blind-epsilon-end",
+    )
+    parser.add_argument(
+        "--blind-epsilon-end",
+        type=float,
+        default=None,
+        help="in-blind epsilon end override; requires --blind-epsilon-start",
+    )
+    parser.add_argument(
+        "--pre-blind-epsilon-start",
+        type=float,
+        default=None,
+        help=(
+            "blind-selection epsilon start override; requires "
+            "--pre-blind-epsilon-end"
+        ),
+    )
+    parser.add_argument(
+        "--pre-blind-epsilon-end",
+        type=float,
+        default=None,
+        help=(
+            "blind-selection epsilon end override; requires "
+            "--pre-blind-epsilon-start"
+        ),
+    )
     parser.add_argument("--shop-explore", type=float, default=0.15)
     parser.add_argument("--blind-explore", type=float, default=0.10)
     parser.add_argument("--count-bonus", type=float, default=0.1)
@@ -4941,6 +5263,23 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--epsilon-start must be in [0, 1]")
     if not 0.0 <= args.epsilon_end <= 1.0:
         raise OnlineQError("--epsilon-end must be in [0, 1]")
+    for prefix in ("blind", "pre_blind"):
+        start = getattr(args, f"{prefix}_epsilon_start")
+        end = getattr(args, f"{prefix}_epsilon_end")
+        if (start is None) != (end is None):
+            raise OnlineQError(
+                f"--{prefix.replace('_', '-')}-epsilon-start and "
+                f"--{prefix.replace('_', '-')}-epsilon-end must be set "
+                "together"
+            )
+        for label, value in (("start", start), ("end", end)):
+            if value is not None and (
+                not math.isfinite(value) or not 0.0 <= value <= 1.0
+            ):
+                raise OnlineQError(
+                    f"--{prefix.replace('_', '-')}-epsilon-{label} "
+                    "must be in [0, 1]"
+                )
     if args.epsilon_decay_decisions < 1:
         raise OnlineQError("--epsilon-decay-decisions must be positive")
     for name in ("shop_explore", "blind_explore", "count_bonus"):
@@ -4962,8 +5301,30 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--win-replay-extra must be non-negative")
     if not math.isfinite(args.hint_loss_weight) or args.hint_loss_weight < 0.0:
         raise OnlineQError("--hint-loss-weight must be finite and non-negative")
-    if not 0.0 <= args.shop_replay_fraction <= 1.0:
-        raise OnlineQError("--shop-replay-fraction must be in [0, 1]")
+    for name in (
+        "shop_replay_fraction",
+        "blind_intervention_replay_fraction",
+        "continue_replay_fraction",
+    ):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0.0:
+            raise OnlineQError(
+                f"--{name.replace('_', '-')} must be finite and non-negative"
+            )
+    if (
+        args.shop_replay_fraction
+        + args.blind_intervention_replay_fraction
+        + args.continue_replay_fraction
+        > 1.0 + 1e-9
+    ):
+        raise OnlineQError("replay stratum fractions must sum to at most 1")
+    if (
+        args.replay_stratification == "per_hand"
+        and args.win_replay_extra > 0
+    ):
+        raise OnlineQError(
+            "--win-replay-extra is not supported with per_hand replay"
+        )
     if args.episode_timeout <= 0.0:
         raise OnlineQError("--episode-timeout must be positive")
     if args.fixture_dir is not None and not args.fixture_dir.is_dir():
@@ -5020,9 +5381,53 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError("--event-train-every must be non-negative")
 
 
-def _epsilon_at(args: argparse.Namespace, decisions: int) -> float:
-    frac = min(1.0, max(0.0, decisions / float(args.epsilon_decay_decisions)))
-    return args.epsilon_start + (args.epsilon_end - args.epsilon_start) * frac
+def _epsilon_fraction(
+    args: argparse.Namespace,
+    decisions: int,
+    choice_decisions: int,
+) -> float:
+    counter = (
+        choice_decisions
+        if args.epsilon_clock == "choice"
+        else decisions
+    )
+    return min(
+        1.0,
+        max(0.0, counter / float(args.epsilon_decay_decisions)),
+    )
+
+
+def _interpolate_epsilon(start: float, end: float, frac: float) -> float:
+    return start + (end - start) * frac
+
+
+def _epsilon_at(
+    args: argparse.Namespace,
+    decisions: int,
+    choice_decisions: int = 0,
+) -> float:
+    frac = _epsilon_fraction(args, decisions, choice_decisions)
+    return _interpolate_epsilon(
+        args.epsilon_start, args.epsilon_end, frac
+    )
+
+
+def _stage_epsilon_schedule(
+    args: argparse.Namespace,
+    decisions: int,
+    choice_decisions: int,
+) -> dict[str, float]:
+    frac = _epsilon_fraction(args, decisions, choice_decisions)
+    schedule: dict[str, float] = {}
+    for stage, prefix in (
+        ("blind", "blind"),
+        ("pre_blind", "pre_blind"),
+    ):
+        start = getattr(args, f"{prefix}_epsilon_start")
+        end = getattr(args, f"{prefix}_epsilon_end")
+        if start is not None and end is not None:
+            schedule[stage] = _interpolate_epsilon(start, end, frac)
+    return schedule
 
 
 def _resolve_fixtures(path: Path | None) -> list[Path]:
@@ -5093,6 +5498,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         if resume_path is not None and isinstance(loaded.get("extra"), Mapping)
         else {}
     )
+    stored_clock = resume_extra.get("epsilon_clock")
+    if stored_clock is not None and stored_clock != args.epsilon_clock:
+        raise OnlineQError(
+            "--epsilon-clock cannot change when resuming a checkpoint"
+        )
+    if (
+        resume_path is not None
+        and args.epsilon_clock == "choice"
+        and "choice_decisions" not in resume_extra
+    ):
+        raise OnlineQError(
+            "choice epsilon clock cannot resume a checkpoint without a "
+            "choice_decisions counter; use a fresh run"
+        )
 
     reward_config = RewardConfig(
         ante=args.ante_reward,
@@ -5290,9 +5709,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         gradient_clip=args.gradient_clip,
         q_win_target_mode=args.q_win_target,
     )
-    replay = QReplay(
-        args.replay_capacity, shop_fraction=args.shop_replay_fraction
-    )
+    replay: QReplay | StratifiedReplay
+    if args.replay_stratification == "per_hand":
+        replay = StratifiedReplay(
+            args.replay_capacity,
+            shop_fraction=args.shop_replay_fraction,
+            blind_intervention_fraction=(
+                args.blind_intervention_replay_fraction
+            ),
+            continue_fraction=args.continue_replay_fraction,
+        )
+    else:
+        replay = QReplay(
+            args.replay_capacity, shop_fraction=args.shop_replay_fraction
+        )
     win_td_episodes = EpisodeReplay(
         max_episodes=args.win_td_episode_capacity,
         max_transitions=(
@@ -5337,6 +5767,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     fixture_gains: list[int] = []
     episodes_run = 0
     decisions = 0
+    choice_decisions = 0
     training_steps = 0
     hint_steps = 0
     if resume_path is not None:
@@ -5380,6 +5811,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         fixture_gains = _restore_int_list(resume_extra, "fixture_gains")
         episodes_run = _restore_int(resume_extra, "episodes_run", 0)
         decisions = _restore_int(resume_extra, "decisions", 0)
+        choice_decisions = _restore_int(
+            resume_extra, "choice_decisions", 0
+        )
         training_steps = _restore_int(resume_extra, "training_steps", 0)
         hint_steps = _restore_int(resume_extra, "hint_steps", 0)
         restored_hint_counts = resume_extra.get("hint_counts")
@@ -5447,8 +5881,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "fixture_antes": fixture_antes,
                 "fixture_gains": fixture_gains,
                 "trunk_unfrozen": trunk_unfrozen,
-                "epsilon": _epsilon_at(args, decisions),
+                "epsilon": _epsilon_at(args, decisions, choice_decisions),
+                "epsilon_clock": args.epsilon_clock,
+                "choice_decisions": choice_decisions,
+                "stage_epsilons": _stage_epsilon_schedule(
+                    args, decisions, choice_decisions
+                ),
                 "replay_size": len(replay),
+                "replay_stratification": args.replay_stratification,
+                "replay_live": (
+                    replay.live_counts()
+                    if isinstance(replay, StratifiedReplay)
+                    else None
+                ),
                 "action_counts": counts.snapshot(),
                 "reward": reward_config.to_dict(),
                 "offline": offline_metrics,
@@ -5520,7 +5965,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "fresh": fresh,
             "fixture": fixture,
             "replay_size": len(replay),
-            "epsilon": _epsilon_at(args, decisions),
+            "replay_stratification": args.replay_stratification,
+            "replay_live": (
+                replay.live_counts()
+                if isinstance(replay, StratifiedReplay)
+                else None
+            ),
+            "epsilon": _epsilon_at(args, decisions, choice_decisions),
+            "epsilon_clock": args.epsilon_clock,
+            "choice_decisions": choice_decisions,
+            "stage_epsilons": _stage_epsilon_schedule(
+                args, decisions, choice_decisions
+            ),
             "wall_seconds": elapsed,
             "checkpoint": str(checkpoint_out),
             "best_checkpoint": str(best_path),
@@ -5715,7 +6171,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "episodes": args.episodes,
             "seed": args.seed,
             "episode_workers": args.episode_workers,
-            "epsilon": _epsilon_at(args, decisions),
+            "epsilon": _epsilon_at(args, decisions, choice_decisions),
+            "epsilon_clock": args.epsilon_clock,
+            "choice_decisions": choice_decisions,
+            "stage_epsilons": _stage_epsilon_schedule(
+                args, decisions, choice_decisions
+            ),
             "config": _jsonable(vars(args)),
             "reward": reward_config.to_dict(),
             "model_config": _jsonable(model.config.to_dict()),
@@ -5751,7 +6212,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     start_episode = episodes_run
     while start_episode < args.episodes:
         count = min(args.episode_workers, args.episodes - start_episode)
-        epsilon = _epsilon_at(args, decisions)
+        epsilon = _epsilon_at(args, decisions, choice_decisions)
+        stage_epsilons = _stage_epsilon_schedule(
+            args, decisions, choice_decisions
+        )
 
         def select_builder(seed: int | None, rng: random.Random) -> SelectAction:
             def on_select(payload: Mapping[str, Any]) -> None:
@@ -5774,6 +6238,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 shop_explore=args.shop_explore,
                 blind_explore=args.blind_explore,
                 count_bonus=args.count_bonus,
+                stage_epsilons=stage_epsilons,
                 skip_min_ante=args.skip_min_ante,
                 q_head=args.train_q_head,
                 on_select=on_select,
@@ -5869,7 +6334,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 continue
 
             transitions = episode.transitions
-            if args.q_win_target in ("win-td", "win-td-event"):
+            target_cached = args.q_win_target in (
+                "win-td",
+                "win-td-event",
+            )
+            if target_cached:
                 transitions = tuple(
                     replace(
                         transition,
@@ -5878,14 +6347,26 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     for position, transition in enumerate(transitions)
                 )
-                win_td_episodes.add(index, transitions)
+                evicted_episodes = win_td_episodes.add(index, transitions)
+                if isinstance(replay, StratifiedReplay):
+                    for episode_id in evicted_episodes:
+                        replay.remove_episode(episode_id)
+                    if win_td_episodes.episode(index) is None:
+                        # The episode was too large to reference; keep its raw
+                        # sequence out of the coherent sampleable replay.
+                        pass
+                    else:
+                        replay.add_many(transitions)
+                else:
+                    replay.add_many(transitions)
+            else:
+                replay.add_many(transitions)
             episode_q_win_metrics = q_win_episode_diagnostics(
                 model,
                 target_model,
                 transitions,
                 device=device,
             )
-            replay.add_many(transitions)
             hint_replay.add_many(episode.hint_samples)
             for sample in episode.hint_samples:
                 hint_counts[sample.hint_index] += 1
@@ -5924,6 +6405,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if start_ante is not None:
                     fixture_gains.append(max(0, final_ante - start_ante))
             episodes_run += 1
+            choice_decisions += sum(
+                1
+                for transition in transitions
+                if sum(1 for value in transition.action_mask if value) > 1
+            )
             if won and args.win_replay_extra > 0:
                 replay.add_many(transitions * args.win_replay_extra)
                 hint_replay.add_many(
@@ -6124,7 +6610,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "steps": int(result.get("steps", 0)),
                 "transitions": len(transitions),
                 "epsilon": epsilon,
+                "epsilon_clock": args.epsilon_clock,
+                "choice_decisions": choice_decisions,
+                "stage_epsilons": stage_epsilons,
                 "replay": len(replay),
+                "replay_live": (
+                    replay.live_counts()
+                    if isinstance(replay, StratifiedReplay)
+                    else None
+                ),
                 "training_steps": training_steps,
                 "win_replay_extra": args.win_replay_extra,
                 "reward_sum": reward_sum,

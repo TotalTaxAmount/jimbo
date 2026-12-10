@@ -572,6 +572,28 @@ The shaped reward is:
 
 Exploration is epsilon-greedy (`0.3 -> 0.05` over ~20k decisions) plus
 targeted shop sell/use and blind-skip sampling and a count-based bonus.
+Per-hand runs can use stage-specific schedules and a choice-based clock:
+
+```text
+--blind-epsilon-start 0.02 --blind-epsilon-end 0.005
+--pre-blind-epsilon-start 0.05 --pre-blind-epsilon-end 0.02
+--epsilon-clock choice
+```
+
+`blind` is in-blind exploration; `pre_blind` is blind selection. Both override
+endpoints must be supplied together. The `choice` clock advances only on
+successfully collected decisions with at least two effective legal positions;
+singletons still train but do not advance decay. The counter is saved in
+checkpoints; a legacy checkpoint without it cannot be resumed with
+`--epsilon-clock choice`.
+
+`--replay-stratification per_hand` replaces the legacy shop/other rings with
+four strata: `shop_pack` (uses `--shop-replay-fraction` for shop and pack_open),
+`blind_intervention`, `blind_continue`, and `other`. Defaults are 0.35/0.20/
+0.20/0.25 and the remaining fraction is `other`; fractions must not exceed 1.
+Episode eviction removes all affected sampled rows through a reverse index, and
+`--win-replay-extra` is rejected in this mode.
+
 Parallel collection uses four environment workers. The existing prepared
 corpus Q samples are used for offline Q-head pretraining; no new data corpus is
 needed. The existing deep-start fixtures can be mixed in with
