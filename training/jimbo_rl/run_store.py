@@ -314,6 +314,37 @@ def ensure_schema(path: str | Path) -> None:
         }
         if "hold" not in columns:
             conn.execute("ALTER TABLE item_events ADD COLUMN hold INTEGER")
+        flagged = conn.execute(
+            "SELECT value FROM meta WHERE key = 'blinds_backfill'"
+        ).fetchone()
+        if flagged is None:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO blinds(
+                    ts, episode, seed, ante, blind, cleared, p_clear,
+                    expected_cash, margin
+                )
+                SELECT e.ts, e.episode, e.seed,
+                       CAST(json_extract(d.json, '$.ante') AS INTEGER),
+                       json_extract(d.json, '$.next_blind'),
+                       CASE WHEN e.win = 1 THEN 1 ELSE 0 END,
+                       NULL, NULL, NULL
+                FROM episodes e
+                JOIN decisions d ON d.episode = e.episode
+                WHERE d.stage = 'pre_blind'
+                  AND e.end_reason IN ('win', 'lose')
+                  AND d.id = (
+                      SELECT MAX(d2.id) FROM decisions d2
+                      WHERE d2.episode = e.episode AND d2.stage = 'pre_blind'
+                  )
+                  AND json_extract(d.json, '$.next_blind') IS NOT NULL
+                  AND json_extract(d.json, '$.ante') IS NOT NULL
+                """
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) "
+                "VALUES('blinds_backfill', '1')"
+            )
         conn.execute(
             """
             INSERT INTO meta(key, value) VALUES('schema_version', ?)
@@ -777,6 +808,30 @@ class RunStore:
             """,
             [(key, episode, value) for key, value in values.items()],
         )
+        final_blind = event.get("final_blind")
+        final_blind_ante = _optional_int(event.get("final_blind_ante"))
+        final_blind_cleared = event.get("final_blind_cleared")
+        if (
+            isinstance(final_blind, str)
+            and final_blind_ante is not None
+            and isinstance(final_blind_cleared, bool)
+        ):
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO blinds(
+                    ts, episode, seed, ante, blind, cleared, p_clear,
+                    expected_cash, margin
+                ) VALUES(?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+                """,
+                (
+                    ts,
+                    episode,
+                    seed,
+                    final_blind_ante,
+                    final_blind,
+                    1 if final_blind_cleared else 0,
+                ),
+            )
         self._upsert_run_done(event, ts)
         if self.retention:
             cutoff = episode - self.retention
@@ -900,6 +955,39 @@ def connect_readonly(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _hourly_rate(count: int, seconds: float | None) -> float | None:
+    if count <= 0 or seconds is None or seconds <= 0:
+        return None
+    return float(count) * 3600.0 / float(seconds)
+
+
+def throughput_series(
+    conn: sqlite3.Connection,
+    *,
+    window: int = 20,
+    points: int = 500,
+) -> dict[str, Any]:
+    """Rolling episodes/hour over the run's episode order."""
+
+    window = max(2, int(window))
+    rows = conn.execute(
+        "SELECT episode, ts FROM episodes WHERE ts IS NOT NULL ORDER BY ts, episode"
+    ).fetchall()
+    if len(rows) < 2:
+        return {"points": [], "total": len(rows), "window": window}
+    step = max(1, math.ceil(len(rows) / max(1, int(points))))
+    output = []
+    for index, row in enumerate(rows):
+        if index % step and index != len(rows) - 1:
+            continue
+        first = max(0, index - window + 1)
+        span = float(row["ts"]) - float(rows[first]["ts"])
+        rate = _hourly_rate(index - first, span)
+        if rate is not None:
+            output.append([int(row["episode"]), rate])
+    return {"points": output, "total": len(rows), "window": window}
+
+
 def counts(conn: sqlite3.Connection) -> dict[str, Any]:
     row = conn.execute(
         """
@@ -907,11 +995,51 @@ def counts(conn: sqlite3.Connection) -> dict[str, Any]:
                COALESCE(SUM(win), 0) AS wins,
                AVG(final_ante) AS mean_final_ante,
                MAX(episode) AS last_episode,
+               MIN(ts) AS first_ts,
+               MAX(ts) AS last_ts,
                SUM(CASE WHEN training_steps > 0 THEN 1 ELSE 0 END) AS trained_episodes
         FROM episodes
         """
     ).fetchone()
     decisions = conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+    start_row = conn.execute("SELECT MIN(ts) FROM run_start").fetchone()
+    first_ts = row["first_ts"]
+    if start_row is not None and start_row[0] is not None:
+        first_ts = (
+            float(start_row[0])
+            if first_ts is None
+            else min(float(first_ts), float(start_row[0]))
+        )
+    last_ts = row["last_ts"]
+    run_seconds = (
+        max(0.0, float(last_ts) - float(first_ts))
+        if last_ts is not None and first_ts is not None
+        else None
+    )
+    overall = _hourly_rate(int(row["episodes"] or 0), run_seconds)
+    recent = conn.execute(
+        "SELECT ts FROM episodes WHERE ts IS NOT NULL ORDER BY ts DESC LIMIT 20"
+    ).fetchall()
+    recent_rate = None
+    if len(recent) >= 2:
+        recent_rate = _hourly_rate(
+            len(recent) - 1,
+            float(recent[0]["ts"]) - float(recent[-1]["ts"]),
+        )
+    rate_15m = None
+    if last_ts is not None:
+        window_start = float(last_ts) - 900.0
+        if first_ts is not None:
+            window_start = max(window_start, float(first_ts))
+        window_rows = conn.execute(
+            "SELECT ts FROM episodes WHERE ts IS NOT NULL AND ts >= ?",
+            (window_start,),
+        ).fetchall()
+        if len(window_rows) >= 2:
+            rate_15m = _hourly_rate(
+                len(window_rows),
+                float(last_ts) - float(window_rows[0]["ts"]),
+            )
     return {
         "episodes": int(row["episodes"] or 0),
         "wins": int(row["wins"] or 0),
@@ -919,6 +1047,12 @@ def counts(conn: sqlite3.Connection) -> dict[str, Any]:
         "last_episode": row["last_episode"],
         "trained_episodes": int(row["trained_episodes"] or 0),
         "decisions": int(decisions),
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+        "run_seconds": run_seconds,
+        "episodes_per_hour": overall,
+        "episodes_per_hour_20": recent_rate,
+        "episodes_per_hour_15m": rate_15m,
     }
 
 
@@ -1111,6 +1245,93 @@ def blind_summary(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         """
     ).fetchall()
     return [dict(row) for row in rows]
+
+
+def blind_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT ante, blind, COUNT(*) AS attempts,
+               COALESCE(SUM(cleared), 0) AS clears,
+               AVG(CASE WHEN cleared = 1 THEN p_clear END) AS p_clear,
+               AVG(CASE WHEN cleared = 1 THEN margin END) AS margin
+        FROM blinds
+        GROUP BY ante, blind
+        ORDER BY ante, blind
+        """
+    ).fetchall()
+    grid = []
+    by_ante: dict[int, dict[str, Any]] = {}
+    by_type: dict[str, dict[str, Any]] = {}
+    total_attempts = 0
+    total_clears = 0
+    total_deaths = 0
+    for row in rows:
+        ante = _optional_int(row["ante"])
+        blind = row["blind"] if isinstance(row["blind"], str) else "unknown"
+        attempts = int(row["attempts"] or 0)
+        clears = int(row["clears"] or 0)
+        deaths = max(0, attempts - clears)
+        item = {
+            "ante": ante,
+            "blind": blind,
+            "attempts": attempts,
+            "clears": clears,
+            "deaths": deaths,
+            "clear_rate": _rate(clears, attempts),
+            "p_clear": row["p_clear"],
+            "margin": row["margin"],
+        }
+        grid.append(item)
+        if ante is not None:
+            bucket = by_ante.setdefault(
+                ante, {"ante": ante, "attempts": 0, "clears": 0, "deaths": 0}
+            )
+            bucket["attempts"] += attempts
+            bucket["clears"] += clears
+            bucket["deaths"] += deaths
+        bucket = by_type.setdefault(
+            blind, {"blind": blind, "attempts": 0, "clears": 0, "deaths": 0}
+        )
+        bucket["attempts"] += attempts
+        bucket["clears"] += clears
+        bucket["deaths"] += deaths
+        total_attempts += attempts
+        total_clears += clears
+        total_deaths += deaths
+    for bucket in [*by_ante.values(), *by_type.values()]:
+        bucket["clear_rate"] = _rate(bucket["clears"], bucket["attempts"])
+    deaths = sorted(
+        [item for item in grid if item["deaths"] > 0],
+        key=lambda item: (-item["deaths"], item["clear_rate"] or 1.0),
+    )
+    clears = sorted(
+        [item for item in grid if item["clears"] > 0],
+        key=lambda item: (-item["clears"], -(item["clear_rate"] or 0.0)),
+    )
+    for item in deaths:
+        item["death_share"] = (
+            item["deaths"] / total_deaths if total_deaths else None
+        )
+    return {
+        "attempts": total_attempts,
+        "clears": total_clears,
+        "deaths": total_deaths,
+        "clear_rate": _rate(total_clears, total_attempts),
+        "grid": grid,
+        "by_ante": sorted(by_ante.values(), key=lambda item: item["ante"]),
+        "by_type": sorted(by_type.values(), key=lambda item: item["blind"]),
+        "death_leaders": deaths,
+        "clear_leaders": clears,
+        "most_common_death": deaths[0] if deaths else None,
+        "most_cleared": clears[0] if clears else None,
+        "has_losses": any(item["deaths"] > 0 for item in grid),
+        "avg_p_clear": conn.execute(
+            "SELECT AVG(p_clear) FROM blinds WHERE cleared = 1"
+        ).fetchone()[0],
+        "avg_margin": conn.execute(
+            "SELECT AVG(margin) FROM blinds WHERE cleared = 1"
+        ).fetchone()[0],
+    }
 
 
 def _rate(numerator: float | None, denominator: float | None) -> float | None:

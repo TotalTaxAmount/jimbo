@@ -763,6 +763,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
             )
             return
+        if parsed.path == "/api/blinds":
+            self._send_json(
+                build_blind_stats(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                )
+            )
+            return
+        if parsed.path == "/api/throughput":
+            query = parse_qs(parsed.query)
+            self._send_json(
+                build_throughput(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    window=_query_int(query, "window", 20) or 20,
+                    points=_query_limit(query, "points", 500, 5000),
+                )
+            )
+            return
         if parsed.path == "/api/synergy":
             query = parse_qs(parsed.query)
             source_kind = (query.get("source_kind") or [""])[0]
@@ -1240,6 +1259,44 @@ def build_synergy(
         conn.close()
 
 
+def build_blind_stats(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {"attempts": 0, "clears": 0, "deaths": 0, "grid": []}
+    conn = run_db.connect_readonly(target)
+    try:
+        return run_db.blind_stats(conn)
+    finally:
+        conn.close()
+
+
+def build_throughput(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    window: int = 20,
+    points: int = 500,
+) -> dict[str, Any]:
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {"points": [], "total": 0, "window": window}
+    conn = run_db.connect_readonly(target)
+    try:
+        return run_db.throughput_series(
+            conn,
+            window=max(2, int(window)),
+            points=max(1, min(5000, int(points))),
+        )
+    finally:
+        conn.close()
+
+
 def ensure_db(
     run_dir: str | Path,
     *,
@@ -1672,6 +1729,7 @@ tr.selected td { background: var(--accent-soft); }
   <button type="button" data-tab="general" class="active">General</button>
   <button type="button" data-tab="items">Items</button>
   <button type="button" data-tab="synergy">Synergy</button>
+  <button type="button" data-tab="blinds">Blinds</button>
 </nav>
 <main>
   <div id="panel-general" class="panel">
@@ -1696,6 +1754,11 @@ tr.selected td { background: var(--accent-soft); }
     </article>
   </section>
 
+  <section class="card wide">
+    <div class="card-head"><h2>Throughput</h2><span class="muted">rolling 20 episodes</span></div>
+    <div id="chart-throughput" class="chart"></div>
+  </section>
+
   <section class="grid">
     <article class="card">
       <div class="card-head"><h2>Action mix</h2><span class="muted">cumulative · stage / kind</span></div>
@@ -1706,8 +1769,8 @@ tr.selected td { background: var(--accent-soft); }
       <div id="chart-histogram" class="chart"></div>
     </article>
     <article class="card">
-      <div class="card-head" title="Failed blinds end the run before the next macro decision, so only cleared blinds are reported here.">
-        <h2>Blind clear rate</h2><span class="muted">cleared blinds only</span>
+      <div class="card-head">
+        <h2>Blind clear rate</h2><span class="muted">recorded blinds</span>
       </div>
       <div id="blind-table" class="table-wrap"></div>
     </article>
@@ -1894,6 +1957,30 @@ tr.selected td { background: var(--accent-soft); }
       </article>
     </section>
   </div>
+
+  <div id="panel-blinds" class="panel" hidden>
+    <section id="blinds-kpis" class="kpis"></section>
+
+    <section class="card">
+      <div class="card-head"><h2>Ante × blind</h2><span id="blinds-note" class="muted"></span></div>
+      <div id="blinds-grid" class="table-wrap"></div>
+    </section>
+
+    <section class="grid">
+      <article class="card">
+        <div class="card-head"><h2>Death leaders</h2><span class="muted">lost blinds</span></div>
+        <div id="blinds-death-leaders" class="table-wrap"></div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Clear leaders</h2><span class="muted">most clears</span></div>
+        <div id="blinds-clear-leaders" class="table-wrap"></div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Deaths by blind</h2><span class="muted">top ante/blind</span></div>
+        <div id="chart-blinds"></div>
+      </article>
+    </section>
+  </div>
 </main>
 <footer class="footer">
   Reads <code>telemetry.sqlite3</code> (imported from <code>metrics.jsonl</code>
@@ -1961,7 +2048,9 @@ const ui = {
   synergySort: "episode_lift",
   synergyMin: 2,
   synergyData: null,
-  relatedPicks: []
+  relatedPicks: [],
+  blindsData: null,
+  blindsLoaded: false
 };
 const EPISODE_LIMIT = 100;
 const CHART_SPECS = [
@@ -2386,8 +2475,17 @@ function renderKpis(data) {
   const epsilon = num(latest.epsilon) !== null ? latest.epsilon : summary.epsilon;
   const replay = num(latest.replay) !== null ? latest.replay : summary.replay_size;
   const steps = num(latest.training_steps) !== null ? latest.training_steps : summary.training_steps;
+  const throughput = num(totals.episodes_per_hour_20) !== null
+    ? totals.episodes_per_hour_20
+    : totals.episodes_per_hour;
   host.append(
     kpi("Episodes", fmtInt(episodes), "failures " + fmtInt(summary.failures)),
+    kpi(
+      "Episodes / hour",
+      fmt(throughput, 1),
+      "overall " + fmt(totals.episodes_per_hour, 1)
+        + " · 15m " + fmt(totals.episodes_per_hour_15m, 1)
+    ),
     kpi("Wins", fmtInt(wins), "win rate " + pct(winRate)),
     kpi("Mean final ante", fmt(totals.mean_final_ante), "cumulative"),
     kpi("Fresh win rate", pct(freshRate), fmtInt(fresh.wins) + " / " + fmtInt(fresh.episodes)),
@@ -2474,6 +2572,10 @@ function renderCharts(data) {
   renderLineChart(byId("chart-epsilon"), [
     {label: "epsilon", color: PALETTE[0], points: pointsOf("epsilon")}
   ], {yMin: 0, yMax: 1, height: 170, label: "epsilon"});
+
+  renderLineChart(byId("chart-throughput"), [
+    {label: "episodes / hour", color: PALETTE[0], points: pointsOf("throughput")}
+  ], {yMin: 0, height: 170, label: "episodes per hour", digits: 1});
 
   const latest = ui.latestRow || {};
   const counts = latest.action_counts && typeof latest.action_counts === "object"
@@ -3613,6 +3715,151 @@ async function loadRelatedPicks(kind, key) {
   renderItemDetail();
 }
 
+/* --- blinds tab ---------------------------------------------------------- */
+async function loadBlinds() {
+  try {
+    const response = await fetch("/api/blinds", {cache: "no-store"});
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    ui.blindsData = await response.json();
+    ui.blindsLoaded = true;
+  } catch (error) {
+    ui.blindsData = null;
+  }
+  renderBlinds();
+}
+function blindCell(item) {
+  if (!item || !item.attempts) return el("td", "num muted", "–");
+  const cell = el("td", "num");
+  cell.append(document.createTextNode(item.clears + "/" + item.attempts + " · " + pct(item.clear_rate, 0)));
+  if (item.deaths > 0) {
+    cell.title = item.deaths + " death" + (item.deaths === 1 ? "" : "s");
+    cell.append(el("span", "muted", " · " + item.deaths + "d"));
+  }
+  return cell;
+}
+function renderBlindsKpis() {
+  const host = byId("blinds-kpis");
+  host.replaceChildren();
+  const data = ui.blindsData || {};
+  const death = data.most_common_death || {};
+  const cleared = data.most_cleared || {};
+  host.append(
+    kpi("Blinds played", fmtInt(data.attempts), "recorded outcomes"),
+    kpi("Clear rate", pct(data.clear_rate, 1), fmtInt(data.clears) + " clears"),
+    kpi("Deaths", fmtInt(data.deaths), data.has_losses ? "lost blinds" : "losses not recorded"),
+    kpi(
+      "Most common death",
+      death.blind ? "A" + death.ante + " · " + death.blind : "–",
+      death.deaths ? fmtInt(death.deaths) + " deaths" : "no losses yet"
+    ),
+    kpi(
+      "Most cleared",
+      cleared.blind ? "A" + cleared.ante + " · " + cleared.blind : "–",
+      cleared.clears ? fmtInt(cleared.clears) + " clears" : "no clears yet"
+    ),
+    kpi("Avg p_clear", pct(data.avg_p_clear, 1), "on clears with feedback")
+  );
+}
+function renderBlindsGrid() {
+  const host = byId("blinds-grid");
+  const data = ui.blindsData || {};
+  byId("blinds-note").textContent = data.has_losses
+    ? "Final-blind wins and losses included."
+    : "Lost-blinds are not recorded for this run yet; showing clears only.";
+  const grid = data.grid || [];
+  if (!grid.length) {
+    host.replaceChildren(el("div", "empty", "No blind outcomes recorded yet."));
+    return;
+  }
+  const byAnte = new Map();
+  grid.forEach((item) => {
+    const ante = item.ante === null || item.ante === undefined ? "?" : item.ante;
+    if (!byAnte.has(ante)) byAnte.set(ante, {});
+    byAnte.get(ante)[item.blind] = item;
+  });
+  const table = el("table");
+  const thead = el("thead");
+  const head = el("tr");
+  ["ante", "small", "big", "boss"].forEach((label, index) =>
+    head.append(el("th", index ? "num" : null, label))
+  );
+  thead.append(head);
+  const tbody = el("tbody");
+  [...byAnte.entries()]
+    .sort((left, right) => Number(left[0]) - Number(right[0]))
+    .forEach(([ante, cells]) => {
+      const row = el("tr");
+      row.append(el("td", "num", ante));
+      ["small", "big", "boss"].forEach((blind) => row.append(blindCell(cells[blind])));
+      tbody.append(row);
+    });
+  table.append(thead, tbody);
+  host.replaceChildren(table);
+}
+function renderBlindsLeaders(hostId, rows, mode) {
+  const host = byId(hostId);
+  const items = (rows || []).slice(0, 12);
+  if (!items.length) {
+    host.replaceChildren(el("div", "empty", mode === "death" ? "No recorded losses yet." : "No clears yet."));
+    return;
+  }
+  const table = el("table");
+  const thead = el("thead");
+  const head = el("tr");
+  const labels = ["ante", "blind", mode === "death" ? "deaths" : "clears", "attempts", "rate"];
+  if (mode === "death") labels.push("share");
+  labels.forEach((label, index) =>
+    head.append(el("th", index > 1 ? "num" : null, label))
+  );
+  thead.append(head);
+  const tbody = el("tbody");
+  items.forEach((item) => {
+    const row = el("tr");
+    row.append(el("td", "num", item.ante === null ? "?" : item.ante));
+    row.append(el("td", null, item.blind || "?"));
+    row.append(el("td", "num", fmtInt(mode === "death" ? item.deaths : item.clears)));
+    row.append(el("td", "num", fmtInt(item.attempts)));
+    row.append(el("td", "num", pct(item.clear_rate, 0)));
+    if (mode === "death") {
+      row.append(el("td", "num", item.death_share === null || item.death_share === undefined ? "–" : pct(item.death_share, 0)));
+    }
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  host.replaceChildren(table);
+}
+function renderBlindsChart() {
+  const host = byId("chart-blinds");
+  host.replaceChildren();
+  const data = ui.blindsData || {};
+  const deaths = (data.death_leaders || []).slice(0, 12);
+  if (!deaths.length) {
+    host.append(el("div", "empty", "No recorded losses yet."));
+    return;
+  }
+  const max = Math.max(1, ...deaths.map((item) => item.deaths));
+  const list = el("div", "item-bars");
+  deaths.forEach((item) => {
+    const line = el("div", "item-bar-row");
+    const label = el("span", "item-bar-label", "A" + item.ante + " " + item.blind);
+    const track = el("div", "item-bar-track");
+    const fill = el("span", "bought");
+    fill.style.background = "var(--red)";
+    fill.style.width = (item.deaths / max) * 100 + "%";
+    track.append(fill);
+    line.append(label, track, el("span", "item-bar-values", fmtInt(item.deaths) + " deaths"));
+    list.append(line);
+  });
+  host.append(list);
+}
+function renderBlinds() {
+  renderBlindsKpis();
+  renderBlindsGrid();
+  renderBlindsLeaders("blinds-death-leaders", (ui.blindsData || {}).death_leaders, "death");
+  renderBlindsLeaders("blinds-clear-leaders", (ui.blindsData || {}).clear_leaders, "clear");
+  renderBlindsChart();
+}
+
 function applyTab() {
   document.querySelectorAll("#tabs button").forEach((button) => {
     button.classList.toggle("active", button.dataset.tab === ui.tab);
@@ -3620,9 +3867,13 @@ function applyTab() {
   byId("panel-general").hidden = ui.tab !== "general";
   byId("panel-items").hidden = ui.tab !== "items";
   byId("panel-synergy").hidden = ui.tab !== "synergy";
+  byId("panel-blinds").hidden = ui.tab !== "blinds";
 }
 function showTab(name, options) {
-  ui.tab = name === "items" || name === "synergy" ? name : "general";
+  ui.tab =
+    name === "items" || name === "synergy" || name === "blinds"
+      ? name
+      : "general";
   applyTab();
   if (!options || options.hash !== false) setHash({tab: ui.tab});
   if (ui.tab === "items") {
@@ -3634,6 +3885,8 @@ function showTab(name, options) {
     } else {
       loadSynergy();
     }
+  } else if (ui.tab === "blinds") {
+    loadBlinds();
   } else {
     resizeCharts();
   }
@@ -3663,6 +3916,8 @@ function render() {
     if (ui.itemsLoaded) renderItemCharts();
   } else if (ui.tab === "synergy" && ui.synergyData) {
     renderSynergy();
+  } else if (ui.tab === "blinds" && ui.blindsLoaded) {
+    renderBlinds();
   }
 }
 
@@ -3697,13 +3952,24 @@ async function loadSeries() {
   ui.metrics.forEach((key) => {
     specs.push({tag: "metric:" + key, key, rolling: 1});
   });
-  const results = await Promise.all(specs.map(async (spec) => {
-    try {
-      return [spec.tag, await fetchSeries(spec)];
-    } catch (error) {
-      return [spec.tag, {key: spec.key, rolling: spec.rolling, points: [], total: 0, bucket: 1}];
-    }
-  }));
+  const throughput = fetch("/api/throughput?window=20&points=500", {
+    cache: "no-store"
+  })
+    .then((response) => (response.ok ? response.json() : null))
+    .catch(() => null);
+  const results = await Promise.all([
+    ...specs.map(async (spec) => {
+      try {
+        return [spec.tag, await fetchSeries(spec)];
+      } catch (error) {
+        return [spec.tag, {key: spec.key, rolling: spec.rolling, points: [], total: 0, bucket: 1}];
+      }
+    }),
+    throughput.then((payload) => [
+      "throughput",
+      payload || {points: [], total: 0, window: 20}
+    ])
+  ]);
   const next = Object.assign({}, ui.series);
   results.forEach(([tag, payload]) => { next[tag] = payload; });
   ui.series = next;
@@ -3770,6 +4036,9 @@ async function loadBootstrap() {
   } else if (ui.tab === "synergy") {
     applyTab();
     loadSynergySources().then(loadSynergy);
+  } else if (ui.tab === "blinds") {
+    applyTab();
+    loadBlinds();
   }
 }
 async function loadUpdate() {
@@ -3803,6 +4072,8 @@ async function loadUpdate() {
       loadItems();
     } else if (ui.tab === "synergy") {
       loadSynergy();
+    } else if (ui.tab === "blinds") {
+      loadBlinds();
     }
   }
   ui.decisions = mergeRows(ui.decisions, data.decisions || [], 200);
@@ -3933,7 +4204,10 @@ window.addEventListener("resize", () => {
 window.addEventListener("mouseup", () => { ui.dragging = false; });
 
 const initialTab = hashState().get("tab");
-ui.tab = initialTab === "items" || initialTab === "synergy" ? initialTab : "general";
+ui.tab =
+  initialTab === "items" || initialTab === "synergy" || initialTab === "blinds"
+    ? initialTab
+    : "general";
 applyTab();
 
 schedule();

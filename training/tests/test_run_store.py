@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.run_store import (  # noqa: E402
     RunStore,
+    blind_stats,
     ensure_schema,
     blind_summary,
     catalog,
@@ -31,6 +32,7 @@ from jimbo_rl.run_store import (  # noqa: E402
     runs,
     series,
     synergy,
+    throughput_series,
 )
 
 
@@ -266,6 +268,32 @@ def item_decision(
     }
 
 
+class ThroughputTest(unittest.TestCase):
+    def test_overall_recent_and_rolling_rates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.sqlite3"
+            store = RunStore(path, retention=100, batch_seconds=0.01)
+            store.emit({"event": "run_start", "ts": 0.0, "seed": 7})
+            for episode in range(10):
+                store.emit(dict(episode_event(episode), ts=episode * 60.0))
+            store.flush()
+            store.close()
+            conn = connect_readonly(path)
+            try:
+                summary = counts(conn)
+                self.assertEqual(summary["episodes"], 10)
+                self.assertAlmostEqual(summary["run_seconds"], 540.0)
+                self.assertAlmostEqual(summary["episodes_per_hour"], 10 / 540 * 3600)
+                self.assertAlmostEqual(summary["episodes_per_hour_20"], 9 / 540 * 3600)
+                self.assertAlmostEqual(summary["episodes_per_hour_15m"], 10 / 540 * 3600)
+                series = throughput_series(conn, window=20, points=500)
+                self.assertEqual(len(series["points"]), 9)
+                self.assertAlmostEqual(series["points"][-1][1], 60.0)
+                self.assertEqual(series["points"][-1][0], 9)
+            finally:
+                conn.close()
+
+
 class ItemStoreTest(unittest.TestCase):
     def test_offers_actions_and_ownership_are_queryable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -456,6 +484,99 @@ class SynergyTest(unittest.TestCase):
                     photograph_row["baseline_offer_rate"], 2 / 3
                 )
                 self.assertAlmostEqual(photograph_row["offer_lift"], 1.5)
+            finally:
+                conn.close()
+
+
+class BlindStatsTest(unittest.TestCase):
+    def test_final_blind_and_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.sqlite3"
+            store = RunStore(path, retention=100, batch_seconds=0.01)
+            final = dict(episode_event(0, win=False))
+            final.update(
+                {
+                    "final_blind_ante": 2,
+                    "final_blind": "boss",
+                    "final_blind_cleared": False,
+                }
+            )
+            store.emit(final)
+            store.emit(
+                {
+                    "event": "decision",
+                    "ts": 21.0,
+                    "episode": 1,
+                    "seed": 7,
+                    "stage": "pre_blind",
+                    "ante": 3,
+                    "next_blind": "boss",
+                }
+            )
+            store.emit(dict(episode_event(1, win=True), final_ante=3))
+            store.flush()
+            store.close()
+
+            ensure_schema(path)
+            conn = connect_readonly(path)
+            try:
+                rows = conn.execute(
+                    "SELECT episode, ante, blind, cleared FROM blinds ORDER BY episode"
+                ).fetchall()
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(tuple(rows[0]), (0, 2, "boss", 0))
+                self.assertEqual(tuple(rows[1]), (1, 3, "boss", 1))
+                stats = blind_stats(conn)
+                self.assertEqual(stats["attempts"], 2)
+                self.assertEqual(stats["clears"], 1)
+                self.assertEqual(stats["deaths"], 1)
+                self.assertEqual(stats["clear_rate"], 0.5)
+                self.assertEqual(stats["most_common_death"]["blind"], "boss")
+                self.assertTrue(stats["has_losses"])
+                self.assertEqual(len(stats["by_ante"]), 2)
+                self.assertEqual(len(stats["by_type"]), 1)
+                self.assertEqual(stats["grid"][0]["attempts"], 1)
+            finally:
+                conn.close()
+
+    def test_blind_aggregation_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.sqlite3"
+            store = RunStore(path, retention=100, batch_seconds=0.01)
+            for episode, ante, blind, cleared in (
+                (0, 1, "small", True),
+                (1, 1, "small", False),
+                (2, 1, "big", True),
+                (3, 2, "boss", False),
+                (4, 2, "boss", False),
+            ):
+                event = dict(episode_event(episode, win=cleared))
+                event.update(
+                    {
+                        "final_blind_ante": ante,
+                        "final_blind": blind,
+                        "final_blind_cleared": cleared,
+                    }
+                )
+                store.emit(event)
+            store.flush()
+            store.close()
+            conn = connect_readonly(path)
+            try:
+                stats = blind_stats(conn)
+                self.assertEqual(stats["attempts"], 5)
+                self.assertEqual(stats["clears"], 2)
+                self.assertEqual(stats["deaths"], 3)
+                self.assertEqual(stats["clear_rate"], 2 / 5)
+                self.assertEqual(stats["most_common_death"]["blind"], "boss")
+                self.assertEqual(stats["most_common_death"]["deaths"], 2)
+                grid = {
+                    (item["ante"], item["blind"]): item
+                    for item in stats["grid"]
+                }
+                self.assertEqual(grid[(1, "small")]["attempts"], 2)
+                self.assertEqual(grid[(1, "small")]["clears"], 1)
+                self.assertEqual(grid[(2, "boss")]["deaths"], 2)
             finally:
                 conn.close()
 

@@ -394,6 +394,9 @@ class CollectedEpisode:
     joker_buys: int = 0
     joker_sells: int = 0
     same_shop_joker_roundtrips: int = 0
+    final_blind_ante: int | None = None
+    final_blind: str | None = None
+    final_blind_cleared: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -801,6 +804,7 @@ def collect_episode(
     joker_buys = 0
     joker_sells = 0
     same_shop_joker_roundtrips = 0
+    last_pre_blind: tuple[int, str] | None = None
     reward_state = _EpisodeReward(reward_config)
 
     def record(transition: Transition) -> None:
@@ -834,7 +838,7 @@ def collect_episode(
         nonlocal action_refs_total, action_refs_unresolved
         nonlocal secondary_refs_total, secondary_refs_unresolved
         nonlocal shop_active, joker_buys, joker_sells
-        nonlocal same_shop_joker_roundtrips
+        nonlocal same_shop_joker_roundtrips, last_pre_blind
 
         legal = _legal_actions(decision)
         positions = effective_legal_positions(
@@ -856,6 +860,10 @@ def collect_episode(
                     "emits observation schema 4 with deck_cards"
                 )
         metrics = _step_metrics(observation)
+        if metrics.stage == "pre_blind":
+            next_blind = observation.get("next_blind")
+            if isinstance(next_blind, str) and next_blind:
+                last_pre_blind = (metrics.ante, next_blind)
         tokens = tokenize_observation(observation, vocab)
         encoded_actions = tuple(
             encode_action_with_refs(entry, observation, vocab)
@@ -1110,6 +1118,13 @@ def collect_episode(
         and previous.money is not None
         and following.money is not None
     )
+    end_reason = result.get("end_reason")
+    final_blind_ante: int | None = None
+    final_blind: str | None = None
+    final_blind_cleared: bool | None = None
+    if last_pre_blind is not None and end_reason in ("win", "lose"):
+        final_blind_ante, final_blind = last_pre_blind
+        final_blind_cleared = end_reason == "win"
     return CollectedEpisode(
         result=result,
         transitions=completed,
@@ -1126,6 +1141,9 @@ def collect_episode(
         joker_buys=joker_buys,
         joker_sells=joker_sells,
         same_shop_joker_roundtrips=same_shop_joker_roundtrips,
+        final_blind_ante=final_blind_ante,
+        final_blind=final_blind,
+        final_blind_cleared=final_blind_cleared,
     )
 
 
@@ -6602,6 +6620,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "final_ante": final_ante,
                 "fixture": str(episode.fixture) if episode.fixture is not None else None,
                 "start_ante": start_ante,
+                "final_blind_ante": episode.final_blind_ante,
+                "final_blind": episode.final_blind,
+                "final_blind_cleared": episode.final_blind_cleared,
                 "ante_gain": (
                     max(0, final_ante - start_ante)
                     if start_ante is not None

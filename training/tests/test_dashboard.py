@@ -13,6 +13,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from jimbo_rl.run_store import RunStore  # noqa: E402
+
 from jimbo_rl.dashboard import (  # noqa: E402
     blind_results,
     build_runs,
@@ -661,6 +663,57 @@ class SynergyApiTest(unittest.TestCase):
                 self.assertEqual(target["episode_lift"], 2.0)
                 self.assertEqual(target["offers_after"], 1)
                 self.assertEqual(target["bought_after"], 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+
+class BlindsApiTest(unittest.TestCase):
+    def test_blinds_and_throughput_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunStore(root / "telemetry.sqlite3", batch_seconds=0.01)
+            store.emit({"event": "run_start", "ts": 0.0, "seed": 7})
+            for episode in range(5):
+                store.emit(
+                    {
+                        "event": "episode",
+                        "ts": episode * 60.0,
+                        "episode": episode,
+                        "seed": 7,
+                        "win": episode == 0,
+                        "final_ante": 2,
+                        "end_reason": "win" if episode == 0 else "lose",
+                        "final_blind_ante": 1 + episode % 2,
+                        "final_blind": ("small", "big", "boss")[episode % 3],
+                        "final_blind_cleared": episode == 0,
+                    }
+                )
+            store.flush()
+            store.close()
+            server = create_server(root, host="127.0.0.1", port=0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                blinds = fetch_json(port, "/api/blinds")
+                self.assertEqual(blinds["attempts"], 5)
+                self.assertEqual(blinds["clears"], 1)
+                self.assertEqual(blinds["deaths"], 4)
+                self.assertTrue(blinds["has_losses"])
+                self.assertTrue(blinds["death_leaders"])
+                throughput = fetch_json(
+                    port, "/api/throughput?window=3&points=100"
+                )
+                self.assertGreaterEqual(len(throughput["points"]), 1)
+                self.assertEqual(throughput["points"][-1][0], 4)
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/", timeout=5
+                ) as response:
+                    html = response.read().decode("utf-8")
+                self.assertIn("panel-blinds", html)
+                self.assertIn("Throughput", html)
             finally:
                 server.shutdown()
                 server.server_close()
