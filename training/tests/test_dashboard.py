@@ -18,6 +18,7 @@ from jimbo_rl.run_store import RunStore  # noqa: E402
 from jimbo_rl.dashboard import (  # noqa: E402
     blind_results,
     build_runs,
+    build_shop,
     build_state,
     create_server,
     metric_catalog,
@@ -669,6 +670,137 @@ class SynergyApiTest(unittest.TestCase):
                 thread.join(timeout=5)
 
 
+class ShopPageTest(unittest.TestCase):
+    def test_same_shop_purchase_sale_and_q_margin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunStore(root / "telemetry.sqlite3", batch_seconds=0.01)
+            joker = {
+                "action": "buy",
+                "source": "buy_joker",
+                "kind": "joker",
+                "slot": 0,
+                "key": "j_joker",
+                "name": "Joker",
+                "price": 5.0,
+                "hidden": False,
+            }
+            sale = {
+                "action": "sell",
+                "source": "sell_joker",
+                "kind": "joker",
+                "slot": 0,
+                "key": "j_joker",
+                "name": "Joker",
+                "price": 2.0,
+                "hidden": False,
+            }
+            store.emit(
+                {
+                    "event": "decision",
+                    "ts": 1.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "stage": "shop",
+                    "ante": 1,
+                    "chosen": 0,
+                    "chosen_key": "buy_joker:0",
+                    "greedy_index": 0,
+                    "q_head": "win",
+                    "q_values": [0.4, -0.4],
+                    "q_values_effective": [0.4, -0.4],
+                    "legal_actions": ["buy_joker:0", "leave_shop"],
+                    "owned_jokers": [],
+                    "owned_consumables": [],
+                    "chosen_item": joker,
+                }
+            )
+            store.emit(
+                {
+                    "event": "decision",
+                    "ts": 2.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "stage": "shop",
+                    "ante": 1,
+                    "chosen": 0,
+                    "chosen_key": "sell_joker:0",
+                    "greedy_index": 0,
+                    "q_head": "win",
+                    "q_values": [0.5, -0.5],
+                    "q_values_effective": [0.5, -0.5],
+                    "legal_actions": ["sell_joker:0", "leave_shop"],
+                    "owned_jokers": [
+                        {
+                            "slot": 0,
+                            "kind": "joker",
+                            "key": "j_joker",
+                            "name": "Joker",
+                            "hidden": False,
+                            "price": 2.0,
+                        }
+                    ],
+                    "owned_consumables": [],
+                    "chosen_item": sale,
+                }
+            )
+            store.emit(
+                {
+                    "event": "decision",
+                    "ts": 3.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "stage": "shop",
+                    "ante": 1,
+                    "chosen": 0,
+                    "chosen_key": "leave_shop",
+                    "greedy_index": 0,
+                    "q_head": "win",
+                    "q_values": [0.1],
+                    "q_values_effective": [0.1],
+                    "legal_actions": ["leave_shop"],
+                    "owned_jokers": [],
+                    "owned_consumables": [],
+                }
+            )
+            store.emit(
+                {
+                    "event": "episode",
+                    "ts": 4.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "win": False,
+                    "final_ante": 1,
+                    "end_reason": "lose",
+                }
+            )
+            store.flush()
+            store.close()
+            shop = build_shop(
+                root,
+                db_path=root / "telemetry.sqlite3",
+                window_episodes=100,
+            )
+            self.assertTrue(shop["available"])
+            self.assertEqual(shop["totals"]["visits"], 1)
+            self.assertEqual(shop["totals"]["buy_then_sell"], 1)
+            items = {
+                (item["kind"], item["key"]): item for item in shop["items"]
+            }
+            joker_item = items[("joker", "j_joker")]
+            self.assertEqual(joker_item["bought"], 1)
+            self.assertEqual(joker_item["sold"], 1)
+            self.assertEqual(joker_item["same_shop_sales"], 1)
+            self.assertEqual(joker_item["known_net"], -3.0)
+            occupancy = shop["occupancy"]["joker"]
+            self.assertEqual(len(occupancy), 1)
+            self.assertEqual(occupancy[0]["count"], 1)
+            self.assertEqual(occupancy[0]["selected"], 1)
+            self.assertEqual(occupancy[0]["greedy"], 1)
+            self.assertGreater(occupancy[0]["chosen_margin_median"], 0.2)
+            self.assertEqual(shop["q_bins"]["joker"][-1]["greedy"], 1)
+
+
 class BlindsApiTest(unittest.TestCase):
     def test_blinds_and_throughput_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -763,6 +895,7 @@ class HttpServerTest(unittest.TestCase):
                 self.assertIn("Jimbo RL dashboard", html)
                 self.assertIn("Selected run", html)
                 self.assertIn("Runs", html)
+                self.assertIn("panel-shop", html)
                 self.assertIn("panel-items", html)
                 self.assertIn("panel-synergy", html)
                 self.assertIn("Synergy", html)

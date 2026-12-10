@@ -1733,6 +1733,36 @@ def _decision_event_payload(
     items = _public_items(obs, stage_key)
     payload.update(items)
     payload["chosen_item"] = _resolve_chosen_item(chosen_key, items)
+    joker_count = len(items.get("owned_jokers") or [])
+    consumable_count = len(items.get("owned_consumables") or [])
+    joker_capacity = _as_int(obs.get("joker_slots"), 0)
+    consumable_capacity = _as_int(obs.get("consumable_slots"), 0)
+    payload["joker_count"] = joker_count
+    payload["joker_capacity"] = joker_capacity
+    payload["joker_free_slots"] = max(0, joker_capacity - joker_count)
+    payload["consumable_count"] = consumable_count
+    payload["consumable_capacity"] = consumable_capacity
+    payload["consumable_free_slots"] = max(
+        0, consumable_capacity - consumable_count
+    )
+    payload["hands_per_round"] = _as_int(obs.get("hands_per_round"), 0)
+    payload["discards_per_round"] = _as_int(obs.get("discards_per_round"), 0)
+    payload["selection_reason"] = (
+        "forced"
+        if active_count == 1
+        else ("greedy" if chosen == greedy_index else "exploration")
+    )
+    payload["selected_is_greedy"] = chosen == greedy_index
+    payload["sell_joker_candidates"] = sum(
+        1
+        for key in keys
+        if isinstance(key, str) and key.startswith("sell_joker")
+    )
+    payload["sell_consumable_candidates"] = sum(
+        1
+        for key in keys
+        if isinstance(key, str) and key.startswith("sell_consumable")
+    )
     if q_values is not None and q_head == "win":
         probabilities = [
             1.0 / (1.0 + math.exp(-float(value)))

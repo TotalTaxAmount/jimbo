@@ -27,8 +27,10 @@ import argparse
 import json
 import math
 import os
+import statistics
 import sys
 import time
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -763,6 +765,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
             )
             return
+        if parsed.path == "/api/shop":
+            query = parse_qs(parsed.query)
+            self._send_json(
+                build_shop(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    window_episodes=_query_int(query, "window", 500) or 0,
+                )
+            )
+            return
         if parsed.path == "/api/blinds":
             self._send_json(
                 build_blind_stats(
@@ -1275,6 +1287,504 @@ def build_blind_stats(
         conn.close()
 
 
+def _sigmoid(value: float) -> float:
+    if value >= 0:
+        exp = math.exp(-value)
+        return 1.0 / (1.0 + exp)
+    exp = math.exp(value)
+    return exp / (1.0 + exp)
+
+
+def _shop_window_start(conn: Any, window_episodes: int) -> int:
+    max_episode = conn.execute("SELECT MAX(episode) FROM episodes").fetchone()[0]
+    if max_episode is None:
+        return 0
+    if window_episodes <= 0:
+        return 0
+    return max(0, int(max_episode) - int(window_episodes) + 1)
+
+
+def _shop_q_stats(
+    legal: Sequence[Any],
+    probs: Sequence[float],
+    chosen: Any,
+    greedy: Any,
+    *,
+    prefix: str,
+) -> dict[str, Any] | None:
+    sell = [
+        index
+        for index, key in enumerate(legal)
+        if isinstance(key, str) and key.startswith(prefix)
+    ]
+    non_sell = [
+        index
+        for index, key in enumerate(legal)
+        if not (isinstance(key, str) and key.startswith(prefix))
+    ]
+    if not sell or not non_sell:
+        return None
+    best_non_sell = max(probs[index] for index in non_sell)
+    best_sell = max(probs[index] for index in sell)
+    chosen_sale = isinstance(chosen, int) and chosen in sell
+    greedy_sale = isinstance(greedy, int) and greedy in sell
+    chosen_margin = (
+        probs[chosen] - best_non_sell if chosen_sale else None
+    )
+    return {
+        "candidates": len(sell),
+        "best_sell": best_sell,
+        "best_non_sell": best_non_sell,
+        "best_margin": best_sell - best_non_sell,
+        "selected_sale": chosen_sale,
+        "greedy_sale": greedy_sale,
+        "chosen_margin": chosen_margin,
+    }
+
+
+_SHOP_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def build_shop(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    window_episodes: int = 500,
+) -> dict[str, Any]:
+    """Shop/pack purchase, sale, churn, occupancy, and Q-margin diagnostics."""
+
+    run_dir = Path(run_dir)
+    target = Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    if not target.is_file():
+        return {"available": False, "notes": ["no telemetry database"]}
+    conn = run_db.connect_readonly(target)
+    try:
+        max_decision = int(
+            conn.execute("SELECT COALESCE(MAX(id), 0) FROM decisions").fetchone()[0]
+        )
+        cache_key = (str(target), max_decision, int(window_episodes))
+        cached = _SHOP_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        start_episode = _shop_window_start(conn, window_episodes)
+        items_by_decision: dict[int, list[Any]] = defaultdict(list)
+        for row in conn.execute(
+            """
+            SELECT decision_id, action, kind, slot, key, name, price
+            FROM item_events WHERE episode >= ?
+            """,
+            (start_episode,),
+        ):
+            items_by_decision[int(row["decision_id"])].append(row)
+
+        item_stats: dict[tuple[str, str], dict[str, Any]] = {}
+        lifecycle: list[dict[str, Any]] = []
+        bin_names = ("<-2", "-2..0", "0..1", "1..2", ">=2")
+        q_bins = {
+            "joker": {name: {"greedy": 0, "explore": 0} for name in bin_names},
+            "consumable": {
+                name: {"greedy": 0, "explore": 0} for name in bin_names
+            },
+        }
+        occupancy: dict[str, dict[tuple[str, int], dict[str, Any]]] = {
+            "joker": {},
+            "consumable": {},
+        }
+        visits: list[dict[str, Any]] = []
+        instances_by_episode: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        current_episode: int | None = None
+        current_visit: dict[str, Any] | None = None
+        shop_counter = 0
+        visit_counter = 0
+
+        def item_entry(kind: str, key: str, name: str) -> dict[str, Any]:
+            identity = (kind, key or name)
+            entry = item_stats.get(identity)
+            if entry is None:
+                entry = item_stats[identity] = {
+                    "kind": kind,
+                    "key": key,
+                    "name": name or key,
+                    "bought": 0,
+                    "sold": 0,
+                    "used": 0,
+                    "picked": 0,
+                    "same_shop_sales": 0,
+                    "matched_sales": 0,
+                    "unmatched_sales": 0,
+                    "known_net": 0.0,
+                    "known_net_count": 0,
+                    "hold": [],
+                }
+            return entry
+
+        def close_visit() -> None:
+            nonlocal current_visit
+            if current_visit is None:
+                return
+            visits.append(current_visit)
+            current_visit = None
+
+        def match_instance(
+            episode: int,
+            kind: str,
+            key: str,
+            slot: int | None,
+        ) -> tuple[dict[str, Any] | None, bool]:
+            candidates = [
+                instance
+                for instance in instances_by_episode[episode]
+                if not instance["sold"]
+                and instance["kind"] == kind
+                and instance["key"] == key
+            ]
+            if slot is not None:
+                same_slot = [
+                    instance for instance in candidates if instance["slot"] == slot
+                ]
+                if len(same_slot) == 1:
+                    return same_slot[0], True
+                if len(same_slot) > 1:
+                    return min(same_slot, key=lambda item: item["decision_id"]), False
+            if not candidates:
+                return None, False
+            if len(candidates) == 1:
+                return candidates[0], True
+            return min(candidates, key=lambda item: item["decision_id"]), False
+
+        decisions = conn.execute(
+            """
+            SELECT id, episode, stage, chosen, json FROM decisions
+            WHERE episode >= ? ORDER BY episode, id
+            """,
+            (start_episode,),
+        )
+        for decision in decisions:
+            decision_id = int(decision["id"])
+            episode = int(decision["episode"])
+            stage = decision["stage"] or "unknown"
+            chosen_key = decision["chosen"] or ""
+            if episode != current_episode:
+                close_visit()
+                current_episode = episode
+            if stage not in ("shop", "pack_open"):
+                close_visit()
+                continue
+            try:
+                observation = json.loads(decision["json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            owned_jokers = observation.get("owned_jokers") or []
+            owned_consumables = observation.get("owned_consumables") or []
+            if current_visit is None:
+                visit_counter += 1
+                current_visit = {
+                    "id": visit_counter,
+                    "episode": episode,
+                    "first_count": len(owned_jokers),
+                    "last_count": len(owned_jokers),
+                    "buys": 0,
+                    "sells": 0,
+                    "buy_then_sell": False,
+                    "sell_then_buy": False,
+                    "saw_buy": False,
+                    "saw_sell": False,
+                }
+            shop_counter += 1
+            current_visit["last_count"] = len(owned_jokers)
+            legal = observation.get("legal_actions") or []
+            chosen = observation.get("chosen")
+            greedy = observation.get("greedy_index")
+            q_values = (
+                observation.get("q_values_effective")
+                or observation.get("q_values")
+            )
+            probs: list[float] | None = None
+            if (
+                observation.get("q_head") == "win"
+                and isinstance(q_values, Sequence)
+                and not isinstance(q_values, (str, bytes))
+            ):
+                try:
+                    probs = [_sigmoid(float(value)) for value in q_values]
+                except (TypeError, ValueError):
+                    probs = None
+            if probs is not None and len(probs) == len(legal):
+                for kind, count, prefix, owned in (
+                    ("joker", len(owned_jokers), "sell_joker", owned_jokers),
+                    (
+                        "consumable",
+                        len(owned_consumables),
+                        "sell_consumable",
+                        owned_consumables,
+                    ),
+                ):
+                    stats = _shop_q_stats(
+                        legal, probs, chosen, greedy, prefix=prefix
+                    )
+                    if stats is None:
+                        continue
+                    bucket = (stage, count)
+                    entry = occupancy[kind].setdefault(
+                        bucket,
+                        {
+                            "stage": stage,
+                            "count": count,
+                            "decisions": 0,
+                            "selected": 0,
+                            "greedy": 0,
+                            "explore": 0,
+                            "candidates": 0,
+                            "chosen_margins": [],
+                            "best_margins": [],
+                        },
+                    )
+                    entry["decisions"] += 1
+                    entry["candidates"] += stats["candidates"]
+                    if stats["selected_sale"]:
+                        entry["selected"] += 1
+                        if stats["chosen_margin"] is not None:
+                            entry["chosen_margins"].append(
+                                stats["chosen_margin"]
+                            )
+                            margin = stats["chosen_margin"]
+                            if margin < -0.02:
+                                bin_name = "<-2"
+                            elif margin < 0.0:
+                                bin_name = "-2..0"
+                            elif margin < 0.01:
+                                bin_name = "0..1"
+                            elif margin < 0.02:
+                                bin_name = "1..2"
+                            else:
+                                bin_name = ">=2"
+                            if observation.get("exploration"):
+                                q_bins[kind][bin_name]["explore"] += 1
+                            else:
+                                q_bins[kind][bin_name]["greedy"] += 1
+                    if stats["greedy_sale"]:
+                        entry["greedy"] += 1
+                    if stats["selected_sale"] and observation.get("exploration"):
+                        entry["explore"] += 1
+                    entry["best_margins"].append(stats["best_margin"])
+
+            for event in items_by_decision.get(decision_id, []):
+                action = event["action"]
+                kind = event["kind"] or "unknown"
+                key = event["key"] or ""
+                name = event["name"] or key
+                slot = event["slot"]
+                price = event["price"]
+                entry = item_entry(kind, key, name)
+                if action in ("buy", "pick"):
+                    if action == "buy":
+                        entry["bought"] += 1
+                        if current_visit is not None:
+                            current_visit["buys"] += 1
+                            current_visit["saw_buy"] = True
+                            if current_visit["saw_sell"]:
+                                current_visit["sell_then_buy"] = True
+                    else:
+                        entry["picked"] += 1
+                    if kind in ("joker", "consumable"):
+                        instances_by_episode[episode].append(
+                            {
+                                "kind": kind,
+                                "key": key,
+                                "name": name,
+                                "slot": slot,
+                                "price": price,
+                                "decision_id": decision_id,
+                                "visit_id": current_visit["id"] if current_visit else None,
+                                "counter": shop_counter,
+                                "sold": False,
+                                "source": (observation.get("chosen_item") or {}).get(
+                                    "source", action
+                                ),
+                            }
+                        )
+                elif action == "use":
+                    entry["used"] += 1
+                    instance, _ = match_instance(episode, kind, key, slot)
+                    if instance is not None:
+                        instance["sold"] = True
+                elif action == "sell":
+                    entry["sold"] += 1
+                    if current_visit is not None:
+                        current_visit["sells"] += 1
+                        current_visit["saw_sell"] = True
+                        if current_visit["saw_buy"]:
+                            current_visit["buy_then_sell"] = True
+                    instance, unambiguous = match_instance(
+                        episode, kind, key, slot
+                    )
+                    if instance is None:
+                        entry["unmatched_sales"] += 1
+                    else:
+                        instance["sold"] = True
+                        entry["matched_sales"] += 1
+                        same_shop = (
+                            current_visit is not None
+                            and instance["visit_id"] == current_visit["id"]
+                        )
+                        if same_shop:
+                            entry["same_shop_sales"] += 1
+                        hold = shop_counter - instance["counter"]
+                        entry["hold"].append(hold)
+                        net = None
+                        if price is not None and instance["price"] is not None:
+                            net = float(price) - float(instance["price"])
+                            entry["known_net"] += net
+                            entry["known_net_count"] += 1
+                        lifecycle.append(
+                            {
+                                "episode": episode,
+                                "kind": kind,
+                                "key": key,
+                                "name": name,
+                                "slot": slot,
+                                "source": instance["source"],
+                                "bought_decision": instance["decision_id"],
+                                "sold_decision": decision_id,
+                                "held": hold,
+                                "same_shop": same_shop,
+                                "ambiguous": not unambiguous,
+                                "buy_price": instance["price"],
+                                "sell_price": price,
+                                "net": net,
+                            }
+                        )
+            if chosen_key == "leave_shop":
+                close_visit()
+        close_visit()
+
+        items = []
+        for entry in item_stats.values():
+            hold = entry.pop("hold")
+            items.append(
+                {
+                    **entry,
+                    "hold_median": statistics.median(hold) if hold else None,
+                    "hold_p90": (
+                        sorted(hold)[max(0, math.ceil(0.9 * len(hold)) - 1)]
+                        if hold
+                        else None
+                    ),
+                }
+            )
+        items.sort(key=lambda item: (-item["sold"], -item["bought"], item["name"]))
+
+        occupancy_rows: dict[str, list[dict[str, Any]]] = {}
+        for kind, buckets in occupancy.items():
+            rows = []
+            for entry in buckets.values():
+                chosen = entry.pop("chosen_margins")
+                best = entry.pop("best_margins")
+                rows.append(
+                    {
+                        **entry,
+                        "selected_rate": (
+                            entry["selected"] / entry["decisions"]
+                            if entry["decisions"]
+                            else None
+                        ),
+                        "greedy_rate": (
+                            entry["greedy"] / entry["decisions"]
+                            if entry["decisions"]
+                            else None
+                        ),
+                        "chosen_margin_mean": (
+                            statistics.fmean(chosen) if chosen else None
+                        ),
+                        "chosen_margin_median": (
+                            statistics.median(chosen) if chosen else None
+                        ),
+                        "chosen_margin_p90": (
+                            sorted(chosen)[
+                                max(0, math.ceil(0.9 * len(chosen)) - 1)
+                            ]
+                            if chosen
+                            else None
+                        ),
+                        "best_margin_mean": statistics.fmean(best) if best else None,
+                    }
+                )
+            rows.sort(key=lambda item: (item["stage"], item["count"]))
+            occupancy_rows[kind] = rows
+
+        visit_rows = []
+        for visit in visits:
+            visit_rows.append(
+                {
+                    "episode": visit["episode"],
+                    "first_count": visit["first_count"],
+                    "last_count": visit["last_count"],
+                    "buys": visit["buys"],
+                    "sells": visit["sells"],
+                    "buy_then_sell": visit["buy_then_sell"],
+                    "sell_then_buy": visit["sell_then_buy"],
+                }
+            )
+        visits_below_full = sum(
+            1 for visit in visit_rows if visit["last_count"] < 5
+        )
+        result = {
+            "available": True,
+            "window": window_episodes,
+            "start_episode": start_episode,
+            "blind_telemetry": False,
+            "items": items,
+            "occupancy": occupancy_rows,
+            "q_bins": {
+                kind: [
+                    {"bin": name, **counts} for name, counts in bins.items()
+                ]
+                for kind, bins in q_bins.items()
+            },
+            "lifecycle": lifecycle[-300:],
+            "visits": visit_rows,
+            "totals": {
+                "visits": len(visits),
+                "visits_below_five": visits_below_full,
+                "buy_only": sum(
+                    1
+                    for visit in visit_rows
+                    if visit["buys"] and not visit["sells"]
+                ),
+                "sell_only": sum(
+                    1
+                    for visit in visit_rows
+                    if visit["sells"] and not visit["buys"]
+                ),
+                "both": sum(
+                    1
+                    for visit in visit_rows
+                    if visit["buys"] and visit["sells"]
+                ),
+                "buy_then_sell": sum(
+                    1 for visit in visit_rows if visit["buy_then_sell"]
+                ),
+                "sell_then_buy": sum(
+                    1 for visit in visit_rows if visit["sell_then_buy"]
+                ),
+            },
+            "notes": [
+                "Shop/pack decisions only; blind-stage decisions are not "
+                "recorded in this telemetry version.",
+                "Capacity is not stored; inventory buckets use owned Joker "
+                "count.",
+                "Pack-acquired items have unknown purchase cost.",
+                "Q margins are only available for win-head decisions.",
+            ],
+        }
+        if len(_SHOP_CACHE) > 6:
+            _SHOP_CACHE.clear()
+        _SHOP_CACHE[cache_key] = result
+        return result
+    finally:
+        conn.close()
+
+
 def build_throughput(
     run_dir: str | Path,
     *,
@@ -1727,6 +2237,7 @@ tr.selected td { background: var(--accent-soft); }
 </header>
 <nav class="tabs" id="tabs" aria-label="Dashboard sections">
   <button type="button" data-tab="general" class="active">General</button>
+  <button type="button" data-tab="shop">Shop</button>
   <button type="button" data-tab="items">Items</button>
   <button type="button" data-tab="synergy">Synergy</button>
   <button type="button" data-tab="blinds">Blinds</button>
@@ -1853,6 +2364,55 @@ tr.selected td { background: var(--accent-soft); }
       </table>
     </div>
   </section>
+  </div>
+
+  <div id="panel-shop" class="panel" hidden>
+    <section id="shop-kpis" class="kpis"></section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Shop activity</h2>
+        <div class="toolbar">
+          <select id="shop-window" aria-label="Shop window">
+            <option value="100" selected>last 100 episodes</option>
+            <option value="500">last 500 episodes</option>
+            <option value="0">all episodes</option>
+          </select>
+          <select id="shop-kind" aria-label="Shop item kind">
+            <option value="">all items</option>
+            <option value="joker">jokers</option>
+            <option value="consumable">consumables</option>
+            <option value="pack">packs</option>
+          </select>
+          <button id="shop-refresh" type="button">refresh</button>
+        </div>
+      </div>
+      <div id="shop-note" class="muted"></div>
+      <div id="shop-items" class="table-wrap"></div>
+    </section>
+
+    <section class="grid">
+      <article class="card">
+        <div class="card-head">
+          <h2>Inventory bias</h2>
+          <select id="shop-stage" aria-label="Shop stage">
+            <option value="">all stages</option>
+            <option value="shop">shop</option>
+            <option value="pack_open">pack open</option>
+          </select>
+        </div>
+        <div id="shop-occupancy" class="table-wrap"></div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Sale Q margin</h2><span class="muted">chosen sale minus best non-sale</span></div>
+        <div id="shop-qhist"></div>
+      </article>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>Recent purchase → sale</h2><span class="muted">last 300 matched</span></div>
+      <div id="shop-lifecycle" class="table-wrap"></div>
+    </section>
   </div>
 
   <div id="panel-items" class="panel" hidden>
@@ -2050,7 +2610,13 @@ const ui = {
   synergyData: null,
   relatedPicks: [],
   blindsData: null,
-  blindsLoaded: false
+  blindsLoaded: false,
+  shopLoaded: false,
+  shopLoading: false,
+  shopData: null,
+  shopKind: "",
+  shopWindow: 100,
+  shopStage: ""
 };
 const EPISODE_LIMIT = 100;
 const CHART_SPECS = [
@@ -3715,6 +4281,214 @@ async function loadRelatedPicks(kind, key) {
   renderItemDetail();
 }
 
+/* --- shop tab ------------------------------------------------------------ */
+async function loadShop() {
+  if (ui.shopLoading) return;
+  ui.shopLoading = true;
+  try {
+    const response = await fetch(
+      "/api/shop?window=" + encodeURIComponent(ui.shopWindow),
+      {cache: "no-store"}
+    );
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    ui.shopData = await response.json();
+    ui.shopLoaded = true;
+  } catch (error) {
+    ui.shopData = null;
+  } finally {
+    ui.shopLoading = false;
+  }
+  renderShop();
+}
+function renderShopKpis() {
+  const host = byId("shop-kpis");
+  host.replaceChildren();
+  const data = ui.shopData || {};
+  const items = data.items || [];
+  const totals = data.totals || {};
+  const kind = ui.shopKind;
+  const selected = kind ? items.filter((item) => item.kind === kind) : items;
+  const sum = (key) => selected.reduce((total, item) => total + (item[key] || 0), 0);
+  const net = selected.reduce(
+    (total, item) => total + (item.known_net || 0),
+    0
+  );
+  const netCount = sum("known_net_count");
+  const sales = sum("sold");
+  const buys = sum("bought");
+  const sameShop = sum("same_shop_sales");
+  host.append(
+    kpi("Purchases", fmtInt(buys), "confirmed item buys"),
+    kpi("Sales", fmtInt(sales), "confirmed item sales"),
+    kpi("Same-shop churn", fmtInt(sameShop), pct(sales ? sameShop / sales : null, 1) + " of sales"),
+    kpi("Known net cash", fmt(net, 1), fmtInt(netCount) + " matched transactions"),
+    kpi("Shop visits", fmtInt(totals.visits), fmtInt(totals.visits_below_five) + " end below 5 Jokers"),
+    kpi("Buy → sell", fmtInt(totals.buy_then_sell), "visits with a purchase then sale"),
+    kpi("Sell → buy", fmtInt(totals.sell_then_buy), "visits with a sale then purchase"),
+    kpi(
+      "Matched sales",
+      fmtInt(sum("matched_sales")),
+      fmtInt(sum("unmatched_sales")) + " unmatched"
+    )
+  );
+}
+function renderShopItems() {
+  const host = byId("shop-items");
+  const data = ui.shopData || {};
+  const kind = ui.shopKind;
+  const rows = (data.items || []).filter(
+    (item) => !kind || item.kind === kind
+  );
+  if (!rows.length) {
+    host.replaceChildren(el("div", "empty", "No shop items in this window."));
+    return;
+  }
+  const table = el("table", "item-table");
+  const thead = el("thead");
+  const head = el("tr");
+  ["item", "kind", "bought", "sold", "same shop", "matched", "unmatched", "hold", "known net"].forEach(
+    (label, index) => head.append(el("th", index > 1 ? "num" : null, label))
+  );
+  thead.append(head);
+  const tbody = el("tbody");
+  rows.slice(0, 200).forEach((item) => {
+    const row = el("tr");
+    const name = el("td", "name", itemLabel({kind: item.kind, key: item.key, name: item.name}));
+    name.title = item.key || item.name;
+    row.append(name);
+    row.append(el("td", null, item.kind || "–"));
+    row.append(el("td", "num", fmtInt(item.bought)));
+    row.append(el("td", "num", fmtInt(item.sold)));
+    row.append(el("td", "num", fmtInt(item.same_shop_sales)));
+    row.append(el("td", "num", fmtInt(item.matched_sales)));
+    row.append(el("td", "num", fmtInt(item.unmatched_sales)));
+    row.append(el("td", "num", fmt(item.hold_median, 0)));
+    row.append(el("td", "num", fmt(item.known_net, 1)));
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  host.replaceChildren(table);
+}
+function renderShopOccupancy() {
+  const host = byId("shop-occupancy");
+  const data = ui.shopData || {};
+  const kind = ui.shopKind === "consumable" ? "consumable" : "joker";
+  const rows = ((data.occupancy || {})[kind] || []).filter(
+    (item) => !ui.shopStage || item.stage === ui.shopStage
+  );
+  if (!rows.length) {
+    host.replaceChildren(el("div", "empty", "No sale-candidate decisions in this window."));
+    return;
+  }
+  const table = el("table", "item-table");
+  const thead = el("thead");
+  const head = el("tr");
+  ["stage", "owned", "dec", "sells", "sell %", "greedy %", "expl", "cand", "med", "mean"].forEach(
+    (label, index) => head.append(el("th", index ? "num" : null, label))
+  );
+  thead.append(head);
+  const tbody = el("tbody");
+  rows.forEach((item) => {
+    const row = el("tr");
+    row.append(el("td", null, item.stage || "–"));
+    row.append(el("td", "num", item.count));
+    row.append(el("td", "num", fmtInt(item.decisions)));
+    row.append(el("td", "num", fmtInt(item.selected)));
+    row.append(el("td", "num", pct(item.selected_rate, 1)));
+    row.append(el("td", "num", pct(item.greedy_rate, 1)));
+    row.append(el("td", "num", fmtInt(item.explore)));
+    row.append(el("td", "num", fmtInt(item.candidates)));
+    row.append(el("td", "num", item.chosen_margin_median === null ? "–" : (item.chosen_margin_median >= 0 ? "+" : "") + pct(item.chosen_margin_median, 1)));
+    row.append(el("td", "num", item.chosen_margin_mean === null ? "–" : (item.chosen_margin_mean >= 0 ? "+" : "") + pct(item.chosen_margin_mean, 1)));
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  host.replaceChildren(table);
+}
+function renderShopQHist() {
+  const host = byId("shop-qhist");
+  host.replaceChildren();
+  const kind = ui.shopKind === "consumable" ? "consumable" : "joker";
+  const bins = ((ui.shopData || {}).q_bins || {})[kind] || [];
+  if (!bins.length) {
+    host.append(el("div", "empty", "No scored selected sales."));
+    return;
+  }
+  const max = Math.max(1, ...bins.map((item) => item.greedy + item.explore));
+  const list = el("div", "item-bars");
+  bins.forEach((item) => {
+    const total = item.greedy + item.explore;
+    const line = el("div", "item-bar-row");
+    const label = el("span", "item-bar-label", item.bin + " pts");
+    const track = el("div", "item-bar-track");
+    const greedy = el("span", "bought");
+    greedy.style.width = (item.greedy / max) * 100 + "%";
+    const explore = el("span", "offered");
+    explore.style.left = (item.greedy / max) * 100 + "%";
+    explore.style.width = (item.explore / max) * 100 + "%";
+    track.append(greedy, explore);
+    line.append(label, track, el("span", "item-bar-values", fmtInt(total)));
+    list.append(line);
+  });
+  host.append(list);
+  host.append(el("div", "muted", "blue: greedy · gray: exploratory"));
+}
+function renderShopLifecycle() {
+  const host = byId("shop-lifecycle");
+  const kind = ui.shopKind;
+  const rows = ((ui.shopData || {}).lifecycle || []).filter(
+    (item) => !kind || item.kind === kind
+  );
+  if (!rows.length) {
+    host.replaceChildren(el("div", "empty", "No matched purchase → sale pairs."));
+    return;
+  }
+  const table = el("table", "item-table");
+  const thead = el("thead");
+  const head = el("tr");
+  ["item", "kind", "episode", "bought", "sold", "held", "same shop", "buy", "sell", "net", "match"].forEach(
+    (label, index) => head.append(el("th", index > 2 ? "num" : null, label))
+  );
+  thead.append(head);
+  const tbody = el("tbody");
+  rows.slice().reverse().slice(0, 300).forEach((item) => {
+    const row = el("tr");
+    row.append(el("td", "name", itemLabel({kind: item.kind, key: item.key, name: item.name})));
+    row.append(el("td", null, item.kind || "–"));
+    row.append(el("td", "num", item.episode));
+    row.append(el("td", "num", item.bought_decision));
+    row.append(el("td", "num", item.sold_decision));
+    row.append(el("td", "num", fmtInt(item.held)));
+    row.append(el("td", null, item.same_shop ? "yes" : ""));
+    row.append(el("td", "num", item.buy_price === null ? "–" : fmt(item.buy_price, 0)));
+    row.append(el("td", "num", item.sell_price === null ? "–" : fmt(item.sell_price, 0)));
+    row.append(el("td", "num", item.net === null ? "–" : fmt(item.net, 1)));
+    row.append(el("td", null, item.ambiguous ? "ambiguous" : "matched"));
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  host.replaceChildren(table);
+}
+function renderShop() {
+  const data = ui.shopData;
+  const note = byId("shop-note");
+  if (!data || data.available === false) {
+    note.textContent = "No shop telemetry available.";
+    byId("shop-kpis").replaceChildren();
+    byId("shop-items").replaceChildren(el("div", "empty", "No data."));
+    byId("shop-occupancy").replaceChildren();
+    byId("shop-qhist").replaceChildren();
+    byId("shop-lifecycle").replaceChildren();
+    return;
+  }
+  note.textContent = (data.notes || []).join(" · ");
+  renderShopKpis();
+  renderShopItems();
+  renderShopOccupancy();
+  renderShopQHist();
+  renderShopLifecycle();
+}
+
 /* --- blinds tab ---------------------------------------------------------- */
 async function loadBlinds() {
   try {
@@ -3865,18 +4639,22 @@ function applyTab() {
     button.classList.toggle("active", button.dataset.tab === ui.tab);
   });
   byId("panel-general").hidden = ui.tab !== "general";
+  byId("panel-shop").hidden = ui.tab !== "shop";
   byId("panel-items").hidden = ui.tab !== "items";
   byId("panel-synergy").hidden = ui.tab !== "synergy";
   byId("panel-blinds").hidden = ui.tab !== "blinds";
 }
 function showTab(name, options) {
   ui.tab =
-    name === "items" || name === "synergy" || name === "blinds"
+    name === "shop" || name === "items" || name === "synergy" || name === "blinds"
       ? name
       : "general";
   applyTab();
   if (!options || options.hash !== false) setHash({tab: ui.tab});
-  if (ui.tab === "items") {
+  if (ui.tab === "shop") {
+    if (!ui.shopLoaded) loadShop();
+    else renderShop();
+  } else if (ui.tab === "items") {
     renderCurrentItems();
     if (!ui.itemsLoaded || ui.itemsDirty) loadItems();
   } else if (ui.tab === "synergy") {
@@ -3914,6 +4692,8 @@ function render() {
   if (ui.tab === "items") {
     renderCurrentItems();
     if (ui.itemsLoaded) renderItemCharts();
+  } else if (ui.tab === "shop" && ui.shopLoaded) {
+    renderShop();
   } else if (ui.tab === "synergy" && ui.synergyData) {
     renderSynergy();
   } else if (ui.tab === "blinds" && ui.blindsLoaded) {
@@ -4033,6 +4813,9 @@ async function loadBootstrap() {
   if (ui.tab === "items") {
     applyTab();
     loadItems();
+  } else if (ui.tab === "shop") {
+    applyTab();
+    loadShop();
   } else if (ui.tab === "synergy") {
     applyTab();
     loadSynergySources().then(loadSynergy);
@@ -4180,6 +4963,23 @@ byId("item-search").addEventListener("input", (event) => {
   ui.itemSearch = event.target.value;
   renderItemTable();
 });
+byId("shop-window").addEventListener("change", (event) => {
+  ui.shopWindow = Number(event.target.value) || 0;
+  ui.shopLoaded = false;
+  loadShop();
+});
+byId("shop-refresh").addEventListener("click", () => {
+  ui.shopLoaded = false;
+  loadShop();
+});
+byId("shop-kind").addEventListener("change", (event) => {
+  ui.shopKind = event.target.value;
+  renderShop();
+});
+byId("shop-stage").addEventListener("change", (event) => {
+  ui.shopStage = event.target.value;
+  renderShopOccupancy();
+});
 byId("synergy-source").addEventListener("change", (event) => {
   const [kind, ...rest] = event.target.value.split("|");
   ui.synergySource = {kind, key: rest.join("|")};
@@ -4205,7 +5005,10 @@ window.addEventListener("mouseup", () => { ui.dragging = false; });
 
 const initialTab = hashState().get("tab");
 ui.tab =
-  initialTab === "items" || initialTab === "synergy" || initialTab === "blinds"
+  initialTab === "shop" ||
+  initialTab === "items" ||
+  initialTab === "synergy" ||
+  initialTab === "blinds"
     ? initialTab
     : "general";
 applyTab();
