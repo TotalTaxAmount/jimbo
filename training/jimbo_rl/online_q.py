@@ -79,12 +79,16 @@ from .online_rl import epsilon_greedy_action, improves_on_best
 from .policy import ACTION_FEATURE_DIM, encode_action
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET
 from .run_store import DEFAULT_RETENTION, DB_FILENAME, RunStore
+from .survival import SURVIVAL_HORIZONS, cleared_through
 from .telemetry import EventWriter
 from .train_entity import TrainingBatch, resolve_device, set_seed
 
 DEFAULT_OUTPUT_DIR = Path("datasets/runs/online_q_return")
 DEFAULT_REPLAY_CAPACITY = 200_000
 DEFAULT_GAMMA = 0.99
+
+# How an episode ended, stored separately from the configured ante cap.
+OUTCOME_KINDS = ("none", "win", "loss", "truncated")
 
 
 class OnlineQError(RuntimeError):
@@ -203,6 +207,9 @@ class Transition:
     win_target: bool | None = None
     win_mask: bool = True
     final_ante: int | None = None
+    cleared_through_before: int = 0
+    cleared_through_after: int = 0
+    outcome_kind: str = "none"
     q_win_targets: tuple[float, ...] | None = None
     q_win_target_mask: tuple[bool, ...] | None = None
     episode_id: int | None = None
@@ -256,6 +263,26 @@ class Transition:
                 or self.final_ante < 0
             ):
                 raise ValueError(f"invalid final ante {self.final_ante!r}")
+        for field_name, cleared in (
+            ("cleared_through_before", self.cleared_through_before),
+            ("cleared_through_after", self.cleared_through_after),
+        ):
+            if (
+                isinstance(cleared, bool)
+                or not isinstance(cleared, int)
+                or not 0 <= cleared <= SURVIVAL_HORIZONS
+            ):
+                raise ValueError(f"invalid {field_name} {cleared!r}")
+        if self.cleared_through_after < self.cleared_through_before:
+            raise ValueError(
+                "cleared_through_after must not decrease below "
+                "cleared_through_before"
+            )
+        if self.outcome_kind not in OUTCOME_KINDS:
+            raise ValueError(
+                f"invalid outcome kind {self.outcome_kind!r}; expected one of "
+                f"{OUTCOME_KINDS}"
+            )
         if (self.episode_id is None) != (self.episode_position is None):
             raise ValueError(
                 "episode_id and episode_position must be set together"
@@ -344,6 +371,7 @@ class _PendingTransition:
     action_refs: tuple[ActionEntityRefs, ...] | None = None
     q_win_targets: tuple[float, ...] | None = None
     q_win_target_mask: tuple[bool, ...] | None = None
+    cleared_through_before: int = 0
 
     def finalize(
         self,
@@ -355,7 +383,11 @@ class _PendingTransition:
         next_action_refs: tuple[ActionEntityRefs, ...] | None = None,
         done: bool,
         truncated: bool = False,
+        cleared_through_after: int | None = None,
+        outcome_kind: str = "none",
     ) -> Transition:
+        if cleared_through_after is None:
+            cleared_through_after = self.cleared_through_before
         return Transition(
             observation=self.observation,
             action_features=self.action_features,
@@ -377,6 +409,9 @@ class _PendingTransition:
             next_action_refs=next_action_refs,
             q_win_targets=self.q_win_targets,
             q_win_target_mask=self.q_win_target_mask,
+            cleared_through_before=self.cleared_through_before,
+            cleared_through_after=cleared_through_after,
+            outcome_kind=outcome_kind,
         )
 
 
@@ -809,6 +844,7 @@ def collect_episode(
     same_shop_joker_roundtrips = 0
     last_pre_blind: tuple[int, str] | None = None
     reward_state = _EpisodeReward(reward_config)
+    episode_cleared = 0
 
     def record(transition: Transition) -> None:
         transitions.append(transition)
@@ -842,6 +878,7 @@ def collect_episode(
         nonlocal secondary_refs_total, secondary_refs_unresolved
         nonlocal shop_active, joker_buys, joker_sells
         nonlocal same_shop_joker_roundtrips, last_pre_blind
+        nonlocal episode_cleared
 
         legal = _legal_actions(decision)
         positions = effective_legal_positions(
@@ -850,6 +887,8 @@ def collect_episode(
         observation = decision.get("observation")
         if not isinstance(observation, Mapping):
             raise EpisodeFailure("decision observation is not an object")
+        cleared = cleared_through(observation, previous=episode_cleared)
+        episode_cleared = cleared
         if deck_context_mode == "set_v1":
             version = observation.get("schema_version")
             if (
@@ -1025,6 +1064,8 @@ def collect_episode(
                     next_action_mask=mask,
                     next_action_refs=action_refs,
                     done=False,
+                    cleared_through_after=cleared,
+                    outcome_kind="none",
                 )
             )
 
@@ -1043,6 +1084,7 @@ def collect_episode(
             action_refs=action_refs,
             q_win_targets=q_win_targets,
             q_win_target_mask=q_win_target_mask,
+            cleared_through_before=cleared,
         )
         return chosen
 
@@ -1080,6 +1122,17 @@ def collect_episode(
             win=win,
             final_ante=final_ante,
         )
+        if win:
+            cleared_after = min(
+                SURVIVAL_HORIZONS, max(episode_cleared, final_ante)
+            )
+            outcome_kind = "win"
+        elif truncated:
+            cleared_after = episode_cleared
+            outcome_kind = "truncated"
+        else:
+            cleared_after = episode_cleared
+            outcome_kind = "loss"
         record(
             pending.finalize(
                 reward=reward,
@@ -1089,6 +1142,8 @@ def collect_episode(
                 next_action_refs=(),
                 done=True,
                 truncated=truncated,
+                cleared_through_after=cleared_after,
+                outcome_kind=outcome_kind,
             )
         )
 
