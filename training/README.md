@@ -754,7 +754,13 @@ python -m jimbo_rl.online_q \
 `q_win_td_missing_episode`. Win-TD-event additionally records
 `q_win_event_boundary`, `q_win_event_terminal`, `q_win_event_bootstrap`,
 `q_win_event_cut`, `q_win_event_cap`, `q_win_event_steps_mean`,
-`q_win_event_count_mean`, and `q_win_event_candidate_states`. Per-episode pre-update diagnostics include
+`q_win_event_count_mean`, `q_win_event_candidate_states` (unique evaluated),
+`q_win_event_candidate_scanned`, `q_win_event_candidate_duplicates`,
+`q_win_event_singleton_candidates_skipped`, `q_win_event_endpoint_states`,
+`q_win_event_endpoint_reused_online`, and `q_win_event_target_states`.
+Singleton candidates are skipped for Watkins, candidate/endpoint states are
+deduplicated within a target call, and online rows already evaluated for a cut
+state are reused. Per-episode pre-update diagnostics include
 `q_win_initial_state_mean`, `q_win_initial_state_actual`,
 `q_win_initial_state_abs_error`, `q_win_terminal_win_prob`,
 `q_win_terminal_loss_prob`, `q_win_shop_prob_spread`,
@@ -764,6 +770,12 @@ python -m jimbo_rl.online_q \
 fraction in the sampled replay batch. Probe ranking diagnostics remain
 probe-mode only. Cap wins are cap-relative; the final gate remains 100 fresh
 seeds at ante cap 8.
+
+`--amp` enables CUDA FP16 autocast with GradScaler for the Q learner, selection
+scoring, event/candidate inference, and episode diagnostics; model weights stay
+FP32. It is off by default because it introduces small numerical differences.
+When `--q-return-weight 0`, the learner also skips the separate one-step
+return/target bootstrap forward unless the q_win target mode itself needs it.
 
 Run-money metrics are written per episode as `final_money` and `money_spent`
 (shop purchases/rerolls/pack costs), with summary means `mean_final_money`,

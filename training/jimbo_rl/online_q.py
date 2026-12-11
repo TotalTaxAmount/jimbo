@@ -1250,6 +1250,7 @@ def q_return_values(
     device: torch.device,
     positions: Sequence[int] | None = None,
     references: Sequence[ActionEntityRefs] | None = None,
+    amp_enabled: bool = False,
 ) -> list[float]:
     """Score action rows, masking rows outside the effective action set."""
 
@@ -1275,7 +1276,7 @@ def q_return_values(
     was_training = model.training
     model.eval()
     try:
-        with torch.no_grad():
+        with torch.no_grad(), _autocast(device, amp_enabled):
             output = model(
                 **tensors,
                 action_features=actions,
@@ -1285,7 +1286,7 @@ def q_return_values(
             )
     finally:
         model.train(was_training)
-    values = output.q_return[0].detach().cpu().tolist()
+    values = output.q_return[0].float().detach().cpu().tolist()
     if not isinstance(values, list) or len(values) != len(rows):
         raise OnlineQError("q_return head returned an unexpected shape")
     return [float(value) for value in values]
@@ -1299,6 +1300,7 @@ def q_win_values(
     device: torch.device,
     positions: Sequence[int] | None = None,
     references: Sequence[ActionEntityRefs] | None = None,
+    amp_enabled: bool = False,
 ) -> list[float]:
     """Score action rows with q_win logits under the effective action mask."""
 
@@ -1324,7 +1326,7 @@ def q_win_values(
     was_training = model.training
     model.eval()
     try:
-        with torch.no_grad():
+        with torch.no_grad(), _autocast(device, amp_enabled):
             output = model(
                 **tensors,
                 action_features=actions,
@@ -1334,7 +1336,7 @@ def q_win_values(
             )
     finally:
         model.train(was_training)
-    values = output.q_win_logits[0].detach().cpu().tolist()
+    values = output.q_win_logits[0].float().detach().cpu().tolist()
     if not isinstance(values, list) or len(values) != len(rows):
         raise OnlineQError("q_win head returned an unexpected shape")
     return [float(value) for value in values]
@@ -1814,6 +1816,7 @@ def make_select_action(
     blind_explore: float,
     count_bonus: float,
     stage_epsilons: Mapping[str, float] | None = None,
+    amp_enabled: bool = False,
     skip_min_ante: int = 0,
     q_head: str = "return",
     on_select: Callable[[Mapping[str, Any]], None] | None = None,
@@ -1954,6 +1957,7 @@ def make_select_action(
                 device=device,
                 positions=active_positions,
                 references=references,
+                amp_enabled=amp_enabled,
             )
             if q_head == "win"
             else q_return_values(
@@ -1963,6 +1967,7 @@ def make_select_action(
                 device=device,
                 positions=active_positions,
                 references=references,
+                amp_enabled=amp_enabled,
             )
         )
         model_values = [float(value) for value in values]
@@ -2674,6 +2679,14 @@ def q_win_ranking_diagnostics(
     return q_win_ranking_metrics(predicted_rows, target_rows, mask_rows)
 
 
+def _autocast(device: torch.device, enabled: bool) -> Any:
+    return torch.autocast(
+        device_type=device.type,
+        dtype=torch.float16,
+        enabled=enabled,
+    )
+
+
 def _sigmoid(value: float) -> float:
     if value >= 0.0:
         return 1.0 / (1.0 + math.exp(-value))
@@ -2687,7 +2700,8 @@ def _q_win_rows(
     *,
     use_next: bool,
     device: torch.device,
-    chunk_size: int = 64,
+    chunk_size: int = 256,
+    amp_enabled: bool = False,
 ) -> list[list[float] | None]:
     """Score a list of transition states with q_win, in bounded chunks."""
 
@@ -2699,7 +2713,7 @@ def _q_win_rows(
     was_training = model.training
     model.eval()
     try:
-        with torch.no_grad():
+        with torch.inference_mode():
             for start in range(0, len(transitions), chunk_size):
                 chunk = transitions[start : start + chunk_size]
                 observations: list[EntityTokens] = []
@@ -2739,14 +2753,17 @@ def _q_win_rows(
                     ),
                     device=device,
                 )
-                output = model(
-                    **state_tensors,
-                    action_features=actions,
-                    action_mask=action_mask,
-                    action_primary_refs=primary_refs,
-                    action_secondary_refs=secondary_refs,
+                with _autocast(device, amp_enabled):
+                    output = model(
+                        **state_tensors,
+                        action_features=actions,
+                        action_mask=action_mask,
+                        action_primary_refs=primary_refs,
+                        action_secondary_refs=secondary_refs,
+                    )
+                rows_output = (
+                    output.q_win_logits.float().detach().cpu().tolist()
                 )
-                rows_output = output.q_win_logits.detach().cpu().tolist()
                 for local, rows in zip(valid_locals, rows_output):
                     result[start + local] = [float(value) for value in rows]
     finally:
@@ -2761,14 +2778,23 @@ def _win_bootstrap_probabilities(
     *,
     use_next: bool,
     device: torch.device,
+    amp_enabled: bool = False,
 ) -> list[float | None]:
     """Bootstrap win probabilities from the selected successor states."""
 
     online_rows = _q_win_rows(
-        model, transitions, use_next=use_next, device=device
+        model,
+        transitions,
+        use_next=use_next,
+        device=device,
+        amp_enabled=amp_enabled,
     )
     target_rows = _q_win_rows(
-        target_model, transitions, use_next=use_next, device=device
+        target_model,
+        transitions,
+        use_next=use_next,
+        device=device,
+        amp_enabled=amp_enabled,
     )
     probabilities: list[float | None] = []
     for transition, online, target in zip(
@@ -2811,6 +2837,70 @@ def _blind_event_boundary(
     return False
 
 
+def _event_state_key(
+    transition: Transition,
+    *,
+    use_next: bool,
+) -> tuple[Any, ...] | None:
+    """Stable identity for a current or successor decision state."""
+
+    episode_id = transition.episode_id
+    position = transition.episode_position
+    if episode_id is not None and position is not None:
+        # The successor of transition p is the current state of transition p+1.
+        return (
+            "episode",
+            episode_id,
+            position + (1 if use_next else 0),
+        )
+    observation = (
+        transition.next_observation
+        if use_next
+        else transition.observation
+    )
+    if observation is None:
+        return None
+    rows = (
+        transition.next_action_features
+        if use_next
+        else transition.action_features
+    )
+    return ("object", id(observation), id(rows), bool(use_next))
+
+
+def _watkins_cut_needed(
+    candidate: Transition,
+    rows: list[float] | None,
+    tolerance: float,
+) -> bool:
+    """Whether the behavior action at this candidate is non-greedy."""
+
+    if rows is None or not candidate.action_mask:
+        return False
+    positions = [
+        position
+        for position, enabled in enumerate(candidate.action_mask)
+        if enabled
+    ]
+    action_index = candidate.action_index
+    if (
+        not positions
+        or not 0 <= action_index < len(rows)
+        or action_index not in positions
+    ):
+        return False
+    try:
+        actual = float(rows[action_index])
+        best = max(float(rows[position]) for position in positions)
+    except (IndexError, TypeError, ValueError):
+        return False
+    return (
+        math.isfinite(actual)
+        and math.isfinite(best)
+        and actual < best - tolerance
+    )
+
+
 @dataclass(frozen=True)
 class _WinEventPlan:
     index: int
@@ -2834,6 +2924,7 @@ def compute_win_event_targets(
     event_kind: str = "boundary",
     cut_nongreedy: str = "watkins",
     cut_tolerance: float = 1e-6,
+    amp_enabled: bool = False,
     device: torch.device,
 ) -> tuple[tuple[float, ...], tuple[bool, ...], int, dict[str, float]]:
     """Compute bounded blind-event win-TD targets.
@@ -2870,8 +2961,10 @@ def compute_win_event_targets(
     end_plans = 0
     step_values: list[float] = []
     event_values: list[float] = []
-    candidates: list[Transition] = []
-    candidate_plan: list[_WinEventPlan] = []
+    candidate_keys_by_plan: dict[int, list[tuple[Any, ...]]] = {}
+    candidate_by_key: dict[tuple[Any, ...], Transition] = {}
+    candidate_scanned = 0
+    singleton_candidates_skipped = 0
 
     for index, transition in enumerate(batch):
         if (
@@ -2941,83 +3034,89 @@ def compute_win_event_targets(
         elif status == "boundary":
             boundary_plans += 1
             if cut_nongreedy == "watkins" and boundary_position is not None:
+                seen_keys: set[tuple[Any, ...]] = set()
                 for candidate_position in range(
                     position + 1, boundary_position + 1
                 ):
+                    candidate_scanned += 1
                     candidate = episode[candidate_position]
-                    candidates.append(candidate)
-                    candidate_plan.append(plan)
+                    effective_count = sum(
+                        1 for enabled in candidate.action_mask if enabled
+                    )
+                    if effective_count <= 1:
+                        # No alternative action exists, so this state can
+                        # never trigger a non-greedy Watkins cut.
+                        singleton_candidates_skipped += 1
+                        continue
+                    key = _event_state_key(candidate, use_next=False)
+                    if key is None or key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    candidate_by_key.setdefault(key, candidate)
+                    candidate_keys_by_plan.setdefault(
+                        plan.index, []
+                    ).append(key)
         elif status == "cap":
             cap_plans += 1
         elif status in ("truncated", "masked_terminal", "end"):
             end_plans += 1
 
-    if candidates:
+    candidate_online: dict[tuple[Any, ...], list[float] | None] = {}
+    if candidate_by_key:
+        candidate_keys = list(candidate_by_key)
         candidate_rows = _q_win_rows(
-            model, candidates, use_next=False, device=device
+            model,
+            [candidate_by_key[key] for key in candidate_keys],
+            use_next=False,
+            device=device,
+            amp_enabled=amp_enabled,
         )
-        first_cut: dict[int, int] = {}
-        for position, (candidate, plan, rows) in enumerate(
-            zip(candidates, candidate_plan, candidate_rows)
-        ):
-            if plan.index in first_cut:
-                continue
-            if rows is None or not candidate.action_mask:
-                continue
-            action_index = candidate.action_index
-            positions = [
-                row
-                for row, enabled in enumerate(candidate.action_mask)
-                if enabled
-            ]
-            if (
-                not positions
-                or not 0 <= action_index < len(rows)
-                or action_index not in positions
-            ):
-                continue
-            try:
-                actual = float(rows[action_index])
-                best = max(float(rows[row]) for row in positions)
-            except (IndexError, TypeError, ValueError):
-                continue
-            if (
-                not math.isfinite(actual)
-                or not math.isfinite(best)
-                or actual < best - cut_tolerance
-            ):
-                first_cut[plan.index] = position
+        candidate_online = {
+            key: rows for key, rows in zip(candidate_keys, candidate_rows)
+        }
 
-        updated: list[_WinEventPlan] = []
-        for plan in plans:
-            position = first_cut.get(plan.index)
-            if position is None:
-                updated.append(plan)
-            else:
-                cut_plans += 1
-                updated.append(
-                    replace(
-                        plan,
-                        cut_position=candidates[position].episode_position,
-                    )
+    first_cut: dict[int, tuple[Any, ...]] = {}
+    for plan in plans:
+        for key in candidate_keys_by_plan.get(plan.index, ()):
+            if _watkins_cut_needed(
+                candidate_by_key[key],
+                candidate_online.get(key),
+                cut_tolerance,
+            ):
+                first_cut[plan.index] = key
+                break
+
+    updated: list[_WinEventPlan] = []
+    for plan in plans:
+        key = first_cut.get(plan.index)
+        if key is None:
+            updated.append(plan)
+        else:
+            cut_plans += 1
+            updated.append(
+                replace(
+                    plan,
+                    cut_position=candidate_by_key[key].episode_position,
                 )
-        plans = updated
+            )
+    plans = updated
 
-    cut_transitions: list[Transition] = []
-    cut_indices: list[int] = []
-    next_transitions: list[Transition] = []
-    next_indices: list[int] = []
+    endpoint_specs: dict[
+        tuple[Any, ...], tuple[Transition, bool]
+    ] = {}
+    endpoint_for_plan: dict[int, tuple[Any, ...]] = {}
     for plan in plans:
         if plan.status != "boundary":
             continue
         episode = episodes.episode(batch[plan.index].episode_id)  # type: ignore[arg-type]
         if episode is None:
             continue
-        if plan.cut_position is not None:
-            candidate = episode[plan.cut_position]
+        cut_key = first_cut.get(plan.index)
+        if cut_key is not None:
+            candidate = candidate_by_key[cut_key]
             if candidate.observation is not None and candidate.action_features:
-                cut_transitions.append(candidate)
-                cut_indices.append(plan.index)
+                endpoint_specs.setdefault(cut_key, (candidate, False))
+                endpoint_for_plan[plan.index] = cut_key
                 continue
             # A malformed cut state must not consume the boundary fallback.
         assert plan.boundary_position is not None
@@ -3026,34 +3125,93 @@ def compute_win_event_targets(
             candidate.next_observation is not None
             and candidate.next_action_features
         ):
-            next_transitions.append(candidate)
-            next_indices.append(plan.index)
+            key = _event_state_key(candidate, use_next=True)
+            if key is not None:
+                endpoint_specs.setdefault(key, (candidate, True))
+                endpoint_for_plan[plan.index] = key
 
-    bootstrap_count = 0
-    for group, indices, use_next in (
-        (cut_transitions, cut_indices, False),
-        (next_transitions, next_indices, True),
-    ):
-        if not group:
+    endpoint_online: dict[tuple[Any, ...], list[float] | None] = {}
+    endpoint_reused_online = 0
+    missing_by_source: dict[bool, list[tuple[Any, ...]]] = {
+        False: [],
+        True: [],
+    }
+    for key, (transition, use_next) in endpoint_specs.items():
+        if key in candidate_online:
+            endpoint_online[key] = candidate_online[key]
+            endpoint_reused_online += 1
+        else:
+            missing_by_source[use_next].append(key)
+    for use_next, keys in missing_by_source.items():
+        if not keys:
             continue
-        probabilities = _win_bootstrap_probabilities(
+        rows = _q_win_rows(
             model,
-            target_model,
-            group,
+            [endpoint_specs[key][0] for key in keys],
             use_next=use_next,
             device=device,
+            amp_enabled=amp_enabled,
         )
-        for sample_index, probability in zip(indices, probabilities):
-            if probability is None:
-                continue
-            number = float(probability)
-            if not math.isfinite(number) or not 0.0 <= number <= 1.0:
-                raise OnlineQError(
-                    "win-event bootstrap target must be in [0, 1]"
-                )
-            targets[sample_index] = number
-            valid[sample_index] = True
-            bootstrap_count += 1
+        for key, row in zip(keys, rows):
+            endpoint_online[key] = row
+
+    endpoint_target: dict[tuple[Any, ...], list[float] | None] = {}
+    for use_next in (False, True):
+        keys = [
+            key
+            for key, (_transition, source) in endpoint_specs.items()
+            if source == use_next
+        ]
+        if not keys:
+            continue
+        rows = _q_win_rows(
+            target_model,
+            [endpoint_specs[key][0] for key in keys],
+            use_next=use_next,
+            device=device,
+            amp_enabled=amp_enabled,
+        )
+        for key, row in zip(keys, rows):
+            endpoint_target[key] = row
+
+    bootstrap_count = 0
+    for plan in plans:
+        key = endpoint_for_plan.get(plan.index)
+        if key is None:
+            continue
+        transition, use_next = endpoint_specs[key]
+        online = endpoint_online.get(key)
+        target = endpoint_target.get(key)
+        if online is None or target is None:
+            continue
+        mask = (
+            transition.next_action_mask
+            if use_next
+            else transition.action_mask
+        )
+        positions = [
+            position
+            for position, enabled in enumerate(mask)
+            if enabled
+        ]
+        if (
+            not positions
+            or len(online) < len(mask)
+            or len(target) < len(mask)
+        ):
+            continue
+        best = max(positions, key=lambda position: online[position])
+        value = target[best]
+        if not math.isfinite(value):
+            continue
+        number = _sigmoid(float(value))
+        if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+            raise OnlineQError(
+                "win-event bootstrap target must be in [0, 1]"
+            )
+        targets[plan.index] = number
+        valid[plan.index] = True
+        bootstrap_count += 1
 
     n = len(batch)
     metrics = {
@@ -3073,7 +3231,24 @@ def compute_win_event_targets(
         "q_win_event_count_mean": (
             sum(event_values) / len(event_values) if event_values else 0.0
         ),
-        "q_win_event_candidate_states": float(len(candidates)),
+        "q_win_event_candidate_states": float(len(candidate_by_key)),
+        "q_win_event_candidate_scanned": float(candidate_scanned),
+        "q_win_event_candidate_duplicates": float(
+            max(
+                0,
+                candidate_scanned
+                - singleton_candidates_skipped
+                - len(candidate_by_key),
+            )
+        ),
+        "q_win_event_singleton_candidates_skipped": float(
+            singleton_candidates_skipped
+        ),
+        "q_win_event_endpoint_states": float(len(endpoint_specs)),
+        "q_win_event_endpoint_reused_online": float(
+            endpoint_reused_online
+        ),
+        "q_win_event_target_states": float(len(endpoint_target)),
     }
     return tuple(targets), tuple(valid), missing_episodes, metrics
 
@@ -3233,6 +3408,7 @@ def q_win_episode_diagnostics(
     transitions: Sequence[Transition],
     *,
     device: torch.device,
+    amp_enabled: bool = False,
 ) -> dict[str, float]:
     """Pre-update episode diagnostics for q_win predictions and stability."""
 
@@ -3260,7 +3436,7 @@ def q_win_episode_diagnostics(
     was_target_training = target_model.training
     target_model.eval()
     try:
-        with torch.no_grad():
+        with torch.no_grad(), _autocast(device, amp_enabled):
             online_logits = model(
                 **state_tensors,
                 action_features=actions,
@@ -3276,10 +3452,10 @@ def q_win_episode_diagnostics(
                 action_secondary_refs=secondary_refs,
             ).q_win_logits
         online_probabilities = torch.sigmoid(
-            online_logits
+            online_logits.float()
         ).detach().cpu().tolist()
         target_probabilities = torch.sigmoid(
-            target_logits
+            target_logits.float()
         ).detach().cpu().tolist()
     finally:
         model.train(was_training)
@@ -3520,6 +3696,7 @@ class QLearner:
         positive_class_weight: float,
         gradient_clip: float,
         q_win_target_mode: str = "mc",
+        amp_enabled: bool = False,
     ) -> None:
         if not math.isfinite(gamma) or not 0.0 <= gamma <= 1.0:
             raise ValueError("gamma must be in [0, 1]")
@@ -3554,6 +3731,14 @@ class QLearner:
         self.q_depth_weight = q_depth_weight
         self.positive_class_weight = positive_class_weight
         self.gradient_clip = gradient_clip
+        self.amp_enabled = bool(
+            amp_enabled and self.device.type == "cuda"
+        )
+        self.scaler = (
+            torch.amp.GradScaler("cuda", enabled=True)
+            if self.amp_enabled
+            else None
+        )
         self.model.entity_vocab = vocab
         self.target_model.entity_vocab = vocab
         for parameter in self.target_model.parameters():
@@ -3757,13 +3942,14 @@ class QLearner:
             )
         )
         self.model.eval()
-        output = self.model(
-            **state_tensors,
-            action_features=current_actions,
-            action_mask=current_mask,
-            action_primary_refs=current_primary_refs,
-            action_secondary_refs=current_secondary_refs,
-        )
+        with _autocast(self.device, self.amp_enabled):
+            output = self.model(
+                **state_tensors,
+                action_features=current_actions,
+                action_mask=current_mask,
+                action_primary_refs=current_primary_refs,
+                action_secondary_refs=current_secondary_refs,
+            )
         q_return_chosen = output.q_return.gather(
             1, chosen.unsqueeze(1)
         ).squeeze(1)
@@ -3783,8 +3969,12 @@ class QLearner:
             for index, transition in enumerate(batch)
             if not transition.done and not transition.truncated
         ]
+        needs_next_state = self.q_return_weight > 0.0 or (
+            self.q_win_target_mode in ("win-td", "win-td-event")
+            and win_td_targets is None
+        )
         next_win_probability: Tensor | None = None
-        if next_indices:
+        if needs_next_state and next_indices:
             next_tokens = [batch[index].next_observation for index in next_indices]
             if any(tokens is None for tokens in next_tokens):  # pragma: no cover
                 raise OnlineQError("non-terminal transition is missing its next state")
@@ -3804,7 +3994,9 @@ class QLearner:
                     device=self.device,
                 )
             )
-            with torch.no_grad():
+            with torch.no_grad(), _autocast(
+                self.device, self.amp_enabled
+            ):
                 online_next_output = self.model(
                     **next_state_tensors,
                     action_features=next_actions,
@@ -3844,7 +4036,7 @@ class QLearner:
                 rewards[next_indices] + self.gamma * next_value
             )
 
-        if td_mask.any():
+        if self.q_return_weight > 0.0 and td_mask.any():
             q_return_loss = F.smooth_l1_loss(
                 q_return_chosen[td_mask], targets[td_mask]
             )
@@ -4025,12 +4217,29 @@ class QLearner:
         )
 
         self.optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        if self.gradient_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(
-                [parameter for parameter in self.model.parameters() if parameter.requires_grad],
-                self.gradient_clip,
-            )
+        if self.scaler is not None:
+            self.scaler.scale(loss).backward()
+            if self.gradient_clip > 0.0:
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(
+                    [
+                        parameter
+                        for parameter in self.model.parameters()
+                        if parameter.requires_grad
+                    ],
+                    self.gradient_clip,
+                )
+        else:
+            loss.backward()
+            if self.gradient_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(
+                    [
+                        parameter
+                        for parameter in self.model.parameters()
+                        if parameter.requires_grad
+                    ],
+                    self.gradient_clip,
+                )
         link_stats: dict[str, float] = {}
         if self.model.config.action_link_mode != "none":
             for name in (
@@ -4046,7 +4255,11 @@ class QLearner:
                     if gradient is not None
                     else 0.0
                 )
-        self.optimizer.step()
+        if self.scaler is not None:
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            self.optimizer.step()
         if self.model.config.action_link_mode != "none":
             for name in (
                 "action_primary_proj",
@@ -5222,6 +5435,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--eval-max-steps", type=int, default=None)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help=(
+            "use CUDA FP16 autocast with GradScaler for training and target "
+            "inference; keep model weights in FP32"
+        ),
+    )
     parser.add_argument("--torch-threads", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument(
@@ -5501,6 +5722,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
     device = resolve_device(args.device)
+    if args.amp and device.type != "cuda":
+        raise OnlineQError("--amp requires --device cuda")
     if args.torch_threads is not None:
         torch.set_num_threads(args.torch_threads)
     set_seed(args.seed)
@@ -5756,6 +5979,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         positive_class_weight=args.positive_class_weight,
         gradient_clip=args.gradient_clip,
         q_win_target_mode=args.q_win_target,
+        amp_enabled=args.amp,
     )
     replay: QReplay | StratifiedReplay
     if args.replay_stratification == "per_hand":
@@ -6287,6 +6511,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 blind_explore=args.blind_explore,
                 count_bonus=args.count_bonus,
                 stage_epsilons=stage_epsilons,
+                amp_enabled=args.amp,
                 skip_min_ante=args.skip_min_ante,
                 q_head=args.train_q_head,
                 on_select=on_select,
@@ -6414,6 +6639,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 target_model,
                 transitions,
                 device=device,
+                amp_enabled=args.amp,
             )
             hint_replay.add_many(episode.hint_samples)
             for sample in episode.hint_samples:
@@ -6510,6 +6736,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 cut_tolerance=(
                                     args.win_td_event_cut_tolerance
                                 ),
+                                amp_enabled=args.amp,
                                 device=device,
                             )
                             step_metrics = learner.train_step(

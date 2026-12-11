@@ -1882,6 +1882,19 @@ class QLearnerTruncationAndTargetTest(unittest.TestCase):
         self.assertAlmostEqual(metrics["q_win_target_mean"], 0.5)
         self.assertTrue(math.isfinite(metrics["q_win_loss"]))
 
+    def test_win_only_event_targets_skip_return_bootstrap(self) -> None:
+        learner, _, _ = self._learner(
+            q_return_weight=0.0,
+            q_win_target_mode="win-td-event",
+        )
+        metrics = learner.train_step(
+            [self._terminal(), self._loss()],
+            win_td_targets=(1.0, 0.0),
+            win_td_mask=(True, True),
+        )
+        self.assertEqual(metrics["q_return_loss"], 0.0)
+        self.assertEqual(metrics["q_win_labels"], 2.0)
+
     def test_win_td_bootstraps_from_an_observed_successor(self) -> None:
         learner, _, _ = self._learner(q_win_target_mode="win-td")
         transition = Transition(
@@ -2809,6 +2822,7 @@ class WinEventTargetTest(unittest.TestCase):
         truncated: bool = False,
         win: bool | None = None,
         action_index: int = 1,
+        mask: tuple[bool, ...] = (True, True),
         episode_id: int = 1,
     ) -> Transition:
         if done:
@@ -2832,7 +2846,7 @@ class WinEventTargetTest(unittest.TestCase):
         return Transition(
             observation=self.tokens,
             action_features=(self.row, self.row),
-            action_mask=(True, True),
+            action_mask=mask,
             action_index=action_index,
             reward=0.0,
             next_observation=self.tokens,
@@ -3004,6 +3018,43 @@ class WinEventTargetTest(unittest.TestCase):
         _, mask, _, metrics = self._run(episode, [0])
         self.assertTrue(mask[0])
         self.assertEqual(metrics["q_win_event_cut"], 0.0)
+
+    def test_singleton_candidates_are_not_evaluated_for_watkins(self) -> None:
+        episode = [
+            self._transition(0, "shop", action_index=0),
+            self._transition(
+                1,
+                "shop",
+                action_index=0,
+                mask=(True, False),
+            ),
+            self._transition(2, "pre_blind", action_index=0),
+            self._transition(3, "blind"),
+        ]
+        _, mask, _, metrics = self._run(episode, [0])
+        self.assertTrue(mask[0])
+        self.assertEqual(metrics["q_win_event_singleton_candidates_skipped"], 1.0)
+        self.assertEqual(metrics["q_win_event_candidate_states"], 1.0)
+        self.assertEqual(metrics["q_win_event_cut"], 1.0)
+
+    def test_overlapping_batch_rows_reuse_candidate_and_endpoint_states(
+        self,
+    ) -> None:
+        episode = [
+            self._transition(0, "shop", action_index=0),
+            self._transition(1, "shop", action_index=1),
+            self._transition(2, "pre_blind", action_index=1),
+            self._transition(3, "blind"),
+        ]
+        targets, mask, missing, metrics = self._run(
+            episode, [0, 0]
+        )
+        self.assertEqual(missing, 0)
+        self.assertEqual(mask, (True, True))
+        self.assertAlmostEqual(targets[0], targets[1], places=6)
+        self.assertEqual(metrics["q_win_event_candidate_scanned"], 4.0)
+        self.assertEqual(metrics["q_win_event_candidate_states"], 2.0)
+        self.assertEqual(metrics["q_win_event_endpoint_states"], 1.0)
 
     def test_cut_off_disables_correction(self) -> None:
         episode = [
