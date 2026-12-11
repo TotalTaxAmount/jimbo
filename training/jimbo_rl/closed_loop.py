@@ -1997,11 +1997,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--survival-policy-weights",
-        default=",".join(str(weight) for weight in DEFAULT_POLICY_WEIGHTS),
+        default=None,
         help=(
             "eight comma-separated non-negative action-selection weights in "
             "ante order (A1..A8); used by q mode with --q-head survival. "
-            "These are ranking weights, not training loss weights"
+            "Omit to use the checkpoint's stored weights, or the default "
+            "vector when the checkpoint has none. These are ranking weights, "
+            "not training loss weights"
         ),
     )
     parser.add_argument(
@@ -2096,8 +2098,13 @@ def _run(args: argparse.Namespace) -> int:
     if args.max_steps is not None and args.max_steps < 0:
         raise ClosedLoopError("--max-steps must be non-negative")
     try:
-        survival_policy_weights = parse_survival_weights(
-            args.survival_policy_weights, name="--survival-policy-weights"
+        survival_policy_weights = (
+            parse_survival_weights(
+                args.survival_policy_weights,
+                name="--survival-policy-weights",
+            )
+            if args.survival_policy_weights is not None
+            else DEFAULT_POLICY_WEIGHTS
         )
     except ValueError as error:
         raise ClosedLoopError(str(error)) from error
@@ -2164,6 +2171,21 @@ def _run(args: argparse.Namespace) -> int:
                     "survival_v1 checkpoints require --ante-cap "
                     f"{SURVIVAL_HORIZONS}"
                 )
+            if args.survival_policy_weights is None:
+                extra = getattr(model, "checkpoint_extra", {})
+                stored_weights = (
+                    extra.get("survival_policy_weights")
+                    if isinstance(extra, Mapping)
+                    else None
+                )
+                if stored_weights is not None:
+                    try:
+                        survival_policy_weights = parse_survival_weights(
+                            stored_weights,
+                            name="checkpoint survival_policy_weights",
+                        )
+                    except ValueError as error:
+                        raise ClosedLoopError(str(error)) from error
         vocab = model.entity_vocab
         print(
             f"loaded checkpoint: {checkpoint} (device={device})",

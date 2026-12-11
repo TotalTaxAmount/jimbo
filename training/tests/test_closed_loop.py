@@ -1882,9 +1882,10 @@ class SurvivalCliTest(unittest.TestCase):
             ["--policy", "q", "--q-head", "survival"]
         )
         self.assertEqual(args.q_head, "survival")
+        self.assertIsNone(args.survival_policy_weights)
         self.assertEqual(
             parse_survival_weights(
-                args.survival_policy_weights, name="weights"
+                DEFAULT_POLICY_WEIGHTS, name="weights"
             ),
             DEFAULT_POLICY_WEIGHTS,
         )

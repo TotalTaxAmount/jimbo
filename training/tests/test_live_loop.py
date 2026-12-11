@@ -504,9 +504,10 @@ class SurvivalQSelectionTest(unittest.TestCase):
     def test_parser_accepts_survival_and_default_weights(self) -> None:
         args = build_arg_parser().parse_args(["--checkpoint", "model.pt"])
         self.assertEqual(args.q_head, "win")
+        self.assertIsNone(args.survival_policy_weights)
         self.assertEqual(
             parse_survival_weights(
-                args.survival_policy_weights,
+                DEFAULT_POLICY_WEIGHTS,
                 name="--survival-policy-weights",
             ),
             DEFAULT_POLICY_WEIGHTS,

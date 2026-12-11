@@ -6434,11 +6434,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--survival-policy-weights",
-        default=",".join(str(weight) for weight in DEFAULT_POLICY_WEIGHTS),
+        default=None,
         help=(
             "eight comma-separated non-negative action-selection weights in "
             "ante order (A1..A8). These weight the survival ranking used by "
-            "collection and evaluation; they are not training loss weights"
+            "collection and evaluation; they are not training loss weights. "
+            "Omit to use the checkpoint's stored weights, or the default "
+            "vector when the checkpoint has none"
         ),
     )
     parser.add_argument(
@@ -6956,8 +6958,13 @@ def _resolve_fixtures(path: Path | None) -> list[Path]:
 def train(args: argparse.Namespace) -> dict[str, Any]:
     _validate_args(args)
     try:
-        survival_policy_weights = parse_survival_weights(
-            args.survival_policy_weights, name="--survival-policy-weights"
+        survival_policy_weights = (
+            parse_survival_weights(
+                args.survival_policy_weights,
+                name="--survival-policy-weights",
+            )
+            if args.survival_policy_weights is not None
+            else DEFAULT_POLICY_WEIGHTS
         )
         survival_loss_weights = parse_survival_weights(
             args.survival_loss_weights, name="--survival-loss-weights"
@@ -6997,6 +7004,28 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         deck_context_mode=args.deck_context_mode,
         q_survival_mode=args.q_survival_mode,
     )
+    loaded_extra = (
+        loaded.get("extra")
+        if isinstance(loaded.get("extra"), Mapping)
+        else {}
+    )
+    if args.survival_policy_weights is None:
+        stored_weights = loaded_extra.get("survival_policy_weights")
+        if stored_weights is not None:
+            try:
+                survival_policy_weights = parse_survival_weights(
+                    stored_weights,
+                    name="checkpoint survival_policy_weights",
+                )
+            except ValueError as error:
+                raise OnlineQError(str(error)) from error
+    survival_init_source_ante = args.survival_init_source_ante
+    if survival_init_source_ante is None:
+        stored_source = loaded_extra.get("survival_init_source_ante")
+        if isinstance(stored_source, int) and not isinstance(
+            stored_source, bool
+        ):
+            survival_init_source_ante = stored_source
     model = loaded["model"]
     vocab = loaded["vocab"]
     if not isinstance(model, EntityTransformer) or not isinstance(vocab, EntityVocab):
@@ -7017,21 +7046,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             f"checkpoint hint_count {model.config.hint_count} does not match "
             f"the {HINT_COUNT} hint presets"
         )
-    if args.survival_init_source_ante is not None and not (
-        1 <= args.survival_init_source_ante <= SURVIVAL_HORIZONS
+    if survival_init_source_ante is not None and not (
+        1 <= survival_init_source_ante <= SURVIVAL_HORIZONS
     ):
         raise OnlineQError(
             "--survival-init-source-ante must be in 1.."
-            f"{SURVIVAL_HORIZONS}, got {args.survival_init_source_ante}"
+            f"{SURVIVAL_HORIZONS}, got {survival_init_source_ante}"
         )
     if loaded.get("survival_migrated") and (
-        args.survival_init_source_ante is None
+        survival_init_source_ante is None
     ):
         raise OnlineQError(
             "survival migration needs an explicit source cap; pass "
             "--survival-init-source-ante N"
         )
     survival_mode = getattr(model.config, "q_survival_mode", "none")
+    survival_migrated = bool(loaded.get("survival_migrated", False))
     eval_uses_q_head = (
         args.eval_seed_count > 0 or args.eval_fixture_dir is not None
     )
@@ -7518,7 +7548,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "survival_version": getattr(
                     model.config, "q_survival_version", 1
                 ),
-                "survival_init_source_ante": args.survival_init_source_ante,
+                "survival_init_source_ante": survival_init_source_ante,
+                "survival_migrated": survival_migrated,
                 "survival_policy_weights": list(survival_policy_weights),
                 "q_survival_target": args.q_survival_target,
                 "q_survival_weight": q_survival_weight,
@@ -7622,7 +7653,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "survival_version": getattr(
                 model.config, "q_survival_version", 1
             ),
-            "survival_init_source_ante": args.survival_init_source_ante,
+            "survival_init_source_ante": survival_init_source_ante,
+            "survival_migrated": survival_migrated,
             "survival_policy_weights": list(survival_policy_weights),
             "q_survival_target": args.q_survival_target,
             "q_survival_weight": q_survival_weight,
@@ -7832,7 +7864,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "survival_version": getattr(
                 model.config, "q_survival_version", 1
             ),
-            "survival_init_source_ante": args.survival_init_source_ante,
+            "survival_init_source_ante": survival_init_source_ante,
+            "survival_migrated": survival_migrated,
             "survival_policy_weights": list(survival_policy_weights),
             "q_survival_target": args.q_survival_target,
             "q_survival_weight": q_survival_weight,

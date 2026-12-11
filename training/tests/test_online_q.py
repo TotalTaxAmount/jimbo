@@ -3894,9 +3894,10 @@ emit({"type": "done", "win": False, "final_ante": 3,
 class SurvivalTrainCliTest(unittest.TestCase):
     def test_flag_default_parses_to_the_default_policy_weights(self) -> None:
         args = build_arg_parser().parse_args([])
+        self.assertIsNone(args.survival_policy_weights)
         self.assertEqual(
             parse_survival_weights(
-                args.survival_policy_weights,
+                DEFAULT_POLICY_WEIGHTS,
                 name="--survival-policy-weights",
             ),
             DEFAULT_POLICY_WEIGHTS,

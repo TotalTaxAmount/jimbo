@@ -787,6 +787,78 @@ tensors and are padded per batch, producing exactly the same tensors as
 local cap-5 benchmark with an identical 592-step trajectory, enabling the cache
 reduced wall time from 114.9s to 86.8–89.1s (about 24%), with a 98% hit rate.
 
+### Multi-horizon survival Q (`survival_v1`)
+
+`--q-survival-mode survival_v1` adds an eight-output `q_survival_head` whose
+columns are `clear_ante_1` .. `clear_ante_8`. Each action is ranked by
+`sum_k sigmoid(logit_k) * w_k`, where horizons already cleared at the decision
+state are zeroed and the remaining `--survival-policy-weights` are normalized.
+Selection, evaluation, live play, Watkins cuts, and event-target endpoint
+selection all use this same scorer; `--q-survival-loss-weights` is the separate
+per-horizon BCE weighting and is not used for ranking. Survival training
+requires `--ante-cap 8`, `--train-q-head survival`, `--eval-q-head survival`,
+`--q-win-target mc`, and zero legacy `--q-return-weight`, `--q-win-weight`, and
+`--q-depth-weight`.
+
+Event-TD reuses the existing scanner flags (`--win-td-event-kind`,
+`--win-td-event-count`, `--win-td-event-max-steps`, `--win-td-event-cut-*`).
+One trajectory scan produces all eight targets. Verified boss clears and
+terminal wins are hard `1`; genuine losses hard `0`; truncation, missing
+episodes, and scan bounds leave unresolved horizons masked. At a boundary or
+Watkins cut, one online combined-policy argmax action supplies the whole target
+vector from the target network. Short caps censor horizons above the cap, but
+survival training requires cap 8.
+
+Migrating a legacy Ante-5 Q-win checkpoint:
+
+```sh
+cd training
+python -m jimbo_rl.online_q \
+  --checkpoint ../datasets/runs/online_q_cap5_v3/best.pt \
+  --q-survival-mode survival_v1 \
+  --survival-init-source-ante 5 \
+  --output-dir ../datasets/runs/online_q_survival \
+  --config ../datasets/m3/bench.yaml \
+  --env-bin ../target/release/jimbo-env \
+  --episodes 20000 --seed 800000 --ante-cap 8 \
+  --episode-workers 4 --episode-timeout 600 --fixture-ratio 0 \
+  --replay-capacity 400000 --replay-stratification per_hand \
+  --batch-size 64 --gradient-steps 1 --train-every 2 --target-update 1000 \
+  --gamma 0.995 --lr 1.5e-5 --encoder-lr 3e-6 --deck-lr 3e-5 \
+  --freeze-trunk-episodes 0 --train-scope-after all \
+  --epsilon-start 0.10 --epsilon-end 0.05 --epsilon-clock choice \
+  --epsilon-decay-decisions 300000 --skip-min-ante 9 \
+  --train-q-head survival --eval-q-head survival \
+  --q-win-target mc --q-survival-target event-td \
+  --q-return-weight 0 --q-win-weight 0 --q-depth-weight 0 \
+  --q-survival-weight 1.0 \
+  --survival-policy-weights 0.05,0.05,0.10,0.15,0.35,0.15,0.10,0.05 \
+  --survival-loss-weights 1,1,1,1,1,1,1,1 \
+  --win-td-event-kind boundary --win-td-event-count 1 \
+  --win-td-event-max-steps 64 \
+  --win-td-event-cut-nongreedy watkins \
+  --win-td-episode-capacity 20000 \
+  --win-td-episode-transition-capacity 800000 \
+  --eval-seed-start 4000 --eval-seed-count 50 --eval-every 100 \
+  --device cuda
+```
+
+Migration copies the source `q_win` row into all eight survival rows, keeps the
+A5 row at parity, drops the incompatible optimizer state, and requires
+`--survival-init-source-ante` because older checkpoints do not store their cap.
+New checkpoints record `survival_mode`, source cap, policy/loss weights, target
+mode, and migration status in `extra` and `summary.json`.
+
+Training metrics include `q_survival_loss`, `q_survival_valid_count`,
+`q_survival_skipped_update`, and per-ante
+`q_survival_loss_ante_*`, `q_survival_target_mean_ante_*`,
+`q_survival_prob_mean_ante_*`, and `q_survival_valid_count_ante_*`. Scanner
+diagnostics are prefixed `q_survival_event_*` and include boundary/cut/bootstrap
+counts, per-horizon success/loss/censored counts, candidate/endpoint work, and
+missing-episode counts. `--q-head survival` works in `closed_loop` and
+`live_loop`; when `--survival-policy-weights` is omitted those tools load the
+weights stored in the checkpoint `extra`, falling back to the default vector.
+
 Run-money metrics are written per episode as `final_money` and `money_spent`
 (shop purchases/rerolls/pack costs), with summary means `mean_final_money`,
 `mean_money_spent`, `mean_money_at_clear`, `mean_money_at_death`,
