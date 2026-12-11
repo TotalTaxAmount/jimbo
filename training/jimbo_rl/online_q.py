@@ -86,6 +86,7 @@ from .survival import (
     cleared_through,
     normalized_policy_weights,
     parse_survival_weights,
+    weighted_survival_score,
 )
 from .telemetry import EventWriter
 from .train_entity import TrainingBatch, resolve_device, set_seed
@@ -2941,6 +2942,110 @@ def _q_win_rows(
     return result
 
 
+def _q_survival_rows(
+    model: EntityTransformer,
+    transitions: Sequence[Transition],
+    *,
+    use_next: bool,
+    device: torch.device,
+    chunk_size: int = 256,
+    amp_enabled: bool = False,
+) -> list[list[list[float]] | None]:
+    """Score transition states with the multi-horizon survival head.
+
+    Mirrors :func:`_q_win_rows`: bounded chunks, immutable state tensor caching
+    through ``entity_states_to_tensors``, no-grad eval inference, and the
+    original train/eval mode restored afterwards. Each non-missing entry is an
+    ``[A][8]`` list of raw survival logits.
+    """
+
+    if not transitions:
+        return []
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    result: list[list[list[float]] | None] = [None] * len(transitions)
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.inference_mode():
+            for start in range(0, len(transitions), chunk_size):
+                chunk = transitions[start : start + chunk_size]
+                observations: list[EntityTokens] = []
+                action_rows: list[tuple[tuple[float, ...], ...]] = []
+                action_masks: list[tuple[bool, ...]] = []
+                valid_transitions: list[Transition] = []
+                valid_locals: list[int] = []
+                for local, transition in enumerate(chunk):
+                    if use_next:
+                        observation = transition.next_observation
+                        rows = transition.next_action_features
+                        mask = transition.next_action_mask
+                    else:
+                        observation = transition.observation
+                        rows = transition.action_features
+                        mask = transition.action_mask
+                    if observation is None or not rows:
+                        continue
+                    observations.append(observation)
+                    action_rows.append(rows)
+                    action_masks.append(mask)
+                    valid_transitions.append(transition)
+                    valid_locals.append(local)
+                if not observations:
+                    continue
+                state_tensors = entity_states_to_tensors(
+                    observations, device=device
+                )
+                actions, action_mask = _pad_action_features(
+                    action_rows, action_masks, device=device
+                )
+                primary_refs, secondary_refs = _action_reference_tensors(
+                    model,
+                    valid_transitions,
+                    attribute=(
+                        "next_action_refs" if use_next else "action_refs"
+                    ),
+                    device=device,
+                )
+                with _autocast(device, amp_enabled):
+                    output = model(
+                        **state_tensors,
+                        action_features=actions,
+                        action_mask=action_mask,
+                        action_primary_refs=primary_refs,
+                        action_secondary_refs=secondary_refs,
+                    )
+                logits = getattr(output, "q_survival_logits", None)
+                if logits is None:
+                    raise OnlineQError(
+                        "model did not return q_survival_logits"
+                    )
+                if (
+                    logits.dim() != 3
+                    or logits.shape[0] != len(observations)
+                    or logits.shape[1] != int(action_mask.shape[1])
+                    or logits.shape[2] != SURVIVAL_HORIZONS
+                ):
+                    raise OnlineQError(
+                        "q_survival head returned an unexpected shape "
+                        f"{tuple(logits.shape)}"
+                    )
+                rows_output = logits.float().detach().cpu().tolist()
+                for local, rows in zip(valid_locals, rows_output):
+                    if not rows or any(
+                        len(row) != SURVIVAL_HORIZONS for row in rows
+                    ):
+                        raise OnlineQError(
+                            "q_survival head returned an unexpected shape"
+                        )
+                    result[start + local] = [
+                        [float(value) for value in row] for row in rows
+                    ]
+    finally:
+        model.train(was_training)
+    return result
+
+
 def _win_bootstrap_probabilities(
     model: EntityTransformer,
     target_model: EntityTransformer,
@@ -3421,6 +3526,632 @@ def compute_win_event_targets(
         "q_win_event_target_states": float(len(endpoint_target)),
     }
     return tuple(targets), tuple(valid), missing_episodes, metrics
+
+
+@dataclass(frozen=True)
+class _SurvivalPlan:
+    index: int
+    start: int
+    status: str
+    stop: int
+    boundary_position: int | None = None
+    final_ante: int | None = None
+    steps: int = 0
+    events: int = 0
+    cut_key: tuple[Any, ...] | None = None
+
+
+def _survival_probabilities(row: Sequence[float]) -> tuple[float, ...]:
+    """Sigmoid probabilities for one action's eight survival logits."""
+
+    if len(row) != SURVIVAL_HORIZONS:
+        raise ValueError(
+            f"survival logit row must have {SURVIVAL_HORIZONS} entries"
+        )
+    probabilities = tuple(_sigmoid(float(value)) for value in row)
+    if any(not math.isfinite(value) for value in probabilities):
+        raise ValueError("survival probabilities must be finite")
+    return probabilities
+
+
+def _survival_legal_scores(
+    rows: Sequence[Sequence[float]] | None,
+    mask: Sequence[bool],
+    *,
+    cleared: int,
+    weights: Sequence[float],
+) -> dict[int, float] | None:
+    """Weighted online scores for the effective legal actions of one state."""
+
+    if rows is None:
+        return None
+    positions = [
+        position for position, enabled in enumerate(mask) if enabled
+    ]
+    if not positions or len(rows) < len(mask):
+        return None
+    scores: dict[int, float] = {}
+    try:
+        for position in positions:
+            probabilities = _survival_probabilities(rows[position])
+            scores[position] = weighted_survival_score(
+                probabilities, cleared=cleared, weights=weights
+            )
+    except (IndexError, TypeError, ValueError):
+        return None
+    if any(not math.isfinite(value) for value in scores.values()):
+        return None
+    return scores
+
+
+def _survival_cut_needed(
+    candidate: Transition,
+    rows: Sequence[Sequence[float]] | None,
+    *,
+    weights: Sequence[float],
+    tolerance: float,
+) -> bool:
+    """Whether the recorded action at this candidate is non-greedy."""
+
+    scores = _survival_legal_scores(
+        rows,
+        candidate.action_mask,
+        cleared=candidate.cleared_through_before,
+        weights=weights,
+    )
+    if scores is None:
+        return False
+    action_index = candidate.action_index
+    if action_index not in scores:
+        return False
+    actual = scores[action_index]
+    best = max(scores.values())
+    return actual < best - tolerance
+
+
+def _survival_endpoint_action(
+    rows: Sequence[Sequence[float]] | None,
+    mask: Sequence[bool],
+    *,
+    cleared: int,
+    weights: Sequence[float],
+) -> int | None:
+    """Combined-policy argmax action at one bootstrap endpoint.
+
+    ``positions`` is scanned in ascending order and ``max`` keeps the first
+    maximal entry, so ties resolve to the lower legal position.
+    """
+
+    scores = _survival_legal_scores(
+        rows, mask, cleared=cleared, weights=weights
+    )
+    if not scores:
+        return None
+    return max(scores, key=lambda position: scores[position])
+
+
+def compute_survival_targets(
+    model: EntityTransformer,
+    target_model: EntityTransformer,
+    batch: Sequence[Transition],
+    episodes: EpisodeReplay,
+    *,
+    policy_weights: Sequence[float],
+    ante_cap: int,
+    event_count: int = 1,
+    max_steps: int = 64,
+    event_kind: str = "boundary",
+    cut_nongreedy: str = "watkins",
+    cut_tolerance: float = 1e-6,
+    amp_enabled: bool = False,
+    device: torch.device,
+) -> tuple[
+    tuple[tuple[float, ...], ...],
+    tuple[tuple[bool, ...], ...],
+    int,
+    dict[str, float],
+]:
+    """Compute per-horizon ante-clear event-TD targets for a batch.
+
+    One trajectory scan per sampled row shares the boundary, terminal, Watkins
+    and bootstrap decisions across all eight horizons. Horizon targets are hard
+    ``1`` for verified clears and terminal wins, hard ``0`` for genuine losses,
+    and a soft target-network probability at one shared bootstrap action
+    otherwise. Truncation, masked terminals, end-of-cache and max-step bounds
+    leave unresolved horizons masked. A short ``ante_cap`` censors horizons
+    above the cap on a terminal win.
+    """
+
+    if event_count < 1:
+        raise ValueError("event_count must be at least 1")
+    if max_steps < 1:
+        raise ValueError("max_steps must be at least 1")
+    if cut_nongreedy not in ("off", "watkins"):
+        raise ValueError(
+            f"unknown nongreedy cut mode {cut_nongreedy!r}"
+        )
+    if not math.isfinite(cut_tolerance) or cut_tolerance < 0.0:
+        raise ValueError("cut_tolerance must be finite and non-negative")
+    if (
+        isinstance(ante_cap, bool)
+        or not isinstance(ante_cap, int)
+        or not 1 <= ante_cap <= SURVIVAL_HORIZONS
+    ):
+        raise ValueError(
+            f"ante_cap must be an int in [1, {SURVIVAL_HORIZONS}], "
+            f"got {ante_cap!r}"
+        )
+    weights = parse_survival_weights(policy_weights, name="policy_weights")
+
+    count = len(batch)
+    targets = [[0.0] * SURVIVAL_HORIZONS for _ in range(count)]
+    masks = [[False] * SURVIVAL_HORIZONS for _ in range(count)]
+    missing_episodes = 0
+    plans: list[_SurvivalPlan] = []
+    terminal_win_plans = 0
+    terminal_loss_plans = 0
+    truncated_plans = 0
+    masked_terminal_plans = 0
+    boundary_plans = 0
+    cap_plans = 0
+    end_plans = 0
+    cut_plans = 0
+    step_values: list[float] = []
+    event_values: list[float] = []
+    success_counts = [0] * SURVIVAL_HORIZONS
+    loss_counts = [0] * SURVIVAL_HORIZONS
+    bootstrap_counts = [0] * SURVIVAL_HORIZONS
+    censored_counts = [0] * SURVIVAL_HORIZONS
+    already_cleared_counts = [0] * SURVIVAL_HORIZONS
+
+    candidate_keys_by_plan: dict[int, list[tuple[Any, ...]]] = {}
+    candidate_by_key: dict[tuple[Any, ...], Transition] = {}
+    candidate_scanned = 0
+    singleton_candidates_skipped = 0
+    active_by_plan: dict[int, list[int]] = {}
+
+    for index, transition in enumerate(batch):
+        if (
+            transition.episode_id is None
+            or transition.episode_position is None
+        ):
+            missing_episodes += 1
+            continue
+        episode = episodes.episode(transition.episode_id)
+        if episode is None:
+            missing_episodes += 1
+            continue
+        position = transition.episode_position
+        if position < 0 or position >= len(episode):
+            missing_episodes += 1
+            continue
+
+        start_cleared = transition.cleared_through_before
+        active = [
+            horizon
+            for horizon in range(1, SURVIVAL_HORIZONS + 1)
+            if horizon > start_cleared
+        ]
+        for horizon in range(1, start_cleared + 1):
+            already_cleared_counts[horizon - 1] += 1
+        if not active:
+            continue
+
+        limit = min(position + max_steps, len(episode))
+        status = "cap" if limit < len(episode) else "end"
+        boundary_position: int | None = None
+        final_ante: int | None = None
+        steps = 0
+        events = 0
+        stop = limit
+        for window_position in range(position, limit):
+            candidate = episode[window_position]
+            steps = window_position - position + 1
+            if candidate.truncated:
+                status = "truncated"
+                stop = window_position
+                break
+            if candidate.done:
+                if candidate.win_target is True:
+                    status = "terminal_win"
+                elif candidate.win_target is False:
+                    status = "terminal_loss"
+                else:
+                    status = "masked_terminal"
+                final_ante = candidate.final_ante
+                stop = window_position
+                break
+            next_stage = (
+                episode[window_position + 1].stage
+                if window_position + 1 < len(episode)
+                else None
+            )
+            if _blind_event_boundary(
+                candidate.stage, next_stage, event_kind
+            ):
+                events += 1
+                if events >= event_count:
+                    boundary_position = window_position
+                    status = "boundary"
+                    stop = window_position + 1
+                    break
+
+        plan = _SurvivalPlan(
+            index=index,
+            start=position,
+            status=status,
+            stop=stop,
+            boundary_position=boundary_position,
+            final_ante=final_ante,
+            steps=steps,
+            events=events,
+        )
+        plans.append(plan)
+        active_by_plan[index] = active
+        step_values.append(float(steps))
+        event_values.append(float(events))
+        if status == "terminal_win":
+            terminal_win_plans += 1
+        elif status == "terminal_loss":
+            terminal_loss_plans += 1
+        elif status == "truncated":
+            truncated_plans += 1
+        elif status == "masked_terminal":
+            masked_terminal_plans += 1
+        elif status == "boundary":
+            boundary_plans += 1
+            if cut_nongreedy == "watkins" and boundary_position is not None:
+                seen_keys: set[tuple[Any, ...]] = set()
+                for candidate_position in range(
+                    position + 1, boundary_position + 1
+                ):
+                    candidate_scanned += 1
+                    candidate = episode[candidate_position]
+                    effective_count = sum(
+                        1 for enabled in candidate.action_mask if enabled
+                    )
+                    if effective_count <= 1:
+                        singleton_candidates_skipped += 1
+                        continue
+                    key = _event_state_key(candidate, use_next=False)
+                    if key is None or key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    candidate_by_key.setdefault(key, candidate)
+                    candidate_keys_by_plan.setdefault(
+                        index, []
+                    ).append(key)
+        elif status == "cap":
+            cap_plans += 1
+        else:
+            end_plans += 1
+
+    candidate_online: dict[
+        tuple[Any, ...], list[list[float]] | None
+    ] = {}
+    if candidate_by_key:
+        candidate_keys = list(candidate_by_key)
+        candidate_rows = _q_survival_rows(
+            model,
+            [candidate_by_key[key] for key in candidate_keys],
+            use_next=False,
+            device=device,
+            amp_enabled=amp_enabled,
+        )
+        candidate_online = {
+            key: rows for key, rows in zip(candidate_keys, candidate_rows)
+        }
+
+    first_cut: dict[int, tuple[Any, ...]] = {}
+    for plan in plans:
+        if plan.status != "boundary":
+            continue
+        for key in candidate_keys_by_plan.get(plan.index, ()):
+            if _survival_cut_needed(
+                candidate_by_key[key],
+                candidate_online.get(key),
+                weights=weights,
+                tolerance=cut_tolerance,
+            ):
+                first_cut[plan.index] = key
+                break
+
+    updated: list[_SurvivalPlan] = []
+    for plan in plans:
+        key = first_cut.get(plan.index)
+        if key is None:
+            updated.append(plan)
+        else:
+            cut_plans += 1
+            updated.append(replace(plan, cut_key=key))
+    plans = updated
+
+    # Hard usable-prefix successes, then terminal outcomes. Verified success
+    # labels are absorbing and are never overwritten by a later outcome.
+    for plan in plans:
+        transition = batch[plan.index]
+        episode = episodes.episode(transition.episode_id)  # type: ignore[arg-type]
+        if episode is None:  # pragma: no cover - eviction during one call
+            continue
+        if plan.cut_key is not None:
+            consumed_end = candidate_by_key[
+                plan.cut_key
+            ].episode_position
+            assert consumed_end is not None
+        elif plan.status == "boundary":
+            assert plan.boundary_position is not None
+            consumed_end = plan.boundary_position + 1
+        else:
+            consumed_end = plan.stop
+
+        row_targets = targets[plan.index]
+        row_masks = masks[plan.index]
+        active = active_by_plan[plan.index]
+        for step_position in range(plan.start, consumed_end):
+            step = episode[step_position]
+            if step.cleared_through_after <= step.cleared_through_before:
+                continue
+            for horizon in active:
+                if horizon > step.cleared_through_after:
+                    continue
+                if not row_masks[horizon - 1]:
+                    row_targets[horizon - 1] = 1.0
+                    row_masks[horizon - 1] = True
+                    success_counts[horizon - 1] += 1
+
+        if plan.status == "terminal_win":
+            cap_limit = min(
+                ante_cap,
+                plan.final_ante if plan.final_ante is not None else ante_cap,
+            )
+            for horizon in active:
+                if row_masks[horizon - 1]:
+                    continue
+                if horizon <= cap_limit:
+                    row_targets[horizon - 1] = 1.0
+                    row_masks[horizon - 1] = True
+                    success_counts[horizon - 1] += 1
+                else:
+                    censored_counts[horizon - 1] += 1
+        elif plan.status == "terminal_loss":
+            for horizon in active:
+                if row_masks[horizon - 1]:
+                    continue
+                row_targets[horizon - 1] = 0.0
+                row_masks[horizon - 1] = True
+                loss_counts[horizon - 1] += 1
+
+    endpoint_specs: dict[
+        tuple[Any, ...], tuple[Transition, bool, int]
+    ] = {}
+    endpoint_for_plan: dict[int, tuple[Any, ...]] = {}
+    for plan in plans:
+        if plan.status != "boundary":
+            continue
+        episode = episodes.episode(batch[plan.index].episode_id)  # type: ignore[arg-type]
+        if episode is None:
+            continue
+        if plan.cut_key is not None:
+            candidate = candidate_by_key[plan.cut_key]
+            if candidate.observation is not None and candidate.action_features:
+                endpoint_specs.setdefault(
+                    plan.cut_key,
+                    (
+                        candidate,
+                        False,
+                        candidate.cleared_through_before,
+                    ),
+                )
+                endpoint_for_plan[plan.index] = plan.cut_key
+                continue
+            # A malformed cut state must not consume the boundary fallback.
+        if plan.boundary_position is None:
+            continue
+        candidate = episode[plan.boundary_position]
+        if (
+            candidate.next_observation is not None
+            and candidate.next_action_features
+        ):
+            key = _event_state_key(candidate, use_next=True)
+            if key is not None:
+                endpoint_specs.setdefault(
+                    key,
+                    (
+                        candidate,
+                        True,
+                        candidate.cleared_through_after,
+                    ),
+                )
+                endpoint_for_plan[plan.index] = key
+
+    endpoint_online: dict[
+        tuple[Any, ...], list[list[float]] | None
+    ] = {}
+    endpoint_reused_online = 0
+    missing_by_source: dict[bool, list[tuple[Any, ...]]] = {
+        False: [],
+        True: [],
+    }
+    for key, (_transition, use_next, _cleared) in endpoint_specs.items():
+        if key in candidate_online:
+            endpoint_online[key] = candidate_online[key]
+            endpoint_reused_online += 1
+        else:
+            missing_by_source[use_next].append(key)
+    for use_next, keys in missing_by_source.items():
+        if not keys:
+            continue
+        rows = _q_survival_rows(
+            model,
+            [endpoint_specs[key][0] for key in keys],
+            use_next=use_next,
+            device=device,
+            amp_enabled=amp_enabled,
+        )
+        for key, row in zip(keys, rows):
+            endpoint_online[key] = row
+
+    endpoint_actions: dict[tuple[Any, ...], int] = {}
+    for key, (transition, use_next, cleared) in endpoint_specs.items():
+        mask = (
+            transition.next_action_mask
+            if use_next
+            else transition.action_mask
+        )
+        action = _survival_endpoint_action(
+            endpoint_online.get(key),
+            mask,
+            cleared=cleared,
+            weights=weights,
+        )
+        if action is not None:
+            endpoint_actions[key] = action
+
+    endpoint_target: dict[
+        tuple[Any, ...], list[list[float]] | None
+    ] = {}
+    target_keys_by_source: dict[bool, list[tuple[Any, ...]]] = {
+        False: [],
+        True: [],
+    }
+    for key in endpoint_actions:
+        target_keys_by_source[endpoint_specs[key][1]].append(key)
+    for use_next, keys in target_keys_by_source.items():
+        if not keys:
+            continue
+        rows = _q_survival_rows(
+            target_model,
+            [endpoint_specs[key][0] for key in keys],
+            use_next=use_next,
+            device=device,
+            amp_enabled=amp_enabled,
+        )
+        for key, row in zip(keys, rows):
+            endpoint_target[key] = row
+
+    bootstrap_plans = 0
+    for plan in plans:
+        key = endpoint_for_plan.get(plan.index)
+        if key is None:
+            continue
+        action = endpoint_actions.get(key)
+        target_rows = endpoint_target.get(key)
+        if action is None or target_rows is None:
+            continue
+        if action < 0 or action >= len(target_rows):
+            continue
+        try:
+            probabilities = _survival_probabilities(target_rows[action])
+        except (TypeError, ValueError):
+            continue
+        cleared = endpoint_specs[key][2]
+        row_targets = targets[plan.index]
+        row_masks = masks[plan.index]
+        applied = False
+        for horizon in active_by_plan[plan.index]:
+            if row_masks[horizon - 1]:
+                continue
+            if horizon <= cleared:
+                row_targets[horizon - 1] = 1.0
+                success_counts[horizon - 1] += 1
+            else:
+                row_targets[horizon - 1] = probabilities[horizon - 1]
+                bootstrap_counts[horizon - 1] += 1
+            row_masks[horizon - 1] = True
+            applied = True
+        if applied:
+            bootstrap_plans += 1
+
+    valid_counts = [0] * SURVIVAL_HORIZONS
+    target_sums = [0.0] * SURVIVAL_HORIZONS
+    rows_with_targets = 0
+    for index in range(count):
+        row_masks = masks[index]
+        row_targets = targets[index]
+        if any(row_masks):
+            rows_with_targets += 1
+        for horizon_index in range(SURVIVAL_HORIZONS):
+            if not row_masks[horizon_index]:
+                continue
+            value = float(row_targets[horizon_index])
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise OnlineQError(
+                    "survival target must be in [0, 1], "
+                    f"got {value!r} for horizon {horizon_index + 1}"
+                )
+            valid_counts[horizon_index] += 1
+            target_sums[horizon_index] += value
+
+    metrics: dict[str, float] = {
+        "q_survival_missing_episode": float(missing_episodes),
+        "q_survival_terminal_win": float(terminal_win_plans),
+        "q_survival_terminal_loss": float(terminal_loss_plans),
+        "q_survival_truncated": float(truncated_plans),
+        "q_survival_masked_terminal": float(masked_terminal_plans),
+        "q_survival_boundary": float(boundary_plans),
+        "q_survival_cut": float(cut_plans),
+        "q_survival_cap": float(cap_plans),
+        "q_survival_end": float(end_plans),
+        "q_survival_bootstrap": float(bootstrap_plans),
+        "q_survival_valid_fraction": (
+            float(rows_with_targets) / count if count else 0.0
+        ),
+        "q_survival_steps_mean": (
+            sum(step_values) / len(step_values) if step_values else 0.0
+        ),
+        "q_survival_event_count_mean": (
+            sum(event_values) / len(event_values) if event_values else 0.0
+        ),
+        "q_survival_candidate_states": float(len(candidate_by_key)),
+        "q_survival_candidate_scanned": float(candidate_scanned),
+        "q_survival_candidate_duplicates": float(
+            max(
+                0,
+                candidate_scanned
+                - singleton_candidates_skipped
+                - len(candidate_by_key),
+            )
+        ),
+        "q_survival_singleton_candidates_skipped": float(
+            singleton_candidates_skipped
+        ),
+        "q_survival_endpoint_states": float(len(endpoint_specs)),
+        "q_survival_endpoint_reused_online": float(
+            endpoint_reused_online
+        ),
+        "q_survival_target_states": float(len(endpoint_target)),
+    }
+    for horizon_index in range(SURVIVAL_HORIZONS):
+        suffix = f"_ante_{horizon_index + 1}"
+        metrics["q_survival_valid_count" + suffix] = float(
+            valid_counts[horizon_index]
+        )
+        metrics["q_survival_success_count" + suffix] = float(
+            success_counts[horizon_index]
+        )
+        metrics["q_survival_loss_count" + suffix] = float(
+            loss_counts[horizon_index]
+        )
+        metrics["q_survival_bootstrap_count" + suffix] = float(
+            bootstrap_counts[horizon_index]
+        )
+        metrics["q_survival_already_cleared_count" + suffix] = float(
+            already_cleared_counts[horizon_index]
+        )
+        metrics["q_survival_censored_count" + suffix] = float(
+            censored_counts[horizon_index]
+        )
+        metrics["q_survival_target_mean" + suffix] = (
+            target_sums[horizon_index] / valid_counts[horizon_index]
+            if valid_counts[horizon_index]
+            else 0.0
+        )
+    return (
+        tuple(tuple(row) for row in targets),
+        tuple(tuple(row) for row in masks),
+        missing_episodes,
+        metrics,
+    )
 
 
 def compute_win_td_targets(

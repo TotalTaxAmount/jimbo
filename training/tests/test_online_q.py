@@ -60,6 +60,7 @@ from jimbo_rl.online_q import (  # noqa: E402
     build_arg_parser,
     collect_episode,
     compute_win_event_targets,
+    compute_survival_targets,
     compute_win_td_targets,
     cumulative_episode_stats,
     effective_legal_positions,
@@ -3917,6 +3918,623 @@ class SurvivalTrainCliTest(unittest.TestCase):
             OnlineQError, "survival-policy-weights"
         ):
             train(args)
+
+
+class SurvivalTargetTest(unittest.TestCase):
+    """Worked-example regression tests for multi-horizon event targets."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _transition(
+        self,
+        position: int,
+        stage: str,
+        *,
+        cleared_before: int = 4,
+        cleared_after: int | None = None,
+        action_index: int = 0,
+        mask: tuple[bool, ...] = (True, True),
+        done: bool = False,
+        truncated: bool = False,
+        win: bool | None = None,
+        final_ante: int | None = None,
+        episode_id: int = 1,
+        outcome_kind: str = "none",
+    ) -> Transition:
+        after = cleared_before if cleared_after is None else cleared_after
+        if done:
+            return Transition(
+                observation=self.tokens,
+                action_features=(self.row, self.row),
+                action_mask=mask,
+                action_index=action_index,
+                reward=0.0,
+                next_observation=None,
+                next_action_features=(),
+                next_action_mask=(),
+                done=True,
+                truncated=truncated,
+                win_target=None if truncated else win,
+                win_mask=not truncated,
+                stage=stage,
+                final_ante=None if truncated else final_ante,
+                cleared_through_before=cleared_before,
+                cleared_through_after=after,
+                outcome_kind=outcome_kind,
+                episode_id=episode_id,
+                episode_position=position,
+            )
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=mask,
+            action_index=action_index,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            win_target=None,
+            win_mask=True,
+            stage=stage,
+            cleared_through_before=cleared_before,
+            cleared_through_after=after,
+            outcome_kind=outcome_kind,
+            episode_id=episode_id,
+            episode_position=position,
+        )
+
+    def _assert_valid(self, result) -> None:
+        targets, mask, _missing, _metrics = result
+        self.assertEqual(len(targets), len(mask))
+        for target_row, mask_row in zip(targets, mask):
+            self.assertEqual(len(target_row), 8)
+            self.assertEqual(len(mask_row), 8)
+            for target, valid in zip(target_row, mask_row):
+                self.assertIsInstance(valid, bool)
+                self.assertTrue(math.isfinite(target))
+                self.assertGreaterEqual(target, 0.0)
+                self.assertLessEqual(target, 1.0)
+                if not valid:
+                    self.assertEqual(target, 0.0)
+
+    def _run(
+        self,
+        episode: list[Transition],
+        positions: list[int] | None = None,
+        *,
+        online: Sequence[Sequence[float]] | None = None,
+        target: Sequence[Sequence[float]] | None = None,
+        weights: Sequence[float] = DEFAULT_POLICY_WEIGHTS,
+        ante_cap: int = 8,
+        event_count: int = 1,
+        max_steps: int = 64,
+        event_kind: str = "boundary",
+        cut_nongreedy: str = "watkins",
+        cut_tolerance: float = 1e-6,
+        replay_episode_id: int = 1,
+        replay: EpisodeReplay | None = None,
+    ):
+        if replay is None:
+            replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+            replay.add(replay_episode_id, episode)
+        online_rows = online or (_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B)
+        target_rows = target or online_rows
+        result = compute_survival_targets(
+            _StaticSurvivalModel(online_rows),  # type: ignore[arg-type]
+            _StaticSurvivalModel(target_rows),  # type: ignore[arg-type]
+            [episode[position] for position in (positions or [0])],
+            replay,
+            policy_weights=weights,
+            ante_cap=ante_cap,
+            event_count=event_count,
+            max_steps=max_steps,
+            event_kind=event_kind,
+            cut_nongreedy=cut_nongreedy,
+            cut_tolerance=cut_tolerance,
+            device=torch.device("cpu"),
+        )
+        self._assert_valid(result)
+        return result
+
+    def test_clear_a5_then_boundary_successor(self) -> None:
+        episode = [
+            self._transition(0, "shop", cleared_after=5),
+            self._transition(1, "pre_blind", cleared_before=5),
+            self._transition(2, "blind", cleared_before=5),
+            self._transition(3, "blind", cleared_before=5),
+        ]
+        targets, mask, missing, metrics = self._run(episode, [0])
+        self.assertEqual(missing, 0)
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+        self.assertEqual(targets[0][:5], (0.0, 0.0, 0.0, 0.0, 1.0))
+        # The endpoint policy prefers action B once A5 is cleared.
+        self.assertAlmostEqual(targets[0][5], 0.5, places=6)
+        self.assertAlmostEqual(targets[0][6], 0.5, places=6)
+        self.assertAlmostEqual(targets[0][7], 0.9, places=6)
+        self.assertEqual(metrics["q_survival_boundary"], 1.0)
+        self.assertEqual(metrics["q_survival_bootstrap"], 1.0)
+        self.assertEqual(metrics["q_survival_success_count_ante_5"], 1.0)
+        self.assertEqual(metrics["q_survival_already_cleared_count_ante_4"], 1.0)
+        self.assertEqual(metrics["q_survival_valid_count_ante_8"], 1.0)
+
+    def test_genuine_loss_sets_all_active_horizons_to_zero(self) -> None:
+        episode = [
+            self._transition(
+                0,
+                "blind",
+                done=True,
+                win=False,
+                final_ante=5,
+                outcome_kind="loss",
+            )
+        ]
+        targets, mask, _, metrics = self._run(episode, [0])
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+        self.assertEqual(targets[0], (0.0,) * 8)
+        self.assertEqual(metrics["q_survival_terminal_loss"], 1.0)
+        for horizon in (5, 6, 7, 8):
+            self.assertEqual(
+                metrics[f"q_survival_loss_count_ante_{horizon}"], 1.0
+            )
+
+    def test_clear_then_loss_at_a6_keeps_the_absorbing_success(self) -> None:
+        episode = [
+            self._transition(0, "blind", cleared_after=5),
+            self._transition(
+                1,
+                "blind",
+                cleared_before=5,
+                done=True,
+                win=False,
+                final_ante=6,
+                outcome_kind="loss",
+            ),
+        ]
+        targets, mask, _, _ = self._run(episode, [0])
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+        self.assertEqual(targets[0][:5], (0.0, 0.0, 0.0, 0.0, 1.0))
+        self.assertEqual(targets[0][5:], (0.0, 0.0, 0.0))
+
+    def test_clear_then_truncation_keeps_only_verified_success(self) -> None:
+        episode = [
+            self._transition(0, "blind", cleared_after=5),
+            self._transition(
+                1,
+                "blind",
+                cleared_before=5,
+                done=True,
+                truncated=True,
+                outcome_kind="truncated",
+            ),
+        ]
+        targets, mask, _, metrics = self._run(episode, [0])
+        self.assertEqual(mask[0], (False,) * 4 + (True,) + (False,) * 3)
+        self.assertEqual(targets[0][4], 1.0)
+        self.assertEqual(metrics["q_survival_truncated"], 1.0)
+
+    def test_short_cap_win_censors_horizons_above_the_cap(self) -> None:
+        episode = [
+            self._transition(
+                0,
+                "blind",
+                done=True,
+                win=True,
+                final_ante=5,
+                cleared_after=5,
+                outcome_kind="win",
+            )
+        ]
+        targets, mask, _, metrics = self._run(episode, [0], ante_cap=5)
+        self.assertEqual(mask[0], (False,) * 4 + (True,) + (False,) * 3)
+        self.assertEqual(targets[0][4], 1.0)
+        self.assertEqual(metrics["q_survival_success_count_ante_5"], 1.0)
+        for horizon in (6, 7, 8):
+            self.assertEqual(
+                metrics[f"q_survival_censored_count_ante_{horizon}"], 1.0
+            )
+
+    def test_watkins_cut_before_the_a5_clear_uses_only_soft_targets(self) -> None:
+        episode = [
+            self._transition(0, "shop", action_index=0),
+            self._transition(
+                1, "pre_blind", action_index=1, cleared_after=5
+            ),
+            self._transition(2, "blind", cleared_before=5),
+        ]
+        targets, mask, _, metrics = self._run(episode, [0])
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+        self.assertEqual(metrics["q_survival_cut"], 1.0)
+        self.assertEqual(metrics["q_survival_bootstrap"], 1.0)
+        self.assertEqual(metrics["q_survival_endpoint_reused_online"], 1.0)
+        self.assertNotIn(1.0, targets[0][4:])
+        for horizon in (5, 6, 7, 8):
+            self.assertEqual(
+                metrics[f"q_survival_bootstrap_count_ante_{horizon}"], 1.0
+            )
+
+    def test_watkins_cut_after_the_a5_clear_keeps_success(self) -> None:
+        episode = [
+            self._transition(0, "shop", cleared_after=5, action_index=1),
+            self._transition(1, "pre_blind", cleared_before=5, action_index=0),
+            self._transition(2, "blind", cleared_before=5),
+        ]
+        targets, mask, _, metrics = self._run(episode, [0])
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+        self.assertEqual(targets[0][4], 1.0)
+        self.assertAlmostEqual(targets[0][5], 0.5, places=6)
+        self.assertAlmostEqual(targets[0][6], 0.5, places=6)
+        self.assertAlmostEqual(targets[0][7], 0.9, places=6)
+        self.assertEqual(metrics["q_survival_cut"], 1.0)
+        self.assertEqual(metrics["q_survival_success_count_ante_5"], 1.0)
+        self.assertEqual(metrics["q_survival_bootstrap_count_ante_6"], 1.0)
+
+    def test_max_step_bound_after_a5_clear_has_no_endpoint(self) -> None:
+        episode = [
+            self._transition(0, "shop", cleared_after=5),
+            self._transition(1, "shop", cleared_before=5),
+            self._transition(2, "shop", cleared_before=5),
+            self._transition(3, "shop", cleared_before=5),
+        ]
+        targets, mask, _, metrics = self._run(episode, [0], max_steps=2)
+        self.assertEqual(mask[0], (False,) * 4 + (True,) + (False,) * 3)
+        self.assertEqual(targets[0][4], 1.0)
+        self.assertEqual(metrics["q_survival_cap"], 1.0)
+        self.assertEqual(metrics["q_survival_boundary"], 0.0)
+        self.assertEqual(metrics["q_survival_bootstrap"], 0.0)
+
+    def test_entry_boundary_without_a_clear_bootstraps_everything(self) -> None:
+        episode = [
+            self._transition(0, "shop"),
+            self._transition(1, "pre_blind", action_index=0),
+            self._transition(2, "blind"),
+        ]
+        targets, mask, _, metrics = self._run(episode, [0])
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+        self.assertEqual(metrics["q_survival_boundary"], 1.0)
+        self.assertEqual(metrics["q_survival_bootstrap"], 1.0)
+        self.assertEqual(metrics["q_survival_success_count_ante_5"], 0.0)
+        for horizon, expected in zip(
+            (5, 6, 7, 8), (0.9, 0.5, 0.5, 0.1)
+        ):
+            self.assertAlmostEqual(
+                targets[0][horizon - 1], expected, places=6
+            )
+
+    def test_start_at_a8_loss_and_win_mask_prior_horizons(self) -> None:
+        loss = [
+            self._transition(
+                0,
+                "blind",
+                cleared_before=7,
+                done=True,
+                win=False,
+                final_ante=8,
+                outcome_kind="loss",
+            )
+        ]
+        targets, mask, _, _ = self._run(loss, [0])
+        self.assertEqual(mask[0], (False,) * 7 + (True,))
+        self.assertEqual(targets[0][7], 0.0)
+        win = [
+            self._transition(
+                0,
+                "blind",
+                cleared_before=7,
+                cleared_after=8,
+                done=True,
+                win=True,
+                final_ante=8,
+                outcome_kind="win",
+            )
+        ]
+        targets, mask, _, _ = self._run(win, [0])
+        self.assertEqual(mask[0], (False,) * 7 + (True,))
+        self.assertEqual(targets[0][7], 1.0)
+
+    def test_shop_after_a5_cleared_masks_a5_and_trains_later_horizons(
+        self,
+    ) -> None:
+        episode = [
+            self._transition(0, "shop", cleared_before=5, cleared_after=5),
+            self._transition(1, "pre_blind", cleared_before=5),
+            self._transition(2, "blind", cleared_before=5),
+        ]
+        targets, mask, _, metrics = self._run(episode, [0])
+        self.assertEqual(mask[0], (False,) * 5 + (True,) * 3)
+        self.assertAlmostEqual(targets[0][5], 0.5, places=6)
+        self.assertAlmostEqual(targets[0][7], 0.9, places=6)
+        self.assertEqual(metrics["q_survival_already_cleared_count_ante_5"], 1.0)
+
+    def test_shared_endpoint_uses_one_combined_policy_action(self) -> None:
+        episode = [
+            self._transition(0, "shop", action_index=1),
+            self._transition(1, "pre_blind", action_index=1),
+            self._transition(2, "blind"),
+        ]
+        weights = (0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.75)
+        target_a = tuple(
+            _logit(value)
+            for value in (0.5, 0.5, 0.5, 0.5, 0.9, 0.8, 0.7, 0.9)
+        )
+        target_b = tuple(
+            _logit(value)
+            for value in (0.5, 0.5, 0.5, 0.5, 0.55, 0.45, 0.4, 0.35)
+        )
+        targets, mask, _, metrics = self._run(
+            episode,
+            [0],
+            weights=weights,
+            target=(target_a, target_b),
+        )
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+        # Online action Y (horizon mix .25/.75) wins the shared argmax, so the
+        # whole vector is gathered from Y rather than per-horizon maxima.
+        self.assertAlmostEqual(targets[0][4], 0.55, places=6)
+        self.assertAlmostEqual(targets[0][5], 0.45, places=6)
+        self.assertAlmostEqual(targets[0][6], 0.4, places=6)
+        self.assertAlmostEqual(targets[0][7], 0.35, places=6)
+        self.assertNotAlmostEqual(targets[0][4], 0.9, places=6)
+        self.assertNotAlmostEqual(targets[0][7], 0.9, places=6)
+        self.assertEqual(metrics["q_survival_cut"], 0.0)
+
+    def test_shared_policy_cut_uses_the_same_combined_argmax(self) -> None:
+        episode = [
+            self._transition(0, "shop", action_index=1),
+            self._transition(1, "pre_blind", action_index=0),
+            self._transition(2, "blind"),
+        ]
+        weights = (0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.75)
+        target_a = tuple(
+            _logit(value)
+            for value in (0.5, 0.5, 0.5, 0.5, 0.9, 0.8, 0.7, 0.9)
+        )
+        target_b = tuple(
+            _logit(value)
+            for value in (0.5, 0.5, 0.5, 0.5, 0.55, 0.45, 0.4, 0.35)
+        )
+        targets, _, _, metrics = self._run(
+            episode,
+            [0],
+            weights=weights,
+            target=(target_a, target_b),
+        )
+        self.assertEqual(metrics["q_survival_cut"], 1.0)
+        self.assertAlmostEqual(targets[0][4], 0.55, places=6)
+        self.assertAlmostEqual(targets[0][7], 0.35, places=6)
+
+    def test_missing_episode_masks_every_horizon(self) -> None:
+        transition = self._transition(
+            0, "blind", episode_id=99, cleared_before=4
+        )
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        targets, mask, missing, metrics = compute_survival_targets(
+            _StaticSurvivalModel(
+                (_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B)
+            ),  # type: ignore[arg-type]
+            _StaticSurvivalModel(
+                (_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B)
+            ),  # type: ignore[arg-type]
+            [transition],
+            replay,
+            policy_weights=DEFAULT_POLICY_WEIGHTS,
+            ante_cap=8,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(missing, 1)
+        self.assertEqual(targets, ((0.0,) * 8,))
+        self.assertEqual(mask, ((False,) * 8,))
+        self.assertEqual(metrics["q_survival_missing_episode"], 1.0)
+        self.assertEqual(metrics["q_survival_valid_fraction"], 0.0)
+
+    def test_terminal_takes_precedence_over_a_boundary(self) -> None:
+        episode = [
+            self._transition(0, "shop"),
+            self._transition(
+                1,
+                "blind",
+                done=True,
+                win=True,
+                final_ante=8,
+                cleared_after=8,
+                outcome_kind="win",
+            ),
+        ]
+        targets, mask, _, metrics = self._run(episode, [0])
+        self.assertEqual(metrics["q_survival_terminal_win"], 1.0)
+        self.assertEqual(metrics["q_survival_boundary"], 0.0)
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+        self.assertEqual(targets[0][4:], (1.0, 1.0, 1.0, 1.0))
+
+    def test_boundary_on_the_exact_max_step_is_valid(self) -> None:
+        episode = [
+            self._transition(0, "shop"),
+            self._transition(1, "pre_blind"),
+            self._transition(2, "blind"),
+        ]
+        _, mask, _, metrics = self._run(episode, [0], max_steps=2)
+        self.assertEqual(metrics["q_survival_boundary"], 1.0)
+        self.assertEqual(metrics["q_survival_bootstrap"], 1.0)
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+
+    def test_singleton_candidates_skip_watkins_evaluation(self) -> None:
+        episode = [
+            self._transition(0, "shop"),
+            self._transition(1, "pre_blind", mask=(True, False)),
+            self._transition(2, "blind"),
+        ]
+        _, mask, _, metrics = self._run(episode, [0])
+        self.assertTrue(all(mask[0][4:]))
+        self.assertEqual(
+            metrics["q_survival_singleton_candidates_skipped"], 1.0
+        )
+        self.assertEqual(metrics["q_survival_candidate_states"], 0.0)
+        self.assertEqual(metrics["q_survival_candidate_scanned"], 1.0)
+        self.assertEqual(metrics["q_survival_cut"], 0.0)
+        self.assertEqual(metrics["q_survival_bootstrap"], 1.0)
+
+    def test_real_survival_transformer_bootstrap_is_finite(self) -> None:
+        torch.manual_seed(4)
+        config = EntityTransformerConfig(
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            category_sizes=self.vocab.category_sizes,
+            q_survival_mode="survival_v1",
+        )
+        online = EntityTransformer(config).eval()
+        target = EntityTransformer(config).eval()
+        target.load_state_dict(online.state_dict())
+        episode = [
+            self._transition(0, "shop", cleared_after=5),
+            self._transition(1, "pre_blind", cleared_before=5),
+            self._transition(2, "blind", cleared_before=5),
+        ]
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        replay.add(1, episode)
+        targets, mask, missing, metrics = compute_survival_targets(
+            online,
+            target,
+            [episode[0]],
+            replay,
+            policy_weights=DEFAULT_POLICY_WEIGHTS,
+            ante_cap=8,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(missing, 0)
+        self.assertEqual(mask[0], (False,) * 4 + (True,) * 4)
+        self.assertEqual(targets[0][4], 1.0)
+        for value in targets[0][5:]:
+            self.assertTrue(math.isfinite(value))
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLessEqual(value, 1.0)
+        self.assertEqual(metrics["q_survival_boundary"], 1.0)
+        self.assertEqual(metrics["q_survival_bootstrap"], 1.0)
+
+    def test_duplicate_rows_share_candidate_and_endpoint_work(self) -> None:
+        episode = [
+            self._transition(0, "shop", cleared_after=5, action_index=1),
+            self._transition(1, "pre_blind", cleared_before=5, action_index=0),
+            self._transition(2, "blind", cleared_before=5),
+        ]
+        targets, mask, missing, metrics = self._run(episode, [0, 0])
+        self.assertEqual(missing, 0)
+        self.assertEqual(mask, ((False,) * 4 + (True,) * 4,) * 2)
+        self.assertAlmostEqual(targets[0][4], targets[1][4], places=6)
+        self.assertEqual(metrics["q_survival_candidate_scanned"], 2.0)
+        self.assertEqual(metrics["q_survival_candidate_states"], 1.0)
+        self.assertEqual(metrics["q_survival_candidate_duplicates"], 1.0)
+        self.assertEqual(metrics["q_survival_endpoint_states"], 1.0)
+        self.assertEqual(
+            metrics["q_survival_endpoint_reused_online"], 1.0
+        )
+        self.assertEqual(metrics["q_survival_target_states"], 1.0)
+
+    def test_invalid_target_head_shape_raises(self) -> None:
+        episode = [
+            self._transition(0, "shop", cleared_after=5),
+            self._transition(1, "pre_blind", cleared_before=5),
+            self._transition(2, "blind", cleared_before=5),
+        ]
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        replay.add(1, episode)
+        with self.assertRaisesRegex(OnlineQError, "unexpected shape"):
+            compute_survival_targets(
+                _StaticSurvivalModel(
+                    (_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B)
+                ),  # type: ignore[arg-type]
+                _StaticSurvivalModel(
+                    (_SURVIVAL_LOGITS_A[:4], _SURVIVAL_LOGITS_B[:4])
+                ),  # type: ignore[arg-type]
+                [episode[0]],
+                replay,
+                policy_weights=DEFAULT_POLICY_WEIGHTS,
+                ante_cap=8,
+                device=torch.device("cpu"),
+            )
+
+    def test_missing_survival_output_raises(self) -> None:
+        class _MissingSurvivalOutput(_StaticSurvivalModel):
+            def __call__(self, **kwargs):
+                output = super().__call__(**kwargs)
+                return SimpleNamespace(
+                    q_win_logits=output.q_win_logits,
+                    q_return=output.q_return,
+                )
+
+        episode = [
+            self._transition(0, "shop", cleared_after=5),
+            self._transition(1, "pre_blind", cleared_before=5),
+            self._transition(2, "blind", cleared_before=5),
+        ]
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        replay.add(1, episode)
+        with self.assertRaisesRegex(OnlineQError, "q_survival_logits"):
+            compute_survival_targets(
+                _StaticSurvivalModel(
+                    (_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B)
+                ),  # type: ignore[arg-type]
+                _MissingSurvivalOutput(
+                    (_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B)
+                ),  # type: ignore[arg-type]
+                [episode[0]],
+                replay,
+                policy_weights=DEFAULT_POLICY_WEIGHTS,
+                ante_cap=8,
+                device=torch.device("cpu"),
+            )
+
+    def test_masked_terminal_leaves_unresolved_horizons_masked(self) -> None:
+        episode = [
+            self._transition(
+                0,
+                "blind",
+                done=True,
+                win=None,
+                final_ante=None,
+            )
+        ]
+        targets, mask, _, metrics = self._run(episode, [0])
+        self.assertEqual(mask[0], (False,) * 8)
+        self.assertEqual(targets[0], (0.0,) * 8)
+        self.assertEqual(metrics["q_survival_masked_terminal"], 1.0)
+
+    def test_invalid_arguments_are_rejected(self) -> None:
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        episode = [self._transition(0, "shop")]
+        model = _StaticSurvivalModel(
+            (_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B)
+        )
+        for ante_cap in (0, 9):
+            with self.subTest(ante_cap=ante_cap):
+                with self.assertRaisesRegex(ValueError, "ante_cap"):
+                    compute_survival_targets(
+                        model,  # type: ignore[arg-type]
+                        model,  # type: ignore[arg-type]
+                        [episode[0]],
+                        replay,
+                        policy_weights=DEFAULT_POLICY_WEIGHTS,
+                        ante_cap=ante_cap,
+                        device=torch.device("cpu"),
+                    )
+        with self.assertRaisesRegex(ValueError, "policy_weights"):
+            compute_survival_targets(
+                model,  # type: ignore[arg-type]
+                model,  # type: ignore[arg-type]
+                [episode[0]],
+                replay,
+                policy_weights=(0.0,) * 8,
+                ante_cap=8,
+                device=torch.device("cpu"),
+            )
 
 
 if __name__ == "__main__":
