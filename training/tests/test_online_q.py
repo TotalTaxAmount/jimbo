@@ -15,6 +15,7 @@ from typing import Any, Mapping, Sequence
 from unittest import mock
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -31,6 +32,7 @@ from jimbo_rl.entity_transformer import (  # noqa: E402
     EntityTransformer,
     EntityTransformerConfig,
     entity_batch_to_tensors,
+    entity_states_to_tensors,
     load_checkpoint,
     save_checkpoint,
 )
@@ -81,6 +83,7 @@ from jimbo_rl.online_q import (  # noqa: E402
 )
 from jimbo_rl.policy import ACTION_FEATURE_DIM, encode_action  # noqa: E402
 from jimbo_rl.survival import (  # noqa: E402
+    DEFAULT_LOSS_WEIGHTS,
     DEFAULT_POLICY_WEIGHTS,
     parse_survival_weights,
 )
@@ -4535,6 +4538,507 @@ class SurvivalTargetTest(unittest.TestCase):
                 ante_cap=8,
                 device=torch.device("cpu"),
             )
+
+
+class SurvivalLearnerLossTest(unittest.TestCase):
+    """Masked, weighted survival BCE and optimizer-step gating."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = next(
+            record.raw["observation"]
+            for record in build.runs[0].records
+            if record.observation.stage == "shop"
+        )
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _learner(
+        self,
+        *,
+        survival: bool = True,
+        q_survival_weight: float = 1.0,
+        survival_loss_weights: Sequence[float] = DEFAULT_LOSS_WEIGHTS,
+        q_return_weight: float = 0.0,
+        q_win_weight: float = 0.0,
+        q_depth_weight: float = 0.0,
+    ) -> tuple[QLearner, EntityTransformer, EntityTransformer]:
+        torch.manual_seed(0)
+        kwargs: dict[str, Any] = {
+            "d_model": 32,
+            "nhead": 2,
+            "layers": 1,
+            "ff": 64,
+            "dropout": 0.0,
+            "category_sizes": self.vocab.category_sizes,
+        }
+        if survival:
+            kwargs["q_survival_mode"] = "survival_v1"
+        config = EntityTransformerConfig(**kwargs)
+        model = EntityTransformer(config)
+        target = EntityTransformer(config)
+        target.load_state_dict(model.state_dict())
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        learner = QLearner(
+            model=model,
+            target_model=target,
+            vocab=self.vocab,
+            optimizer=optimizer,
+            device=torch.device("cpu"),
+            gamma=0.99,
+            q_return_weight=q_return_weight,
+            q_win_weight=q_win_weight,
+            q_depth_weight=q_depth_weight,
+            positive_class_weight=1.0,
+            gradient_clip=1.0,
+            q_survival_weight=q_survival_weight,
+            survival_loss_weights=survival_loss_weights,
+        )
+        return learner, model, target
+
+    def _transition(
+        self,
+        action_index: int = 0,
+        *,
+        cleared_before: int = 0,
+    ) -> Transition:
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=action_index,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            cleared_through_before=cleared_before,
+            cleared_through_after=cleared_before,
+        )
+
+    def _manual(
+        self,
+        model: EntityTransformer,
+        batch: Sequence[Transition],
+        targets: Sequence[Sequence[float]],
+        mask: Sequence[Sequence[bool]],
+        weights: Sequence[float],
+    ):
+        device = torch.device("cpu")
+        state = entity_states_to_tensors(
+            [transition.observation for transition in batch], device=device
+        )
+        actions = torch.tensor(
+            [
+                [list(row) for row in transition.action_features]
+                for transition in batch
+            ],
+            dtype=torch.float32,
+            device=device,
+        )
+        action_mask = torch.tensor(
+            [list(transition.action_mask) for transition in batch],
+            dtype=torch.bool,
+            device=device,
+        )
+        chosen = torch.tensor(
+            [transition.action_index for transition in batch],
+            dtype=torch.long,
+            device=device,
+        )
+        target_tensor = torch.tensor(targets, dtype=torch.float32)
+        mask_tensor = torch.tensor(mask, dtype=torch.bool)
+        weight_grid = (
+            torch.tensor(weights, dtype=torch.float32)
+            .unsqueeze(0)
+            .expand_as(target_tensor)
+        )
+        was_training = model.training
+        model.eval()
+        try:
+            with torch.no_grad():
+                output = model(
+                    **state,
+                    action_features=actions,
+                    action_mask=action_mask,
+                )
+                logits = output.q_survival_logits.gather(
+                    1,
+                    chosen.unsqueeze(1)
+                    .unsqueeze(2)
+                    .expand(-1, -1, len(weights)),
+                ).squeeze(1).float()
+                bce = F.binary_cross_entropy_with_logits(
+                    logits, target_tensor, reduction="none"
+                ).float()
+                expected = (bce * weight_grid)[mask_tensor].sum() / (
+                    weight_grid[mask_tensor].sum()
+                )
+        finally:
+            model.train(was_training)
+        return logits, bce, target_tensor, mask_tensor, expected
+
+    def test_weighted_loss_and_gradients_reach_the_survival_head(self) -> None:
+        learner, model, _ = self._learner()
+        batch = [self._transition(0), self._transition(1, cleared_before=2)]
+        targets = (
+            (1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0),
+        )
+        mask = (
+            (False, False, True, True, True, True, True, True),
+            (False, False, True, True, True, True, True, True),
+        )
+        weights = (1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 0.5, 0.5)
+        logits, bce, target_tensor, mask_tensor, expected = self._manual(
+            model, batch, targets, mask, weights
+        )
+        learner.survival_loss_weights = torch.tensor(weights)
+        metrics = learner.train_step(
+            batch,
+            survival_targets=targets,
+            survival_mask=mask,
+        )
+
+        self.assertEqual(metrics["q_survival_skipped_update"], 0.0)
+        self.assertEqual(metrics["q_survival_weight"], 1.0)
+        self.assertEqual(metrics["q_survival_labels"], float(mask_tensor.sum()))
+        self.assertEqual(
+            metrics["q_survival_valid_count"], float(mask_tensor.sum())
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_loss"], float(expected), places=5
+        )
+        self.assertTrue(math.isfinite(metrics["loss"]))
+        self.assertGreater(metrics["loss"], 0.0)
+
+        probabilities = torch.sigmoid(logits)
+        for horizon in range(8):
+            suffix = f"_ante_{horizon + 1}"
+            valid = mask_tensor[:, horizon]
+            count = int(valid.sum())
+            self.assertEqual(
+                metrics["q_survival_valid_count" + suffix], float(count)
+            )
+            if not count:
+                self.assertEqual(metrics["q_survival_loss" + suffix], 0.0)
+                self.assertEqual(
+                    metrics["q_survival_target_mean" + suffix], 0.0
+                )
+                self.assertEqual(
+                    metrics["q_survival_prob_mean" + suffix], 0.0
+                )
+                continue
+            self.assertAlmostEqual(
+                metrics["q_survival_loss" + suffix],
+                float(bce[:, horizon][valid].mean()),
+                places=5,
+            )
+            self.assertAlmostEqual(
+                metrics["q_survival_target_mean" + suffix],
+                float(target_tensor[:, horizon][valid].mean()),
+                places=5,
+            )
+            self.assertAlmostEqual(
+                metrics["q_survival_prob_mean" + suffix],
+                float(probabilities[:, horizon][valid].mean()),
+                places=5,
+            )
+            self.assertGreaterEqual(
+                metrics["q_survival_prob_mean" + suffix], 0.0
+            )
+            self.assertLessEqual(
+                metrics["q_survival_prob_mean" + suffix], 1.0
+            )
+
+        gradient = model.q_survival_head.weight.grad
+        self.assertIsNotNone(gradient)
+        self.assertTrue(bool(torch.isfinite(gradient).all()))
+        self.assertGreater(float(gradient.abs().sum()), 0.0)
+
+    def test_masked_entries_are_ignored_with_invalid_labels(self) -> None:
+        batch = [self._transition(0)]
+        targets_with_nan = ((float("nan"), 0.25, 0.5, 0.75, 1.0, 0.0, 0.5, 1.0),)
+        mask = ((False, True, True, True, True, True, True, True),)
+        learner, _, _ = self._learner()
+        metrics = learner.train_step(
+            batch,
+            survival_targets=targets_with_nan,
+            survival_mask=mask,
+        )
+        self.assertEqual(metrics["q_survival_labels"], 7.0)
+        self.assertTrue(math.isfinite(metrics["q_survival_loss"]))
+
+        # Replacing the masked NaN with any other value must not change the
+        # loss or the per-horizon metrics.
+        targets_replaced = (
+            (0.75, 0.25, 0.5, 0.75, 1.0, 0.0, 0.5, 1.0),
+        )
+        learner_other, _, _ = self._learner()
+        other = learner_other.train_step(
+            batch,
+            survival_targets=targets_replaced,
+            survival_mask=mask,
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_loss"], other["q_survival_loss"], places=6
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_loss_ante_1"],
+            other["q_survival_loss_ante_1"],
+            places=6,
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_target_mean_ante_1"],
+            other["q_survival_target_mean_ante_1"],
+            places=6,
+        )
+
+    def test_unmasked_invalid_labels_raise(self) -> None:
+        batch = [self._transition(0)]
+        learner, _, _ = self._learner()
+        for bad in (float("nan"), float("inf"), 1.5, -0.5):
+            with self.subTest(target=bad):
+                with self.assertRaisesRegex(ValueError, "must be in \\[0, 1\\]"):
+                    learner.train_step(
+                        batch,
+                        survival_targets=((bad,) + (0.5,) * 7,),
+                        survival_mask=((True,) * 8,),
+                    )
+
+    def test_all_masked_survival_batch_skips_the_optimizer_step(self) -> None:
+        learner, model, _ = self._learner()
+        batch = [self._transition(0)]
+        before = {
+            name: parameter.detach().clone()
+            for name, parameter in model.named_parameters()
+        }
+        metrics = learner.train_step(
+            batch,
+            survival_targets=((0.0,) * 8,),
+            survival_mask=((False,) * 8,),
+        )
+        self.assertEqual(metrics["q_survival_skipped_update"], 1.0)
+        self.assertEqual(metrics["q_survival_labels"], 0.0)
+        self.assertEqual(metrics["loss"], 0.0)
+        self.assertTrue(math.isfinite(metrics["loss"]))
+        for name, parameter in model.named_parameters():
+            self.assertTrue(
+                torch.equal(parameter.detach(), before[name]),
+                f"parameter {name} changed on a skipped update",
+            )
+        self.assertIsNone(model.q_survival_head.weight.grad)
+
+    def test_wrong_shapes_and_non_bool_masks_raise(self) -> None:
+        learner, _, _ = self._learner()
+        batch = [self._transition(0), self._transition(1)]
+        with self.assertRaisesRegex(ValueError, "batch size"):
+            learner.train_step(
+                batch,
+                survival_targets=((0.5,) * 8,),
+                survival_mask=((True,) * 8,),
+            )
+        with self.assertRaisesRegex(ValueError, "8 entries"):
+            learner.train_step(
+                batch,
+                survival_targets=((0.5,) * 7, (0.5,) * 8),
+                survival_mask=((True,) * 7, (True,) * 8),
+            )
+        with self.assertRaisesRegex(ValueError, "8 entries"):
+            learner.train_step(
+                batch,
+                survival_targets=((0.5,) * 8, (0.5,) * 8),
+                survival_mask=((True,) * 7, (True,) * 8),
+            )
+        with self.assertRaisesRegex(ValueError, "must be a bool"):
+            learner.train_step(
+                batch,
+                survival_targets=((0.5,) * 8, (0.5,) * 8),
+                survival_mask=((1,) * 8, (True,) * 8),
+            )
+
+    def test_positive_survival_weight_requires_targets(self) -> None:
+        learner, _, _ = self._learner()
+        with self.assertRaisesRegex(ValueError, "no survival targets"):
+            learner.train_step([self._transition(0)])
+
+    def test_targets_without_a_survival_head_raise(self) -> None:
+        learner, _, _ = self._learner(survival=False)
+        with self.assertRaisesRegex(ValueError, "q_survival_logits"):
+            learner.train_step(
+                [self._transition(0)],
+                survival_targets=((0.5,) * 8,),
+                survival_mask=((True,) * 8,),
+            )
+
+    def test_zero_survival_weight_keeps_legacy_behavior(self) -> None:
+        batch = [self._transition(0)]
+        targets = ((0.25, 0.5, 0.75, 0.0, 1.0, 0.5, 0.5, 0.25),)
+        mask = ((True,) * 8,)
+
+        legacy, _, _ = self._learner(
+            survival=False,
+            q_survival_weight=0.0,
+            q_return_weight=1.0,
+            q_win_weight=1.0,
+            q_depth_weight=1.0,
+        )
+        metrics = legacy.train_step(batch)
+        self.assertEqual(metrics["q_survival_skipped_update"], 0.0)
+        self.assertEqual(metrics["q_survival_labels"], 0.0)
+        self.assertEqual(metrics["q_survival_loss"], 0.0)
+        self.assertEqual(metrics["q_survival_weight"], 0.0)
+        self.assertGreater(metrics["loss"], 0.0)
+
+        # On a survival model, a zero survival weight must not change the
+        # legacy loss even when survival targets are supplied.
+        without, _, _ = self._learner(
+            q_survival_weight=0.0,
+            q_return_weight=1.0,
+            q_win_weight=1.0,
+            q_depth_weight=1.0,
+        )
+        baseline = without.train_step(batch)
+        ignored, _, _ = self._learner(
+            q_survival_weight=0.0,
+            q_return_weight=1.0,
+            q_win_weight=1.0,
+            q_depth_weight=1.0,
+        )
+        with_targets = ignored.train_step(
+            batch,
+            survival_targets=targets,
+            survival_mask=mask,
+        )
+        self.assertAlmostEqual(
+            with_targets["loss"], baseline["loss"], places=6
+        )
+        self.assertAlmostEqual(
+            with_targets["q_return_loss"],
+            baseline["q_return_loss"],
+            places=6,
+        )
+
+
+class SurvivalTrainValidationTest(unittest.TestCase):
+    """CLI gates for survival_v1 training configurations."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._temporary = tempfile.TemporaryDirectory()
+        root = Path(cls._temporary.name)
+        vocab = EntityVocab()
+        torch.manual_seed(0)
+        model = EntityTransformer(
+            EntityTransformerConfig.from_vocab(
+                vocab,
+                d_model=32,
+                nhead=2,
+                layers=1,
+                ff=64,
+                dropout=0.0,
+                q_survival_mode="survival_v1",
+            )
+        )
+        cls.checkpoint = root / "survival.pt"
+        save_checkpoint(cls.checkpoint, model=model, vocab=vocab)
+        cls.root = root
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._temporary.cleanup()
+
+    def _train_args(self, *extra: str) -> SimpleNamespace:
+        return build_arg_parser().parse_args(
+            [
+                "--checkpoint",
+                str(self.checkpoint),
+                "--train-q-head",
+                "survival",
+                "--eval-q-head",
+                "survival",
+                "--output-dir",
+                str(self.root / "out"),
+                *extra,
+            ]
+        )
+
+    def test_survival_model_rejects_nonzero_legacy_losses(self) -> None:
+        with self.assertRaisesRegex(
+            OnlineQError, "must not mix legacy losses"
+        ):
+            train(self._train_args())
+
+    def test_survival_model_rejects_win_td_targets(self) -> None:
+        with self.assertRaisesRegex(OnlineQError, "q-win-target mc"):
+            train(
+                self._train_args(
+                    "--q-return-weight",
+                    "0",
+                    "--q-win-weight",
+                    "0",
+                    "--q-depth-weight",
+                    "0",
+                    "--q-win-target",
+                    "win-td",
+                )
+            )
+        with self.assertRaisesRegex(OnlineQError, "q-win-target mc"):
+            train(
+                self._train_args(
+                    "--q-return-weight",
+                    "0",
+                    "--q-win-weight",
+                    "0",
+                    "--q-depth-weight",
+                    "0",
+                    "--q-win-target",
+                    "win-td-event",
+                )
+            )
+
+    def test_survival_model_requires_positive_survival_weight(self) -> None:
+        with self.assertRaisesRegex(OnlineQError, "positive"):
+            train(
+                self._train_args(
+                    "--q-return-weight",
+                    "0",
+                    "--q-win-weight",
+                    "0",
+                    "--q-depth-weight",
+                    "0",
+                    "--q-survival-weight",
+                    "0",
+                )
+            )
+
+    def test_survival_loss_weight_parsing_errors(self) -> None:
+        args = build_arg_parser().parse_args(
+            [
+                "--checkpoint",
+                "missing.pt",
+                "--survival-loss-weights",
+                "1,2",
+            ]
+        )
+        with self.assertRaisesRegex(
+            OnlineQError, "survival-loss-weights"
+        ):
+            train(args)
+
+    def test_defaults_parse_to_equal_loss_weights(self) -> None:
+        args = build_arg_parser().parse_args([])
+        self.assertEqual(args.q_survival_target, "event-td")
+        self.assertEqual(args.q_survival_weight, 1.0)
+        self.assertEqual(
+            parse_survival_weights(
+                args.survival_loss_weights,
+                name="--survival-loss-weights",
+            ),
+            DEFAULT_LOSS_WEIGHTS,
+        )
 
 
 if __name__ == "__main__":

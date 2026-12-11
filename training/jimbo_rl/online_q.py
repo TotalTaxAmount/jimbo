@@ -80,6 +80,7 @@ from .policy import ACTION_FEATURE_DIM, encode_action
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET
 from .run_store import DEFAULT_RETENTION, DB_FILENAME, RunStore
 from .survival import (
+    DEFAULT_LOSS_WEIGHTS,
     DEFAULT_POLICY_WEIGHTS,
     SURVIVAL_HORIZONS,
     SURVIVAL_MODES,
@@ -4602,6 +4603,8 @@ class QLearner:
         gradient_clip: float,
         q_win_target_mode: str = "mc",
         amp_enabled: bool = False,
+        q_survival_weight: float = 0.0,
+        survival_loss_weights: Sequence[float] = DEFAULT_LOSS_WEIGHTS,
     ) -> None:
         if not math.isfinite(gamma) or not 0.0 <= gamma <= 1.0:
             raise ValueError("gamma must be in [0, 1]")
@@ -4609,9 +4612,16 @@ class QLearner:
             ("q_return_weight", q_return_weight),
             ("q_win_weight", q_win_weight),
             ("q_depth_weight", q_depth_weight),
+            ("q_survival_weight", q_survival_weight),
         ):
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and non-negative")
+        try:
+            parsed_survival_loss_weights = parse_survival_weights(
+                survival_loss_weights, name="survival_loss_weights"
+            )
+        except ValueError as error:
+            raise ValueError(str(error)) from error
         if not math.isfinite(positive_class_weight) or positive_class_weight <= 0.0:
             raise ValueError("positive_class_weight must be positive")
         if q_win_target_mode not in (
@@ -4634,6 +4644,10 @@ class QLearner:
         self.q_return_weight = q_return_weight
         self.q_win_weight = q_win_weight
         self.q_depth_weight = q_depth_weight
+        self.q_survival_weight = float(q_survival_weight)
+        self.survival_loss_weights = torch.tensor(
+            parsed_survival_loss_weights, dtype=torch.float32, device=device
+        )
         self.positive_class_weight = positive_class_weight
         self.gradient_clip = gradient_clip
         self.amp_enabled = bool(
@@ -4754,6 +4768,8 @@ class QLearner:
         *,
         win_td_targets: Sequence[float] | None = None,
         win_td_mask: Sequence[bool] | None = None,
+        survival_targets: Sequence[Sequence[float]] | None = None,
+        survival_mask: Sequence[Sequence[bool]] | None = None,
     ) -> dict[str, float]:
         if not batch:
             raise ValueError("cannot train on an empty batch")
@@ -4777,6 +4793,63 @@ class QLearner:
             for keep in win_td_mask:
                 if not isinstance(keep, bool):
                     raise ValueError("win-TD mask entries must be bool")
+        if (survival_targets is None) != (survival_mask is None):
+            raise ValueError(
+                "survival_targets and survival_mask must be set together"
+            )
+        if survival_targets is None:
+            if self.q_survival_weight > 0.0:
+                raise ValueError(
+                    "q_survival_weight is positive but no survival targets "
+                    "were supplied; pass survival_targets/mask or disable the "
+                    "survival loss"
+                )
+        else:
+            if (
+                len(survival_targets) != len(batch)
+                or len(survival_mask) != len(batch)
+            ):
+                raise ValueError(
+                    "survival targets/mask must match the batch size"
+                )
+            for row_index, (row_targets, row_mask) in enumerate(
+                zip(survival_targets, survival_mask)
+            ):
+                if len(row_targets) != SURVIVAL_HORIZONS:
+                    raise ValueError(
+                        f"survival target row {row_index} must have "
+                        f"{SURVIVAL_HORIZONS} entries, got {len(row_targets)}"
+                    )
+                if len(row_mask) != SURVIVAL_HORIZONS:
+                    raise ValueError(
+                        f"survival mask row {row_index} must have "
+                        f"{SURVIVAL_HORIZONS} entries, got {len(row_mask)}"
+                    )
+                for horizon_index, (target, valid) in enumerate(
+                    zip(row_targets, row_mask)
+                ):
+                    if not isinstance(valid, bool):
+                        raise ValueError(
+                            f"survival mask entry {row_index}."
+                            f"{horizon_index} must be a bool"
+                        )
+                    if not valid:
+                        # Unmasked entries are ignored entirely, so invalid
+                        # labels there are harmless.
+                        continue
+                    try:
+                        value = float(target)
+                    except (TypeError, ValueError) as error:
+                        raise ValueError(
+                            f"survival target entry {row_index}."
+                            f"{horizon_index} is not a number: {target!r}"
+                        ) from error
+                    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                        raise ValueError(
+                            f"survival target entry {row_index}."
+                            f"{horizon_index} must be in [0, 1], "
+                            f"got {target!r}"
+                        )
 
         state_tensors = entity_states_to_tensors(
             [transition.observation for transition in batch],
@@ -4837,6 +4910,27 @@ class QLearner:
             dtype=torch.long,
             device=self.device,
         )
+        survival_target_tensor: Tensor | None = None
+        survival_mask_tensor: Tensor | None = None
+        if survival_targets is not None:
+            survival_target_tensor = torch.tensor(
+                [
+                    [
+                        float(value) if bool(valid) else 0.0
+                        for value, valid in zip(row, mask_row)
+                    ]
+                    for row, mask_row in zip(
+                        survival_targets, survival_mask
+                    )
+                ],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            survival_mask_tensor = torch.tensor(
+                [[bool(value) for value in row] for row in survival_mask],
+                dtype=torch.bool,
+                device=self.device,
+            )
 
         current_primary_refs, current_secondary_refs = (
             _action_reference_tensors(
@@ -4867,6 +4961,19 @@ class QLearner:
             .unsqueeze(2)
             .expand(-1, -1, output.q_depth_logits.shape[-1]),
         ).squeeze(1)
+        q_survival_chosen: Tensor | None = None
+        if survival_target_tensor is not None:
+            if output.q_survival_logits is None:
+                raise ValueError(
+                    "survival targets were supplied but the model has no "
+                    "q_survival_logits head; load a survival_v1 checkpoint"
+                )
+            q_survival_chosen = output.q_survival_logits.gather(
+                1,
+                chosen.unsqueeze(1)
+                .unsqueeze(2)
+                .expand(-1, -1, SURVIVAL_HORIZONS),
+            ).squeeze(1).float()
 
         targets = rewards.clone()
         next_indices = [
@@ -5115,67 +5222,115 @@ class QLearner:
             q_depth_loss = depth_losses[depth_mask].mean()
         else:
             q_depth_loss = q_depth_chosen.sum() * 0.0
+
+        survival_valid: Tensor | None = None
+        survival_bce: Tensor | None = None
+        q_survival_valid_count = 0
+        survival_loss = q_depth_loss.new_zeros(())
+        if q_survival_chosen is not None:
+            if survival_mask_tensor is None:  # pragma: no cover
+                raise OnlineQError("survival mask tensor is missing")
+            # Truncation is defensive suppression only: a survival target is
+            # never trustworthy on a truncated sample. The chosen action is
+            # always legal, so the chosen row needs no extra mask.
+            survival_valid = survival_mask_tensor & ~truncated.unsqueeze(1)
+            q_survival_valid_count = int(survival_valid.sum())
+            if q_survival_valid_count:
+                survival_bce = F.binary_cross_entropy_with_logits(
+                    q_survival_chosen,
+                    survival_target_tensor,
+                    reduction="none",
+                ).float()
+                survival_weight_grid = self.survival_loss_weights[
+                    None, :
+                ].expand_as(survival_bce)
+                selected_weights = survival_weight_grid[survival_valid]
+                weight_total = selected_weights.sum()
+                if float(weight_total) > 0.0:
+                    survival_loss = (
+                        (survival_bce * survival_weight_grid)[survival_valid]
+                        .sum()
+                        / weight_total
+                    )
+                else:
+                    survival_loss = survival_bce.sum() * 0.0
+            else:
+                survival_loss = q_survival_chosen.sum() * 0.0
+
         loss = (
             self.q_return_weight * q_return_loss
             + self.q_win_weight * q_win_loss
             + self.q_depth_weight * q_depth_loss
+            + self.q_survival_weight * survival_loss
         )
 
-        self.optimizer.zero_grad(set_to_none=True)
-        if self.scaler is not None:
-            self.scaler.scale(loss).backward()
-            if self.gradient_clip > 0.0:
-                self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(
-                    [
-                        parameter
-                        for parameter in self.model.parameters()
-                        if parameter.requires_grad
-                    ],
-                    self.gradient_clip,
-                )
-        else:
-            loss.backward()
-            if self.gradient_clip > 0.0:
-                torch.nn.utils.clip_grad_norm_(
-                    [
-                        parameter
-                        for parameter in self.model.parameters()
-                        if parameter.requires_grad
-                    ],
-                    self.gradient_clip,
-                )
+        has_return = self.q_return_weight > 0.0 and bool(td_mask.any())
+        has_win = self.q_win_weight > 0.0 and q_win_label_count > 0
+        has_depth = self.q_depth_weight > 0.0 and bool(depth_mask.any())
+        has_survival = (
+            self.q_survival_weight > 0.0 and q_survival_valid_count > 0
+        )
+        # Survival batches frequently contain only already-cleared horizons.
+        # When no configured loss has a single valid label, a backward pass
+        # would contribute nothing, so skip the optimizer step entirely.
+        skip_update = not (has_return or has_win or has_depth or has_survival)
+
         link_stats: dict[str, float] = {}
-        if self.model.config.action_link_mode != "none":
-            for name in (
-                "action_primary_proj",
-                "action_secondary_proj",
-            ):
-                module = getattr(self.model, name, None)
-                if module is None:
-                    continue
-                gradient = module.weight.grad
-                link_stats[f"q_win_link_{name}_grad_norm"] = (
-                    float(gradient.detach().norm())
-                    if gradient is not None
-                    else 0.0
-                )
-        if self.scaler is not None:
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-        else:
-            self.optimizer.step()
-        if self.model.config.action_link_mode != "none":
-            for name in (
-                "action_primary_proj",
-                "action_secondary_proj",
-            ):
-                module = getattr(self.model, name, None)
-                if module is None:
-                    continue
-                link_stats[f"q_win_link_{name}_weight_norm"] = float(
-                    module.weight.detach().norm()
-                )
+        if not skip_update:
+            self.optimizer.zero_grad(set_to_none=True)
+            if self.scaler is not None:
+                self.scaler.scale(loss).backward()
+                if self.gradient_clip > 0.0:
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(
+                        [
+                            parameter
+                            for parameter in self.model.parameters()
+                            if parameter.requires_grad
+                        ],
+                        self.gradient_clip,
+                    )
+            else:
+                loss.backward()
+                if self.gradient_clip > 0.0:
+                    torch.nn.utils.clip_grad_norm_(
+                        [
+                            parameter
+                            for parameter in self.model.parameters()
+                            if parameter.requires_grad
+                        ],
+                        self.gradient_clip,
+                    )
+            if self.model.config.action_link_mode != "none":
+                for name in (
+                    "action_primary_proj",
+                    "action_secondary_proj",
+                ):
+                    module = getattr(self.model, name, None)
+                    if module is None:
+                        continue
+                    gradient = module.weight.grad
+                    link_stats[f"q_win_link_{name}_grad_norm"] = (
+                        float(gradient.detach().norm())
+                        if gradient is not None
+                        else 0.0
+                    )
+            if self.scaler is not None:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
+            if self.model.config.action_link_mode != "none":
+                for name in (
+                    "action_primary_proj",
+                    "action_secondary_proj",
+                ):
+                    module = getattr(self.model, name, None)
+                    if module is None:
+                        continue
+                    link_stats[f"q_win_link_{name}_weight_norm"] = float(
+                        module.weight.detach().norm()
+                    )
         with torch.no_grad():
             q_win_probs = torch.sigmoid(output.q_win_logits)
             chosen_q_win_prob = q_win_probs.gather(
@@ -5223,7 +5378,61 @@ class QLearner:
                 else 0.0
             ),
             "q_win_mc_outcome_mean": q_win_mc_outcome_mean,
+            "q_survival_loss": float(survival_loss.detach()),
+            "q_survival_weight": self.q_survival_weight,
+            "q_survival_labels": float(q_survival_valid_count),
+            "q_survival_valid_count": float(q_survival_valid_count),
+            "q_survival_skipped_update": 1.0 if skip_update else 0.0,
         }
+        survival_probabilities = (
+            torch.sigmoid(q_survival_chosen.detach())
+            if q_survival_chosen is not None
+            else None
+        )
+        survival_bce_detached = (
+            survival_bce.detach() if survival_bce is not None else None
+        )
+        for horizon_index in range(SURVIVAL_HORIZONS):
+            suffix = f"_ante_{horizon_index + 1}"
+            valid_horizon = (
+                survival_valid[:, horizon_index]
+                if survival_valid is not None
+                else None
+            )
+            count_horizon = (
+                int(valid_horizon.sum())
+                if valid_horizon is not None
+                else 0
+            )
+            result["q_survival_valid_count" + suffix] = float(
+                count_horizon
+            )
+            if (
+                survival_bce_detached is not None
+                and survival_target_tensor is not None
+                and survival_probabilities is not None
+                and valid_horizon is not None
+                and count_horizon
+            ):
+                result["q_survival_loss" + suffix] = float(
+                    survival_bce_detached[:, horizon_index][
+                        valid_horizon
+                    ].mean()
+                )
+                result["q_survival_target_mean" + suffix] = float(
+                    survival_target_tensor[:, horizon_index][
+                        valid_horizon
+                    ].mean()
+                )
+                result["q_survival_prob_mean" + suffix] = float(
+                    survival_probabilities[:, horizon_index][
+                        valid_horizon
+                    ].mean()
+                )
+            else:
+                result["q_survival_loss" + suffix] = 0.0
+                result["q_survival_target_mean" + suffix] = 0.0
+                result["q_survival_prob_mean" + suffix] = 0.0
         if self.q_win_target_mode in ("win-td", "win-td-event"):
             result["q_win_td_error_abs_mean"] = q_win_td_error_abs_mean
             result["q_win_td_error_p90"] = q_win_td_error_p90
@@ -6233,6 +6442,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--survival-loss-weights",
+        default=",".join(str(weight) for weight in DEFAULT_LOSS_WEIGHTS),
+        help=(
+            "eight comma-separated non-negative per-horizon BCE weights in "
+            "ante order (A1..A8) for the survival loss; distinct from "
+            "--survival-policy-weights, which weight action selection"
+        ),
+    )
+    parser.add_argument(
+        "--q-survival-target",
+        choices=("event-td",),
+        default="event-td",
+        help=(
+            "per-horizon survival target source; 'event-td' reuses the shared "
+            "event scanner (see --win-td-event-kind/count/max-steps/cut-*) "
+            "with a single shared bootstrap action"
+        ),
+    )
+    parser.add_argument(
+        "--q-survival-weight",
+        type=float,
+        default=1.0,
+        help=(
+            "survival loss multiplier; required positive for survival_v1 "
+            "checkpoints and ignored (set to 0) for legacy checkpoints"
+        ),
+    )
+    parser.add_argument(
         "--q-win-target",
         choices=(
             "mc",
@@ -6263,21 +6500,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("boundary", "exit"),
         default="boundary",
         help=(
-            "blind event for win-td-event: 'boundary' counts blind entry or "
-            "exit, 'exit' counts only leaving a blind"
+            "blind event for win-td-event and survival event-td: 'boundary' "
+            "counts blind entry or exit, 'exit' counts only leaving a blind"
         ),
     )
     parser.add_argument(
         "--win-td-event-count",
         type=int,
         default=1,
-        help="number of blind events to cross before bootstrapping",
+        help=(
+            "number of blind events to cross before bootstrapping "
+            "(also used by survival event-td)"
+        ),
     )
     parser.add_argument(
         "--win-td-event-max-steps",
         type=int,
         default=64,
-        help="hard transition bound for one win-td-event target",
+        help=(
+            "hard transition bound for one win-td-event (or survival "
+            "event-td) target"
+        ),
     )
     parser.add_argument(
         "--win-td-event-cut-nongreedy",
@@ -6286,7 +6529,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Watkins-style cut at the first intervening behavior action that "
             "is non-greedy under the current online network; 'off' disables "
-            "the correction"
+            "the correction (also used by survival event-td)"
         ),
     )
     parser.add_argument(
@@ -6515,6 +6758,13 @@ def _validate_args(args: argparse.Namespace) -> None:
             raise OnlineQError(f"--{name.replace('_', '-')} must be at least 1")
     if not 0.0 <= args.gamma <= 1.0:
         raise OnlineQError("--gamma must be in [0, 1]")
+    if (
+        not math.isfinite(args.q_survival_weight)
+        or args.q_survival_weight < 0.0
+    ):
+        raise OnlineQError(
+            "--q-survival-weight must be finite and non-negative"
+        )
     if args.deck_lr is not None and (
         not math.isfinite(args.deck_lr) or args.deck_lr < 0.0
     ):
@@ -6709,6 +6959,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         survival_policy_weights = parse_survival_weights(
             args.survival_policy_weights, name="--survival-policy-weights"
         )
+        survival_loss_weights = parse_survival_weights(
+            args.survival_loss_weights, name="--survival-loss-weights"
+        )
     except ValueError as error:
         raise OnlineQError(str(error)) from error
     if args.q_win_target in ("probe-v", "probe-q"):
@@ -6782,6 +7035,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     eval_uses_q_head = (
         args.eval_seed_count > 0 or args.eval_fixture_dir is not None
     )
+    # The survival loss is only active for survival checkpoints. Legacy
+    # checkpoints parse --q-survival-weight and --survival-loss-weights but
+    # keep the old zero-weight behavior.
+    q_survival_weight = (
+        float(args.q_survival_weight)
+        if survival_mode == "survival_v1"
+        else 0.0
+    )
     if survival_mode == "survival_v1":
         if args.ante_cap != SURVIVAL_HORIZONS:
             raise OnlineQError(
@@ -6797,6 +7058,35 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             raise OnlineQError(
                 "survival_v1 checkpoints must evaluate the survival head; "
                 "pass --eval-q-head survival"
+            )
+        if args.q_survival_target != "event-td":
+            raise OnlineQError(
+                "survival_v1 checkpoints only support "
+                "--q-survival-target event-td"
+            )
+        if not (
+            math.isfinite(args.q_survival_weight)
+            and args.q_survival_weight > 0.0
+        ):
+            raise OnlineQError(
+                "survival_v1 checkpoints require a positive "
+                "--q-survival-weight"
+            )
+        if (
+            args.q_return_weight != 0.0
+            or args.q_win_weight != 0.0
+            or args.q_depth_weight != 0.0
+        ):
+            raise OnlineQError(
+                "survival_v1 training must not mix legacy losses; pass "
+                "--q-return-weight 0 --q-win-weight 0 --q-depth-weight 0"
+            )
+        if args.q_win_target != "mc":
+            raise OnlineQError(
+                "survival_v1 checkpoints use their own event-TD target path "
+                "and require --q-win-target mc (the legacy q_win head is "
+                "inactive); got "
+                f"{args.q_win_target!r}"
             )
     else:
         if args.train_q_head == "survival":
@@ -7024,6 +7314,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         gradient_clip=args.gradient_clip,
         q_win_target_mode=args.q_win_target,
         amp_enabled=args.amp,
+        q_survival_weight=q_survival_weight,
+        survival_loss_weights=survival_loss_weights,
     )
     replay: QReplay | StratifiedReplay
     if args.replay_stratification == "per_hand":
@@ -7228,6 +7520,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 ),
                 "survival_init_source_ante": args.survival_init_source_ante,
                 "survival_policy_weights": list(survival_policy_weights),
+                "q_survival_target": args.q_survival_target,
+                "q_survival_weight": q_survival_weight,
+                "survival_loss_weights": list(survival_loss_weights),
                 "eval_history": eval_history,
                 "best_eval": best_eval,
                 "args": _jsonable(vars(args)),
@@ -7329,6 +7624,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             ),
             "survival_init_source_ante": args.survival_init_source_ante,
             "survival_policy_weights": list(survival_policy_weights),
+            "q_survival_target": args.q_survival_target,
+            "q_survival_weight": q_survival_weight,
+            "survival_loss_weights": list(survival_loss_weights),
             "token_schema_version": vocab.token_schema_version,
             "token_caps": dict(vocab.token_caps),
             "offline": offline_metrics,
@@ -7536,6 +7834,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             ),
             "survival_init_source_ante": args.survival_init_source_ante,
             "survival_policy_weights": list(survival_policy_weights),
+            "q_survival_target": args.q_survival_target,
+            "q_survival_weight": q_survival_weight,
+            "survival_loss_weights": list(survival_loss_weights),
             "token_schema_version": vocab.token_schema_version,
             "token_caps": dict(vocab.token_caps),
             "outputs": {
@@ -7690,9 +7991,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 continue
 
             transitions = episode.transitions
-            target_cached = args.q_win_target in (
-                "win-td",
-                "win-td-event",
+            # Survival event-TD and win-TD both need episode references.
+            target_cached = survival_mode == "survival_v1" or (
+                args.q_win_target in (
+                    "win-td",
+                    "win-td-event",
+                )
             )
             if target_cached:
                 transitions = tuple(
@@ -7717,13 +8021,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     replay.add_many(transitions)
             else:
                 replay.add_many(transitions)
-            episode_q_win_metrics = q_win_episode_diagnostics(
-                model,
-                target_model,
-                transitions,
-                device=device,
-                amp_enabled=args.amp,
-            )
+            if survival_mode == "survival_v1":
+                # Survival column 8 is the authoritative head, so the legacy
+                # q_win episode diagnostics would be misleading and waste a
+                # forward pass.
+                episode_q_win_metrics: dict[str, float] = {}
+            else:
+                episode_q_win_metrics = q_win_episode_diagnostics(
+                    model,
+                    target_model,
+                    transitions,
+                    device=device,
+                    amp_enabled=args.amp,
+                )
             hint_replay.add_many(episode.hint_samples)
             for sample in episode.hint_samples:
                 hint_counts[sample.hint_index] += 1
@@ -7778,7 +8088,54 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 if len(replay) >= args.warmup and decisions % args.train_every == 0:
                     for _gradient_step in range(args.gradient_steps):
                         sample = replay.sample(args.batch_size, replay_rng)
-                        if args.q_win_target == "win-td":
+                        if survival_mode == "survival_v1":
+                            (
+                                survival_targets,
+                                survival_mask,
+                                survival_missing_episodes,
+                                survival_target_metrics,
+                            ) = compute_survival_targets(
+                                model,
+                                target_model,
+                                sample,
+                                win_td_episodes,
+                                policy_weights=survival_policy_weights,
+                                ante_cap=args.ante_cap,
+                                event_count=args.win_td_event_count,
+                                max_steps=args.win_td_event_max_steps,
+                                event_kind=args.win_td_event_kind,
+                                cut_nongreedy=(
+                                    args.win_td_event_cut_nongreedy
+                                ),
+                                cut_tolerance=(
+                                    args.win_td_event_cut_tolerance
+                                ),
+                                amp_enabled=args.amp,
+                                device=device,
+                            )
+                            step_metrics = learner.train_step(
+                                sample,
+                                survival_targets=survival_targets,
+                                survival_mask=survival_mask,
+                            )
+                            step_metrics[
+                                "q_survival_missing_episode"
+                            ] = float(survival_missing_episodes)
+                            # Scanner metrics describe target construction,
+                            # not the chosen-action loss. Keep them distinct
+                            # from the QLearner's per-horizon chosen metrics.
+                            step_metrics.update(
+                                {
+                                    "q_survival_event_"
+                                    + key.removeprefix(
+                                        "q_survival_"
+                                    ): value
+                                    for key, value in (
+                                        survival_target_metrics.items()
+                                    )
+                                }
+                            )
+                        elif args.q_win_target == "win-td":
                             (
                                 win_td_targets,
                                 win_td_mask,
