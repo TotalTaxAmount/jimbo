@@ -73,6 +73,7 @@ from .policy import (
     MAX_ACTION_TARGETS,
 )
 from .schema import DEPTH_BINS, DEPTH_MIN_ANTE
+from .survival import SURVIVAL_HORIZONS, SURVIVAL_MODES
 
 
 def _default_category_sizes() -> tuple[int, ...]:
@@ -164,6 +165,9 @@ class EntityTransformerConfig:
     deck_encoder_layers: int = 2
     deck_encoder_heads: int = 4
     deck_signature_version: int = 0
+    q_survival_mode: str = "none"
+    q_survival_horizons: int = SURVIVAL_HORIZONS
+    q_survival_version: int = 1
 
     def __post_init__(self) -> None:
         if self.d_model <= 0:
@@ -260,6 +264,23 @@ class EntityTransformerConfig:
                     "deck_context_mode 'set_v1' requires "
                     f"deck_signature_version {SET_V1_SIGNATURE_VERSION}"
                 )
+        if self.q_survival_mode not in SURVIVAL_MODES:
+            raise ValueError(
+                f"unknown q_survival_mode {self.q_survival_mode!r}; "
+                f"expected one of {SURVIVAL_MODES}"
+            )
+        if self.q_survival_mode == "survival_v1":
+            if self.q_survival_horizons != SURVIVAL_HORIZONS:
+                raise ValueError(
+                    "q_survival_mode 'survival_v1' requires "
+                    f"q_survival_horizons {SURVIVAL_HORIZONS}, "
+                    f"got {self.q_survival_horizons}"
+                )
+            if self.q_survival_version != 1:
+                raise ValueError(
+                    "q_survival_mode 'survival_v1' requires "
+                    f"q_survival_version 1, got {self.q_survival_version}"
+                )
 
     @classmethod
     def from_vocab(
@@ -292,6 +313,9 @@ class EntityTransformerConfig:
             "deck_encoder_layers": self.deck_encoder_layers,
             "deck_encoder_heads": self.deck_encoder_heads,
             "deck_signature_version": self.deck_signature_version,
+            "q_survival_mode": self.q_survival_mode,
+            "q_survival_horizons": self.q_survival_horizons,
+            "q_survival_version": self.q_survival_version,
         }
 
     @classmethod
@@ -319,6 +343,9 @@ class EntityTransformerConfig:
             "deck_encoder_layers",
             "deck_encoder_heads",
             "deck_signature_version",
+            "q_survival_mode",
+            "q_survival_horizons",
+            "q_survival_version",
         }
         values = {key: value for key, value in data.items() if key in known}
         if "category_sizes" in values and values["category_sizes"] is not None:
@@ -339,6 +366,7 @@ class EntityTransformerOutput:
     q_return: Tensor  # [B, A] discounted shaped return
     hint_win_logits: Tensor  # [B, hint_count]
     hint_clear_logits: Tensor  # [B, hint_count]
+    q_survival_logits: Tensor | None = None  # [B, A, 8] only in survival mode
 
 
 @dataclass(frozen=True)
@@ -839,6 +867,10 @@ class EntityTransformer(nn.Module):
                 )
                 nn.init.zeros_(self.action_secondary_proj.weight)
         self.q_win_head = nn.Linear(self.config.d_model, 1)
+        if self.config.q_survival_mode == "survival_v1":
+            self.q_survival_head = nn.Linear(
+                self.config.d_model, SURVIVAL_HORIZONS
+            )
         self.q_depth_head = nn.Linear(self.config.d_model, self.config.depth_bins)
         self.q_return_head = nn.Linear(self.config.d_model, 1)
         nn.init.normal_(self.q_return_head.weight, std=0.02)
@@ -1442,6 +1474,15 @@ class EntityTransformer(nn.Module):
             q_depth_logits = self.q_depth_head(action_output)
             q_return = self.q_return_head(action_output).squeeze(-1)
 
+        q_survival_logits: Tensor | None = None
+        if self.config.q_survival_mode == "survival_v1":
+            if action_count == 0:
+                q_survival_logits = win_logits.new_zeros(
+                    (batch_size, 0, SURVIVAL_HORIZONS)
+                )
+            else:
+                q_survival_logits = self.q_survival_head(action_output)
+
         return EntityTransformerOutput(
             win_logits=win_logits,
             depth_logits=depth_logits,
@@ -1450,6 +1491,7 @@ class EntityTransformer(nn.Module):
             q_return=q_return,
             hint_win_logits=hint_win_logits,
             hint_clear_logits=hint_clear_logits,
+            q_survival_logits=q_survival_logits,
         )
 
     def win_probability(self, win_logits: Tensor) -> Tensor:
@@ -1597,6 +1639,7 @@ def load_checkpoint(
     action_link_mode: str | None = None,
     token_schema_version: int | None = None,
     deck_context_mode: str | None = None,
+    q_survival_mode: str | None = None,
 ) -> dict[str, Any]:
     """Load a checkpoint and rebuild its model/config/vocab.
 
@@ -1611,6 +1654,10 @@ def load_checkpoint(
     instantiating the deck encoder. The new module is not zero-output
     equivalent, so a migrated model is meant for fine-tuning with a fresh
     optimizer.
+    ``q_survival_mode="survival_v1"`` migrates a legacy ``none`` checkpoint by
+    adding an eight-output survival head whose rows are copied from the source
+    ``q_win`` head. Its optimizer state is dropped as well. ``"none"`` on a
+    survival checkpoint is rejected instead of silently discarding the head.
     """
 
     checkpoint = torch.load(path, map_location=device, weights_only=False)
@@ -1731,6 +1778,60 @@ def load_checkpoint(
             f"{stored_deck_version} does not match {DECK_CONTEXT_VERSION}"
         )
 
+    stored_survival_mode = config_data.get("q_survival_mode", "none")
+    if not isinstance(stored_survival_mode, str):
+        raise ValueError(
+            "checkpoint q_survival_mode must be a string, got "
+            f"{stored_survival_mode!r}"
+        )
+    if stored_survival_mode not in SURVIVAL_MODES:
+        raise ValueError(
+            f"unknown checkpoint q_survival_mode {stored_survival_mode!r}; "
+            f"expected one of {SURVIVAL_MODES}"
+        )
+    migrating_survival = False
+    if q_survival_mode is not None:
+        if q_survival_mode not in SURVIVAL_MODES:
+            raise ValueError(
+                f"unknown requested q_survival_mode {q_survival_mode!r}; "
+                f"expected one of {SURVIVAL_MODES}"
+            )
+        if q_survival_mode != stored_survival_mode:
+            if q_survival_mode == "none":
+                raise ValueError(
+                    "survival mode cannot be explicitly disabled on a "
+                    f"'survival_v1' checkpoint (stored "
+                    f"{stored_survival_mode!r})"
+                )
+            if (
+                stored_survival_mode != "none"
+                or q_survival_mode != "survival_v1"
+            ):
+                raise ValueError(
+                    "only none -> survival_v1 checkpoint migration is "
+                    "supported"
+                )
+            migrating_survival = True
+            config_data["q_survival_mode"] = "survival_v1"
+            config_data["q_survival_horizons"] = SURVIVAL_HORIZONS
+            config_data["q_survival_version"] = 1
+
+    if stored_survival_mode == "survival_v1" or migrating_survival:
+        stored_survival_horizons = config_data.get(
+            "q_survival_horizons", SURVIVAL_HORIZONS
+        )
+        stored_survival_version = config_data.get("q_survival_version", 1)
+        if int(stored_survival_horizons) != SURVIVAL_HORIZONS:
+            raise ValueError(
+                "checkpoint q_survival_horizons must be "
+                f"{SURVIVAL_HORIZONS}, got {stored_survival_horizons!r}"
+            )
+        if int(stored_survival_version) != 1:
+            raise ValueError(
+                "checkpoint q_survival_version must be 1, got "
+                f"{stored_survival_version!r}"
+            )
+
     config = EntityTransformerConfig.from_dict(config_data)
     if config.action_link_mode == "entity_v1":
         reference_version = int(
@@ -1771,6 +1872,14 @@ def load_checkpoint(
         state = _migrate_action_feature_state(
             state, source_dim=ACTION_FEATURE_V3_DIM
         )
+    if migrating_survival:
+        for key in ("q_win_head.weight", "q_win_head.bias"):
+            if key not in state:
+                raise ValueError(
+                    "survival migration requires the source checkpoint to "
+                    f"contain {key}; refusing to random-initialize the "
+                    "survival head"
+                )
     missing, unexpected = model.load_state_dict(state, strict=False)
     allowed_missing = {
         "q_return_head.weight",
@@ -1793,6 +1902,13 @@ def load_checkpoint(
             for key in model.state_dict()
             if key.startswith("deck_")
         )
+    if migrating_survival:
+        allowed_missing.update(
+            {
+                "q_survival_head.weight",
+                "q_survival_head.bias",
+            }
+        )
     unexpected = [key for key in unexpected]
     missing = [key for key in missing if key not in allowed_missing]
     if unexpected or missing:
@@ -1801,17 +1917,38 @@ def load_checkpoint(
             f"missing={missing} unexpected={unexpected}"
         )
     model.to(device)
+    if migrating_survival:
+        # The legacy q_win row is the only calibrated survival estimate we
+        # have, so every horizon starts from it exactly. Source tensors are
+        # read-only here: copy_ writes into the new head only.
+        target_weight = model.q_survival_head.weight
+        target_bias = model.q_survival_head.bias
+        with torch.no_grad():
+            source_weight = state["q_win_head.weight"][0].detach().to(
+                device=target_weight.device, dtype=target_weight.dtype
+            )
+            source_bias = state["q_win_head.bias"][0].detach().to(
+                device=target_bias.device, dtype=target_bias.dtype
+            )
+            for horizon in range(SURVIVAL_HORIZONS):
+                target_weight[horizon].copy_(source_weight)
+                target_bias[horizon].copy_(source_bias)
     model.eval()
 
     result = dict(checkpoint)
-    if migrating_action_features:
-        # The optimizer state contains tensors shaped for the old projection,
-        # so restoring it would corrupt the migrated weights. Callers resume
-        # with a fresh optimizer instead.
+    if migrating_action_features or migrating_survival:
+        # The optimizer state contains tensors shaped for the old model, so
+        # restoring it would corrupt the migrated weights. Callers resume with
+        # a fresh optimizer instead.
         result.pop("optimizer_state", None)
-        result["action_feature_migrated"] = True
-        result["model_state"] = state
+        result["model_state"] = (
+            model.state_dict() if migrating_survival else state
+        )
         result["model_config"] = config.to_dict()
+    if migrating_action_features:
+        result["action_feature_migrated"] = True
+    if migrating_survival:
+        result["survival_migrated"] = True
     result["action_feature_version"] = ACTION_FEATURE_VERSION
     result["action_feature_dim"] = ACTION_FEATURE_DIM
     result["model"] = model

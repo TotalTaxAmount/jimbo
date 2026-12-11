@@ -79,7 +79,7 @@ from .online_rl import epsilon_greedy_action, improves_on_best
 from .policy import ACTION_FEATURE_DIM, encode_action
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET
 from .run_store import DEFAULT_RETENTION, DB_FILENAME, RunStore
-from .survival import SURVIVAL_HORIZONS, cleared_through
+from .survival import SURVIVAL_HORIZONS, SURVIVAL_MODES, cleared_through
 from .telemetry import EventWriter
 from .train_entity import TrainingBatch, resolve_device, set_seed
 
@@ -3655,11 +3655,18 @@ def _head_parameters(model: EntityTransformer) -> list[torch.nn.Parameter]:
         model.action_feature_proj,
         model.action_norm,
         model.q_win_head,
-        model.q_depth_head,
-        model.q_return_head,
-        model.hint_win_head,
-        model.hint_clear_head,
     ]
+    survival_head = getattr(model, "q_survival_head", None)
+    if survival_head is not None:
+        modules.append(survival_head)
+    modules.extend(
+        [
+            model.q_depth_head,
+            model.q_return_head,
+            model.hint_win_head,
+            model.hint_clear_head,
+        ]
+    )
     for name in (
         "action_primary_proj",
         "action_secondary_proj",
@@ -5206,6 +5213,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "omit to use the checkpoint's mode"
         ),
     )
+    parser.add_argument(
+        "--q-survival-mode",
+        choices=SURVIVAL_MODES,
+        default=None,
+        help=(
+            "architecture override: survival_v1 explicitly migrates a legacy "
+            "Q-win checkpoint by adding an eight-output survival head copied "
+            "from q_win; 'none' explicitly disables survival and is rejected "
+            "for a survival checkpoint; omit to use the checkpoint's mode"
+        ),
+    )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--env-bin", type=Path, default=DEFAULT_ENV_BIN)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -5264,7 +5282,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--train-q-head",
-        choices=("return", "win"),
+        choices=("return", "win", "survival"),
         default="return",
         help="macro action head used during collection (default: return)",
     )
@@ -5308,6 +5326,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--q-return-weight", type=float, default=1.0)
     parser.add_argument("--q-win-weight", type=float, default=0.25)
     parser.add_argument("--q-depth-weight", type=float, default=0.1)
+    parser.add_argument(
+        "--survival-init",
+        choices=("copy", "copy_bias"),
+        default="copy",
+        help=(
+            "survival head initialization for legacy migration; 'copy' "
+            "replicates the source q_win row into all eight horizons. "
+            "'copy_bias' is not implemented yet and is rejected"
+        ),
+    )
+    parser.add_argument(
+        "--survival-init-source-ante",
+        type=int,
+        default=None,
+        help=(
+            "explicit legacy Q-win source cap for survival migration; stored "
+            "as metadata for now and not enforced"
+        ),
+    )
     parser.add_argument(
         "--q-win-target",
         choices=(
@@ -5468,7 +5505,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-workers", type=int, default=4)
     parser.add_argument(
         "--eval-q-head",
-        choices=("return", "win"),
+        choices=("return", "win", "survival"),
         default="return",
         help="head used for eval action selection (default: return)",
     )
@@ -5565,6 +5602,16 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise OnlineQError(
             "--deck-context-mode cannot override a resumed checkpoint's "
             "architecture"
+        )
+    if args.q_survival_mode is not None and args.resume is not None:
+        raise OnlineQError(
+            "--q-survival-mode cannot override a resumed checkpoint's "
+            "architecture"
+        )
+    if args.survival_init == "copy_bias":
+        raise OnlineQError(
+            "--survival-init copy_bias is not implemented for survival_v1 "
+            "migration; use --survival-init copy"
         )
     if args.episodes < 0:
         raise OnlineQError("--episodes must be non-negative")
@@ -5802,6 +5849,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         action_link_mode=args.action_link_mode,
         token_schema_version=args.token_schema_version,
         deck_context_mode=args.deck_context_mode,
+        q_survival_mode=args.q_survival_mode,
     )
     model = loaded["model"]
     vocab = loaded["vocab"]
@@ -5823,6 +5871,49 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             f"checkpoint hint_count {model.config.hint_count} does not match "
             f"the {HINT_COUNT} hint presets"
         )
+    if args.survival_init_source_ante is not None and not (
+        1 <= args.survival_init_source_ante <= SURVIVAL_HORIZONS
+    ):
+        raise OnlineQError(
+            "--survival-init-source-ante must be in 1.."
+            f"{SURVIVAL_HORIZONS}, got {args.survival_init_source_ante}"
+        )
+    if loaded.get("survival_migrated") and (
+        args.survival_init_source_ante is None
+    ):
+        raise OnlineQError(
+            "survival migration needs an explicit source cap; pass "
+            "--survival-init-source-ante N"
+        )
+    survival_mode = getattr(model.config, "q_survival_mode", "none")
+    eval_uses_q_head = (
+        args.eval_seed_count > 0 or args.eval_fixture_dir is not None
+    )
+    if survival_mode == "survival_v1":
+        if args.ante_cap != SURVIVAL_HORIZONS:
+            raise OnlineQError(
+                "survival_v1 checkpoints require --ante-cap "
+                f"{SURVIVAL_HORIZONS}, got {args.ante_cap}"
+            )
+        if args.train_q_head != "survival":
+            raise OnlineQError(
+                "survival_v1 checkpoints must train the survival head; pass "
+                "--train-q-head survival"
+            )
+        if eval_uses_q_head and args.eval_q_head != "survival":
+            raise OnlineQError(
+                "survival_v1 checkpoints must evaluate the survival head; "
+                "pass --eval-q-head survival"
+            )
+    else:
+        if args.train_q_head == "survival":
+            raise OnlineQError(
+                "--train-q-head survival requires a survival_v1 checkpoint"
+            )
+        if eval_uses_q_head and args.eval_q_head == "survival":
+            raise OnlineQError(
+                "--eval-q-head survival requires a survival_v1 checkpoint"
+            )
     model.entity_vocab = vocab
     resume_extra = (
         loaded.get("extra")
@@ -6231,6 +6322,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "offline": offline_metrics,
                 "deck_context_mode": _deck_context_mode(model),
                 "deck_context_version": _deck_context_version(model),
+                "survival_mode": getattr(
+                    model.config, "q_survival_mode", "none"
+                ),
+                "survival_horizons": getattr(
+                    model.config,
+                    "q_survival_horizons",
+                    SURVIVAL_HORIZONS,
+                ),
+                "survival_version": getattr(
+                    model.config, "q_survival_version", 1
+                ),
+                "survival_init_source_ante": args.survival_init_source_ante,
                 "eval_history": eval_history,
                 "best_eval": best_eval,
                 "args": _jsonable(vars(args)),
@@ -6321,6 +6424,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "model_config": _jsonable(model.config.to_dict()),
             "deck_context_mode": _deck_context_mode(model),
             "deck_context_version": _deck_context_version(model),
+            "survival_mode": getattr(
+                model.config, "q_survival_mode", "none"
+            ),
+            "survival_horizons": getattr(
+                model.config, "q_survival_horizons", SURVIVAL_HORIZONS
+            ),
+            "survival_version": getattr(
+                model.config, "q_survival_version", 1
+            ),
+            "survival_init_source_ante": args.survival_init_source_ante,
             "token_schema_version": vocab.token_schema_version,
             "token_caps": dict(vocab.token_caps),
             "offline": offline_metrics,
@@ -6515,6 +6628,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "model_config": _jsonable(model.config.to_dict()),
             "deck_context_mode": _deck_context_mode(model),
             "deck_context_version": _deck_context_version(model),
+            "survival_mode": getattr(
+                model.config, "q_survival_mode", "none"
+            ),
+            "survival_horizons": getattr(
+                model.config, "q_survival_horizons", SURVIVAL_HORIZONS
+            ),
+            "survival_version": getattr(
+                model.config, "q_survival_version", 1
+            ),
+            "survival_init_source_ante": args.survival_init_source_ante,
             "token_schema_version": vocab.token_schema_version,
             "token_caps": dict(vocab.token_caps),
             "outputs": {

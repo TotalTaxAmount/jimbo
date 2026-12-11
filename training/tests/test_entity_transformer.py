@@ -836,6 +836,222 @@ class EntityTransformerTests(unittest.TestCase):
             )
         self._assert_outputs_close(actual, expected)
 
+    def test_survival_config_round_trip_and_validation(self) -> None:
+        config = self._config(q_survival_mode="survival_v1")
+        self.assertEqual(config.q_survival_mode, "survival_v1")
+        self.assertEqual(config.q_survival_horizons, 8)
+        self.assertEqual(config.q_survival_version, 1)
+        round_tripped = EntityTransformerConfig.from_dict(config.to_dict())
+        self.assertEqual(round_tripped.to_dict(), config.to_dict())
+
+        legacy_data = dict(config.to_dict())
+        for key in (
+            "q_survival_mode",
+            "q_survival_horizons",
+            "q_survival_version",
+        ):
+            legacy_data.pop(key)
+        legacy_config = EntityTransformerConfig.from_dict(legacy_data)
+        self.assertEqual(legacy_config.q_survival_mode, "none")
+        self.assertEqual(legacy_config.q_survival_horizons, 8)
+        self.assertEqual(legacy_config.q_survival_version, 1)
+
+        with self.assertRaises(ValueError):
+            self._config(q_survival_mode="survival_v2")
+        with self.assertRaises(ValueError):
+            self._config(
+                q_survival_mode="survival_v1", q_survival_horizons=7
+            )
+        with self.assertRaises(ValueError):
+            self._config(q_survival_mode="survival_v1", q_survival_version=2)
+
+    def test_survival_forward_shape_and_legacy_none(self) -> None:
+        model = self._model(q_survival_mode="survival_v1")
+        actions = torch.randn(len(self.tokens), 2, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(len(self.tokens), 2, dtype=torch.bool)
+        with torch.no_grad():
+            output = model(
+                **self.tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+            empty = model(**self.tensors)
+        logits = output.q_survival_logits
+        self.assertIsNotNone(logits)
+        self.assertEqual(tuple(logits.shape), (len(self.tokens), 2, 8))
+        self.assertTrue(bool(torch.isfinite(logits).all()))
+        self.assertEqual(
+            tuple(empty.q_survival_logits.shape),
+            (len(self.tokens), 0, 8),
+        )
+
+        legacy = self._model()
+        self.assertFalse(hasattr(legacy, "q_survival_head"))
+        with torch.no_grad():
+            legacy_output = legacy(
+                **self.tensors,
+                action_features=actions,
+                action_mask=action_mask,
+            )
+        self.assertIsNone(legacy_output.q_survival_logits)
+
+    def test_survival_head_receives_gradients(self) -> None:
+        model = self._model(q_survival_mode="survival_v1")
+        model.train()
+        actions = torch.randn(len(self.tokens), 2, ACTION_FEATURE_DIM)
+        output = model(
+            **self.tensors,
+            action_features=actions,
+            action_mask=torch.ones(len(self.tokens), 2, dtype=torch.bool),
+        )
+        output.q_survival_logits.sum().backward()
+        for parameter in (
+            model.q_survival_head.weight,
+            model.q_survival_head.bias,
+        ):
+            self.assertIsNotNone(parameter.grad)
+            self.assertTrue(bool(torch.isfinite(parameter.grad).all()))
+        self.assertGreater(
+            float(model.q_survival_head.bias.grad.abs().sum()), 0.0
+        )
+
+    def test_survival_migration_copies_q_win_rows(self) -> None:
+        legacy = self._model()
+        with torch.no_grad():
+            legacy.q_win_head.weight.normal_()
+            legacy.q_win_head.bias.normal_()
+        source_weight = legacy.q_win_head.weight[0].clone()
+        source_bias = legacy.q_win_head.bias[0].clone()
+        optimizer = torch.optim.SGD(legacy.parameters(), lr=0.1)
+        actions = torch.randn(len(self.tokens), 3, ACTION_FEATURE_DIM)
+        action_mask = torch.ones(len(self.tokens), 3, dtype=torch.bool)
+        with tempfile.TemporaryDirectory() as directory:
+            legacy_path = Path(directory) / "legacy.pt"
+            save_checkpoint(
+                legacy_path,
+                model=legacy,
+                vocab=self.vocab,
+                optimizer=optimizer,
+            )
+            migrated = load_checkpoint(
+                legacy_path,
+                device="cpu",
+                q_survival_mode="survival_v1",
+            )
+            self.assertEqual(
+                migrated["config"].q_survival_mode, "survival_v1"
+            )
+            self.assertEqual(migrated["config"].q_survival_horizons, 8)
+            self.assertEqual(migrated["config"].q_survival_version, 1)
+            self.assertTrue(migrated["survival_migrated"])
+            self.assertNotIn("optimizer_state", migrated)
+            model = migrated["model"]
+            for horizon in range(8):
+                torch.testing.assert_close(
+                    model.q_survival_head.weight[horizon], source_weight
+                )
+                torch.testing.assert_close(
+                    model.q_survival_head.bias[horizon], source_bias
+                )
+
+            with torch.no_grad():
+                legacy_out = legacy(
+                    **self.tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                )
+                migrated_out = model(
+                    **self.tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                )
+            torch.testing.assert_close(
+                migrated_out.q_win_logits, legacy_out.q_win_logits
+            )
+            logits = migrated_out.q_survival_logits
+            self.assertEqual(
+                tuple(logits.shape), (len(self.tokens), 3, 8)
+            )
+            # A5 is the fifth output column; all rows start identical.
+            torch.testing.assert_close(
+                logits[..., 4], migrated_out.q_win_logits
+            )
+            torch.testing.assert_close(
+                logits, logits[..., :1].expand(-1, -1, 8)
+            )
+
+            survival_path = Path(directory) / "survival.pt"
+            survival_optimizer = torch.optim.SGD(
+                model.parameters(), lr=0.1
+            )
+            save_checkpoint(
+                survival_path,
+                model=model,
+                vocab=self.vocab,
+                optimizer=survival_optimizer,
+            )
+            reloaded = load_checkpoint(survival_path, device="cpu")
+            self.assertEqual(
+                reloaded["config"].q_survival_mode, "survival_v1"
+            )
+            self.assertNotIn("survival_migrated", reloaded)
+            self.assertIn("optimizer_state", reloaded)
+            for horizon in range(8):
+                torch.testing.assert_close(
+                    reloaded["model"].q_survival_head.weight[horizon],
+                    source_weight,
+                )
+            with self.assertRaisesRegex(
+                ValueError, "cannot be explicitly disabled"
+            ):
+                load_checkpoint(
+                    survival_path,
+                    device="cpu",
+                    q_survival_mode="none",
+                )
+            explicit = load_checkpoint(
+                survival_path,
+                device="cpu",
+                q_survival_mode="survival_v1",
+            )
+            self.assertNotIn("survival_migrated", explicit)
+
+            legacy_loaded = load_checkpoint(legacy_path, device="cpu")
+            self.assertEqual(
+                legacy_loaded["config"].q_survival_mode, "none"
+            )
+            self.assertFalse(
+                hasattr(legacy_loaded["model"], "q_survival_head")
+            )
+            self.assertNotIn("survival_migrated", legacy_loaded)
+            with torch.no_grad():
+                legacy_reloaded_out = legacy_loaded["model"](
+                    **self.tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                )
+            self.assertIsNone(legacy_reloaded_out.q_survival_logits)
+
+    def test_survival_migration_requires_source_q_win_head(self) -> None:
+        legacy = self._model()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.pt"
+            save_checkpoint(path, model=legacy, vocab=self.vocab)
+            payload = torch.load(
+                path, map_location="cpu", weights_only=False
+            )
+            state = dict(payload["model_state"])
+            del state["q_win_head.weight"]
+            del state["q_win_head.bias"]
+            payload["model_state"] = state
+            torch.save(payload, path)
+            with self.assertRaisesRegex(ValueError, "q_win_head"):
+                load_checkpoint(
+                    path,
+                    device="cpu",
+                    q_survival_mode="survival_v1",
+                )
+
     def test_set_v1_requires_well_formed_deck_tensors(self) -> None:
         model = self._deck_model()
         state_only = {

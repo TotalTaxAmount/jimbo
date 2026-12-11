@@ -46,9 +46,11 @@ from jimbo_rl.online_q import (  # noqa: E402
     _epsilon_at,
     _eval_improves,
     _fixture_start_ante,
+    _head_parameters,
     _probe_legal_rows,
     _resolve_fixtures,
     _stage_epsilon_schedule,
+    _trunk_parameters,
     _validate_args,
     action_kind_counts,
     ante_histogram,
@@ -290,6 +292,53 @@ class TrainScopeTest(unittest.TestCase):
         self.assertFalse(
             next(model.encoder.layers[0].parameters()).requires_grad
         )
+
+
+class SurvivalHeadScopeTest(unittest.TestCase):
+    def _survival_model(self) -> EntityTransformer:
+        vocab = EntityVocab()
+        torch.manual_seed(0)
+        return EntityTransformer(
+            EntityTransformerConfig.from_vocab(
+                vocab,
+                d_model=32,
+                nhead=2,
+                layers=2,
+                ff=64,
+                dropout=0.0,
+                q_survival_mode="survival_v1",
+            )
+        )
+
+    def test_head_parameters_include_survival_head(self) -> None:
+        model = self._survival_model()
+        head_ids = {id(parameter) for parameter in _head_parameters(model)}
+        trunk_ids = {id(parameter) for parameter in _trunk_parameters(model)}
+        self.assertIn(id(model.q_survival_head.weight), head_ids)
+        self.assertIn(id(model.q_survival_head.bias), head_ids)
+        self.assertNotIn(id(model.q_survival_head.weight), trunk_ids)
+        self.assertNotIn(id(model.q_survival_head.bias), trunk_ids)
+        self.assertFalse(head_ids & trunk_ids)
+
+    def test_survival_head_is_trainable_in_heads_and_last_block_scopes(
+        self,
+    ) -> None:
+        for scope in ("heads", "deck_heads", "last_block", "all"):
+            model = self._survival_model()
+            set_q_train_scope(model, scope)
+            self.assertTrue(model.q_survival_head.weight.requires_grad)
+            self.assertTrue(model.q_survival_head.bias.requires_grad)
+            if scope in ("heads", "deck_heads"):
+                self.assertFalse(
+                    next(model.encoder.layers[0].parameters()).requires_grad
+                )
+            if scope == "last_block":
+                self.assertFalse(
+                    next(model.encoder.layers[0].parameters()).requires_grad
+                )
+                self.assertTrue(
+                    next(model.encoder.layers[-1].parameters()).requires_grad
+                )
 
 
 class DeckContextArgTest(unittest.TestCase):
