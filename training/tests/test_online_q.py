@@ -11,8 +11,11 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Mapping, Sequence
+from unittest import mock
 
 import torch
+from torch import Tensor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -68,12 +71,18 @@ from jimbo_rl.online_q import (  # noqa: E402
     q_win_episode_diagnostics,
     q_win_ranking_metrics,
     q_win_values,
+    q_survival_values,
     reward_statistics,
     rolling_episode_stats,
     score_probe_win_targets,
     set_q_train_scope,
+    train,
 )
 from jimbo_rl.policy import ACTION_FEATURE_DIM, encode_action  # noqa: E402
+from jimbo_rl.survival import (  # noqa: E402
+    DEFAULT_POLICY_WEIGHTS,
+    parse_survival_weights,
+)
 from jimbo_rl.telemetry import EventWriter, SCHEMA, VERSION  # noqa: E402
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -3306,7 +3315,609 @@ class QWinEpisodeDiagnosticsTest(unittest.TestCase):
         self.assertNotIn("q_win_shop_prob_spread", metrics)
 
 
+
+
+# --- weighted survival scoring and selection --------------------------------
+
+
+def _logit(probability: float) -> float:
+    return math.log(probability / (1.0 - probability))
+
+
+def _manual_weighted_score(
+    probabilities: Sequence[float],
+    *,
+    cleared: int,
+    weights: Sequence[float],
+) -> float:
+    """Independent reference implementation of the masked weighted score."""
+
+    active = [
+        0.0 if index + 1 <= cleared else float(weight)
+        for index, weight in enumerate(weights)
+    ]
+    total = sum(active)
+    normalized = [weight / total for weight in active]
+    return sum(
+        float(probability) * weight
+        for probability, weight in zip(probabilities, normalized)
+    )
+
+
+_SURVIVAL_ACTION_A = (
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.9,
+    0.5,
+    0.5,
+    0.1,
+)
+_SURVIVAL_ACTION_B = (
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.1,
+    0.5,
+    0.5,
+    0.9,
+)
+_SURVIVAL_LOGITS_A = tuple(_logit(value) for value in _SURVIVAL_ACTION_A)
+_SURVIVAL_LOGITS_B = tuple(_logit(value) for value in _SURVIVAL_ACTION_B)
+
+
+class _FixedSurvivalHead(torch.nn.Module):
+    """Real-model head replacement handing back fixed per-action logits."""
+
+    def __init__(self, rows: Sequence[Sequence[float]]) -> None:
+        super().__init__()
+        self.register_buffer(
+            "fixed", torch.tensor([rows], dtype=torch.float32)
+        )
+
+    def forward(self, action_output: Tensor) -> Tensor:
+        return self.fixed.to(action_output.device).expand(
+            action_output.shape[0], -1, -1
+        )
+
+
+class SurvivalScoringTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _model(self, *, survival: bool = True) -> EntityTransformer:
+        config = EntityTransformerConfig(
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            category_sizes=self.vocab.category_sizes,
+            q_survival_mode="survival_v1" if survival else "none",
+        )
+        torch.manual_seed(0)
+        return EntityTransformer(config).eval()
+
+    def test_weighted_scores_match_manual_sigmoid_sums(self) -> None:
+        model = self._model()
+        model.q_survival_head = _FixedSurvivalHead(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        values = q_survival_values(
+            model,
+            self.tokens,
+            (self.row, self.row),
+            cleared=0,
+            policy_weights=DEFAULT_POLICY_WEIGHTS,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(len(values), 2)
+        for value, probabilities in zip(
+            values, (_SURVIVAL_ACTION_A, _SURVIVAL_ACTION_B)
+        ):
+            expected = _manual_weighted_score(
+                probabilities,
+                cleared=0,
+                weights=DEFAULT_POLICY_WEIGHTS,
+            )
+            self.assertAlmostEqual(value, expected, places=6)
+        self.assertGreater(values[0], values[1])
+
+    def test_cleared_horizons_change_the_ranking(self) -> None:
+        model = self._model()
+        model.q_survival_head = _FixedSurvivalHead(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        early = q_survival_values(
+            model,
+            self.tokens,
+            (self.row, self.row),
+            cleared=0,
+            policy_weights=DEFAULT_POLICY_WEIGHTS,
+            device=torch.device("cpu"),
+        )
+        # Ante 5 is the highest-weight intermediate horizon, so A dominates.
+        self.assertGreater(early[0], early[1])
+
+        late = q_survival_values(
+            model,
+            self.tokens,
+            (self.row, self.row),
+            cleared=5,
+            policy_weights=DEFAULT_POLICY_WEIGHTS,
+            device=torch.device("cpu"),
+        )
+        # Once A1..A5 are cleared only A6..A8 remain, so B dominates.
+        self.assertGreater(late[1], late[0])
+        expected = _manual_weighted_score(
+            _SURVIVAL_ACTION_B,
+            cleared=5,
+            weights=DEFAULT_POLICY_WEIGHTS,
+        )
+        self.assertAlmostEqual(late[1], expected, places=6)
+
+    def test_a8_only_weights_prefer_the_late_build(self) -> None:
+        model = self._model()
+        model.q_survival_head = _FixedSurvivalHead(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        values = q_survival_values(
+            model,
+            self.tokens,
+            (self.row, self.row),
+            cleared=0,
+            policy_weights=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+            device=torch.device("cpu"),
+        )
+        self.assertGreater(values[1], values[0])
+
+    def test_legacy_model_without_the_head_is_rejected(self) -> None:
+        model = self._model(survival=False)
+        with self.assertRaisesRegex(OnlineQError, "q_survival_logits"):
+            q_survival_values(
+                model,
+                self.tokens,
+                (self.row,),
+                cleared=0,
+                policy_weights=DEFAULT_POLICY_WEIGHTS,
+                device=torch.device("cpu"),
+            )
+
+    def test_wrong_shape_and_non_finite_scores_are_rejected(self) -> None:
+        model = self._model()
+        model.q_survival_head = _FixedSurvivalHead(
+            [_SURVIVAL_LOGITS_A[:4]]
+        )
+        with self.assertRaisesRegex(OnlineQError, "unexpected shape"):
+            q_survival_values(
+                model,
+                self.tokens,
+                (self.row,),
+                cleared=0,
+                policy_weights=DEFAULT_POLICY_WEIGHTS,
+                device=torch.device("cpu"),
+            )
+
+        model = self._model()
+        nan_logits = list(_SURVIVAL_LOGITS_A)
+        nan_logits[0] = float("nan")
+        model.q_survival_head = _FixedSurvivalHead([nan_logits])
+        with self.assertRaisesRegex(OnlineQError, "non-finite"):
+            q_survival_values(
+                model,
+                self.tokens,
+                (self.row,),
+                cleared=0,
+                policy_weights=DEFAULT_POLICY_WEIGHTS,
+                device=torch.device("cpu"),
+            )
+
+
+class _StaticSurvivalModel:
+    """Minimal model stub returning fixed per-action survival logits."""
+
+    def __init__(
+        self,
+        survival_logits: Sequence[Sequence[float]],
+        *,
+        win_logits: Sequence[float] | None = None,
+        return_values: Sequence[float] | None = None,
+    ) -> None:
+        self.training = True
+        self.survival_logits = survival_logits
+        self.win_logits = win_logits or [0.0] * len(survival_logits)
+        self.return_values = return_values or [0.0] * len(survival_logits)
+        self.q_survival_head = object()
+        self.config = SimpleNamespace(action_link_mode="none")
+        self.action_masks: list[list[list[bool]]] = []
+
+    def eval(self) -> "_StaticSurvivalModel":
+        self.training = False
+        return self
+
+    def train(self, mode: bool = True) -> "_StaticSurvivalModel":
+        self.training = mode
+        return self
+
+    def __call__(self, **kwargs):
+        mask = kwargs["action_mask"].detach().cpu().tolist()
+        self.action_masks.append(mask)
+        count = int(kwargs["action_features"].shape[1])
+        batch_size = int(kwargs["action_features"].shape[0])
+        rows = self.survival_logits[:count]
+        logits = torch.tensor(
+            [rows for _ in range(batch_size)], dtype=torch.float32
+        )
+        win = torch.tensor(
+            [list(self.win_logits[:count]) for _ in range(batch_size)],
+            dtype=torch.float32,
+        )
+        returns = torch.tensor(
+            [list(self.return_values[:count]) for _ in range(batch_size)],
+            dtype=torch.float32,
+        )
+        return SimpleNamespace(
+            q_survival_logits=logits,
+            q_win_logits=win,
+            q_return=returns,
+        )
+
+
+class _NoDrawRandom(random.Random):
+    def random(self) -> float:
+        raise AssertionError("singleton selection must not draw from rng")
+
+
+class SurvivalSelectionTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.legal = [
+            {"index": 0, "key": "cash_out", "action": "CashOut"},
+            {"index": 1, "key": "leave_shop", "action": "LeaveShop"},
+        ]
+        cls.rows = tuple(
+            encode_action(entry) for entry in cls.legal
+        )
+
+    def _decision(self, **overrides) -> dict:
+        decision = {
+            "step": 0,
+            "stage": "shop",
+            "ante": 1,
+            "observation": dict(self.observation, stage="shop", ante=1),
+            "legal_actions": [dict(entry) for entry in self.legal],
+            "legal_mask": [1, 1],
+        }
+        decision.update(overrides)
+        return decision
+
+    def _selector(
+        self,
+        model: _StaticSurvivalModel,
+        *,
+        epsilon: float = 0.0,
+        rng: random.Random | None = None,
+        policy_weights: Sequence[float] = DEFAULT_POLICY_WEIGHTS,
+        legal: Sequence[dict] | None = None,
+    ):
+        return make_select_action(
+            model=model,  # type: ignore[arg-type]
+            device=torch.device("cpu"),
+            epsilon=epsilon,
+            rng=rng if rng is not None else random.Random(0),
+            counts=ActionCounts(),
+            shop_explore=0.0,
+            blind_explore=0.0,
+            count_bonus=0.0,
+            q_head="survival",
+            policy_weights=policy_weights,
+        )
+
+    def test_default_weights_prefer_the_intermediate_build(self) -> None:
+        model = _StaticSurvivalModel(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        chosen = self._selector(model)(
+            self._decision(), self.tokens, self.rows, (0, 1)
+        )
+        self.assertEqual(chosen, 0)
+        self.assertEqual(model.action_masks[-1], [[True, True]])
+
+    def test_a8_only_weights_prefer_the_late_build(self) -> None:
+        model = _StaticSurvivalModel(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        chosen = self._selector(
+            model,
+            policy_weights=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+        )(self._decision(), self.tokens, self.rows, (0, 1))
+        self.assertEqual(chosen, 1)
+
+    def test_collection_hint_excludes_cleared_horizons(self) -> None:
+        model = _StaticSurvivalModel(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        chosen = self._selector(model)(
+            self._decision(cleared_through=5),
+            self.tokens,
+            self.rows,
+            (0, 1),
+        )
+        self.assertEqual(chosen, 1)
+
+        model = _StaticSurvivalModel(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        chosen = self._selector(model)(
+            self._decision(ante=6, observation=dict(
+                self.observation, stage="shop", ante=6
+            )),
+            self.tokens,
+            self.rows,
+            (0, 1),
+        )
+        self.assertEqual(
+            chosen,
+            1,
+            "direct callers derive cleared horizons from the displayed ante",
+        )
+
+    def test_invalid_cleared_hint_falls_back_to_the_observation(self) -> None:
+        model = _StaticSurvivalModel(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        for invalid in (True, 9, -1, "5", 2.0):
+            with self.subTest(cleared_through=invalid):
+                chosen = self._selector(model)(
+                    self._decision(cleared_through=invalid),
+                    self.tokens,
+                    self.rows,
+                    (0, 1),
+                )
+                self.assertEqual(chosen, 0)
+
+    def test_singleton_keeps_the_only_legal_action(self) -> None:
+        model = _StaticSurvivalModel([_SURVIVAL_LOGITS_B])
+        chosen = self._selector(
+            model,
+            epsilon=1.0,
+            rng=_NoDrawRandom(),
+            legal=self.legal[:1],
+        )(
+            self._decision(legal_actions=[dict(self.legal[0])]),
+            self.tokens,
+            self.rows[:1],
+            (0,),
+        )
+        self.assertEqual(chosen, 0)
+
+    def test_epsilon_exploration_matches_the_legacy_draw(self) -> None:
+        model = _StaticSurvivalModel(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        probe = random.Random(0)
+        probe.random()
+        expected = probe.choice((0, 1))
+        chosen = self._selector(
+            model, epsilon=1.0, rng=random.Random(0)
+        )(self._decision(), self.tokens, self.rows, (0, 1))
+        self.assertEqual(chosen, expected)
+
+    def test_survival_head_requires_a_real_head(self) -> None:
+        model = _StaticSurvivalModel(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B]
+        )
+        model.q_survival_head = None  # type: ignore[assignment]
+        with self.assertRaisesRegex(OnlineQError, "q_survival_logits"):
+            self._selector(model)(
+                self._decision(), self.tokens, self.rows, (0, 1)
+            )
+
+    def test_bad_q_head_message_lists_every_mode(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError, "'return', 'win' or 'survival'"
+        ):
+            make_select_action(
+                model=_StaticSurvivalModel([]),  # type: ignore[arg-type]
+                device=torch.device("cpu"),
+                epsilon=0.0,
+                rng=random.Random(0),
+                counts=ActionCounts(),
+                shop_explore=0.0,
+                blind_explore=0.0,
+                count_bonus=0.0,
+                q_head="depth",
+            )
+
+
+class EvaluateSurvivalSelectorTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+
+    def test_survival_head_is_the_primary_eval_choice(self) -> None:
+        legal = [
+            {"index": 0, "key": "cash_out", "action": "CashOut"},
+            {"index": 1, "key": "leave_shop", "action": "LeaveShop"},
+        ]
+        rows = tuple(encode_action(entry) for entry in legal)
+        decision = {
+            "step": 0,
+            "stage": "shop",
+            "ante": 1,
+            "observation": dict(self.observation, stage="shop", ante=1),
+            "legal_actions": legal,
+            "legal_mask": [1, 1],
+        }
+        # q_return and q_win both prefer action 1; survival prefers action 0.
+        model = _StaticSurvivalModel(
+            [_SURVIVAL_LOGITS_A, _SURVIVAL_LOGITS_B],
+            win_logits=[-10.0, 10.0],
+            return_values=[-10.0, 10.0],
+        )
+        chosen: list[int] = []
+
+        def fake_collect(**kwargs):
+            select = kwargs["select_builder"](7, random.Random(0))
+            chosen.append(select(decision, self.tokens, rows, (0, 1)))
+            return []
+
+        with mock.patch(
+            "jimbo_rl.online_q.collect_batch", side_effect=fake_collect
+        ):
+            evaluation = evaluate_policy(
+                model=model,  # type: ignore[arg-type]
+                vocab=self.vocab,
+                device=torch.device("cpu"),
+                env_bin=Path("unused-env"),
+                config=Path("unused-config"),
+                seeds=[7],
+                ante_cap=8,
+                max_steps=None,
+                deck="Red",
+                stake="White",
+                workers=1,
+                episode_timeout=None,
+                completed_episodes=0,
+                trigger="test",
+                q_head="survival",
+            )
+
+        self.assertEqual(chosen, [0])
+        self.assertEqual(evaluation["q_head"], "survival")
+        self.assertEqual(
+            evaluation["eval_action_counts"], {"shop/cash_out": 1}
+        )
+        self.assertEqual(evaluation["q_return_win_checks"], 1)
+        self.assertEqual(evaluation["q_return_win_agreement"], 1.0)
+
+
+class CollectionClearedThroughTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+
+    def test_select_action_receives_the_computed_cleared_horizon(self) -> None:
+        script_body = r'''
+import json
+import sys
+
+
+def emit(message):
+    print(json.dumps(message, separators=(",", ":")), flush=True)
+
+
+emit({"type": "start", "seed": 7, "ante_cap": 8, "policy": "external",
+      "fixture": None, "deck": "Red", "stake": "White"})
+emit({
+    "type": "decision",
+    "step": 0,
+    "stage": "shop",
+    "ante": 3,
+    "observation": {"stage": "shop", "ante": 3},
+    "legal_actions": [
+        {"index": 0, "key": "cash_out", "action": "CashOut"},
+        {"index": 1, "key": "leave_shop", "action": "LeaveShop"},
+    ],
+    "legal_mask": [1, 1],
+    "micro_context": {},
+})
+line = sys.stdin.readline()
+if not line:
+    sys.exit(2)
+emit({"type": "done", "win": False, "final_ante": 3,
+      "end_reason": "lose", "steps": 1})
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script = root / "fake_env.py"
+            script.write_text(
+                f"#!{sys.executable}\n{script_body}", encoding="utf-8"
+            )
+            script.chmod(0o755)
+            config = root / "bench.yaml"
+            config.write_text("micro: {}\n", encoding="utf-8")
+            seen: list[Mapping[str, Any]] = []
+
+            def select_action(
+                decision: Mapping[str, Any],
+                tokens,
+                rows,
+                positions,
+            ) -> int:
+                seen.append(decision)
+                return 0
+
+            episode = collect_episode(
+                vocab=self.vocab,
+                env_bin=script,
+                config=config,
+                seed=7,
+                ante_cap=8,
+                max_steps=1,
+                deck="Red",
+                stake="White",
+                reward_config=RewardConfig(),
+                select_action=select_action,
+            )
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["cleared_through"], 2)
+        self.assertIsInstance(seen[0], dict)
+        self.assertEqual(
+            episode.transitions[0].cleared_through_before, 2
+        )
+        # The shallow copy keeps every other field identical to the env row.
+        self.assertEqual(seen[0]["stage"], "shop")
+        self.assertEqual(seen[0]["ante"], 3)
+
+
+class SurvivalTrainCliTest(unittest.TestCase):
+    def test_flag_default_parses_to_the_default_policy_weights(self) -> None:
+        args = build_arg_parser().parse_args([])
+        self.assertEqual(
+            parse_survival_weights(
+                args.survival_policy_weights,
+                name="--survival-policy-weights",
+            ),
+            DEFAULT_POLICY_WEIGHTS,
+        )
+        self.assertIn(
+            "action-selection", build_arg_parser().format_help()
+        )
+        self.assertIn(
+            "not training loss weights", build_arg_parser().format_help()
+        )
+
+    def test_invalid_weights_raise_before_the_checkpoint_loads(self) -> None:
+        args = build_arg_parser().parse_args(
+            [
+                "--checkpoint",
+                "missing.pt",
+                "--survival-policy-weights",
+                "1,2",
+            ]
+        )
+        with self.assertRaisesRegex(
+            OnlineQError, "survival-policy-weights"
+        ):
+            train(args)
+
+
 if __name__ == "__main__":
     unittest.main()
-
-

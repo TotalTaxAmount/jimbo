@@ -44,14 +44,19 @@ from jimbo_rl.closed_loop import (  # noqa: E402
     run_episode,
     softmax_probabilities,
 )
-from jimbo_rl.entities import EntityVocab  # noqa: E402
+from jimbo_rl.entities import EntityVocab, tokenize_observation  # noqa: E402
 from jimbo_rl.entity_transformer import (  # noqa: E402
     EntityTransformer,
     EntityTransformerConfig,
     save_checkpoint,
 )
+from jimbo_rl.online_q import q_survival_values  # noqa: E402
 from jimbo_rl.policy import ACTION_FEATURE_DIM, encode_action  # noqa: E402
 from jimbo_rl.schema import DEPTH_BINS  # noqa: E402
+from jimbo_rl.survival import (  # noqa: E402
+    DEFAULT_POLICY_WEIGHTS,
+    parse_survival_weights,
+)
 
 
 class _FixedRandom:
@@ -311,12 +316,18 @@ class _FakeQModel:
         self,
         win_logits: list[float],
         depth_logits: list[list[float]],
+        survival_logits: list[list[float]] | None = None,
     ) -> None:
         self.config = SimpleNamespace(action_feature_dim=ACTION_FEATURE_DIM)
         self.device = torch.device("cpu")
         self.entity_vocab = EntityVocab()
         self._win = torch.tensor([win_logits], dtype=torch.float32)
         self._depth = torch.tensor([depth_logits], dtype=torch.float32)
+        self._survival = (
+            torch.tensor([survival_logits], dtype=torch.float32)
+            if survival_logits is not None
+            else None
+        )
         self.scored_actions: int | None = None
 
     def __call__(
@@ -327,10 +338,15 @@ class _FakeQModel:
     ) -> SimpleNamespace:
         del tensors
         self.scored_actions = int(action_features.shape[1])
-        return SimpleNamespace(
+        output = SimpleNamespace(
             q_win_logits=self._win.to(action_features.device),
             q_depth_logits=self._depth.to(action_features.device),
         )
+        if self._survival is not None:
+            output.q_survival_logits = self._survival.to(
+                action_features.device
+            )
+        return output
 
 
 def _q_decision(legal_mask: list[int] | None = None) -> dict[str, object]:
@@ -1596,6 +1612,292 @@ class EnvCommandTest(unittest.TestCase):
         self.assertIn("--fixture", command)
         self.assertNotIn("--deck", command)
         self.assertNotIn("--stake", command)
+
+
+
+
+# --- weighted survival scoring and selection --------------------------------
+
+
+def _manual_weighted_score(
+    probabilities: Sequence[float],
+    *,
+    cleared: int,
+    weights: Sequence[float],
+) -> float:
+    """Independent reference implementation of the masked weighted score."""
+
+    active = [
+        0.0 if index + 1 <= cleared else float(weight)
+        for index, weight in enumerate(weights)
+    ]
+    total = sum(active)
+    normalized = [weight / total for weight in active]
+    return sum(
+        float(probability) * weight
+        for probability, weight in zip(probabilities, normalized)
+    )
+
+
+def _survival_checkpoint(
+    path: Path,
+) -> tuple[EntityTransformer, EntityVocab]:
+    """Write a tiny survival checkpoint with a known per-horizon bias."""
+
+    vocab = EntityVocab()
+    config = EntityTransformerConfig.from_vocab(
+        vocab,
+        d_model=16,
+        nhead=4,
+        layers=1,
+        ff=32,
+        dropout=0.0,
+        q_survival_mode="survival_v1",
+    )
+    torch.manual_seed(0)
+    model = EntityTransformer(config)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+        model.q_survival_head.bias.copy_(
+            torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0])
+        )
+    model.eval()
+    save_checkpoint(path, model=model, vocab=vocab)
+    return model, vocab
+
+
+class ChooseQActionSurvivalTest(unittest.TestCase):
+    def test_survival_max_ignores_p_win_and_depth(self) -> None:
+        scores = [
+            QActionScore(0, "cash_out", 0.99, 30.0, None, 0.2),
+            QActionScore(1, "leave_shop", 0.10, 2.0, None, 0.9),
+        ]
+        self.assertEqual(
+            choose_q_action(scores, risk_epsilon=0.05, q_head="survival"),
+            1,
+        )
+
+    def test_survival_ties_choose_the_lower_action_index(self) -> None:
+        scores = [
+            QActionScore(2, "leave_shop", 0.10, 2.0, None, 0.75),
+            QActionScore(1, "buy_joker:0", 0.90, 30.0, None, 0.75),
+        ]
+        self.assertEqual(
+            choose_q_action(scores, risk_epsilon=0.0, q_head="survival"),
+            1,
+        )
+
+    def test_missing_survival_scores_raise(self) -> None:
+        scores = [QActionScore(0, "cash_out", 0.50, 3.0)]
+        with self.assertRaisesRegex(ValueError, "requires survival_score"):
+            choose_q_action(scores, q_head="survival")
+
+    def test_non_finite_survival_scores_raise(self) -> None:
+        scores = [
+            QActionScore(0, "cash_out", 0.50, 3.0, None, float("nan"))
+        ]
+        with self.assertRaisesRegex(ValueError, "survival_score must be"):
+            choose_q_action(scores, q_head="survival")
+
+    def test_unknown_head_is_rejected(self) -> None:
+        scores = [QActionScore(0, "cash_out", 0.50, 3.0)]
+        with self.assertRaises(ValueError):
+            choose_q_action(scores, q_head="depth")
+
+
+class QSurvivalScoringTest(unittest.TestCase):
+    def test_fake_model_rows_follow_the_shared_weighted_score(self) -> None:
+        # Two actions: A favours A5, B favours A8.
+        action_a = [0.0, 0.0, 0.0, 0.0, math.log(9.0), 0.0, 0.0, math.log(1 / 9)]
+        action_b = [0.0, 0.0, 0.0, 0.0, math.log(1 / 9), 0.0, 0.0, math.log(9.0)]
+        uniform = [0.0] * DEPTH_BINS
+        model = _FakeQModel(
+            [0.0, 0.0, 0.0],
+            [uniform, uniform, uniform],
+            survival_logits=[action_a, action_b, action_b],
+        )
+
+        scores = _score_q_decision(
+            model,  # type: ignore[arg-type]
+            _q_decision([1, 0, 1]),
+            torch.device("cpu"),
+            cleared=0,
+        )
+        self.assertEqual([score.action_index for score in scores], [0, 2])
+        for score in scores:
+            self.assertIsNotNone(score.survival_score)
+        probabilities = [1.0 / (1.0 + math.exp(-value)) for value in action_a]
+        expected = _manual_weighted_score(
+            probabilities,
+            cleared=0,
+            weights=DEFAULT_POLICY_WEIGHTS,
+        )
+        self.assertAlmostEqual(scores[0].survival_score, expected, places=6)
+
+        late = _score_q_decision(
+            model,  # type: ignore[arg-type]
+            _q_decision([1, 0, 1]),
+            torch.device("cpu"),
+            cleared=5,
+        )
+        self.assertGreater(late[1].survival_score, late[0].survival_score)
+
+    def test_real_survival_model_matches_online_inference(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "entity.pt"
+            _survival_checkpoint(path)
+            model = load_q_model(path, torch.device("cpu"))
+
+        decision = _q_decision()
+        decision["observation"] = {"stage": "shop", "ante": 3}
+        scores = _score_q_decision(
+            model,
+            decision,
+            torch.device("cpu"),
+            cleared=3,
+        )
+
+        vocab = model.entity_vocab
+        self.assertIsInstance(vocab, EntityVocab)
+        tokens = tokenize_observation(decision["observation"], vocab)
+        rows = tuple(
+            encode_action(entry)
+            for entry in decision["legal_actions"]
+        )
+        values = q_survival_values(
+            model,
+            tokens,
+            rows,
+            cleared=3,
+            policy_weights=DEFAULT_POLICY_WEIGHTS,
+            device=torch.device("cpu"),
+        )
+        for score in scores:
+            self.assertIsNotNone(score.survival_score)
+            self.assertAlmostEqual(
+                score.survival_score,
+                values[score.action_index],
+                places=6,
+            )
+
+        # Zeroed horizons except A8: the masked weighted mean of the sigmoid
+        # row with default weights at cleared=3.
+        a8 = 1.0 / (1.0 + math.exp(-6.0))
+        probabilities = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, a8]
+        expected = _manual_weighted_score(
+            probabilities,
+            cleared=3,
+            weights=DEFAULT_POLICY_WEIGHTS,
+        )
+        for score in scores:
+            self.assertAlmostEqual(score.survival_score, expected, places=6)
+
+    def test_displayed_ante_supplies_the_default_cleared_count(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "entity.pt"
+            _survival_checkpoint(path)
+            model = load_q_model(path, torch.device("cpu"))
+
+        decision = _q_decision()
+        decision["observation"] = {"stage": "shop", "ante": 6}
+        derived = _score_q_decision(
+            model, decision, torch.device("cpu")
+        )
+        explicit = _score_q_decision(
+            model,
+            decision,
+            torch.device("cpu"),
+            cleared=5,
+            policy_weights=DEFAULT_POLICY_WEIGHTS,
+        )
+        self.assertEqual(
+            [score.survival_score for score in derived],
+            [score.survival_score for score in explicit],
+        )
+
+    def test_legacy_model_leaves_survival_scores_unset(self) -> None:
+        model = _FakeQModel(
+            [0.0, 1.0, -2.0],
+            [[0.0] * DEPTH_BINS] * 3,
+        )
+        scores = _score_q_decision(
+            model, _q_decision(), torch.device("cpu")  # type: ignore[arg-type]
+        )
+        self.assertTrue(
+            all(score.survival_score is None for score in scores)
+        )
+
+
+class QSelectorClearedTrackingTest(unittest.TestCase):
+    def test_selector_keeps_cleared_monotone_and_forwards_weights(
+        self,
+    ) -> None:
+        model = _FakeQModel(
+            [0.0, 1.0, -2.0],
+            [[0.0] * DEPTH_BINS] * 3,
+            survival_logits=[
+                [0.0] * 8,
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0],
+                [0.0] * 8,
+            ],
+        )
+        scores = [
+            QActionScore(0, "cash_out", 0.5, 5.0, None, 0.2),
+            QActionScore(1, "buy_joker:0", 0.5, 5.0, None, 0.8),
+            QActionScore(2, "leave_shop", 0.5, 5.0, None, 0.1),
+        ]
+        weights = (0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.3)
+        selector = _make_q_selector(
+            model,  # type: ignore[arg-type]
+            torch.device("cpu"),
+            risk_epsilon=0.05,
+            q_head="survival",
+            policy_weights=weights,
+        )
+        later = dict(_q_decision())
+        later["observation"] = {"stage": "shop", "ante": 3}
+        lowered = dict(_q_decision())
+        lowered["observation"] = {"stage": "shop", "ante": 1}
+
+        with mock.patch(
+            "jimbo_rl.closed_loop._score_q_decision",
+            return_value=scores,
+        ) as scorer:
+            self.assertEqual(selector(later), 1)
+            self.assertEqual(selector(lowered), 1)
+
+        cleared_calls = [
+            call.kwargs["cleared"] for call in scorer.call_args_list
+        ]
+        self.assertEqual(cleared_calls, [2, 2])
+        for call in scorer.call_args_list:
+            self.assertEqual(call.kwargs["policy_weights"], weights)
+            self.assertEqual(call.kwargs["vocab"], model.entity_vocab)
+
+
+class SurvivalCliTest(unittest.TestCase):
+    def test_survival_head_and_default_weights(self) -> None:
+        args = build_arg_parser().parse_args(
+            ["--policy", "q", "--q-head", "survival"]
+        )
+        self.assertEqual(args.q_head, "survival")
+        self.assertEqual(
+            parse_survival_weights(
+                args.survival_policy_weights, name="weights"
+            ),
+            DEFAULT_POLICY_WEIGHTS,
+        )
+
+    def test_invalid_policy_weights_are_rejected_before_spawning(self) -> None:
+        with self.assertRaisesRegex(
+            ClosedLoopError, "survival-policy-weights"
+        ):
+            _run(
+                build_arg_parser().parse_args(
+                    ["--survival-policy-weights", "0.1,0.9"]
+                )
+            )
 
 
 if __name__ == "__main__":  # pragma: no cover

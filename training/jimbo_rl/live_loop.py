@@ -2,15 +2,15 @@
 
 ``jimbo-live --policy external`` attaches to the already-running game and
 blocks once per macro decision, including blind decisions. The Q policy scores
-the decision's own legal actions with the scalar discounted ``q_return`` head
-or the legacy ``q_win`` head and sends one positional ``{"action_index": N}``
-response. Blind decisions expose Joker/consumable sales, consumable uses, and
-``ContinueBlind``. The value policy asks the bridge to probe legal actions with
-``{"probe": [indices]}``, scores the returned next states with ``V_win`` and
-``V_depth``, then sends the chosen action. A non-continue blind action leaves
-the next state as another blind decision; ``ContinueBlind`` lets Rust Micro
-play or discard exactly one hand, then the bridge asks the external policy
-again.
+the decision's own legal actions with the scalar discounted ``q_return`` head,
+the legacy ``q_win`` head, or the weighted multi-horizon ``survival`` head and
+sends one positional ``{"action_index": N}`` response. Blind decisions expose
+Joker/consumable sales, consumable uses, and ``ContinueBlind``. The value policy
+asks the bridge to probe legal actions with ``{"probe": [indices]}``, scores
+the returned next states with ``V_win`` and ``V_depth``, then sends the chosen
+action. A non-continue blind action leaves the next state as another blind
+decision; ``ContinueBlind`` lets Rust Micro play or discard exactly one hand,
+then the bridge asks the external policy again.
 
 The bridge is attach-only: this module never starts, resets, or restores a run.
 
@@ -58,6 +58,11 @@ from .closed_loop import (
     choose_q_action,
     load_q_model,
     load_value_model,
+)
+from .survival import (
+    DEFAULT_POLICY_WEIGHTS,
+    cleared_through,
+    parse_survival_weights,
 )
 from .train_entity import resolve_device
 
@@ -156,11 +161,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--q-head",
-        choices=("win", "return"),
+        choices=("win", "return", "survival"),
         default="win",
         help=(
-            "Q policy head: q_win with risk-epsilon, or the scalar "
-            "discounted q_return head (default: win)"
+            "Q policy head: q_win with risk-epsilon, the scalar discounted "
+            "q_return head, or the weighted multi-horizon survival head "
+            "(default: win)"
+        ),
+    )
+    parser.add_argument(
+        "--survival-policy-weights",
+        default=",".join(str(weight) for weight in DEFAULT_POLICY_WEIGHTS),
+        help=(
+            "eight comma-separated non-negative action-selection weights in "
+            "ante order (A1..A8); used with --q-head survival. These are "
+            "ranking weights, not training loss weights"
         ),
     )
     parser.add_argument(
@@ -230,10 +245,19 @@ def select_q_action(
     q_head: str = "win",
     skip_min_ante: int = 0,
     vocab: Any | None = None,
+    policy_weights: Sequence[float] = DEFAULT_POLICY_WEIGHTS,
+    cleared: int | None = None,
 ) -> int:
     """Score one decision's legal actions with the Q heads and pick one."""
 
-    scores = _score_q_decision(model, decision, device, vocab=vocab)
+    scores = _score_q_decision(
+        model,
+        decision,
+        device,
+        vocab=vocab,
+        cleared=cleared,
+        policy_weights=policy_weights,
+    )
     scores = _filter_skip_scores(decision, scores, skip_min_ante)
     return choose_q_action(
         scores, risk_epsilon=risk_epsilon, q_head=q_head
@@ -493,6 +517,12 @@ def _run(args: argparse.Namespace) -> int:
         raise LiveLoopError("--risk-epsilon must be a non-negative finite number")
     if args.max_steps is not None and args.max_steps < 0:
         raise LiveLoopError("--max-steps must be non-negative")
+    try:
+        survival_policy_weights = parse_survival_weights(
+            args.survival_policy_weights, name="--survival-policy-weights"
+        )
+    except ValueError as error:
+        raise LiveLoopError(str(error)) from error
 
     binary = _resolve_binary_path(args.binary)
     if not binary.is_file():
@@ -518,6 +548,15 @@ def _run(args: argparse.Namespace) -> int:
     else:
         model, vocab = load_q_policy(checkpoint, device)
         supports_probes = False
+        survival_mode = getattr(model.config, "q_survival_mode", "none")
+        if survival_mode == "survival_v1" and args.q_head != "survival":
+            raise LiveLoopError(
+                "survival_v1 checkpoints must use --q-head survival"
+            )
+        if survival_mode != "survival_v1" and args.q_head == "survival":
+            raise LiveLoopError(
+                "--q-head survival requires a survival_v1 checkpoint"
+            )
     skip_min_ante = _resolve_skip_min_ante(args.skip_min_ante, model)
     if args.policy == "value":
         selector = _make_value_selector(
@@ -528,7 +567,15 @@ def _run(args: argparse.Namespace) -> int:
             vocab=vocab,
         )
     else:
+        last_cleared = 0
+
         def selector(decision: Mapping[str, Any]) -> int:
+            nonlocal last_cleared
+            observation = decision.get("observation")
+            if isinstance(observation, Mapping):
+                last_cleared = cleared_through(
+                    observation, previous=last_cleared
+                )
             return select_q_action(
                 model,
                 decision,
@@ -537,6 +584,8 @@ def _run(args: argparse.Namespace) -> int:
                 q_head=args.q_head,
                 skip_min_ante=skip_min_ante,
                 vocab=vocab,
+                policy_weights=survival_policy_weights,
+                cleared=last_cleared,
             )
 
     print(

@@ -15,10 +15,15 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jimbo_rl.closed_loop import QActionScore  # noqa: E402
+from jimbo_rl.survival import (  # noqa: E402
+    DEFAULT_POLICY_WEIGHTS,
+    parse_survival_weights,
+)
 from jimbo_rl.live_loop import (  # noqa: E402
     LiveLoopError,
     _resolve_binary_path,
     _resolve_skip_min_ante,
+    _run,
     _validate_done,
     build_arg_parser,
     build_bridge_command,
@@ -433,6 +438,97 @@ class DriveBridgeTest(unittest.TestCase):
             )
         with self.assertRaises(LiveLoopError):
             _validate_done({"win": True, "final_ante": 8, "steps": 42})
+
+
+class SurvivalQSelectionTest(unittest.TestCase):
+    def _decision(self) -> dict:
+        return {
+            "stage": "shop",
+            "ante": 1,
+            "legal_actions": [
+                {"index": 0, "key": "cash_out", "action": "CashOut"},
+                {"index": 1, "key": "leave_shop", "action": "LeaveShop"},
+            ],
+            "legal_mask": [1, 1],
+            "observation": {"stage": "shop", "ante": 1},
+        }
+
+    def test_survival_head_selects_by_survival_score(self) -> None:
+        scores = [
+            QActionScore(0, "cash_out", 0.90, 30.0, None, 0.20),
+            QActionScore(1, "leave_shop", 0.10, 2.0, None, 0.80),
+        ]
+        weights = (0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.3)
+        with mock.patch(
+            "jimbo_rl.live_loop._score_q_decision", return_value=scores
+        ) as scorer:
+            survived = select_q_action(
+                object(),
+                self._decision(),
+                device=torch.device("cpu"),
+                risk_epsilon=0.05,
+                q_head="survival",
+                policy_weights=weights,
+                cleared=4,
+            )
+            legacy = select_q_action(
+                object(),
+                self._decision(),
+                device=torch.device("cpu"),
+                risk_epsilon=0.05,
+                q_head="win",
+            )
+        self.assertEqual(survived, 1)
+        self.assertEqual(legacy, 0)
+        self.assertEqual(scorer.call_args_list[0].kwargs["cleared"], 4)
+        self.assertEqual(scorer.call_args_list[0].kwargs["policy_weights"], weights)
+        self.assertEqual(
+            scorer.call_args_list[1].kwargs["policy_weights"],
+            DEFAULT_POLICY_WEIGHTS,
+        )
+
+    def test_missing_survival_scores_raise(self) -> None:
+        scores = [QActionScore(0, "cash_out", 0.90, 30.0)]
+        with mock.patch(
+            "jimbo_rl.live_loop._score_q_decision", return_value=scores
+        ):
+            with self.assertRaisesRegex(ValueError, "requires survival_score"):
+                select_q_action(
+                    object(),
+                    self._decision(),
+                    device=torch.device("cpu"),
+                    risk_epsilon=0.05,
+                    q_head="survival",
+                )
+
+    def test_parser_accepts_survival_and_default_weights(self) -> None:
+        args = build_arg_parser().parse_args(["--checkpoint", "model.pt"])
+        self.assertEqual(args.q_head, "win")
+        self.assertEqual(
+            parse_survival_weights(
+                args.survival_policy_weights,
+                name="--survival-policy-weights",
+            ),
+            DEFAULT_POLICY_WEIGHTS,
+        )
+        survival = build_arg_parser().parse_args(
+            ["--checkpoint", "model.pt", "--q-head", "survival"]
+        )
+        self.assertEqual(survival.q_head, "survival")
+
+    def test_invalid_weights_are_rejected_before_spawning(self) -> None:
+        args = build_arg_parser().parse_args(
+            [
+                "--checkpoint",
+                "model.pt",
+                "--survival-policy-weights",
+                "1,2",
+            ]
+        )
+        with self.assertRaisesRegex(
+            LiveLoopError, "survival-policy-weights"
+        ):
+            _run(args)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,8 @@ stdout line. This module drives that protocol for three policies:
   observation with the entity transformer's ``V_win``/``V_depth`` heads, and
   choose one step of value lookahead.
 - ``q``: score every legal action directly with the entity transformer's
-  per-action Q heads (``q_win`` logit and terminal-ante distribution) and
+  per-action Q heads (``q_win`` logit, terminal-ante distribution, scalar
+  ``q_return``, and the weighted multi-horizon ``survival`` head) and
   choose one action. No probe is sent; the decision already carries every legal
   action.
 
@@ -70,6 +71,13 @@ from .entity_transformer import (
 )
 from .policy import encode_action
 from .schema import DEPTH_BINS, DEPTH_MAX_ANTE, DEPTH_MIN_ANTE
+from .survival import (
+    DEFAULT_POLICY_WEIGHTS,
+    SURVIVAL_HORIZONS,
+    cleared_through,
+    parse_survival_weights,
+    weighted_survival_score,
+)
 from .train_entity import resolve_device
 
 REACH_THRESHOLDS: tuple[int, ...] = (8, 10, 15, 20, 30, 38)
@@ -554,6 +562,7 @@ class QActionScore:
     p_win: float
     expected_ante: float
     return_value: float | None = None
+    survival_score: float | None = None
 
 
 def _sigmoid(value: float) -> float:
@@ -646,6 +655,13 @@ def _check_q_score(score: QActionScore) -> None:
             "Q score return_value must be finite, got "
             f"{score.return_value!r}"
         )
+    if score.survival_score is not None and not math.isfinite(
+        score.survival_score
+    ):
+        raise ValueError(
+            "Q score survival_score must be finite, got "
+            f"{score.survival_score!r}"
+        )
 
 
 def choose_q_action(
@@ -659,13 +675,17 @@ def choose_q_action(
     ``q_head="return"`` picks the highest scalar discounted return. The legacy
     ``q_head="win"`` mode picks the highest ``p_win`` and lets candidates within
     ``risk_epsilon`` trade a little win probability for a higher expected ante.
-    Exact score ties resolve to the lower action index.
+    ``q_head="survival"`` picks the highest weighted multi-horizon survival
+    score with no risk/ante/p_win tie-breaker. Exact score ties resolve to the
+    lower action index.
     """
 
     if not math.isfinite(risk_epsilon) or risk_epsilon < 0.0:
         raise ValueError("risk_epsilon must be a non-negative finite number")
-    if q_head not in ("win", "return"):
-        raise ValueError(f"q_head must be 'win' or 'return', got {q_head!r}")
+    if q_head not in ("win", "return", "survival"):
+        raise ValueError(
+            f"q_head must be 'win', 'return' or 'survival', got {q_head!r}"
+        )
     if not scores:
         raise ValueError("at least one Q action score is required")
 
@@ -679,6 +699,19 @@ def choose_q_action(
             scores,
             key=lambda score: (
                 -float(score.return_value),
+                score.action_index,
+            ),
+        ).action_index
+
+    if q_head == "survival":
+        if any(score.survival_score is None for score in scores):
+            raise ValueError(
+                "q_head='survival' requires survival_score values"
+            )
+        return min(
+            scores,
+            key=lambda score: (
+                -float(score.survival_score),
                 score.action_index,
             ),
         ).action_index
@@ -707,8 +740,13 @@ def _q_scores_from_values(
     positions: Sequence[int],
     *,
     return_values: Sequence[Any] | None = None,
+    survival_values: Sequence[Any] | None = None,
 ) -> list[QActionScore]:
-    """Convert raw Q-head rows into validated per-legal-action scores."""
+    """Convert raw Q-head rows into validated per-legal-action scores.
+
+    ``survival_values`` are already weighted survival scores (one per legal
+    row) computed with the shared masked policy weights.
+    """
 
     if len(win_values) != len(legal):
         raise ClosedLoopError(
@@ -723,6 +761,11 @@ def _q_scores_from_values(
     if return_values is not None and len(return_values) != len(legal):
         raise ClosedLoopError(
             f"Q return head returned {len(return_values)} scores for "
+            f"{len(legal)} legal action(s)"
+        )
+    if survival_values is not None and len(survival_values) != len(legal):
+        raise ClosedLoopError(
+            f"Q survival head returned {len(survival_values)} scores for "
             f"{len(legal)} legal action(s)"
         )
 
@@ -772,6 +815,22 @@ def _q_scores_from_values(
                     f"Q return value {position} is not finite"
                 )
 
+        survival_score: float | None = None
+        if survival_values is not None:
+            raw_survival = survival_values[position]
+            if isinstance(raw_survival, bool) or not isinstance(
+                raw_survival, (int, float)
+            ):
+                raise ClosedLoopError(
+                    f"Q survival score {position} is not a real number: "
+                    f"{raw_survival!r}"
+                )
+            survival_score = float(raw_survival)
+            if not math.isfinite(survival_score):
+                raise ClosedLoopError(
+                    f"Q survival score {position} is not finite"
+                )
+
         key = legal[position].get("key")
         scores.append(
             QActionScore(
@@ -780,6 +839,7 @@ def _q_scores_from_values(
                 p_win=_sigmoid(win_logit),
                 expected_ante=float(expected_ante),
                 return_value=return_value,
+                survival_score=survival_score,
             )
         )
 
@@ -794,13 +854,20 @@ def _score_q_decision(
     device: torch.device,
     *,
     vocab: EntityVocab | None = None,
+    cleared: int | None = None,
+    policy_weights: Sequence[float] = DEFAULT_POLICY_WEIGHTS,
 ) -> list[QActionScore]:
     """Score every legal action of one decision with the entity Q heads.
 
     Only positions marked legal by ``legal_mask`` are returned. ``p_win`` is
     ``sigmoid(q_win_logit)``, ``expected_ante`` is
-    ``sum(softmax(q_depth_logits) * ante)`` over terminal antes 1..38, and
-    ``return_value`` is the scalar discounted Q-return head.
+    ``sum(softmax(q_depth_logits) * ante)`` over terminal antes 1..38,
+    ``return_value`` is the scalar discounted Q-return head, and
+    ``survival_score`` is the shared weighted multi-horizon survival score when
+    the model exposes ``q_survival_logits``.
+
+    ``cleared`` is the caller-tracked monotone public cleared count; when it is
+    omitted the observation's displayed ante is used.
     """
 
     legal = _legal_actions(decision)
@@ -871,6 +938,12 @@ def _score_q_decision(
         if return_output is not None
         else None
     )
+    survival_output = getattr(output, "q_survival_logits", None)
+    survival_rows = (
+        survival_output.detach().float().cpu().tolist()
+        if survival_output is not None
+        else None
+    )
     if (
         not isinstance(win_rows, list)
         or len(win_rows) != 1
@@ -889,6 +962,42 @@ def _score_q_decision(
         or not isinstance(return_rows[0], list)
     ):
         raise ClosedLoopError("entity Q return values have an unexpected shape")
+    if survival_rows is not None and (
+        not isinstance(survival_rows, list)
+        or len(survival_rows) != 1
+        or not isinstance(survival_rows[0], list)
+        or len(survival_rows[0]) != len(legal)
+        or any(
+            not isinstance(row, list) or len(row) != SURVIVAL_HORIZONS
+            for row in survival_rows[0]
+        )
+    ):
+        raise ClosedLoopError(
+            "entity Q survival logits have an unexpected shape"
+        )
+
+    survival_values: list[float] | None = None
+    if survival_rows is not None:
+        effective_cleared = (
+            cleared
+            if cleared is not None
+            else cleared_through(observation)
+        )
+        survival_values = [0.0] * len(legal)
+        for position in positions:
+            probabilities = [
+                _sigmoid(float(logit)) for logit in survival_rows[0][position]
+            ]
+            try:
+                survival_values[position] = weighted_survival_score(
+                    probabilities,
+                    cleared=effective_cleared,
+                    weights=policy_weights,
+                )
+            except ValueError as error:
+                raise ClosedLoopError(
+                    f"survival scoring at cleared={effective_cleared}: {error}"
+                ) from error
 
     return _q_scores_from_values(
         win_rows[0],
@@ -896,6 +1005,7 @@ def _score_q_decision(
         legal,
         positions,
         return_values=return_rows[0] if return_rows is not None else None,
+        survival_values=survival_values,
     )
 
 
@@ -922,6 +1032,11 @@ def _log_q_decision(
             if score.return_value is not None
             else ""
         )
+        + (
+            f" sur={score.survival_score:.3f}"
+            if score.survival_score is not None
+            else ""
+        )
         for score in ordered
     )
     print(
@@ -941,14 +1056,29 @@ def _make_q_selector(
     skip_min_ante: int = 0,
     verbose: bool = False,
     vocab: EntityVocab | None = None,
+    policy_weights: Sequence[float] = DEFAULT_POLICY_WEIGHTS,
 ) -> Callable[[Mapping[str, Any]], int]:
     """Return a selector that scores the decision's own legal actions."""
 
     vocab = _resolve_entity_vocab(model, vocab)
+    last_cleared = 0
 
     def select_action(decision: Mapping[str, Any]) -> int:
+        nonlocal last_cleared
         legal = _legal_actions(decision)
-        scores = _score_q_decision(model, decision, device, vocab=vocab)
+        observation = decision.get("observation")
+        if isinstance(observation, Mapping):
+            last_cleared = cleared_through(
+                observation, previous=last_cleared
+            )
+        scores = _score_q_decision(
+            model,
+            decision,
+            device,
+            vocab=vocab,
+            cleared=last_cleared,
+            policy_weights=policy_weights,
+        )
         scores = _filter_skip_scores(
             decision, scores, skip_min_ante
         )
@@ -1857,11 +1987,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--q-head",
-        choices=("win", "return"),
+        choices=("win", "return", "survival"),
         default="win",
         help=(
-            "q mode: score legal actions by q_win (legacy) or by the scalar "
-            "discounted q_return head (default: win)"
+            "q mode: score legal actions by q_win (legacy), by the scalar "
+            "discounted q_return head, or by the weighted multi-horizon "
+            "survival head (default: win)"
+        ),
+    )
+    parser.add_argument(
+        "--survival-policy-weights",
+        default=",".join(str(weight) for weight in DEFAULT_POLICY_WEIGHTS),
+        help=(
+            "eight comma-separated non-negative action-selection weights in "
+            "ante order (A1..A8); used by q mode with --q-head survival. "
+            "These are ranking weights, not training loss weights"
         ),
     )
     parser.add_argument(
@@ -1955,6 +2095,12 @@ def _run(args: argparse.Namespace) -> int:
         )
     if args.max_steps is not None and args.max_steps < 0:
         raise ClosedLoopError("--max-steps must be non-negative")
+    try:
+        survival_policy_weights = parse_survival_weights(
+            args.survival_policy_weights, name="--survival-policy-weights"
+        )
+    except ValueError as error:
+        raise ClosedLoopError(str(error)) from error
     if args.torch_threads is not None:
         if args.torch_threads < 1:
             raise ClosedLoopError("--torch-threads must be at least 1")
@@ -1999,6 +2145,25 @@ def _run(args: argparse.Namespace) -> int:
             model = load_value_model(checkpoint, device)
         else:
             model = load_q_model(checkpoint, device)
+            survival_mode = getattr(
+                model.config, "q_survival_mode", "none"
+            )
+            if survival_mode == "survival_v1" and args.q_head != "survival":
+                raise ClosedLoopError(
+                    "survival_v1 checkpoints must use --q-head survival"
+                )
+            if survival_mode != "survival_v1" and args.q_head == "survival":
+                raise ClosedLoopError(
+                    "--q-head survival requires a survival_v1 checkpoint"
+                )
+            if (
+                survival_mode == "survival_v1"
+                and args.ante_cap != SURVIVAL_HORIZONS
+            ):
+                raise ClosedLoopError(
+                    "survival_v1 checkpoints require --ante-cap "
+                    f"{SURVIVAL_HORIZONS}"
+                )
         vocab = model.entity_vocab
         print(
             f"loaded checkpoint: {checkpoint} (device={device})",
@@ -2033,6 +2198,7 @@ def _run(args: argparse.Namespace) -> int:
                     q_head=args.q_head,
                     verbose=args.verbose,
                     vocab=vocab,
+                    policy_weights=survival_policy_weights,
                 )
 
         try:
@@ -2091,6 +2257,10 @@ def _run(args: argparse.Namespace) -> int:
         "stake": None if fixture is not None else args.stake,
         "risk_epsilon": (
             args.risk_epsilon if args.policy in ("value", "q") else None
+        ),
+        "q_head": args.q_head if args.policy == "q" else None,
+        "survival_policy_weights": (
+            list(survival_policy_weights) if args.policy == "q" else None
         ),
         "max_steps": args.max_steps,
         "fixture": str(fixture) if fixture is not None else None,

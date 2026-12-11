@@ -79,7 +79,14 @@ from .online_rl import epsilon_greedy_action, improves_on_best
 from .policy import ACTION_FEATURE_DIM, encode_action
 from .schema import DEPTH_BINS, DEPTH_INDEX_OFFSET
 from .run_store import DEFAULT_RETENTION, DB_FILENAME, RunStore
-from .survival import SURVIVAL_HORIZONS, SURVIVAL_MODES, cleared_through
+from .survival import (
+    DEFAULT_POLICY_WEIGHTS,
+    SURVIVAL_HORIZONS,
+    SURVIVAL_MODES,
+    cleared_through,
+    normalized_policy_weights,
+    parse_survival_weights,
+)
 from .telemetry import EventWriter
 from .train_entity import TrainingBatch, resolve_device, set_seed
 
@@ -975,7 +982,9 @@ def collect_episode(
             q_win_targets = tuple(full_targets)
             q_win_target_mask = tuple(full_mask)
 
-        chosen = select_action(decision, tokens, rows, positions)
+        chosen = select_action(
+            {**decision, "cleared_through": cleared}, tokens, rows, positions
+        )
         if (
             isinstance(chosen, bool)
             or not isinstance(chosen, int)
@@ -1394,6 +1403,91 @@ def q_win_values(
     if not isinstance(values, list) or len(values) != len(rows):
         raise OnlineQError("q_win head returned an unexpected shape")
     return [float(value) for value in values]
+
+
+def q_survival_values(
+    model: EntityTransformer,
+    observation: EntityTokens,
+    action_features: Sequence[Sequence[float]],
+    *,
+    cleared: int,
+    policy_weights: Sequence[float],
+    device: torch.device,
+    positions: Sequence[int] | None = None,
+    references: Sequence[ActionEntityRefs] | None = None,
+    amp_enabled: bool = False,
+) -> list[float]:
+    """Score action rows with the weighted multi-horizon survival head.
+
+    Each row's score is ``sum_k sigmoid(logit_k) * w_k`` where ``w`` is the
+    policy weight vector with already-cleared horizons zeroed and the rest
+    renormalized. This is the single authoritative survival ranking primitive
+    shared by collection, evaluation and live selection.
+    """
+
+    rows = tuple(tuple(row) for row in action_features)
+    if not rows:
+        raise ValueError("at least one action feature row is required")
+    for row in rows:
+        if len(row) != ACTION_FEATURE_DIM:
+            raise ValueError(
+                f"action feature dim {len(row)} != {ACTION_FEATURE_DIM}"
+            )
+    if getattr(model, "q_survival_head", None) is None:
+        raise OnlineQError(
+            "model has no q_survival_logits head; survival scoring requires "
+            "a survival_v1 checkpoint"
+        )
+    weights = normalized_policy_weights(cleared, policy_weights)
+
+    tensors = entity_states_to_tensors([observation], device=device)
+    actions = torch.tensor([rows], dtype=torch.float32, device=device)
+    action_mask = _scoring_action_mask(
+        len(rows), positions, device=device
+    )
+    primary_refs, secondary_refs = _scoring_reference_tensors(
+        model, references, device=device
+    )
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad(), _autocast(device, amp_enabled):
+            output = model(
+                **tensors,
+                action_features=actions,
+                action_mask=action_mask,
+                action_primary_refs=primary_refs,
+                action_secondary_refs=secondary_refs,
+            )
+            logits = getattr(output, "q_survival_logits", None)
+            if logits is None:
+                raise OnlineQError(
+                    "model did not return q_survival_logits"
+                )
+            if (
+                logits.dim() != 3
+                or logits.shape[0] != 1
+                or logits.shape[1] != len(rows)
+                or logits.shape[2] != SURVIVAL_HORIZONS
+            ):
+                raise OnlineQError(
+                    "q_survival head returned an unexpected shape "
+                    f"{tuple(logits.shape)}"
+                )
+            probabilities = torch.sigmoid(logits[0].float())
+            weight_tensor = torch.tensor(
+                weights, dtype=torch.float32, device=probabilities.device
+            )
+            scores = (probabilities * weight_tensor).sum(dim=-1)
+    finally:
+        model.train(was_training)
+    values = scores.detach().cpu().tolist()
+    if not isinstance(values, list) or len(values) != len(rows):
+        raise OnlineQError("q_survival head returned an unexpected shape")
+    floats = [float(value) for value in values]
+    if any(not math.isfinite(value) for value in floats):
+        raise OnlineQError("q_survival head produced a non-finite score")
+    return floats
 
 
 def hint_choice_scores(
@@ -1871,6 +1965,7 @@ def make_select_action(
     amp_enabled: bool = False,
     skip_min_ante: int = 0,
     q_head: str = "return",
+    policy_weights: Sequence[float] = DEFAULT_POLICY_WEIGHTS,
     on_select: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> SelectAction:
     """Build one episode's exploration-aware macro-Q selector.
@@ -1880,8 +1975,10 @@ def make_select_action(
     ``exploration=True``. Callback failures never change action selection.
     """
 
-    if q_head not in ("return", "win"):
-        raise ValueError(f"q_head must be 'return' or 'win', got {q_head!r}")
+    if q_head not in ("return", "win", "survival"):
+        raise ValueError(
+            f"q_head must be 'return', 'win' or 'survival', got {q_head!r}"
+        )
 
     def select(
         decision: Mapping[str, Any],
@@ -1985,6 +2082,16 @@ def make_select_action(
         observation_map = (
             observation if isinstance(observation, Mapping) else {}
         )
+        declared_cleared = decision.get("cleared_through")
+        if (
+            isinstance(declared_cleared, int)
+            and not isinstance(declared_cleared, bool)
+            and 0 <= declared_cleared <= SURVIVAL_HORIZONS
+        ):
+            cleared = declared_cleared
+        else:
+            # Direct/test callers have no collection-supplied progression.
+            cleared = cleared_through(observation_map)
         references = None
         if (
             getattr(model.config, "action_link_mode", "none")
@@ -2002,7 +2109,19 @@ def make_select_action(
                 for entry in legal
             )
         values = (
-            q_win_values(
+            q_survival_values(
+                model,
+                tokens,
+                rows,
+                cleared=cleared,
+                policy_weights=policy_weights,
+                device=device,
+                positions=active_positions,
+                references=references,
+                amp_enabled=amp_enabled,
+            )
+            if q_head == "survival"
+            else q_win_values(
                 model,
                 tokens,
                 rows,
@@ -4561,6 +4680,7 @@ def evaluate_policy(
     completed_episodes: int,
     trigger: str,
     q_head: str = "return",
+    policy_weights: Sequence[float] = DEFAULT_POLICY_WEIGHTS,
     fixtures: Sequence[Path] | None = None,
     fixture_ratio: float = 0.0,
     kind: str = "fresh",
@@ -4573,8 +4693,10 @@ def evaluate_policy(
 ) -> dict[str, Any]:
     """Evaluate greedy Q episodes and measure head agreement/sell preference."""
 
-    if q_head not in ("win", "return"):
-        raise ValueError(f"q_head must be 'win' or 'return', got {q_head!r}")
+    if q_head not in ("win", "return", "survival"):
+        raise ValueError(
+            f"q_head must be 'win', 'return' or 'survival', got {q_head!r}"
+        )
     seed_list = tuple(int(seed) for seed in seeds)
     sell_checks = 0
     sell_preferred = 0
@@ -4586,6 +4708,7 @@ def evaluate_policy(
 
     def select_builder(seed: int | None, rng: random.Random) -> SelectAction:
         del seed, rng
+        episode_cleared = 0
 
         def select(
             decision: Mapping[str, Any],
@@ -4594,6 +4717,7 @@ def evaluate_policy(
             positions: tuple[int, ...],
         ) -> int:
             nonlocal sell_checks, sell_preferred, agreement_total, agreement_matches
+            nonlocal episode_cleared
             legal = _legal_actions(decision)
             kinds = [_action_kind(entry.get("key")) for entry in legal]
             stage = decision.get("stage")
@@ -4613,6 +4737,10 @@ def evaluate_policy(
                 if isinstance(observation, Mapping)
                 else {}
             )
+            episode_cleared = cleared_through(
+                observation_map, previous=episode_cleared
+            )
+            cleared = episode_cleared
             references = None
             if (
                 getattr(model.config, "action_link_mode", "none")
@@ -4657,8 +4785,27 @@ def evaluate_policy(
                     agreement_matches += 1
 
             observation = decision.get("observation")
-            primary_values = return_values if q_head == "return" else win_values
-            chosen = return_choice if q_head == "return" else win_choice
+            if q_head == "return":
+                primary_values: Sequence[float] = return_values
+                chosen = return_choice
+            elif q_head == "win":
+                primary_values = win_values
+                chosen = win_choice
+            else:
+                survival_values = q_survival_values(
+                    model,
+                    tokens,
+                    rows,
+                    cleared=cleared,
+                    policy_weights=policy_weights,
+                    device=device,
+                    positions=active_positions,
+                    references=references,
+                )
+                primary_values = survival_values
+                chosen = epsilon_greedy_action(
+                    survival_values, active_positions, epsilon=0.0
+                )
             if 0 <= chosen < len(kinds):
                 with eval_lock:
                     key = (stage_key, kinds[chosen])
@@ -5346,6 +5493,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--survival-policy-weights",
+        default=",".join(str(weight) for weight in DEFAULT_POLICY_WEIGHTS),
+        help=(
+            "eight comma-separated non-negative action-selection weights in "
+            "ante order (A1..A8). These weight the survival ranking used by "
+            "collection and evaluation; they are not training loss weights"
+        ),
+    )
+    parser.add_argument(
         "--q-win-target",
         choices=(
             "mc",
@@ -5818,6 +5974,12 @@ def _resolve_fixtures(path: Path | None) -> list[Path]:
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
     _validate_args(args)
+    try:
+        survival_policy_weights = parse_survival_weights(
+            args.survival_policy_weights, name="--survival-policy-weights"
+        )
+    except ValueError as error:
+        raise OnlineQError(str(error)) from error
     if args.q_win_target in ("probe-v", "probe-q"):
         print(
             "warning: probe targets use hidden-info Micro rollouts; "
@@ -6334,6 +6496,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                     model.config, "q_survival_version", 1
                 ),
                 "survival_init_source_ante": args.survival_init_source_ante,
+                "survival_policy_weights": list(survival_policy_weights),
                 "eval_history": eval_history,
                 "best_eval": best_eval,
                 "args": _jsonable(vars(args)),
@@ -6434,6 +6597,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 model.config, "q_survival_version", 1
             ),
             "survival_init_source_ante": args.survival_init_source_ante,
+            "survival_policy_weights": list(survival_policy_weights),
             "token_schema_version": vocab.token_schema_version,
             "token_caps": dict(vocab.token_caps),
             "offline": offline_metrics,
@@ -6465,6 +6629,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             completed_episodes=episodes_run,
             trigger=trigger,
             q_head=args.eval_q_head,
+            policy_weights=survival_policy_weights,
             skip_min_ante=args.skip_min_ante,
             hint_builder=(
                 None
@@ -6551,6 +6716,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             completed_episodes=episodes_run,
             trigger="fixture_final",
             q_head=args.eval_q_head,
+            policy_weights=survival_policy_weights,
             skip_min_ante=args.skip_min_ante,
             hint_builder=(
                 None
@@ -6638,6 +6804,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 model.config, "q_survival_version", 1
             ),
             "survival_init_source_ante": args.survival_init_source_ante,
+            "survival_policy_weights": list(survival_policy_weights),
             "token_schema_version": vocab.token_schema_version,
             "token_caps": dict(vocab.token_caps),
             "outputs": {
@@ -6698,6 +6865,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 amp_enabled=args.amp,
                 skip_min_ante=args.skip_min_ante,
                 q_head=args.train_q_head,
+                policy_weights=survival_policy_weights,
                 on_select=on_select,
             )
         batch_start = time.perf_counter()
