@@ -777,6 +777,16 @@ FP32. It is off by default because it introduces small numerical differences.
 When `--q-return-weight 0`, the learner also skips the separate one-step
 return/target bootstrap forward unless the q_win target mode itself needs it.
 
+`--state-tensor-cache N` bounds a process-wide identity cache of per-observation
+entity tensors shared by selection scoring, event-target candidates/endpoints,
+episode diagnostics, hint training, and Q learning. Entries hold unpadded CPU
+tensors and are padded per batch, producing exactly the same tensors as
+`collate_entity_tokens` + `entity_batch_to_tensors`. The default capacity is
+4096 observations; `0` disables reuse. `summary.json` reports cache `entries`,
+`capacity`, `hits`, `misses`, and `evictions` under `state_tensor_cache`. On a
+local cap-5 benchmark with an identical 592-step trajectory, enabling the cache
+reduced wall time from 114.9s to 86.8–89.1s (about 24%), with a 98% hit rate.
+
 Run-money metrics are written per episode as `final_money` and `money_spent`
 (shop purchases/rerolls/pack costs), with summary means `mean_final_money`,
 `mean_money_spent`, `mean_money_at_clear`, `mean_money_at_death`,

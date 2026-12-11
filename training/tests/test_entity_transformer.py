@@ -34,9 +34,11 @@ if _HAS_TORCH:
     from jimbo_rl.action_refs import ActionEntityRefs  # noqa: E402
     from jimbo_rl.entity_transformer import (  # noqa: E402
         EntityTensorBatch,
+        EntityTokenTensorCache,
         EntityTransformer,
         EntityTransformerConfig,
         entity_batch_to_tensors,
+        entity_states_to_tensors,
         load_checkpoint,
         pad_action_references,
         save_checkpoint,
@@ -1430,6 +1432,52 @@ class EntityTransformerTests(unittest.TestCase):
         self.assertTrue(
             all(bool(torch.isfinite(parameter).all()) for parameter in model.parameters())
         )
+
+    def test_cached_state_tensors_match_uncached_collation(self) -> None:
+        cache = EntityTokenTensorCache(capacity=8)
+        cached = entity_states_to_tensors(
+            [self.tokens[0], self.tokens[1]], cache=cache
+        )
+        uncached = entity_batch_to_tensors(
+            collate_entity_tokens([self.tokens[0], self.tokens[1]])
+        )
+        self.assertEqual(tuple(cached), tuple(uncached))
+        for key, expected in uncached.items():
+            self.assertEqual(cached[key].dtype, expected.dtype)
+            self.assertTrue(torch.equal(cached[key], expected))
+        stats = cache.stats()
+        self.assertEqual(stats["entries"], 2)
+        self.assertEqual(stats["misses"], 2)
+
+        repeated = entity_states_to_tensors([self.tokens[0]], cache=cache)
+        single = entity_batch_to_tensors(collate_entity_tokens([self.tokens[0]]))
+        for key, expected in single.items():
+            self.assertTrue(torch.equal(repeated[key], expected))
+        stats = cache.stats()
+        self.assertEqual(stats["hits"], 1)
+        self.assertEqual(stats["misses"], 2)
+
+    def test_state_tensor_cache_is_bounded_and_evicts_lru(self) -> None:
+        cache = EntityTokenTensorCache(capacity=1)
+        first = entity_states_to_tensors([self.tokens[0]], cache=cache)
+        self.assertEqual(len(cache), 1)
+        entity_states_to_tensors([self.tokens[1]], cache=cache)
+        self.assertEqual(len(cache), 1)
+        self.assertEqual(cache.stats()["evictions"], 1)
+        # The evicted state is rebuilt rather than served stale tensors.
+        again = entity_states_to_tensors([self.tokens[0]], cache=cache)
+        for key, expected in first.items():
+            self.assertTrue(torch.equal(again[key], expected))
+        self.assertEqual(cache.stats()["misses"], 3)
+
+    def test_disabled_state_tensor_cache_rebuilds_every_state(self) -> None:
+        cache = EntityTokenTensorCache(capacity=0)
+        entity_states_to_tensors([self.tokens[0]], cache=cache)
+        entity_states_to_tensors([self.tokens[0]], cache=cache)
+        stats = cache.stats()
+        self.assertEqual(stats["entries"], 0)
+        self.assertEqual(stats["hits"], 0)
+        self.assertEqual(stats["misses"], 2)
 
 
 if __name__ == "__main__":

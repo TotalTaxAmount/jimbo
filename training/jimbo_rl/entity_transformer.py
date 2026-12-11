@@ -35,6 +35,8 @@ Importing this module requires PyTorch. The tokenizer
 from __future__ import annotations
 
 import os
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -53,7 +55,9 @@ from .entities import (
     NUM_TOKEN_TYPES,
     TOKEN_FEATURE_DIM,
     EntityBatch,
+    EntityTokens,
     EntityVocab,
+    collate_entity_tokens,
 )
 from .action_refs import (
     ACTION_REFERENCE_SCHEMA_VERSION,
@@ -510,6 +514,188 @@ def entity_batch_to_tensors(
         "deck_counts": deck_counts,
         "deck_mask": deck_mask,
     }
+
+
+DEFAULT_STATE_TENSOR_CACHE_CAPACITY = 4096
+
+
+class EntityTokenTensorCache:
+    """Bounded identity cache of single-observation entity tensors.
+
+    ``EntityTokens`` are immutable and reused across candidate, endpoint,
+    diagnostic, replay, and training paths, so an entry is keyed by object
+    identity while a strong reference to the tokens keeps the identity valid.
+    Entries hold unpadded CPU tensors for one observation, which batch assembly
+    pads and copies without re-converting Python nested tuples.
+    """
+
+    def __init__(self, capacity: int = DEFAULT_STATE_TENSOR_CACHE_CAPACITY) -> None:
+        if isinstance(capacity, bool) or not isinstance(capacity, int):
+            raise TypeError("cache capacity must be an integer")
+        if capacity < 0:
+            raise ValueError("cache capacity must be non-negative")
+        self.capacity = capacity
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[
+            int, tuple[EntityTokens, dict[str, Tensor]]
+        ] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def get(self, tokens: EntityTokens) -> dict[str, Tensor] | None:
+        if self.capacity == 0:
+            with self._lock:
+                self.misses += 1
+            return None
+        key = id(tokens)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry[0] is not tokens:
+                self.misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return entry[1]
+
+    def put(
+        self, tokens: EntityTokens, tensors: dict[str, Tensor]
+    ) -> None:
+        if self.capacity == 0:
+            return
+        key = id(tokens)
+        with self._lock:
+            self._entries[key] = (tokens, tensors)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.capacity:
+                self._entries.popitem(last=False)
+                self.evictions += 1
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "capacity": self.capacity,
+                "hits": self.hits,
+                "misses": self.misses,
+                "evictions": self.evictions,
+            }
+
+
+_default_tensor_cache = EntityTokenTensorCache()
+
+
+def entity_tensor_cache() -> EntityTokenTensorCache:
+    """Return the process-wide default observation tensor cache."""
+
+    return _default_tensor_cache
+
+
+def configure_entity_tensor_cache(capacity: int) -> EntityTokenTensorCache:
+    """Replace the default cache with one of ``capacity`` entries."""
+
+    global _default_tensor_cache
+    _default_tensor_cache = EntityTokenTensorCache(capacity)
+    return _default_tensor_cache
+
+
+def _single_state_tensors(tokens: EntityTokens) -> dict[str, Tensor]:
+    return entity_batch_to_tensors(collate_entity_tokens([tokens]))
+
+
+def _pad_state_rows(
+    rows: Sequence[dict[str, Tensor]],
+    *,
+    device: torch.device | str | None,
+) -> dict[str, Tensor]:
+    batch_size = len(rows)
+    max_tokens = max(int(row["type_ids"].shape[1]) for row in rows)
+    max_deck = max(int(row["deck_mask"].shape[1]) for row in rows)
+    category_count = int(rows[0]["category_ids"].shape[2])
+
+    type_ids = torch.zeros((batch_size, max_tokens), dtype=torch.long)
+    category_ids = torch.zeros(
+        (batch_size, max_tokens, category_count), dtype=torch.long
+    )
+    token_features = torch.zeros(
+        (batch_size, max_tokens, TOKEN_FEATURE_DIM), dtype=torch.float32
+    )
+    positions = torch.zeros((batch_size, max_tokens), dtype=torch.long)
+    valid_mask = torch.zeros(
+        (batch_size, max_tokens), dtype=torch.bool
+    )
+    global_features = torch.zeros(
+        (batch_size, FEATURE_DIM), dtype=torch.float32
+    )
+    deck_signatures = torch.zeros(
+        (batch_size, max_deck, len(DECK_SIGNATURE_FIELDS)),
+        dtype=torch.long,
+    )
+    deck_counts = torch.zeros((batch_size, max_deck), dtype=torch.long)
+    deck_mask = torch.zeros((batch_size, max_deck), dtype=torch.bool)
+
+    for index, row in enumerate(rows):
+        tokens = int(row["type_ids"].shape[1])
+        decks = int(row["deck_mask"].shape[1])
+        type_ids[index, :tokens] = row["type_ids"][0]
+        category_ids[index, :tokens] = row["category_ids"][0]
+        token_features[index, :tokens] = row["token_features"][0]
+        positions[index, :tokens] = row["positions"][0]
+        valid_mask[index, :tokens] = row["valid_mask"][0]
+        global_features[index] = row["global_features"][0]
+        if decks:
+            deck_signatures[index, :decks] = row["deck_signatures"][0]
+            deck_counts[index, :decks] = row["deck_counts"][0]
+            deck_mask[index, :decks] = row["deck_mask"][0]
+
+    tensors = {
+        "type_ids": type_ids,
+        "category_ids": category_ids,
+        "token_features": token_features,
+        "positions": positions,
+        "valid_mask": valid_mask,
+        "global_features": global_features,
+        "deck_signatures": deck_signatures,
+        "deck_counts": deck_counts,
+        "deck_mask": deck_mask,
+    }
+    if device is None:
+        return tensors
+    return {key: value.to(device) for key, value in tensors.items()}
+
+
+def entity_states_to_tensors(
+    states: Sequence[EntityTokens],
+    *,
+    device: torch.device | str | None = None,
+    cache: EntityTokenTensorCache | None = None,
+) -> dict[str, Tensor]:
+    """Convert observations to model tensors through the bounded cache.
+
+    Results are identical to ``entity_batch_to_tensors(collate_entity_tokens(
+    states), device=device)``. ``cache=None`` uses the process-wide default;
+    pass a cache with capacity ``0`` to disable reuse.
+    """
+
+    if not states:
+        raise ValueError("cannot convert an empty entity state batch")
+    active = _default_tensor_cache if cache is None else cache
+    rows: list[dict[str, Tensor]] = []
+    for state in states:
+        row = active.get(state)
+        if row is None:
+            row = _single_state_tensors(state)
+            active.put(state, row)
+        rows.append(row)
+    return _pad_state_rows(rows, device=device)
 
 
 class _DeckEncoderLayer(nn.Module):
@@ -1635,11 +1821,16 @@ def load_checkpoint(
 
 
 __all__ = [
+    "DEFAULT_STATE_TENSOR_CACHE_CAPACITY",
     "EntityTensorBatch",
+    "EntityTokenTensorCache",
     "EntityTransformer",
     "EntityTransformerConfig",
     "EntityTransformerOutput",
+    "configure_entity_tensor_cache",
     "entity_batch_to_tensors",
+    "entity_states_to_tensors",
+    "entity_tensor_cache",
     "load_checkpoint",
     "pad_action_references",
     "save_checkpoint",

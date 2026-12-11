@@ -61,12 +61,15 @@ from .deck_context import DECK_CONTEXT_VERSION
 from .entities import (
     EntityTokens,
     EntityVocab,
-    collate_entity_tokens,
     tokenize_observation,
 )
 from .entity_transformer import (
+    DEFAULT_STATE_TENSOR_CACHE_CAPACITY,
     EntityTransformer,
+    configure_entity_tensor_cache,
     entity_batch_to_tensors,
+    entity_states_to_tensors,
+    entity_tensor_cache,
     load_checkpoint,
     pad_action_references,
     save_checkpoint,
@@ -681,8 +684,8 @@ def score_probe_win_targets(
             live_masks.append(action_mask)
 
     if live_observations:
-        tensors = entity_batch_to_tensors(
-            collate_entity_tokens(live_observations), device=device
+        tensors = entity_states_to_tensors(
+            live_observations, device=device
         )
         was_training = model.training
         model.eval()
@@ -1263,9 +1266,7 @@ def q_return_values(
                 f"action feature dim {len(row)} != {ACTION_FEATURE_DIM}"
             )
 
-    tensors = entity_batch_to_tensors(
-        collate_entity_tokens([observation]), device=device
-    )
+    tensors = entity_states_to_tensors([observation], device=device)
     actions = torch.tensor([rows], dtype=torch.float32, device=device)
     action_mask = _scoring_action_mask(
         len(rows), positions, device=device
@@ -1313,9 +1314,7 @@ def q_win_values(
                 f"action feature dim {len(row)} != {ACTION_FEATURE_DIM}"
             )
 
-    tensors = entity_batch_to_tensors(
-        collate_entity_tokens([observation]), device=device
-    )
+    tensors = entity_states_to_tensors([observation], device=device)
     actions = torch.tensor([rows], dtype=torch.float32, device=device)
     action_mask = _scoring_action_mask(
         len(rows), positions, device=device
@@ -1353,9 +1352,7 @@ def hint_choice_scores(
 
     if not math.isfinite(clear_weight) or clear_weight < 0.0:
         raise ValueError("clear_weight must be finite and non-negative")
-    tensors = entity_batch_to_tensors(
-        collate_entity_tokens([observation]), device=device
-    )
+    tensors = entity_states_to_tensors([observation], device=device)
     was_training = model.training
     model.eval()
     try:
@@ -2628,9 +2625,8 @@ def q_win_ranking_diagnostics(
     if not rows:
         return {}
 
-    state_tensors = entity_batch_to_tensors(
-        collate_entity_tokens([transition.observation for transition in rows]),
-        device=device,
+    state_tensors = entity_states_to_tensors(
+        [transition.observation for transition in rows], device=device
     )
     actions, action_mask = _pad_action_features(
         [transition.action_features for transition in rows],
@@ -2739,8 +2735,8 @@ def _q_win_rows(
                     valid_locals.append(local)
                 if not observations:
                     continue
-                state_tensors = entity_batch_to_tensors(
-                    collate_entity_tokens(observations), device=device
+                state_tensors = entity_states_to_tensors(
+                    observations, device=device
                 )
                 actions, action_mask = _pad_action_features(
                     action_rows, action_masks, device=device
@@ -3337,9 +3333,8 @@ def compute_win_td_targets(
         bootstrap_transitions.append(bootstrap_transition)
 
     if bootstrap_indices:
-        state_tensors = entity_batch_to_tensors(
-            collate_entity_tokens(bootstrap_observations),
-            device=device,
+        state_tensors = entity_states_to_tensors(
+            bootstrap_observations, device=device
         )
         actions, action_mask = _pad_action_features(
             bootstrap_rows, bootstrap_masks, device=device
@@ -3414,10 +3409,8 @@ def q_win_episode_diagnostics(
 
     if not transitions:
         return {}
-    state_tensors = entity_batch_to_tensors(
-        collate_entity_tokens(
-            [transition.observation for transition in transitions]
-        ),
+    state_tensors = entity_states_to_tensors(
+        [transition.observation for transition in transitions],
         device=device,
     )
     actions, action_mask = _pad_action_features(
@@ -3759,8 +3752,8 @@ class QLearner:
             raise ValueError("cannot train on an empty hint batch")
         if not math.isfinite(clear_weight) or clear_weight < 0.0:
             raise ValueError("clear_weight must be finite and non-negative")
-        state_tensors = entity_batch_to_tensors(
-            collate_entity_tokens([sample.observation for sample in samples]),
+        state_tensors = entity_states_to_tensors(
+            [sample.observation for sample in samples],
             device=self.device,
         )
         chosen = torch.tensor(
@@ -3873,8 +3866,8 @@ class QLearner:
                 if not isinstance(keep, bool):
                     raise ValueError("win-TD mask entries must be bool")
 
-        state_tensors = entity_batch_to_tensors(
-            collate_entity_tokens([transition.observation for transition in batch]),
+        state_tensors = entity_states_to_tensors(
+            [transition.observation for transition in batch],
             device=self.device,
         )
         current_actions, current_mask = _pad_action_features(
@@ -3978,8 +3971,8 @@ class QLearner:
             next_tokens = [batch[index].next_observation for index in next_indices]
             if any(tokens is None for tokens in next_tokens):  # pragma: no cover
                 raise OnlineQError("non-terminal transition is missing its next state")
-            next_state_tensors = entity_batch_to_tensors(
-                collate_entity_tokens(next_tokens), device=self.device
+            next_state_tensors = entity_states_to_tensors(
+                next_tokens, device=self.device
             )
             next_actions, next_mask = _pad_action_features(
                 [batch[index].next_action_features for index in next_indices],
@@ -5443,6 +5436,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "inference; keep model weights in FP32"
         ),
     )
+    parser.add_argument(
+        "--state-tensor-cache",
+        type=int,
+        default=DEFAULT_STATE_TENSOR_CACHE_CAPACITY,
+        help=(
+            "bounded observation-tensor cache capacity; 0 disables reuse "
+            f"(default {DEFAULT_STATE_TENSOR_CACHE_CAPACITY})"
+        ),
+    )
     parser.add_argument("--torch-threads", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument(
@@ -5724,6 +5726,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     device = resolve_device(args.device)
     if args.amp and device.type != "cuda":
         raise OnlineQError("--amp requires --device cuda")
+    if args.state_tensor_cache < 0:
+        raise OnlineQError("--state-tensor-cache must be non-negative")
+    configure_entity_tensor_cache(args.state_tensor_cache)
     if args.torch_threads is not None:
         torch.set_num_threads(args.torch_threads)
     set_seed(args.seed)
@@ -6237,6 +6242,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "fresh": fresh,
             "fixture": fixture,
             "replay_size": len(replay),
+            "state_tensor_cache": entity_tensor_cache().stats(),
             "replay_stratification": args.replay_stratification,
             "replay_live": (
                 replay.live_counts()
