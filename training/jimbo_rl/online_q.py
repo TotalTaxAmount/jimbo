@@ -2089,6 +2089,71 @@ def _resolve_chosen_item(
     }
 
 
+def _public_deck_composition(
+    composition: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compact public deck composition for one macro decision."""
+
+    def counts(key: str) -> dict[str, int]:
+        value = composition.get(key)
+        if not isinstance(value, Mapping):
+            return {}
+        output: dict[str, int] = {}
+        for name, count in value.items():
+            if (
+                isinstance(name, str)
+                and isinstance(count, int)
+                and not isinstance(count, bool)
+                and count > 0
+            ):
+                output[name] = count
+        return output
+
+    total = composition.get("total")
+    return {
+        "total": (
+            int(total)
+            if isinstance(total, int) and not isinstance(total, bool)
+            else 0
+        ),
+        "by_rank": counts("by_rank"),
+        "by_suit": counts("by_suit"),
+        "by_enhancement": counts("by_enhancement"),
+        "by_edition": counts("by_edition"),
+        "by_seal": counts("by_seal"),
+    }
+
+
+def _public_run_stats(stats: Mapping[str, Any]) -> dict[str, Any]:
+    """Compact public run counters for one macro decision."""
+
+    output: dict[str, Any] = {}
+    for key in (
+        "total_hands_played",
+        "hands_played_this_round",
+        "unused_discards",
+        "rerolls_this_shop",
+        "packs_skipped",
+        "cards_sold",
+        "jokers_sold",
+        "cards_added",
+        "cards_destroyed",
+        "bosses_defeated",
+        "tarots_used",
+    ):
+        value = stats.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            output[key] = value
+    planets = stats.get("planets_used")
+    if isinstance(planets, Sequence) and not isinstance(
+        planets, (str, bytes, bytearray)
+    ):
+        output["planets_used"] = [
+            str(name) for name in planets if isinstance(name, str)
+        ][:20]
+    return output
+
+
 def _decision_event_payload(
     *,
     decision: Mapping[str, Any],
@@ -2172,6 +2237,18 @@ def _decision_event_payload(
         "latency_ms": float(latency_ms),
         "micro_context": _public_micro_context(decision),
     }
+    last_score = number("last_score")
+    if last_score is not None:
+        payload["last_blind_score"] = last_score
+    last_target = number("last_clear_target")
+    if last_target is not None:
+        payload["last_blind_target"] = last_target
+    composition = obs.get("deck_composition")
+    if stage_key == "pre_blind" and isinstance(composition, Mapping):
+        payload["deck"] = _public_deck_composition(composition)
+    run_stats = obs.get("run_stats")
+    if stage_key == "pre_blind" and isinstance(run_stats, Mapping):
+        payload["run_stats"] = _public_run_stats(run_stats)
     items = _public_items(obs, stage_key)
     payload.update(items)
     payload["chosen_item"] = _resolve_chosen_item(chosen_key, items)
@@ -9271,6 +9348,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 "final_blind_ante": episode.final_blind_ante,
                 "final_blind": episode.final_blind,
                 "final_blind_cleared": episode.final_blind_cleared,
+                "final_blind_score": result.get("final_score"),
+                "final_blind_target": result.get("final_target"),
                 "ante_gain": (
                     max(0, final_ante - start_ante)
                     if start_ante is not None

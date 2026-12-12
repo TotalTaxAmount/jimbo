@@ -1089,6 +1089,75 @@ class DecisionEventTest(unittest.TestCase):
         selector(raw, tokens, rows, tuple(range(len(rows))))
         self.assertEqual(events, [])
 
+    def test_deck_and_run_stats_telemetry_at_pre_blind(self) -> None:
+        raw = json.loads(json.dumps(self.shop_record.raw))
+        raw["stage"] = "pre_blind"
+        observation = raw["observation"]
+        observation["deck_composition"] = {
+            "total": 52,
+            "by_rank": {"ace": 4},
+            "by_suit": {"hearts": 13},
+            "by_enhancement": {},
+            "by_edition": {},
+            "by_seal": {},
+        }
+        observation["run_stats"] = {"cards_added": 2, "tarots_used": 1}
+        tokens = tokenize_observation(observation, self.vocab)
+        rows = tuple(encode_action(entry) for entry in raw["legal_actions"])
+        positions = tuple(range(len(rows)))
+        events: list[dict[str, object]] = []
+        selector = make_select_action(
+            model=self.model,
+            device=self.device,
+            epsilon=0.0,
+            rng=random.Random(7),
+            counts=ActionCounts(),
+            shop_explore=0.0,
+            blind_explore=0.0,
+            count_bonus=0.0,
+            q_head="return",
+            on_select=events.append,
+        )
+        selector(raw, tokens, rows, positions)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["deck"]["total"], 52)
+        self.assertEqual(events[0]["run_stats"]["cards_added"], 2)
+        self.assertNotIn("deck_cards", events[0])
+
+    def test_last_blind_score_and_target_telemetry(self) -> None:
+        raw = json.loads(json.dumps(self.shop_record.raw))
+        raw["stage"] = "post_blind"
+        observation = raw["observation"]
+        observation["last_score"] = 308.0
+        observation["last_clear_target"] = 300.0
+        observation["micro_context"] = {
+            "last_blind": {
+                "ante": 1,
+                "blind": "small",
+                "cleared": True,
+            }
+        }
+        tokens = tokenize_observation(observation, self.vocab)
+        rows = tuple(encode_action(entry) for entry in raw["legal_actions"])
+        positions = tuple(range(len(rows)))
+        events: list[dict[str, object]] = []
+        selector = make_select_action(
+            model=self.model,
+            device=self.device,
+            epsilon=0.0,
+            rng=random.Random(7),
+            counts=ActionCounts(),
+            shop_explore=0.0,
+            blind_explore=0.0,
+            count_bonus=0.0,
+            q_head="return",
+            on_select=events.append,
+        )
+        selector(raw, tokens, rows, positions)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["last_blind_score"], 308.0)
+        self.assertEqual(events[0]["last_blind_target"], 300.0)
+
 
 class MetricsRowHelpersTest(unittest.TestCase):
     def test_flatten_numeric_metrics_skips_flags_and_non_finite(self) -> None:

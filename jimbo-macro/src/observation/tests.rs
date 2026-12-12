@@ -200,6 +200,21 @@ fn blind_observation_carries_target_and_hand() {
 }
 
 #[test]
+fn blind_score_audit_fields_survive_serialization() {
+    let mut game = blind_game();
+    game.last_score = 1234.0;
+    game.last_clear_target = Some(900.0);
+    let observation = MacroObservation::from_game(&game);
+    assert_eq!(observation.last_score, 1234.0);
+    assert_eq!(observation.last_clear_target, Some(900.0));
+
+    let line = serde_json::to_string(&observation).expect("serialize");
+    let decoded: MacroObservation = serde_json::from_str(&line).expect("deserialize");
+    assert_eq!(decoded.last_score, 1234.0);
+    assert_eq!(decoded.last_clear_target, Some(900.0));
+}
+
+#[test]
 fn deck_composition_is_counts_not_order() {
     let mut game = Game::new(Config::new());
     game.stage = Stage::Shop();

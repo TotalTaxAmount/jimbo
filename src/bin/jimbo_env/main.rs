@@ -159,6 +159,14 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
         (end, env.game.ante_current.as_usize(), env.steps)
     };
 
+    let (final_score, final_target) = if end == RunEnd::Win {
+        (
+            game.last_score,
+            game.last_clear_target.unwrap_or_else(|| game.required_score()),
+        )
+    } else {
+        (game.score, game.required_score())
+    };
     write_json(
         writer,
         &json!({
@@ -167,6 +175,8 @@ fn run_env<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), S
             "final_ante": final_ante,
             "end_reason": end_reason(end),
             "steps": steps,
+            "final_score": final_score,
+            "final_target": final_target,
         }),
     )?;
     Ok(())

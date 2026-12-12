@@ -47,6 +47,14 @@
 //! never includes hidden cards, ids, positions, or draw order. The field is
 //! run-length encoded: `count` is the number of physical cards with that
 //! signature. Older records lack the field and deserialize with an empty list.
+//!
+//! ## Blind score audit (optional fields)
+//!
+//! `last_score` and `last_clear_target` expose the actual final score and
+//! captured target of the most recently cleared blind. They are additive,
+//! defaulted fields so older records keep deserializing; the values come from
+//! `Game::last_score` / `Game::last_clear_target` and can be used to audit
+//! blind scoring without changing the observation's decision-relevant data.
 
 mod cards;
 mod convert;
@@ -144,6 +152,19 @@ pub struct MacroObservation {
     pub boss: Option<String>,
     pub blind_target: f64,
     pub score: f64,
+    /// Actual score of the most recently cleared blind.
+    ///
+    /// This is the final score after the last scored hand, not a planner
+    /// estimate. It stays at zero until the first blind is cleared and is
+    /// intentionally exposed after the blind so telemetry can audit scoring.
+    #[serde(default)]
+    pub last_score: f64,
+    /// Target of the blind that produced [`Self::last_score`].
+    ///
+    /// Captured before ante progression, so it remains the completed blind's
+    /// target even when the next blind has a larger requirement.
+    #[serde(default)]
+    pub last_clear_target: Option<f64>,
     pub log10p1_target: f64,
     pub log10p1_score: f64,
     /// `score / target`, clamped to `[0, 1]`.
@@ -387,6 +408,8 @@ impl MacroObservation {
             boss: game.current_boss.map(|boss| format!("{boss:?}")),
             blind_target: finite(target),
             score: finite(score),
+            last_score: finite(game.last_score),
+            last_clear_target: game.last_clear_target.map(finite),
             log10p1_target: log10p1(target),
             log10p1_score: log10p1(score),
             score_ratio: ratio(score, target),

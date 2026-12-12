@@ -1403,7 +1403,7 @@ def _episode_from_messages(
             "done message win flag disagrees with end_reason"
         )
 
-    return {
+    result: dict[str, Any] = {
         "seed": seed,
         "deck": _start_setup(start, "deck", DEFAULT_DECK),
         "stake": _start_setup(start, "stake", DEFAULT_STAKE),
@@ -1412,6 +1412,20 @@ def _episode_from_messages(
         "end_reason": end_reason,
         "steps": steps,
     }
+    for key in ("final_score", "final_target"):
+        value = done.get(key)
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+        ):
+            raise EpisodeFailure(
+                f"done message has invalid {key} {value!r}"
+            )
+        result[key] = float(value)
+    return result
 
 
 def _drive_episode(

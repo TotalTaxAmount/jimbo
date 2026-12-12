@@ -618,6 +618,23 @@ class StartMessageSetupTest(unittest.TestCase):
                 7,
             )
 
+    def test_final_blind_score_and_target_are_optional(self) -> None:
+        done = dict(self._done())
+        done["final_score"] = 308.0
+        done["final_target"] = 300.0
+        episode = _episode_from_messages(
+            {"type": "start", "seed": 7}, done, 7
+        )
+        self.assertEqual(episode["final_score"], 308.0)
+        self.assertEqual(episode["final_target"], 300.0)
+
+        invalid = dict(self._done())
+        invalid["final_score"] = "low"
+        with self.assertRaises(EpisodeFailure):
+            _episode_from_messages(
+                {"type": "start", "seed": 7}, invalid, 7
+            )
+
 
 class EntityCheckpointTest(unittest.TestCase):
     def test_entity_loader_detects_checkpoint_and_freezes_weights(self) -> None:
