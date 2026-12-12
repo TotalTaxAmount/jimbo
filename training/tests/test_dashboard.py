@@ -18,6 +18,7 @@ from jimbo_rl.run_store import RunStore  # noqa: E402
 from jimbo_rl.dashboard import (  # noqa: E402
     blind_results,
     build_runs,
+    build_run_detail,
     build_shop,
     build_state,
     create_server,
@@ -528,6 +529,11 @@ class SqliteApiTest(unittest.TestCase):
                 decisions = fetch_json(port, "/api/decisions?episode=0")
                 self.assertEqual(decisions[0]["chosen_key"], "buy_joker:0")
 
+                run = fetch_json(port, "/api/run?episode=0")
+                self.assertTrue(run["available"])
+                self.assertGreaterEqual(len(run["timeline"]), 1)
+                self.assertEqual(len(run["blinds"]), 1)
+
                 summary = fetch_json(port, "/api/items/summary")
                 self.assertEqual(summary["offers"], 1)
                 self.assertEqual(summary["bought"], 1)
@@ -801,6 +807,227 @@ class ShopPageTest(unittest.TestCase):
             self.assertEqual(shop["q_bins"]["joker"][-1]["greedy"], 1)
 
 
+class RunDetailTest(unittest.TestCase):
+    def test_run_detail_merges_blinds_economy_lineup_and_deck(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunStore(root / "telemetry.sqlite3", batch_seconds=0.01)
+            joker = {
+                "slot": 0,
+                "kind": "joker",
+                "key": "j_joker",
+                "name": "Joker",
+                "hidden": False,
+                "price": 2.0,
+                "rarity": "common",
+                "negative": False,
+            }
+            store.emit(
+                {
+                    "event": "decision",
+                    "ts": 1.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "stage": "pre_blind",
+                    "ante": 1,
+                    "chosen": 0,
+                    "chosen_key": "select_blind:small",
+                    "greedy_index": 0,
+                    "q_head": "win",
+                    "q_values": [0.2],
+                    "legal_actions": ["select_blind:small"],
+                    "money": 4.0,
+                    "score": 0.0,
+                    "target": 300.0,
+                    "owned_jokers": [],
+                    "owned_consumables": [],
+                    "deck": {
+                        "total": 52,
+                        "by_rank": {"ace": 4},
+                        "by_suit": {"hearts": 13},
+                        "by_enhancement": {},
+                        "by_edition": {},
+                        "by_seal": {},
+                    },
+                    "run_stats": {"cards_added": 1, "tarots_used": 0},
+                }
+            )
+            store.emit(
+                {
+                    "event": "decision",
+                    "ts": 2.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "stage": "post_blind",
+                    "ante": 1,
+                    "blind": "small",
+                    "chosen": 0,
+                    "chosen_key": "cash_out",
+                    "q_head": "win",
+                    "q_values": [0.2],
+                    "legal_actions": ["cash_out"],
+                    "money": 4.0,
+                    "score": 0.0,
+                    "target": 300.0,
+                    "last_blind_score": 308.0,
+                    "last_blind_target": 300.0,
+                    "micro_context": {
+                        "last_blind": {
+                            "ante": 1,
+                            "blind": "small",
+                            "cleared": True,
+                            "p_clear": 1.0,
+                            "expected_cash": 10.0,
+                            "margin": 8.0,
+                        }
+                    },
+                    "owned_jokers": [joker],
+                    "owned_consumables": [],
+                }
+            )
+            store.emit(
+                {
+                    "event": "decision",
+                    "ts": 3.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "stage": "shop",
+                    "ante": 1,
+                    "blind": "small",
+                    "chosen": 0,
+                    "chosen_key": "buy_joker:1",
+                    "greedy_index": 0,
+                    "q_head": "win",
+                    "q_values": [0.2],
+                    "legal_actions": ["buy_joker:1"],
+                    "money": 10.0,
+                    "owned_jokers": [
+                        joker,
+                        {
+                            "slot": 1,
+                            "kind": "joker",
+                            "key": "j_mystic_summit",
+                            "name": "Mystic Summit",
+                            "hidden": False,
+                            "price": 4.0,
+                            "rarity": "common",
+                            "negative": False,
+                        },
+                    ],
+                    "owned_consumables": [],
+                    "chosen_item": {
+                        "action": "buy",
+                        "source": "buy_joker",
+                        "kind": "joker",
+                        "slot": 1,
+                        "key": "j_mystic_summit",
+                        "name": "Mystic Summit",
+                        "price": 5.0,
+                        "hidden": False,
+                    },
+                }
+            )
+            store.emit(
+                {
+                    "event": "episode",
+                    "ts": 4.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "win": False,
+                    "final_ante": 1,
+                    "end_reason": "lose",
+                    "steps": 3,
+                    "final_money": 9.0,
+                    "money_spent": 5.0,
+                    "joker_buys": 1,
+                    "joker_sells": 0,
+                    "same_shop_joker_roundtrips": 0,
+                    "final_blind": "small",
+                    "final_blind_ante": 1,
+                    "final_blind_cleared": True,
+                    "final_blind_score": 308.0,
+                    "final_blind_target": 300.0,
+                    "extra": {"deck": "Red", "stake": "White"},
+                }
+            )
+            store.flush()
+            store.close()
+            detail = build_run_detail(
+                root,
+                db_path=root / "telemetry.sqlite3",
+                episode=0,
+            )
+            self.assertTrue(detail["available"])
+            self.assertEqual(detail["summary"]["seed"], 7)
+            self.assertEqual(detail["summary"]["deck"], "Red")
+            self.assertEqual(len(detail["timeline"]), 3)
+            self.assertEqual(detail["blinds"][0]["score"], 308.0)
+            self.assertEqual(detail["blinds"][0]["target"], 300.0)
+            self.assertEqual(detail["blinds"][0]["cash"], 6.0)
+            self.assertEqual(detail["blinds"][0]["predicted_margin"], 8.0)
+            self.assertEqual(detail["stats"]["blinds"]["actual_scores"], 1)
+            self.assertTrue(detail["deck"]["available"])
+            self.assertEqual(detail["deck"]["final"]["total"], 52)
+            self.assertEqual(detail["stats"]["deck"]["final_total"], 52)
+            self.assertEqual(detail["stats"]["lineup"]["joker_buys"], 1)
+            self.assertEqual(len(detail["items"]), 1)
+            self.assertEqual(detail["items"][0]["name"], "Mystic Summit")
+            self.assertFalse(
+                any("Actual blind score is not recorded" in note
+                    for note in detail["notes"])
+            )
+            self.assertFalse(
+                any("Deck composition is not recorded" in note
+                    for note in detail["notes"])
+            )
+
+    def test_missing_deck_and_blind_score_are_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RunStore(root / "telemetry.sqlite3", batch_seconds=0.01)
+            store.emit(
+                {
+                    "event": "decision",
+                    "ts": 1.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "stage": "shop",
+                    "ante": 1,
+                    "chosen": 0,
+                    "chosen_key": "leave_shop",
+                    "q_head": "survival",
+                    "q_values": [0.2],
+                    "legal_actions": ["leave_shop"],
+                    "money": 4.0,
+                    "owned_jokers": [],
+                    "owned_consumables": [],
+                }
+            )
+            store.emit(
+                {
+                    "event": "episode",
+                    "ts": 2.0,
+                    "episode": 0,
+                    "seed": 7,
+                    "win": False,
+                    "final_ante": 1,
+                    "end_reason": "lose",
+                    "steps": 1,
+                }
+            )
+            store.flush()
+            store.close()
+            detail = build_run_detail(
+                root,
+                db_path=root / "telemetry.sqlite3",
+                episode=0,
+            )
+            notes = " ".join(detail["notes"])
+            self.assertIn("Actual blind score is not recorded", notes)
+            self.assertIn("Deck composition is not recorded", notes)
+            self.assertFalse(detail["deck"]["available"])
+
+
 class BlindsApiTest(unittest.TestCase):
     def test_blinds_and_throughput_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -896,6 +1123,8 @@ class HttpServerTest(unittest.TestCase):
                 self.assertIn("Selected run", html)
                 self.assertIn("Runs", html)
                 self.assertIn("panel-shop", html)
+                self.assertIn("run-inspector", html)
+                self.assertIn("inspector-blind-chart", html)
                 self.assertIn("panel-items", html)
                 self.assertIn("panel-synergy", html)
                 self.assertIn("Synergy", html)

@@ -765,6 +765,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
             )
             return
+        if parsed.path == "/api/run":
+            query = parse_qs(parsed.query)
+            episode = _query_int(query, "episode")
+            if episode is None:
+                self._send_json({"error": "missing episode"}, status=400)
+                return
+            self._send_json(
+                build_run_detail(
+                    self.server.run_dir,
+                    db_path=self.server.db_path,
+                    episode=episode,
+                )
+            )
+            return
         if parsed.path == "/api/shop":
             query = parse_qs(parsed.query)
             self._send_json(
@@ -1785,6 +1799,678 @@ def build_shop(
         conn.close()
 
 
+_RUN_DETAIL_CACHE: dict[
+    tuple[str, int, int, int, int, tuple[Any, ...]], dict[str, Any]
+] = {}
+_RUN_DETAIL_CACHE_LIMIT = 6
+
+
+def _detail_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _detail_int(value: Any) -> int | None:
+    number = _detail_number(value)
+    return int(number) if number is not None else None
+
+
+def _detail_action_kind(key: Any) -> str:
+    if not isinstance(key, str) or not key:
+        return "unknown"
+    return key.split(":", 1)[0]
+
+
+def _detail_blind_key(ante: Any, blind: Any) -> tuple[int, str] | None:
+    value = _detail_int(ante)
+    if value is None or not isinstance(blind, str) or not blind:
+        return None
+    return value, blind
+
+
+def _detail_public_jokers(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, bytes, bytearray)
+    ):
+        return []
+    output = []
+    for entry in value:
+        if not isinstance(entry, Mapping):
+            continue
+        hidden = bool(entry.get("hidden"))
+        output.append(
+            {
+                "slot": _detail_int(entry.get("slot")),
+                "key": "hidden" if hidden else entry.get("key"),
+                "name": "hidden" if hidden else entry.get("name"),
+                "hidden": hidden,
+                "rarity": None if hidden else entry.get("rarity"),
+                "negative": bool(entry.get("negative")),
+                "price": _detail_number(entry.get("price")),
+            }
+        )
+    return output
+
+
+def _detail_public_consumables(value: Any) -> list[dict[str, Any]]:
+    return _detail_public_jokers(value)
+
+
+def _detail_deck(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    output: dict[str, Any] = {
+        "total": _detail_int(value.get("total")) or 0,
+        "by_rank": {},
+        "by_suit": {},
+        "by_enhancement": {},
+        "by_edition": {},
+        "by_seal": {},
+    }
+    for key in (
+        "by_rank",
+        "by_suit",
+        "by_enhancement",
+        "by_edition",
+        "by_seal",
+    ):
+        counts = value.get(key)
+        if not isinstance(counts, Mapping):
+            continue
+        output[key] = {
+            str(name): int(count)
+            for name, count in counts.items()
+            if isinstance(name, str)
+            and isinstance(count, int)
+            and not isinstance(count, bool)
+            and count > 0
+        }
+    return output
+
+
+def _detail_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
+    extra = summary.get("extra")
+    extra = extra if isinstance(extra, Mapping) else {}
+    return {
+        "seed": _detail_int(summary.get("seed")),
+        "win": summary.get("win"),
+        "final_ante": _detail_int(summary.get("final_ante")),
+        "end_reason": summary.get("end_reason"),
+        "steps": _detail_int(summary.get("steps")),
+        "final_money": _detail_number(summary.get("final_money")),
+        "money_spent": _detail_number(summary.get("money_spent")),
+        "joker_buys": _detail_int(summary.get("joker_buys")),
+        "joker_sells": _detail_int(summary.get("joker_sells")),
+        "same_shop_joker_roundtrips": _detail_int(
+            summary.get("same_shop_joker_roundtrips")
+        ),
+        "epsilon": _detail_number(summary.get("epsilon")),
+        "training_steps": _detail_int(summary.get("training_steps")),
+        "duration_s": _detail_number(summary.get("duration_s")),
+        "reward_sum": _detail_number(summary.get("reward_sum")),
+        "reach_8_count": _detail_int(summary.get("reach_8_count")),
+        "deck": extra.get("deck"),
+        "stake": extra.get("stake"),
+        "final_blind": summary.get("final_blind"),
+        "final_blind_ante": _detail_int(summary.get("final_blind_ante")),
+        "final_blind_cleared": summary.get("final_blind_cleared"),
+        "final_blind_score": _detail_number(
+            summary.get("final_blind_score")
+        ),
+        "final_blind_target": _detail_number(
+            summary.get("final_blind_target")
+        ),
+    }
+
+
+def build_run_detail(
+    run_dir: str | Path,
+    *,
+    db_path: str | Path | None = None,
+    episode: int,
+) -> dict[str, Any]:
+    """Detailed, compact telemetry for one run (episode)."""
+
+    run_dir = Path(run_dir)
+    target = (
+        Path(db_path) if db_path is not None else run_dir / run_db.DB_FILENAME
+    )
+    if not target.is_file():
+        return {
+            "available": False,
+            "episode": int(episode),
+            "notes": ["no telemetry database"],
+        }
+    conn = run_db.connect_readonly(target)
+    try:
+        episode = int(episode)
+        max_decision = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM decisions WHERE episode = ?",
+                (episode,),
+            ).fetchone()[0]
+        )
+        max_item = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM item_events WHERE episode = ?",
+                (episode,),
+            ).fetchone()[0]
+        )
+        max_blind = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM blinds WHERE episode = ?",
+                (episode,),
+            ).fetchone()[0]
+        )
+        episode_row = conn.execute(
+            "SELECT json FROM episodes WHERE episode = ?", (episode,)
+        ).fetchone()
+        summary: Mapping[str, Any] = {}
+        if episode_row is not None:
+            try:
+                loaded = json.loads(episode_row["json"])
+                if isinstance(loaded, Mapping):
+                    summary = loaded
+            except (TypeError, json.JSONDecodeError):
+                summary = {}
+        cache_key = (
+            str(target),
+            episode,
+            max_decision,
+            max_item,
+            max_blind,
+            (
+                len(episode_row["json"]) if episode_row is not None else 0,
+                summary.get("win"),
+                summary.get("final_ante"),
+                summary.get("steps"),
+            ),
+        )
+        cached = _RUN_DETAIL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        decision_rows = conn.execute(
+            """
+            SELECT id, ts, step, stage, ante, blind, money, chosen,
+                   q_head, json
+            FROM decisions WHERE episode = ? ORDER BY id LIMIT 1001
+            """,
+            (episode,),
+        ).fetchall()
+        truncated = len(decision_rows) > 1000
+        if truncated:
+            decision_rows = decision_rows[:1000]
+
+        timeline: list[dict[str, Any]] = []
+        lineups: list[dict[str, Any]] = []
+        deck_points: list[dict[str, Any]] = []
+        by_decision: dict[int, dict[str, Any]] = {}
+        action_counts: Counter[str] = Counter()
+        stage_counts: Counter[str] = Counter()
+        explored_counts: Counter[str] = Counter()
+        latencies: list[float] = []
+        blind_actual: dict[tuple[int, str], dict[str, Any]] = {}
+        last_lineup: tuple[Any, ...] | None = None
+        last_deck: str | None = None
+
+        for row in decision_rows:
+            try:
+                observation = json.loads(row["json"])
+            except (TypeError, json.JSONDecodeError):
+                observation = {}
+            observation = (
+                observation if isinstance(observation, Mapping) else {}
+            )
+            stage_value = observation.get("stage") or row["stage"] or "unknown"
+            stage = stage_value if isinstance(stage_value, str) else "unknown"
+            ante = _detail_int(observation.get("ante"))
+            if ante is None:
+                ante = _detail_int(row["ante"]) or 0
+            blind = observation.get("blind")
+            if not isinstance(blind, str) or not blind:
+                blind = row["blind"]
+            action = observation.get("chosen_key")
+            if not isinstance(action, str) and isinstance(row["chosen"], str):
+                action = row["chosen"]
+            money = _detail_number(observation.get("money"))
+            if money is None:
+                money = _detail_number(row["money"])
+            step = _detail_int(observation.get("step"))
+            if step is None:
+                step = _detail_int(row["step"])
+            last_blind = None
+            micro = observation.get("micro_context")
+            if isinstance(micro, Mapping) and isinstance(
+                micro.get("last_blind"), Mapping
+            ):
+                last_blind = dict(micro["last_blind"])
+            entry = {
+                "id": int(row["id"]),
+                "ts": _detail_number(row["ts"]),
+                "step": step,
+                "stage": stage,
+                "ante": ante,
+                "blind": blind,
+                "next_blind": observation.get("next_blind"),
+                "money": money,
+                "action": action,
+                "kind": _detail_action_kind(action),
+                "q_head": row["q_head"] or observation.get("q_head"),
+                "exploration": bool(observation.get("exploration")),
+                "exploration_branch": observation.get("exploration_branch"),
+                "epsilon": _detail_number(observation.get("epsilon")),
+                "latency_ms": _detail_number(
+                    observation.get("latency_ms")
+                ),
+                "score": _detail_number(observation.get("score")),
+                "target": _detail_number(observation.get("target")),
+                "score_ratio": _detail_number(
+                    observation.get("score_ratio")
+                ),
+                "hands_left": _detail_int(observation.get("hands_left")),
+                "discards_left": _detail_int(
+                    observation.get("discards_left")
+                ),
+                "joker_count": _detail_int(
+                    observation.get("joker_count")
+                ),
+                "consumable_count": _detail_int(
+                    observation.get("consumable_count")
+                ),
+                "last_blind": last_blind,
+            }
+            timeline.append(entry)
+            by_decision[int(row["id"])] = entry
+            action_counts[f"{stage}/{entry['kind']}"] += 1
+            stage_counts[stage] += 1
+            if entry["exploration"]:
+                explored_counts[stage] += 1
+            if entry["latency_ms"] is not None:
+                latencies.append(entry["latency_ms"])
+
+            jokers = _detail_public_jokers(
+                observation.get("owned_jokers")
+            )
+            consumables = _detail_public_consumables(
+                observation.get("owned_consumables")
+            )
+            if entry["joker_count"] is None:
+                entry["joker_count"] = len(jokers)
+            if entry["consumable_count"] is None:
+                entry["consumable_count"] = len(consumables)
+            signature = tuple(
+                (item["slot"], item["key"], item["name"], item["hidden"])
+                for item in jokers
+            ) + tuple(
+                ("c", item["slot"], item["key"], item["name"])
+                for item in consumables
+            )
+            if signature != last_lineup:
+                lineups.append(
+                    {
+                        "step": step,
+                        "ts": entry["ts"],
+                        "ante": ante,
+                        "blind": blind,
+                        "stage": stage,
+                        "jokers": jokers,
+                        "consumables": consumables,
+                        "joker_count": len(jokers),
+                        "consumable_count": len(consumables),
+                    }
+                )
+                last_lineup = signature
+
+            deck = _detail_deck(observation.get("deck"))
+            if deck is not None:
+                deck_signature = json.dumps(deck, sort_keys=True)
+                if deck_signature != last_deck:
+                    deck_points.append(
+                        {
+                            "step": step,
+                            "ts": entry["ts"],
+                            "ante": ante,
+                            "blind": blind,
+                            "deck": deck,
+                        }
+                    )
+                    last_deck = deck_signature
+
+            if last_blind is not None:
+                key = _detail_blind_key(
+                    last_blind.get("ante"), last_blind.get("blind")
+                )
+                score = _detail_number(
+                    observation.get("last_blind_score")
+                )
+                target_value = _detail_number(
+                    observation.get("last_blind_target")
+                )
+                if key is not None and (
+                    score is not None or target_value is not None
+                ):
+                    blind_actual[key] = {
+                        "score": score,
+                        "target": target_value,
+                    }
+
+        final_key = _detail_blind_key(
+            summary.get("final_blind_ante"), summary.get("final_blind")
+        )
+        final_score = _detail_number(summary.get("final_blind_score"))
+        final_target = _detail_number(summary.get("final_blind_target"))
+        if final_key is not None and (
+            final_score is not None or final_target is not None
+        ):
+            blind_actual.setdefault(
+                final_key, {"score": final_score, "target": final_target}
+            )
+
+        blind_cash: dict[tuple[int, str], dict[str, float | None]] = {}
+        for index, entry in enumerate(timeline):
+            if entry["stage"] != "post_blind":
+                continue
+            last_blind = entry.get("last_blind")
+            if not isinstance(last_blind, Mapping):
+                continue
+            key = _detail_blind_key(
+                last_blind.get("ante"), last_blind.get("blind")
+            )
+            if key is None or entry["money"] is None:
+                continue
+            after = None
+            for following in timeline[index + 1 :]:
+                if following["stage"] in ("shop", "pack_open"):
+                    after = following["money"]
+                    break
+                if following["stage"] == "pre_blind":
+                    break
+            if after is not None:
+                blind_cash[key] = {
+                    "before": entry["money"],
+                    "after": after,
+                    "cash": after - entry["money"],
+                }
+
+        blinds: list[dict[str, Any]] = []
+        for row in conn.execute(
+            """
+            SELECT ante, blind, cleared, p_clear, expected_cash, margin
+            FROM blinds WHERE episode = ? ORDER BY id
+            """,
+            (episode,),
+        ):
+            key = _detail_blind_key(row["ante"], row["blind"])
+            actual = blind_actual.get(key, {}) if key else {}
+            cash = blind_cash.get(key, {}) if key else {}
+            blinds.append(
+                {
+                    "ante": _detail_int(row["ante"]),
+                    "blind": row["blind"],
+                    "cleared": bool(row["cleared"]),
+                    "p_clear": _detail_number(row["p_clear"]),
+                    "expected_cash": _detail_number(row["expected_cash"]),
+                    "predicted_margin": _detail_number(row["margin"]),
+                    "score": actual.get("score"),
+                    "target": actual.get("target"),
+                    "cash": cash.get("cash"),
+                    "money_before": cash.get("before"),
+                    "money_after": cash.get("after"),
+                }
+            )
+
+        if final_key is not None and not any(
+            _detail_blind_key(blind["ante"], blind["blind"]) == final_key
+            for blind in blinds
+        ):
+            blinds.append(
+                {
+                    "ante": final_key[0],
+                    "blind": final_key[1],
+                    "cleared": bool(summary.get("final_blind_cleared")),
+                    "p_clear": None,
+                    "expected_cash": None,
+                    "predicted_margin": None,
+                    "score": blind_actual.get(final_key, {}).get("score"),
+                    "target": blind_actual.get(final_key, {}).get("target"),
+                    "cash": None,
+                    "money_before": None,
+                    "money_after": None,
+                }
+            )
+
+        items: list[dict[str, Any]] = []
+        for row in conn.execute(
+            """
+            SELECT decision_id, ts, ante, action, kind, slot, key, name,
+                   price, hidden, hold
+            FROM item_events WHERE episode = ? ORDER BY id
+            """,
+            (episode,),
+        ):
+            decision = by_decision.get(int(row["decision_id"]), {})
+            hidden = bool(row["hidden"])
+            items.append(
+                {
+                    "decision_id": int(row["decision_id"]),
+                    "step": decision.get("step"),
+                    "ts": _detail_number(row["ts"]),
+                    "ante": _detail_int(row["ante"]),
+                    "action": row["action"],
+                    "kind": row["kind"],
+                    "slot": _detail_int(row["slot"]),
+                    "key": "hidden" if hidden else row["key"],
+                    "name": "hidden" if hidden else row["name"],
+                    "price": _detail_number(row["price"]),
+                    "hidden": hidden,
+                    "hold": _detail_int(row["hold"]),
+                }
+            )
+
+        money_values = [
+            entry["money"]
+            for entry in timeline
+            if entry["money"] is not None
+        ]
+        money_spent = 0.0
+        money_gained = 0.0
+        for previous, following in zip(money_values, money_values[1:]):
+            delta = following - previous
+            if delta < 0:
+                money_spent += -delta
+            else:
+                money_gained += delta
+
+        final_lineup = lineups[-1] if lineups else None
+        joker_buys = sum(
+            1
+            for item in items
+            if item["kind"] == "joker" and item["action"] == "buy"
+        )
+        joker_sells = sum(
+            1
+            for item in items
+            if item["kind"] == "joker" and item["action"] == "sell"
+        )
+        joker_buys = max(
+            joker_buys, _detail_int(summary.get("joker_buys")) or 0
+        )
+        joker_sells = max(
+            joker_sells, _detail_int(summary.get("joker_sells")) or 0
+        )
+        same_shop_roundtrips = (
+            _detail_int(summary.get("same_shop_joker_roundtrips")) or 0
+        )
+        consumable_uses: Counter[str] = Counter()
+        consumable_buys: Counter[str] = Counter()
+        consumable_sells: Counter[str] = Counter()
+        for item in items:
+            name = item["name"] or item["key"] or "?"
+            if item["kind"] not in ("consumable", "pack_card"):
+                continue
+            if item["action"] == "use":
+                consumable_uses[str(name)] += 1
+            elif item["action"] == "buy":
+                consumable_buys[str(name)] += 1
+            elif item["action"] == "sell":
+                consumable_sells[str(name)] += 1
+
+        rarity: Counter[str] = Counter()
+        negative = 0
+        if final_lineup is not None:
+            for joker in final_lineup["jokers"]:
+                if isinstance(joker.get("rarity"), str):
+                    rarity[str(joker["rarity"])] += 1
+                if joker.get("negative"):
+                    negative += 1
+
+        blind_total = len(blinds)
+        blind_cleared = sum(1 for blind in blinds if blind["cleared"])
+        blind_rates = [
+            blind["p_clear"]
+            for blind in blinds
+            if blind["p_clear"] is not None
+        ]
+        blind_cash_values = [
+            blind["cash"]
+            for blind in blinds
+            if blind["cash"] is not None
+        ]
+        actual_scores = [
+            blind["score"]
+            for blind in blinds
+            if blind["score"] is not None
+        ]
+        deck_final = deck_points[-1]["deck"] if deck_points else None
+        deck_initial = deck_points[0]["deck"] if deck_points else None
+        latency_median = (
+            statistics.median(latencies) if latencies else None
+        )
+        latency_mean = (
+            statistics.fmean(latencies) if latencies else None
+        )
+
+        notes: list[str] = []
+        if not timeline:
+            notes.append("No decision telemetry was recorded for this run.")
+        if not actual_scores:
+            notes.append(
+                "Actual blind score is not recorded in this run; blind rows "
+                "show Micro planner estimates and collected cash."
+            )
+        if deck_final is None:
+            notes.append(
+                "Deck composition is not recorded in this run."
+            )
+        if truncated:
+            notes.append("Only the first 1,000 decisions are shown.")
+        if any(blind["predicted_margin"] is not None for blind in blinds):
+            notes.append(
+                "Blind score and target are actual when recorded; Micro "
+                "margins are planner estimates."
+            )
+
+        stats = {
+            "money": {
+                "start": money_values[0] if money_values else None,
+                "end": money_values[-1] if money_values else None,
+                "min": min(money_values) if money_values else None,
+                "max": max(money_values) if money_values else None,
+                "spent": money_spent,
+                "gained": money_gained,
+            },
+            "blinds": {
+                "total": blind_total,
+                "cleared": blind_cleared,
+                "clear_rate": (
+                    blind_cleared / blind_total if blind_total else None
+                ),
+                "mean_p_clear": (
+                    statistics.fmean(blind_rates) if blind_rates else None
+                ),
+                "mean_cash": (
+                    statistics.fmean(blind_cash_values)
+                    if blind_cash_values
+                    else None
+                ),
+                "actual_scores": len(actual_scores),
+            },
+            "lineup": {
+                "joker_buys": joker_buys,
+                "joker_sells": joker_sells,
+                "same_shop_roundtrips": same_shop_roundtrips,
+                "max_jokers": max(
+                    (entry["joker_count"] for entry in timeline
+                     if entry["joker_count"] is not None),
+                    default=None,
+                ),
+                "final_jokers": (
+                    final_lineup["joker_count"] if final_lineup else None
+                ),
+                "final_consumables": (
+                    final_lineup["consumable_count"] if final_lineup else None
+                ),
+                "rarity": dict(sorted(rarity.items())),
+                "negative_jokers": negative,
+            },
+            "consumables": {
+                "buy": dict(sorted(consumable_buys.items())),
+                "sell": dict(sorted(consumable_sells.items())),
+                "use": dict(sorted(consumable_uses.items())),
+                "used_total": sum(consumable_uses.values()),
+            },
+            "decisions": {
+                "total": len(timeline),
+                "by_stage": dict(sorted(stage_counts.items())),
+                "actions": dict(sorted(action_counts.items())),
+                "explored": dict(sorted(explored_counts.items())),
+                "exploration_rate": (
+                    sum(explored_counts.values()) / len(timeline)
+                    if timeline
+                    else None
+                ),
+                "latency_mean_ms": latency_mean,
+                "latency_median_ms": latency_median,
+            },
+            "deck": {
+                "available": deck_final is not None,
+                "initial_total": (
+                    deck_initial["total"] if deck_initial else None
+                ),
+                "final_total": deck_final["total"] if deck_final else None,
+                "points": len(deck_points),
+            },
+        }
+
+        result = {
+            "available": True,
+            "episode": episode,
+            "live": not bool(summary),
+            "summary": _detail_summary(summary),
+            "timeline": timeline,
+            "blinds": blinds,
+            "lineups": lineups,
+            "items": items,
+            "deck": {
+                "available": deck_final is not None,
+                "points": deck_points,
+                "initial": deck_initial,
+                "final": deck_final,
+            },
+            "stats": stats,
+            "notes": notes,
+        }
+        if len(_RUN_DETAIL_CACHE) > _RUN_DETAIL_CACHE_LIMIT:
+            _RUN_DETAIL_CACHE.clear()
+        _RUN_DETAIL_CACHE[cache_key] = result
+        return result
+    finally:
+        conn.close()
+
+
 def build_throughput(
     run_dir: str | Path,
     *,
@@ -2220,6 +2906,69 @@ tr.selected td { background: var(--accent-soft); }
 }
 .footer { color: var(--muted); font-size: 11px; padding: 12px 22px 22px; max-width: 1560px; margin: 0 auto; }
 .footer code { font-family: var(--mono); }
+.inspector {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 18px;
+  background: rgba(20, 26, 32, 0.44);
+}
+.inspector[hidden] { display: none; }
+.inspector-sheet {
+  width: min(1400px, 100%);
+  max-height: calc(100vh - 36px);
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 18px 48px rgba(20, 26, 32, 0.2);
+}
+.inspector-head {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 20px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.inspector-heading { min-width: 0; }
+.inspector-heading h2 { font-size: 20px; }
+.inspector-eyebrow {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+}
+.inspector-notes {
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.inspector-body {
+  display: grid;
+  gap: 14px;
+  padding: 16px 20px 28px;
+}
+.inspector-body .grid { gap: 14px; }
+.inspector .kpis { margin: 14px 20px 0; }
+.inspector .card { margin: 0; }
+.inspector .chart { min-height: 160px; }
+.inspector .empty { padding: 18px 0; }
+.inspector-sub { overflow-wrap: anywhere; }
+body.inspector-open { overflow: hidden; }
+@media (max-width: 900px) {
+  .inspector { padding: 0; }
+  .inspector-sheet { max-height: 100vh; border-radius: 0; }
+  .inspector-body { padding: 12px; }
+  .inspector .kpis { margin: 12px 12px 0; }
+}
 </style>
 </head>
 <body>
@@ -2542,6 +3291,99 @@ tr.selected td { background: var(--accent-soft); }
     </section>
   </div>
 </main>
+
+<div id="run-inspector" class="inspector" hidden>
+  <section class="inspector-sheet" role="dialog" aria-modal="true" aria-labelledby="inspector-title">
+    <header class="inspector-head">
+      <div class="inspector-heading">
+        <div class="inspector-eyebrow">run inspector</div>
+        <h2 id="inspector-title">Run</h2>
+        <div id="inspector-sub" class="muted inspector-sub"></div>
+      </div>
+      <div class="toolbar">
+        <button id="inspector-refresh" type="button">refresh</button>
+        <button id="inspector-close" type="button" aria-label="Close run inspector">close</button>
+      </div>
+    </header>
+    <div id="inspector-notes" class="inspector-notes muted"></div>
+    <section id="inspector-kpis" class="kpis"></section>
+    <div class="inspector-body">
+      <section class="card">
+        <div class="card-head">
+          <h2>Blind score</h2>
+          <span class="muted">final score and target by blind</span>
+        </div>
+        <div id="inspector-blind-chart" class="chart"></div>
+      </section>
+
+      <section class="grid two">
+        <article class="card">
+          <div class="card-head"><h2>Money</h2><span class="muted">cash by decision</span></div>
+          <div id="inspector-money-chart" class="chart"></div>
+        </article>
+        <article class="card">
+          <div class="card-head"><h2>Blind cash</h2><span class="muted">cash collected per blind</span></div>
+          <div id="inspector-cash-chart" class="chart"></div>
+        </article>
+      </section>
+
+      <section class="grid two">
+        <article class="card">
+          <div class="card-head"><h2>Lineup</h2><span class="muted">Jokers and consumables</span></div>
+          <div id="inspector-lineup-chart" class="chart"></div>
+        </article>
+        <article class="card">
+          <div class="card-head"><h2>Final lineup</h2><span class="muted">last observed slots</span></div>
+          <div id="inspector-final-lineup"></div>
+        </article>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>Lineup changes</h2><span class="muted">purchases, sales, picks, uses</span></div>
+        <div id="inspector-items" class="table-wrap"></div>
+      </section>
+
+      <section class="grid two">
+        <article class="card">
+          <div class="card-head"><h2>Consumables</h2><span class="muted">usage by name</span></div>
+          <div id="inspector-consumables" class="table-wrap"></div>
+        </article>
+        <article class="card">
+          <div class="card-head"><h2>Blind table</h2><span class="muted">outcomes and estimates</span></div>
+          <div id="inspector-blind-table-small" class="table-wrap"></div>
+        </article>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Deck</h2>
+          <span class="muted">public known composition</span>
+        </div>
+        <div id="inspector-deck-note" class="muted"></div>
+        <div id="inspector-deck-chart" class="chart"></div>
+        <div class="grid three">
+          <div id="inspector-deck-suits"></div>
+          <div id="inspector-deck-ranks"></div>
+          <div id="inspector-deck-extra"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Decisions</h2>
+          <div class="toolbar">
+            <select id="inspector-stage" aria-label="Decision stage">
+              <option value="">all stages</option>
+            </select>
+            <span id="inspector-decision-count" class="muted"></span>
+          </div>
+        </div>
+        <div id="inspector-decisions" class="table-wrap"></div>
+      </section>
+    </div>
+  </section>
+</div>
+
 <footer class="footer">
   Reads <code>telemetry.sqlite3</code> (imported from <code>metrics.jsonl</code>
   and <code>events.jsonl</code> when missing), plus <code>summary.json</code>.
@@ -2616,7 +3458,13 @@ const ui = {
   shopData: null,
   shopKind: "",
   shopWindow: 100,
-  shopStage: ""
+  shopStage: "",
+  inspectorOpen: false,
+  inspectorEpisode: null,
+  inspectorData: null,
+  inspectorLoading: false,
+  inspectorError: null,
+  inspectorStage: ""
 };
 const EPISODE_LIMIT = 100;
 const CHART_SPECS = [
@@ -2742,7 +3590,9 @@ function chartTooltip(host, tip, series, options) {
       tip.style.display = "none";
       return;
     }
-    const head = el("div", "tip-x", "episode " + fmtInt(u.data[0][idx]));
+    const head = el("div", "tip-x", options && options.xLabel
+      ? options.xLabel(u.data[0][idx], idx)
+      : "episode " + fmtInt(u.data[0][idx]));
     const rows = [head];
     series.forEach((item, index) => {
       const value = u.data[index + 1][idx];
@@ -3020,7 +3870,10 @@ function renderBars(host, items) {
 /* --- page sections ------------------------------------------------------- */
 function kpi(label, value, sub) {
   const node = el("div", "kpi");
-  node.append(el("div", "label", label), el("div", "value", value), el("div", "sub", sub || ""));
+  const middle = el("div", "value");
+  if (value instanceof Node) middle.append(value);
+  else middle.textContent = value === null || value === undefined ? "–" : String(value);
+  node.append(el("div", "label", label), middle, el("div", "sub", sub || ""));
   return node;
 }
 
@@ -3279,7 +4132,7 @@ function renderRuns() {
   const body = byId("run-rows");
   body.replaceChildren();
   byId("runs-meta").textContent = runs.length
-    ? runs.length + " episodes in the event window"
+    ? runs.length + " recent · double-click to inspect"
     : "no run events yet";
   if (!runs.length) {
     const row = el("tr");
@@ -3298,13 +4151,18 @@ function renderRuns() {
       ui.selectedRun = run.key;
       ui.runDecisions = [];
       setHash({run: run.key});
-      renderRuns();
+      body.querySelectorAll("tr").forEach((candidate) => {
+        candidate.classList.toggle("selected", candidate === row);
+      });
       renderSelectedRun();
       renderEvents();
       if (run.episode !== null && run.episode !== undefined) {
         loadRunDecisions(run.episode);
       }
     });
+    if (run.episode !== null && run.episode !== undefined) {
+      row.dataset.episode = String(run.episode);
+    }
     row.append(el("td", "num", run.seed === null ? "–" : run.seed));
     row.append(el("td", "num", run.episode === null ? "–" : run.episode));
     const status = el("td");
@@ -3537,6 +4395,9 @@ function renderEpisodes() {
   rows.forEach((item) => {
     const row = item.row;
     const line = el("tr");
+    if (row.episode !== undefined && row.episode !== null) {
+      line.dataset.episode = String(row.episode);
+    }
     line.append(el("td", "num", row.episode === undefined ? "–" : row.episode));
     line.append(el("td", "num", row.seed === undefined || row.seed === null ? "–" : row.seed));
     const resultCell = el("td");
@@ -4489,7 +5350,338 @@ function renderShop() {
   renderShopLifecycle();
 }
 
-/* --- blinds tab ---------------------------------------------------------- */
+/* --- run inspector ------------------------------------------------------- */
+function inspectorEmpty(id, text) {
+  const host = byId(id);
+  if (!host) return;
+  host.replaceChildren(el("div", "empty", text || "No data."));
+}
+function inspectorTable(host, headers, rows, empty) {
+  host.replaceChildren();
+  if (!rows.length) {
+    host.append(el("div", "empty", empty || "No data."));
+    return;
+  }
+  const table = el("table");
+  const thead = el("thead");
+  const head = el("tr");
+  headers.forEach((label, index) => {
+    head.append(el("th", index ? "num" : null, label));
+  });
+  thead.append(head);
+  const tbody = el("tbody");
+  rows.forEach((cells) => {
+    const row = el("tr");
+    cells.forEach((cell, index) => {
+      if (cell && cell.nodeType) row.append(cell);
+      else row.append(el("td", index ? "num" : null, cell === null || cell === undefined ? "–" : String(cell)));
+    });
+    tbody.append(row);
+  });
+  table.append(thead, tbody);
+  host.append(table);
+}
+function inspectorBadge(text, kind) {
+  return el("span", "badge " + (kind || "loss"), text);
+}
+function inspectorStepLabel(step) {
+  return step === null || step === undefined ? "–" : ("step " + fmtInt(step));
+}
+function openRunInspector(episode) {
+  const value = num(episode);
+  if (value === null) return;
+  ui.inspectorOpen = true;
+  ui.inspectorEpisode = value;
+  ui.inspectorData = null;
+  ui.inspectorError = null;
+  ui.inspectorStage = "";
+  byId("run-inspector").hidden = false;
+  document.body.classList.add("inspector-open");
+  setHash({inspect: value});
+  byId("inspector-title").textContent = "Run " + fmtInt(value);
+  byId("inspector-sub").textContent = "loading…";
+  byId("inspector-notes").textContent = "";
+  byId("inspector-kpis").replaceChildren();
+  [
+    "inspector-blind-chart",
+    "inspector-money-chart", "inspector-cash-chart",
+    "inspector-lineup-chart", "inspector-final-lineup",
+    "inspector-items", "inspector-consumables",
+    "inspector-blind-table-small", "inspector-deck-chart",
+    "inspector-deck-suits", "inspector-deck-ranks",
+    "inspector-deck-extra", "inspector-decisions"
+  ].forEach((id) => inspectorEmpty(id, "Loading…"));
+  byId("inspector-deck-note").textContent = "";
+  loadRunInspector(value);
+  byId("inspector-close").focus();
+}
+function closeRunInspector() {
+  if (!ui.inspectorOpen) return;
+  ui.inspectorOpen = false;
+  ui.inspectorEpisode = null;
+  ui.inspectorData = null;
+  byId("run-inspector").hidden = true;
+  document.body.classList.remove("inspector-open");
+  destroyInspectorCharts();
+  setHash({inspect: null});
+}
+function destroyInspectorCharts() {
+  for (const id of [...charts.keys()]) {
+    if (!id.startsWith("inspector-")) continue;
+    charts.get(id).u.destroy();
+    charts.delete(id);
+  }
+}
+async function loadRunInspector(episode) {
+  ui.inspectorLoading = true;
+  ui.inspectorError = null;
+  try {
+    const response = await fetch(
+      "/api/run?episode=" + encodeURIComponent(episode),
+      {cache: "no-store"}
+    );
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    ui.inspectorData = await response.json();
+  } catch (error) {
+    ui.inspectorData = null;
+    ui.inspectorError = String(error);
+  } finally {
+    ui.inspectorLoading = false;
+  }
+  if (ui.inspectorOpen && ui.inspectorEpisode === episode) renderRunInspector();
+}
+function renderRunInspector() {
+  const data = ui.inspectorData;
+  if (!ui.inspectorOpen) return;
+  if (!data || data.available === false) {
+    byId("inspector-notes").textContent = ui.inspectorError
+      || (data && (data.notes || []).join(" · "))
+      || "No run telemetry available.";
+    return;
+  }
+  const summary = data.summary || {};
+  const stats = data.stats || {};
+  const parts = [];
+  parts.push("episode " + fmtInt(data.episode));
+  if (summary.seed !== null && summary.seed !== undefined) parts.push("seed " + fmtInt(summary.seed));
+  if (summary.deck) parts.push("deck " + summary.deck);
+  if (summary.stake) parts.push("stake " + summary.stake);
+  if (stats.decisions && stats.decisions.total !== null) parts.push(fmtInt(stats.decisions.total) + " decisions");
+  byId("inspector-title").textContent = "Run " + fmtInt(data.episode);
+  byId("inspector-sub").textContent = parts.join(" · ");
+  byId("inspector-notes").textContent = (data.notes || []).join(" · ");
+
+  const result = summary.win === true
+    ? inspectorBadge("win", "win")
+    : inspectorBadge(summary.end_reason || "end", "loss");
+  const kpis = byId("inspector-kpis");
+  kpis.replaceChildren(
+    kpi("Result", result, summary.end_reason || ""),
+    kpi("Final ante", summary.final_ante === null ? "–" : fmtInt(summary.final_ante), summary.end_reason || ""),
+    kpi("Final money", fmt(summary.final_money, 0), "spent " + fmt(summary.money_spent, 0)),
+    kpi("Blinds", fmtInt(stats.blinds ? stats.blinds.cleared : null) + " / " + fmtInt(stats.blinds ? stats.blinds.total : null), "cleared / total"),
+    kpi("Joker buys", fmtInt(stats.lineup ? stats.lineup.joker_buys : null), "sold " + fmtInt(stats.lineup ? stats.lineup.joker_sells : null)),
+    kpi("Consumables", fmtInt(stats.consumables ? stats.consumables.used_total : null), "used"),
+    kpi("Exploration", pct(stats.decisions ? stats.decisions.exploration_rate : null, 1), "of recorded decisions"),
+    kpi("Steps", fmtInt(summary.steps), summary.duration_s === null ? "" : fmt(summary.duration_s, 0) + "s")
+  );
+
+  renderInspectorBlinds(data);
+  renderInspectorMoney(data);
+  renderInspectorLineup(data);
+  renderInspectorItems(data);
+  renderInspectorConsumables(data);
+  renderInspectorDeck(data);
+  renderInspectorDecisions(data);
+}
+function renderInspectorBlinds(data) {
+  const blinds = data.blinds || [];
+  const labels = blinds.map((blind) => "A" + (blind.ante === null ? "?" : blind.ante) + " " + (blind.blind || "?"));
+  const scorePoints = [];
+  const targetPoints = [];
+  blinds.forEach((blind, index) => {
+    if (Number.isFinite(blind.score)) scorePoints.push({x: index + 1, y: blind.score});
+    if (Number.isFinite(blind.target)) targetPoints.push({x: index + 1, y: blind.target});
+  });
+  const chart = byId("inspector-blind-chart");
+  if (scorePoints.length || targetPoints.length) {
+    const series = [];
+    if (scorePoints.length) series.push({label: "score", color: PALETTE[0], points: scorePoints});
+    if (targetPoints.length) series.push({label: "target", color: PALETTE[1], points: targetPoints});
+    renderLineChart(chart, series, {
+      height: 230,
+      xLabel: (x) => labels[Math.round(x) - 1] || ("blind " + x)
+    });
+  } else {
+    chart.replaceChildren(el("div", "empty", "Actual blind score is not recorded in this run."));
+  }
+  const cashItems = blinds.map((blind, index) => ({
+    label: labels[index] || String(blind.blind || "?"),
+    value: Number.isFinite(blind.cash) ? blind.cash : 0
+  }));
+  renderColumns(byId("inspector-cash-chart"), cashItems);
+  const rows = blinds.map((blind) => {
+    const cleared = blind.cleared
+      ? inspectorBadge("clear", "win")
+      : inspectorBadge("fail", "loss");
+    return [
+      "A" + (blind.ante === null ? "?" : blind.ante) + " " + (blind.blind || "?"),
+      cleared,
+      pct(blind.p_clear, 0),
+      blind.score === null || blind.score === undefined ? "–" : fmtInt(blind.score),
+      blind.target === null || blind.target === undefined ? "–" : fmtInt(blind.target),
+      blind.cash === null || blind.cash === undefined ? "–" : fmt(blind.cash, 0),
+      blind.predicted_margin === null || blind.predicted_margin === undefined ? "–" : fmt(blind.predicted_margin, 0)
+    ];
+  });
+  inspectorTable(byId("inspector-blind-table-small"), ["blind", "result", "p_clear", "score", "target", "cash", "est. margin"], rows, "No blind rows.");
+}
+function renderInspectorMoney(data) {
+  const timeline = data.timeline || [];
+  const moneyPoints = [];
+  timeline.forEach((decision, index) => {
+    if (!Number.isFinite(decision.money)) return;
+    moneyPoints.push({x: decision.step === null ? index + 1 : decision.step, y: decision.money});
+  });
+  renderLineChart(byId("inspector-money-chart"), [
+    {label: "money", color: PALETTE[1], points: moneyPoints}
+  ], {height: 210, xLabel: (x) => inspectorStepLabel(x)});
+}
+function renderInspectorLineup(data) {
+  const timeline = data.timeline || [];
+  const jokerPoints = [];
+  const consumablePoints = [];
+  timeline.forEach((decision, index) => {
+    const x = decision.step === null ? index + 1 : decision.step;
+    if (Number.isFinite(decision.joker_count)) jokerPoints.push({x, y: decision.joker_count});
+    if (Number.isFinite(decision.consumable_count)) consumablePoints.push({x, y: decision.consumable_count});
+  });
+  renderLineChart(byId("inspector-lineup-chart"), [
+    {label: "jokers", color: PALETTE[0], points: jokerPoints},
+    {label: "consumables", color: PALETTE[4], points: consumablePoints}
+  ], {height: 210, xLabel: (x) => inspectorStepLabel(x)});
+  const lineups = data.lineups || [];
+  const final = lineups[lineups.length - 1];
+  const host = byId("inspector-final-lineup");
+  if (!final) {
+    host.replaceChildren(el("div", "empty", "No lineup snapshots."));
+    return;
+  }
+  const rows = (final.jokers || [])
+    .slice()
+    .sort((left, right) => (left.slot === null ? 99 : left.slot) - (right.slot === null ? 99 : right.slot))
+    .map((joker) => [
+      joker.slot === null || joker.slot === undefined ? "–" : joker.slot,
+      itemLabel(joker),
+      joker.rarity || "–",
+      joker.negative ? "yes" : "",
+      fmtInt(joker.price)
+    ]);
+  const consumableRows = (final.consumables || []).map((item) => [
+    item.slot === null || item.slot === undefined ? "–" : item.slot,
+    itemLabel(item),
+    "consumable",
+    "",
+    fmtInt(item.price)
+  ]);
+  inspectorTable(host, ["slot", "item", "rarity", "negative", "value"], rows.concat(consumableRows), "Empty lineup.");
+}
+function renderInspectorItems(data) {
+  const items = (data.items || []).slice().reverse().slice(0, 300);
+  const rows = items.map((item) => [
+    item.step === null || item.step === undefined ? "–" : fmtInt(item.step),
+    item.ante === null || item.ante === undefined ? "–" : item.ante,
+    item.action || "–",
+    item.kind || "–",
+    itemLabel(item),
+    item.price === null || item.price === undefined ? "–" : fmt(item.price, 0)
+  ]);
+  inspectorTable(byId("inspector-items"), ["step", "ante", "action", "kind", "item", "price"], rows, "No item events.");
+}
+function renderInspectorConsumables(data) {
+  const consumables = (data.stats || {}).consumables || {};
+  const names = new Set([
+    ...Object.keys(consumables.use || {}),
+    ...Object.keys(consumables.buy || {}),
+    ...Object.keys(consumables.sell || {})
+  ]);
+  const rows = [...names].sort().map((name) => [
+    name,
+    fmtInt((consumables.use || {})[name]),
+    fmtInt((consumables.buy || {})[name]),
+    fmtInt((consumables.sell || {})[name])
+  ]);
+  inspectorTable(byId("inspector-consumables"), ["item", "used", "bought", "sold"], rows, "No consumable usage.");
+}
+function renderInspectorDeck(data) {
+  const deck = data.deck || {};
+  const note = byId("inspector-deck-note");
+  if (!deck.available || !deck.final) {
+    note.textContent = "Deck composition is not recorded in this run.";
+    inspectorEmpty("inspector-deck-chart", "No deck telemetry.");
+    inspectorEmpty("inspector-deck-suits", "");
+    inspectorEmpty("inspector-deck-ranks", "");
+    inspectorEmpty("inspector-deck-extra", "");
+    return;
+  }
+  note.textContent = "Initial " + fmtInt(deck.initial && deck.initial.total)
+    + " cards · final " + fmtInt(deck.final.total)
+    + " cards · " + fmtInt((deck.points || []).length) + " snapshots";
+  const points = (deck.points || []).map((point, index) => ({
+    x: index + 1,
+    y: point.deck && Number.isFinite(point.deck.total) ? point.deck.total : null,
+    label: "A" + (point.ante === null ? "?" : point.ante) + " " + (point.blind || "?")
+  }));
+  const labels = points.map((point) => point.label);
+  renderLineChart(byId("inspector-deck-chart"), [
+    {label: "deck size", color: PALETTE[2], points: points.filter((point) => point.y !== null)}
+  ], {height: 190, xLabel: (x) => labels[Math.round(x) - 1] || ("deck " + x)});
+  const columns = (mapping) => Object.entries(mapping || {})
+    .sort((left, right) => right[1] - left[1])
+    .map(([label, value]) => ({label: titleCase(label), value}));
+  renderColumns(byId("inspector-deck-suits"), columns(deck.final.by_suit));
+  renderColumns(byId("inspector-deck-ranks"), columns(deck.final.by_rank));
+  const extra = [];
+  Object.entries(deck.final.by_enhancement || {}).forEach(([name, value]) => {
+    if (name !== "none") extra.push({label: titleCase(name), value});
+  });
+  Object.entries(deck.final.by_edition || {}).forEach(([name, value]) => {
+    if (name !== "base") extra.push({label: titleCase(name) + " ed.", value});
+  });
+  Object.entries(deck.final.by_seal || {}).forEach(([name, value]) => {
+    if (name !== "none") extra.push({label: titleCase(name) + " seal", value});
+  });
+  renderColumns(byId("inspector-deck-extra"), extra);
+}
+function renderInspectorDecisions(data) {
+  const timeline = (data.timeline || []).slice().reverse();
+  const stages = (data.stats && data.stats.decisions && data.stats.decisions.by_stage) || {};
+  const select = byId("inspector-stage");
+  const previous = ui.inspectorStage || "";
+  select.replaceChildren(el("option", null, "all stages"));
+  select.firstChild.value = "";
+  Object.keys(stages).sort().forEach((stage) => {
+    const option = el("option", null, stage);
+    option.value = stage;
+    select.append(option);
+  });
+  select.value = previous;
+  const filtered = previous ? timeline.filter((decision) => decision.stage === previous) : timeline;
+  byId("inspector-decision-count").textContent = filtered.length + " shown";
+  const rows = filtered.slice(0, 300).map((decision) => [
+    decision.step === null || decision.step === undefined ? "–" : fmtInt(decision.step),
+    decision.stage || "–",
+    decision.ante === null || decision.ante === undefined ? "–" : decision.ante,
+    decision.blind || decision.next_blind || "–",
+    decision.action || "–",
+    decision.money === null || decision.money === undefined ? "–" : fmt(decision.money, 0),
+    decision.exploration ? "explore" : "greedy",
+    decision.latency_ms === null || decision.latency_ms === undefined ? "–" : fmt(decision.latency_ms, 1)
+  ]);
+  inspectorTable(byId("inspector-decisions"), ["step", "stage", "ante", "blind", "action", "money", "mode", "ms"], rows, "No decisions.");
+}
+
+
 async function loadBlinds() {
   try {
     const response = await fetch("/api/blinds", {cache: "no-store"});
@@ -4980,6 +6172,36 @@ byId("shop-stage").addEventListener("change", (event) => {
   ui.shopStage = event.target.value;
   renderShopOccupancy();
 });
+byId("inspector-close").addEventListener("click", closeRunInspector);
+byId("inspector-refresh").addEventListener("click", () => {
+  if (ui.inspectorEpisode !== null) loadRunInspector(ui.inspectorEpisode);
+});
+byId("inspector-stage").addEventListener("change", (event) => {
+  ui.inspectorStage = event.target.value;
+  if (ui.inspectorData) renderInspectorDecisions(ui.inspectorData);
+});
+byId("run-inspector").addEventListener("click", (event) => {
+  if (event.target.id === "run-inspector") closeRunInspector();
+});
+byId("run-rows").addEventListener("dblclick", (event) => {
+  const row = event.target.closest("tr");
+  const episode = row ? num(row.dataset.episode) : null;
+  if (episode !== null) {
+    event.preventDefault();
+    openRunInspector(episode);
+  }
+});
+byId("episode-rows").addEventListener("dblclick", (event) => {
+  const row = event.target.closest("tr");
+  const episode = row ? num(row.dataset.episode) : null;
+  if (episode !== null) {
+    event.preventDefault();
+    openRunInspector(episode);
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && ui.inspectorOpen) closeRunInspector();
+});
 byId("synergy-source").addEventListener("change", (event) => {
   const [kind, ...rest] = event.target.value.split("|");
   ui.synergySource = {kind, key: rest.join("|")};
@@ -5012,6 +6234,8 @@ ui.tab =
     ? initialTab
     : "general";
 applyTab();
+const initialInspect = num(hashState().get("inspect"));
+if (initialInspect !== null) openRunInspector(initialInspect);
 
 schedule();
 refresh();
