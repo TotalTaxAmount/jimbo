@@ -64,6 +64,7 @@ from jimbo_rl.online_q import (  # noqa: E402
     collect_episode,
     compute_win_event_targets,
     compute_survival_targets,
+    compute_survival_mc_targets,
     compute_win_td_targets,
     cumulative_episode_stats,
     effective_legal_positions,
@@ -78,6 +79,7 @@ from jimbo_rl.online_q import (  # noqa: E402
     q_return_values,
     q_survival_values,
     BatchedEntityScorer,
+    resolve_survival_mc_mix,
     reward_statistics,
     rolling_episode_stats,
     score_probe_win_targets,
@@ -4544,6 +4546,399 @@ class SurvivalTargetTest(unittest.TestCase):
             )
 
 
+class SurvivalMCTargetTest(unittest.TestCase):
+    """Observed-outcome MC targets from the last validated transition."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = build.runs[0].records[0].raw["observation"]
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _transition(
+        self,
+        position: int,
+        *,
+        before: int = 0,
+        after: int | None = None,
+        done: bool = False,
+        truncated: bool = False,
+        win: bool | None = None,
+        outcome_kind: str = "none",
+        episode_id: int | None = 1,
+    ) -> Transition:
+        after = before if after is None else after
+        episode_position = None if episode_id is None else position
+        common: dict[str, Any] = {
+            "observation": self.tokens,
+            "action_features": (self.row, self.row),
+            "action_mask": (True, True),
+            "action_index": 0,
+            "reward": 0.0,
+            "stage": "shop",
+            "cleared_through_before": before,
+            "cleared_through_after": after,
+            "outcome_kind": outcome_kind,
+            "episode_id": episode_id,
+            "episode_position": episode_position,
+        }
+        if done:
+            return Transition(
+                next_observation=None,
+                next_action_features=(),
+                next_action_mask=(),
+                done=True,
+                truncated=truncated,
+                win_target=None if truncated else win,
+                win_mask=not truncated,
+                final_ante=None,
+                **common,
+            )
+        return Transition(
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            win_target=None,
+            win_mask=True,
+            **common,
+        )
+
+    def _episode(
+        self,
+        start: int,
+        final_cleared: int,
+        outcome: str,
+        *,
+        episode_id: int = 1,
+    ) -> list[Transition]:
+        truncated = outcome == "truncated"
+        win = outcome == "win"
+        return [
+            self._transition(
+                0, before=start, after=start, episode_id=episode_id
+            ),
+            self._transition(
+                1,
+                before=final_cleared,
+                after=final_cleared,
+                done=True,
+                truncated=truncated,
+                win=win,
+                outcome_kind=outcome,
+                episode_id=episode_id,
+            ),
+        ]
+
+    def _run(
+        self,
+        episodes: Mapping[int, Sequence[Transition]],
+        sampled: Sequence[Transition],
+        *,
+        ante_cap: int = 8,
+    ):
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        for episode_id, episode in episodes.items():
+            replay.add(episode_id, episode)
+        return compute_survival_mc_targets(
+            sampled, replay, ante_cap=ante_cap
+        )
+
+    def _assert_row(
+        self, result, expected: Sequence[float | None]
+    ) -> None:
+        targets, masks, _missing, _metrics = result
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(len(masks), 1)
+        self.assertEqual(len(targets[0]), 8)
+        for horizon, label in enumerate(expected, start=1):
+            mask = masks[0][horizon - 1]
+            target = targets[0][horizon - 1]
+            if label is None:
+                self.assertFalse(mask, f"A{horizon} should be masked")
+                self.assertEqual(target, 0.0)
+            else:
+                self.assertTrue(mask, f"A{horizon} should be valid")
+                self.assertEqual(target, label)
+
+    def test_section_4_3_worked_examples(self) -> None:
+        cases = (
+            ("loss_a1", 0, 0, "loss", 8, (0.0,) * 8),
+            (
+                "loss_a6",
+                0,
+                5,
+                "loss",
+                8,
+                (1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0),
+            ),
+            (
+                "start_a2_loss_a7",
+                1,
+                6,
+                "loss",
+                8,
+                (None, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0),
+            ),
+            (
+                "start_a5_boss_loss_a8",
+                4,
+                7,
+                "loss",
+                8,
+                (None, None, None, None, 1.0, 1.0, 1.0, 0.0),
+            ),
+            (
+                "start_a8_win",
+                7,
+                8,
+                "win",
+                8,
+                (None, None, None, None, None, None, None, 1.0),
+            ),
+            (
+                "start_a2_truncated_after_a4",
+                1,
+                4,
+                "truncated",
+                8,
+                (None, 1.0, 1.0, 1.0, None, None, None, None),
+            ),
+            (
+                "start_a1_cap5_success",
+                0,
+                5,
+                "win",
+                5,
+                (1.0, 1.0, 1.0, 1.0, 1.0, None, None, None),
+            ),
+            (
+                "start_a5_truncated_before_a5",
+                4,
+                4,
+                "truncated",
+                8,
+                (None,) * 8,
+            ),
+            (
+                "start_a5_ante_lowered_loss_a4",
+                4,
+                5,
+                "loss",
+                8,
+                (None, None, None, None, 1.0, 0.0, 0.0, 0.0),
+            ),
+            (
+                "start_a3_display_lag_loss_a4",
+                2,
+                3,
+                "loss",
+                8,
+                (None, None, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            ),
+        )
+        for name, start, final_cleared, outcome, ante_cap, expected in cases:
+            with self.subTest(case=name):
+                episode = self._episode(
+                    start, final_cleared, outcome
+                )
+                result = self._run(
+                    {1: episode}, [episode[0]], ante_cap=ante_cap
+                )
+                self._assert_row(result, expected)
+
+    def test_a8_boss_loss_differs_from_a8_win(self) -> None:
+        loss_episode = self._episode(7, 7, "loss")
+        loss = self._run({1: loss_episode}, [loss_episode[0]])
+        win_episode = self._episode(7, 8, "win")
+        win = self._run({1: win_episode}, [win_episode[0]])
+        self.assertEqual(loss[0][0][7], 0.0)
+        self.assertEqual(win[0][0][7], 1.0)
+        self.assertTrue(loss[1][0][7])
+        self.assertTrue(win[1][0][7])
+
+    def test_already_cleared_horizons_are_masked(self) -> None:
+        episode = self._episode(4, 6, "loss")
+        result = self._run({1: episode}, [episode[0]])
+        self._assert_row(
+            result, (None, None, None, None, 1.0, 1.0, 0.0, 0.0)
+        )
+
+    def test_repeated_clears_and_loss_keep_earned_horizons_positive(self) -> None:
+        # Start A5 with A1-A4 cleared; the episode clears A5-A7 then loses A8.
+        episode = self._episode(4, 7, "loss")
+        result = self._run({1: episode}, [episode[0]])
+        self._assert_row(
+            result, (None, None, None, None, 1.0, 1.0, 1.0, 0.0)
+        )
+
+    def test_missing_evicted_and_malformed_metadata_are_masked(self) -> None:
+        episode = self._episode(2, 5, "loss")
+        sampled = episode[0]
+
+        no_metadata = compute_survival_mc_targets(
+            [
+                Transition(
+                    observation=sampled.observation,
+                    action_features=sampled.action_features,
+                    action_mask=sampled.action_mask,
+                    action_index=sampled.action_index,
+                    reward=0.0,
+                    next_observation=sampled.next_observation,
+                    next_action_features=sampled.next_action_features,
+                    next_action_mask=sampled.next_action_mask,
+                    done=False,
+                    cleared_through_before=2,
+                    cleared_through_after=2,
+                )
+            ],
+            EpisodeReplay(max_episodes=10, max_transitions=100),
+            ante_cap=8,
+        )
+        self._assert_row(no_metadata, (None,) * 8)
+        self.assertEqual(no_metadata[2], 1)
+        self.assertEqual(
+            no_metadata[3]["q_survival_mc_missing_episode"], 1.0
+        )
+
+        empty_replay = EpisodeReplay(max_episodes=1, max_transitions=1)
+        empty_replay.add(1, episode)
+        empty_replay.add(2, self._episode(0, 0, "loss", episode_id=2))
+        evicted = compute_survival_mc_targets(
+            [episode[0]], empty_replay, ante_cap=8
+        )
+        self._assert_row(evicted, (None,) * 8)
+        self.assertEqual(evicted[2], 1)
+
+        bad_position = Transition(
+            observation=sampled.observation,
+            action_features=sampled.action_features,
+            action_mask=sampled.action_mask,
+            action_index=sampled.action_index,
+            reward=0.0,
+            next_observation=sampled.next_observation,
+            next_action_features=sampled.next_action_features,
+            next_action_mask=sampled.next_action_mask,
+            done=False,
+            episode_id=1,
+            episode_position=99,
+            cleared_through_before=2,
+            cleared_through_after=2,
+        )
+        replay = EpisodeReplay(max_episodes=10, max_transitions=100)
+        replay.add(1, episode)
+        out_of_range = compute_survival_mc_targets(
+            [bad_position], replay, ante_cap=8
+        )
+        self._assert_row(out_of_range, (None,) * 8)
+        self.assertEqual(out_of_range[2], 1)
+
+        class _StubReplay:
+            def __init__(self, final: object) -> None:
+                self._final = final
+
+            def episode(self, _episode_id: int):
+                return (SimpleNamespace(), self._final)
+
+        bad_cleared = SimpleNamespace(
+            cleared_through_after=9,
+            outcome_kind="loss",
+            truncated=False,
+            win_target=False,
+            done=True,
+        )
+        malformed = compute_survival_mc_targets(
+            [episode[0]], _StubReplay(bad_cleared), ante_cap=8
+        )
+        self._assert_row(malformed, (None,) * 8)
+        self.assertEqual(malformed[3]["q_survival_mc_malformed"], 1.0)
+        self.assertEqual(
+            malformed[3]["q_survival_mc_malformed_cleared"], 1.0
+        )
+
+        lowered = SimpleNamespace(
+            cleared_through_after=1,
+            outcome_kind="loss",
+            truncated=False,
+            win_target=False,
+            done=True,
+        )
+        not_monotonic = compute_survival_mc_targets(
+            [episode[0]], _StubReplay(lowered), ante_cap=8
+        )
+        self._assert_row(not_monotonic, (None,) * 8)
+        self.assertEqual(
+            not_monotonic[3]["q_survival_mc_malformed_cleared"], 1.0
+        )
+
+        bad_outcome = SimpleNamespace(
+            cleared_through_after=5,
+            outcome_kind="bogus",
+            truncated=False,
+            win_target=False,
+            done=True,
+        )
+        malformed_outcome = compute_survival_mc_targets(
+            [episode[0]], _StubReplay(bad_outcome), ante_cap=8
+        )
+        self._assert_row(malformed_outcome, (None,) * 8)
+        self.assertEqual(
+            malformed_outcome[3]["q_survival_mc_malformed_outcome"], 1.0
+        )
+
+    def test_unique_episode_horizon_valid_fraction(self) -> None:
+        episode = [
+            self._transition(0, before=0, after=0),
+            self._transition(1, before=2, after=2),
+            self._transition(
+                2,
+                before=4,
+                after=4,
+                done=True,
+                truncated=True,
+                outcome_kind="truncated",
+            ),
+        ]
+        result = self._run(
+            {1: episode}, [episode[0], episode[1]], ante_cap=8
+        )
+        targets, masks, _missing, metrics = result
+        self.assertEqual(len(targets), 2)
+        # The A1-A4 successes are unique episode-horizon pairs even though
+        # both sampled rows label A3-A4. Truncation masks A5-A8.
+        self.assertEqual(metrics["q_survival_mc_episode_horizons"], 4.0)
+        self.assertEqual(metrics["q_survival_mc_episode_rows"], 2.0)
+        self.assertEqual(metrics["q_survival_mc_eligible_horizons"], 8.0)
+        self.assertAlmostEqual(
+            metrics["q_survival_mc_valid_fraction"], 0.5
+        )
+        self.assertGreaterEqual(metrics["q_survival_mc_build_ms"], 0.0)
+        for row_targets, row_masks in zip(targets, masks):
+            for target, valid in zip(row_targets, row_masks):
+                self.assertTrue(math.isfinite(target))
+                if not valid:
+                    self.assertEqual(target, 0.0)
+
+    def test_builder_needs_no_model_or_forward(self) -> None:
+        episode = self._episode(1, 3, "loss")
+        with mock.patch.object(
+            EntityTransformer, "forward", side_effect=AssertionError("forward")
+        ):
+            result = self._run({1: episode}, [episode[0]])
+        self._assert_row(
+            result, (None, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        )
+
+    def test_invalid_ante_cap_is_rejected(self) -> None:
+        episode = self._episode(0, 1, "win")
+        with self.assertRaisesRegex(ValueError, "ante_cap"):
+            self._run({1: episode}, [episode[0]], ante_cap=0)
+        with self.assertRaisesRegex(ValueError, "ante_cap"):
+            self._run({1: episode}, [episode[0]], ante_cap=9)
+
+
 class SurvivalLearnerLossTest(unittest.TestCase):
     """Masked, weighted survival BCE and optimizer-step gating."""
 
@@ -4923,6 +5318,682 @@ class SurvivalLearnerLossTest(unittest.TestCase):
             with_targets["q_return_loss"],
             baseline["q_return_loss"],
             places=6,
+        )
+
+
+class SurvivalMCLossTest(unittest.TestCase):
+    """Episode-balanced MC loss, mix semantics and empty-label fallback."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        cls.observation = next(
+            record.raw["observation"]
+            for record in build.runs[0].records
+            if record.observation.stage == "shop"
+        )
+        cls.tokens = tokenize_observation(cls.observation, cls.vocab)
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+
+    def _learner(
+        self,
+        *,
+        survival_mc_mix: float = 0.0,
+        q_survival_weight: float = 1.0,
+        survival_loss_weights: Sequence[float] = DEFAULT_LOSS_WEIGHTS,
+        device: torch.device = torch.device("cpu"),
+        amp_enabled: bool = False,
+    ) -> tuple[QLearner, EntityTransformer, EntityTransformer]:
+        torch.manual_seed(0)
+        config = EntityTransformerConfig(
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            category_sizes=self.vocab.category_sizes,
+            q_survival_mode="survival_v1",
+        )
+        model = EntityTransformer(config).to(device)
+        target = EntityTransformer(config).to(device)
+        target.load_state_dict(model.state_dict())
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        learner = QLearner(
+            model=model,
+            target_model=target,
+            vocab=self.vocab,
+            optimizer=optimizer,
+            device=device,
+            gamma=0.99,
+            q_return_weight=0.0,
+            q_win_weight=0.0,
+            q_depth_weight=0.0,
+            positive_class_weight=4.0,
+            gradient_clip=1.0,
+            q_survival_weight=q_survival_weight,
+            survival_loss_weights=survival_loss_weights,
+            survival_mc_mix=survival_mc_mix,
+            amp_enabled=amp_enabled,
+        )
+        return learner, model, target
+
+    def _transition(
+        self,
+        *,
+        episode_id: int | None = 1,
+        cleared_before: int = 0,
+        truncated: bool = False,
+        action_index: int = 0,
+    ) -> Transition:
+        return Transition(
+            observation=self.tokens,
+            action_features=(self.row, self.row),
+            action_mask=(True, True),
+            action_index=action_index,
+            reward=0.0,
+            next_observation=self.tokens,
+            next_action_features=(self.row, self.row),
+            next_action_mask=(True, True),
+            done=False,
+            truncated=truncated,
+            episode_id=episode_id,
+            episode_position=0 if episode_id is not None else None,
+            cleared_through_before=cleared_before,
+            cleared_through_after=cleared_before,
+        )
+
+    def _manual(
+        self,
+        model: EntityTransformer,
+        batch: Sequence[Transition],
+        targets: Sequence[Sequence[float]],
+        mask: Sequence[Sequence[bool]],
+        weights: Sequence[float],
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, float, float]:
+        device = torch.device("cpu")
+        state = entity_states_to_tensors(
+            [transition.observation for transition in batch], device=device
+        )
+        actions = torch.tensor(
+            [
+                [list(row) for row in transition.action_features]
+                for transition in batch
+            ],
+            dtype=torch.float32,
+            device=device,
+        )
+        action_mask = torch.tensor(
+            [list(transition.action_mask) for transition in batch],
+            dtype=torch.bool,
+            device=device,
+        )
+        chosen = torch.tensor(
+            [transition.action_index for transition in batch],
+            dtype=torch.long,
+            device=device,
+        )
+        target_tensor = torch.tensor(
+            [
+                [
+                    float(value) if bool(valid) else 0.0
+                    for value, valid in zip(row, mask_row)
+                ]
+                for row, mask_row in zip(targets, mask)
+            ],
+            dtype=torch.float32,
+            device=device,
+        )
+        mask_tensor = torch.tensor(mask, dtype=torch.bool, device=device)
+        truncated = torch.tensor(
+            [transition.truncated for transition in batch],
+            dtype=torch.bool,
+            device=device,
+        )
+        valid = mask_tensor & ~truncated.unsqueeze(1)
+        weight_grid = (
+            torch.tensor(weights, dtype=torch.float32, device=device)
+            .unsqueeze(0)
+            .expand_as(target_tensor)
+        )
+        episode_indices = [-1] * len(batch)
+        by_id: dict[int, int] = {}
+        for index, transition in enumerate(batch):
+            if transition.episode_id is None:
+                continue
+            episode_indices[index] = by_id.setdefault(
+                transition.episode_id, len(by_id)
+            )
+        episode_index_tensor = torch.tensor(
+            episode_indices, dtype=torch.long, device=device
+        )
+        was_training = model.training
+        model.eval()
+        try:
+            with torch.no_grad():
+                output = model(
+                    **state,
+                    action_features=actions,
+                    action_mask=action_mask,
+                )
+                logits = output.q_survival_logits.gather(
+                    1,
+                    chosen.unsqueeze(1)
+                    .unsqueeze(2)
+                    .expand(-1, -1, len(weights)),
+                ).squeeze(1).float()
+                bce = F.binary_cross_entropy_with_logits(
+                    logits, target_tensor, reduction="none"
+                ).float()
+                row_weighted = (
+                    (bce * weight_grid)[valid].sum()
+                    / weight_grid[valid].sum()
+                )
+                same_episode = (
+                    episode_index_tensor.unsqueeze(1)
+                    == episode_index_tensor.unsqueeze(0)
+                ).to(bce.dtype)
+                pair_counts = same_episode @ valid.to(bce.dtype)
+                pair_weights = (
+                    weight_grid / pair_counts.clamp(min=1.0)
+                ) * valid.to(bce.dtype)
+                balanced = (bce * pair_weights).sum() / pair_weights.sum()
+        finally:
+            model.train(was_training)
+        return logits, bce, valid, target_tensor, float(balanced), float(
+            row_weighted
+        )
+
+    def test_episode_balanced_weighting_differs_from_row_weighting(self) -> None:
+        batch = [
+            self._transition(episode_id=1),
+            self._transition(episode_id=1),
+            self._transition(episode_id=2),
+        ]
+        targets = (
+            (1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+            (1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0),
+        )
+        mask = (
+            (True, True, True, True, False, False, False, False),
+            (True, True, True, True, False, False, False, False),
+            (False, False, False, False, True, True, True, False),
+        )
+        weights = (1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        learner, model, _ = self._learner(
+            survival_mc_mix=1.0, survival_loss_weights=weights
+        )
+        _logits, _bce, _valid, _targets, balanced, row_weighted = (
+            self._manual(model, batch, targets, mask, weights)
+        )
+        self.assertNotAlmostEqual(balanced, row_weighted, places=6)
+        metrics = learner.train_step(
+            batch,
+            survival_mc_targets=targets,
+            survival_mc_mask=mask,
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_mc_loss"], balanced, places=5
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_loss"], balanced, places=5
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_mc_mix_effective"], 1.0, places=6
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_mc_weight_sum"], 8.0, places=6
+        )
+        self.assertEqual(metrics["q_survival_mc_valid_count"], 11.0)
+
+    def test_one_episode_batch_matches_row_weighting(self) -> None:
+        batch = [
+            self._transition(episode_id=1),
+            self._transition(episode_id=1),
+            self._transition(episode_id=1),
+        ]
+        targets = (
+            (1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0),
+        )
+        mask = (
+            (True,) * 8,
+            (True,) * 8,
+            (True,) * 8,
+        )
+        weights = (1.0, 2.0, 3.0, 0.5, 1.5, 2.5, 1.0, 0.25)
+        learner, model, _ = self._learner(
+            survival_mc_mix=1.0, survival_loss_weights=weights
+        )
+        _logits, _bce, _valid, _targets, balanced, row_weighted = (
+            self._manual(model, batch, targets, mask, weights)
+        )
+        self.assertAlmostEqual(balanced, row_weighted, places=6)
+        metrics = learner.train_step(
+            batch,
+            survival_mc_targets=targets,
+            survival_mc_mask=mask,
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_mc_loss"], row_weighted, places=5
+        )
+
+    def test_mix_zero_preserves_td_and_ignores_mc(self) -> None:
+        batch = [self._transition()]
+        td_targets = ((0.25, 0.5, 0.75, 1.0, 0.0, 1.0, 0.5, 0.0),)
+        td_mask = ((True,) * 8,)
+        mc_targets = ((1.0,) * 8,)
+        mc_mask = ((True,) * 8,)
+
+        learner, _, _ = self._learner(survival_mc_mix=0.0)
+        baseline = learner.train_step(
+            batch,
+            survival_targets=td_targets,
+            survival_mask=td_mask,
+        )
+        self.assertEqual(baseline["q_survival_mc_mix"], 0.0)
+        self.assertEqual(baseline["q_survival_mc_loss"], 0.0)
+        self.assertEqual(baseline["q_survival_mc_valid_count"], 0.0)
+        self.assertEqual(
+            baseline["q_survival_loss"], baseline["q_survival_td_loss"]
+        )
+
+        with_mc, _, _ = self._learner(survival_mc_mix=0.0)
+        ignored = with_mc.train_step(
+            batch,
+            survival_targets=td_targets,
+            survival_mask=td_mask,
+            survival_mc_targets=mc_targets,
+            survival_mc_mask=mc_mask,
+        )
+        self.assertAlmostEqual(
+            ignored["q_survival_loss"], baseline["q_survival_loss"], places=6
+        )
+        self.assertAlmostEqual(
+            ignored["q_survival_td_loss"],
+            baseline["q_survival_td_loss"],
+            places=6,
+        )
+        self.assertEqual(ignored["q_survival_mc_loss"], 0.0)
+        self.assertEqual(ignored["q_survival_mc_valid_count"], 0.0)
+
+    def test_mix_one_needs_no_td_targets(self) -> None:
+        batch = [self._transition(episode_id=1)]
+        targets = ((1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0),)
+        mask = ((True,) * 8,)
+        learner, _, _ = self._learner(survival_mc_mix=1.0)
+        metrics = learner.train_step(
+            batch,
+            survival_mc_targets=targets,
+            survival_mc_mask=mask,
+        )
+        self.assertEqual(metrics["q_survival_skipped_update"], 0.0)
+        self.assertEqual(metrics["q_survival_valid_count"], 0.0)
+        self.assertEqual(metrics["q_survival_labels"], 0.0)
+        self.assertEqual(metrics["q_survival_td_loss"], 0.0)
+        self.assertAlmostEqual(
+            metrics["q_survival_loss"],
+            metrics["q_survival_mc_loss"],
+            places=6,
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_mc_mix_effective"], 1.0, places=6
+        )
+        self.assertEqual(metrics["q_survival_mc_fallback_batches"], 0.0)
+
+    def test_mixed_loss_combines_components(self) -> None:
+        batch = [self._transition(episode_id=1)]
+        td_targets = ((0.2, 0.4, 0.6, 0.8, 0.0, 1.0, 0.5, 0.25),)
+        mc_targets = ((1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0),)
+        mask = ((True,) * 8,)
+        learner, _, _ = self._learner(survival_mc_mix=0.2)
+        metrics = learner.train_step(
+            batch,
+            survival_targets=td_targets,
+            survival_mask=mask,
+            survival_mc_targets=mc_targets,
+            survival_mc_mask=mask,
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_loss"],
+            0.8 * metrics["q_survival_td_loss"]
+            + 0.2 * metrics["q_survival_mc_loss"],
+            places=6,
+        )
+        self.assertAlmostEqual(
+            metrics["q_survival_mc_mix_effective"], 0.2, places=6
+        )
+        self.assertEqual(metrics["q_survival_mc_fallback_batches"], 0.0)
+        self.assertGreater(metrics["q_survival_mc_valid_count"], 0.0)
+        self.assertTrue(math.isfinite(metrics["q_survival_td_mc_abs_diff"]))
+        expected_diff = sum(
+            abs(td - mc)
+            for td, mc in zip(td_targets[0], mc_targets[0])
+        ) / 8.0
+        self.assertAlmostEqual(
+            metrics["q_survival_td_mc_abs_diff"], expected_diff, places=6
+        )
+
+    def test_empty_component_renormalizes_and_logs_fallback(self) -> None:
+        batch = [self._transition(episode_id=1)]
+        valid = ((True,) * 8,)
+        empty = ((False,) * 8,)
+        td_targets = ((0.5,) * 8,)
+        mc_targets = ((1.0,) * 8,)
+
+        learner, _, _ = self._learner(survival_mc_mix=0.2)
+        td_only = learner.train_step(
+            batch,
+            survival_targets=td_targets,
+            survival_mask=valid,
+            survival_mc_targets=mc_targets,
+            survival_mc_mask=empty,
+        )
+        self.assertEqual(
+            td_only["q_survival_mc_fallback_batches"], 1.0
+        )
+        self.assertEqual(td_only["q_survival_mc_mix_effective"], 0.0)
+        self.assertAlmostEqual(
+            td_only["q_survival_loss"],
+            td_only["q_survival_td_loss"],
+            places=6,
+        )
+
+        learner, _, _ = self._learner(survival_mc_mix=0.2)
+        mc_only = learner.train_step(
+            batch,
+            survival_targets=td_targets,
+            survival_mask=empty,
+            survival_mc_targets=mc_targets,
+            survival_mc_mask=valid,
+        )
+        self.assertEqual(
+            mc_only["q_survival_mc_fallback_batches"], 1.0
+        )
+        self.assertAlmostEqual(
+            mc_only["q_survival_mc_mix_effective"], 1.0, places=6
+        )
+        self.assertAlmostEqual(
+            mc_only["q_survival_loss"],
+            mc_only["q_survival_mc_loss"],
+            places=6,
+        )
+
+        learner, model, _ = self._learner(survival_mc_mix=0.2)
+        before = {
+            name: parameter.detach().clone()
+            for name, parameter in model.named_parameters()
+        }
+        neither = learner.train_step(
+            batch,
+            survival_targets=td_targets,
+            survival_mask=empty,
+            survival_mc_targets=mc_targets,
+            survival_mc_mask=empty,
+        )
+        self.assertEqual(neither["q_survival_skipped_update"], 1.0)
+        self.assertEqual(neither["q_survival_mc_fallback_batches"], 1.0)
+        self.assertEqual(neither["loss"], 0.0)
+        for name, parameter in model.named_parameters():
+            self.assertTrue(
+                torch.equal(parameter.detach(), before[name]),
+                f"parameter {name} changed on a skipped update",
+            )
+
+    def test_invalid_mc_targets_are_rejected(self) -> None:
+        batch = [self._transition(episode_id=1)]
+        for bad in (float("nan"), float("inf"), 1.5, -0.5):
+            with self.subTest(target=bad):
+                learner, _, _ = self._learner(survival_mc_mix=1.0)
+                with self.assertRaisesRegex(
+                    ValueError, "must be in \\[0, 1\\]"
+                ):
+                    learner.train_step(
+                        batch,
+                        survival_mc_targets=((bad,) + (0.0,) * 7,),
+                        survival_mc_mask=((True,) * 8,),
+                    )
+        learner, _, _ = self._learner(survival_mc_mix=1.0)
+        with self.assertRaisesRegex(ValueError, "must be a bool"):
+            learner.train_step(
+                batch,
+                survival_mc_targets=((1.0,) * 8,),
+                survival_mc_mask=((1,) * 8,),
+            )
+        with self.assertRaisesRegex(ValueError, "batch size"):
+            learner.train_step(
+                batch,
+                survival_mc_targets=((1.0,) * 8, (1.0,) * 8),
+                survival_mc_mask=((True,) * 8, (True,) * 8),
+            )
+
+    def test_mc_targets_without_episode_are_masked(self) -> None:
+        batch = [self._transition(episode_id=None)]
+        learner, _, _ = self._learner(survival_mc_mix=1.0)
+        metrics = learner.train_step(
+            batch,
+            survival_mc_targets=((1.0,) * 8,),
+            survival_mc_mask=((True,) * 8,),
+        )
+        self.assertEqual(metrics["q_survival_mc_valid_count"], 0.0)
+        self.assertEqual(metrics["q_survival_mc_weight_sum"], 0.0)
+        self.assertEqual(metrics["q_survival_mc_missing_episode"], 1.0)
+        self.assertEqual(metrics["q_survival_skipped_update"], 1.0)
+
+    def test_mix_one_without_mc_targets_raises(self) -> None:
+        learner, _, _ = self._learner(survival_mc_mix=1.0)
+        with self.assertRaisesRegex(ValueError, "no survival MC targets"):
+            learner.train_step([self._transition()])
+
+    def test_mc_gradients_reach_the_survival_head(self) -> None:
+        batch = [self._transition(episode_id=1)]
+        learner, model, _ = self._learner(survival_mc_mix=1.0)
+        learner.train_step(
+            batch,
+            survival_mc_targets=((1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0),),
+            survival_mc_mask=((True,) * 8,),
+        )
+        gradient = model.q_survival_head.weight.grad
+        self.assertIsNotNone(gradient)
+        self.assertTrue(bool(torch.isfinite(gradient).all()))
+        self.assertGreater(float(gradient.abs().sum()), 0.0)
+
+    def test_mix_does_not_add_a_model_forward(self) -> None:
+        batch = [self._transition(episode_id=1)]
+        td_targets = ((0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25),)
+        mc_targets = ((1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0),)
+        mask = ((True,) * 8,)
+        learner_zero, model_zero, _ = self._learner(survival_mc_mix=0.0)
+        with mock.patch.object(
+            model_zero, "forward", wraps=model_zero.forward
+        ) as zero_forward:
+            learner_zero.train_step(
+                batch,
+                survival_targets=td_targets,
+                survival_mask=mask,
+            )
+        learner_mixed, model_mixed, _ = self._learner(survival_mc_mix=0.2)
+        with mock.patch.object(
+            model_mixed, "forward", wraps=model_mixed.forward
+        ) as mixed_forward:
+            learner_mixed.train_step(
+                batch,
+                survival_targets=td_targets,
+                survival_mask=mask,
+                survival_mc_targets=mc_targets,
+                survival_mc_mask=mask,
+            )
+        self.assertEqual(zero_forward.call_count, mixed_forward.call_count)
+
+    def test_invalid_mix_and_amp_finite(self) -> None:
+        for bad in (1.5, -0.1, float("nan"), float("inf")):
+            with self.subTest(mix=bad):
+                with self.assertRaisesRegex(ValueError, "survival_mc_mix"):
+                    self._learner(survival_mc_mix=bad)
+        if not torch.cuda.is_available():
+            return
+        batch = [self._transition(episode_id=1)]
+        learner, _, _ = self._learner(
+            survival_mc_mix=0.2,
+            device=torch.device("cuda"),
+            amp_enabled=True,
+        )
+        metrics = learner.train_step(
+            batch,
+            survival_targets=((0.5,) * 8,),
+            survival_mask=((True,) * 8,),
+            survival_mc_targets=((1.0,) * 8,),
+            survival_mc_mask=((True,) * 8,),
+        )
+        self.assertTrue(math.isfinite(metrics["loss"]))
+        self.assertTrue(math.isfinite(metrics["q_survival_loss"]))
+
+
+class SurvivalHybridCliTest(unittest.TestCase):
+    """CLI, resume and checkpoint contract for the survival MC mix."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._temporary = tempfile.TemporaryDirectory()
+        root = Path(cls._temporary.name)
+        vocab = EntityVocab()
+        torch.manual_seed(0)
+        legacy = EntityTransformer(
+            EntityTransformerConfig.from_vocab(
+                vocab,
+                d_model=32,
+                nhead=2,
+                layers=1,
+                ff=64,
+                dropout=0.0,
+            )
+        )
+        cls.legacy_checkpoint = root / "legacy.pt"
+        save_checkpoint(cls.legacy_checkpoint, model=legacy, vocab=vocab)
+        cls.survival_checkpoint = root / "survival.pt"
+        cls.survival_model = EntityTransformer(
+            EntityTransformerConfig.from_vocab(
+                vocab,
+                d_model=32,
+                nhead=2,
+                layers=1,
+                ff=64,
+                dropout=0.0,
+                q_survival_mode="survival_v1",
+            )
+        )
+        save_checkpoint(
+            cls.survival_checkpoint,
+            model=cls.survival_model,
+            vocab=vocab,
+            extra={"survival_mc_mix": 0.2},
+        )
+        cls.root = root
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._temporary.cleanup()
+
+    def test_flag_defaults_to_none_and_parses(self) -> None:
+        self.assertIsNone(build_arg_parser().parse_args([]).survival_mc_mix)
+        args = build_arg_parser().parse_args(
+            ["--survival-mc-mix", "0.2"]
+        )
+        self.assertAlmostEqual(args.survival_mc_mix, 0.2)
+        self.assertIn("survival-mc-mix", build_arg_parser().format_help())
+
+    def test_range_is_rejected_before_checkpoint_io(self) -> None:
+        for value in ("1.5", "-0.1", "nan", "inf"):
+            with self.subTest(value=value):
+                args = build_arg_parser().parse_args(
+                    [
+                        "--checkpoint",
+                        "missing.pt",
+                        "--survival-mc-mix",
+                        value,
+                    ]
+                )
+                with self.assertRaisesRegex(
+                    OnlineQError, "survival-mc-mix"
+                ):
+                    _validate_args(args)
+
+    def test_nonzero_mix_is_rejected_on_a_legacy_checkpoint(self) -> None:
+        args = build_arg_parser().parse_args(
+            [
+                "--checkpoint",
+                str(self.legacy_checkpoint),
+                "--survival-mc-mix",
+                "0.2",
+                "--output-dir",
+                str(self.root / "legacy_out"),
+            ]
+        )
+        with self.assertRaisesRegex(
+            OnlineQError, "survival-mc-mix > 0 requires a survival_v1"
+        ):
+            train(args)
+
+    def test_resume_override_is_rejected(self) -> None:
+        args = build_arg_parser().parse_args(
+            [
+                "--resume",
+                str(self.survival_checkpoint),
+                "--train-q-head",
+                "survival",
+                "--eval-q-head",
+                "survival",
+                "--q-return-weight",
+                "0",
+                "--q-win-weight",
+                "0",
+                "--q-depth-weight",
+                "0",
+                "--survival-mc-mix",
+                "0.5",
+                "--output-dir",
+                str(self.root / "resume_out"),
+            ]
+        )
+        with self.assertRaisesRegex(
+            OnlineQError, "cannot change when resuming"
+        ):
+            train(args)
+
+    def test_resolve_defaults_and_round_trip(self) -> None:
+        self.assertEqual(
+            resolve_survival_mc_mix(None, None, resume=False), 0.0
+        )
+        self.assertEqual(
+            resolve_survival_mc_mix(None, 0.2, resume=True), 0.2
+        )
+        self.assertEqual(
+            resolve_survival_mc_mix(0.5, 0.2, resume=False), 0.5
+        )
+        with self.assertRaisesRegex(OnlineQError, "cannot change"):
+            resolve_survival_mc_mix(0.5, 0.2, resume=True)
+        with self.assertRaisesRegex(OnlineQError, "in \\[0, 1\\]"):
+            resolve_survival_mc_mix(None, 1.5, resume=False)
+        with self.assertRaisesRegex(OnlineQError, "in \\[0, 1\\]"):
+            resolve_survival_mc_mix(None, "0.2", resume=False)
+
+        loaded = load_checkpoint(self.survival_checkpoint, device="cpu")
+        self.assertEqual(loaded["extra"]["survival_mc_mix"], 0.2)
+        legacy_loaded = load_checkpoint(
+            self.legacy_checkpoint, device="cpu"
+        )
+        self.assertNotIn(
+            "survival_mc_mix", legacy_loaded.get("extra", {})
+        )
+        self.assertEqual(
+            resolve_survival_mc_mix(
+                None,
+                legacy_loaded.get("extra", {}).get("survival_mc_mix"),
+                resume=False,
+            ),
+            0.0,
         )
 
 

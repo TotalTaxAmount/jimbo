@@ -889,6 +889,88 @@ missing-episode counts. `--q-head survival` works in `closed_loop` and
 `live_loop`; when `--survival-policy-weights` is omitted those tools load the
 weights stored in the checkpoint `extra`, falling back to the default vector.
 
+#### Hybrid event-TD + observed-outcome MC
+
+`--survival-mc-mix FLOAT` adds an opt-in auxiliary Monte Carlo survival loss
+without changing the observation schema, action space, network, or survival
+selection rule. It defaults to `None`: use the mix stored in the checkpoint
+`extra`, where a checkpoint without the field means `0.0`. A value is finite in
+`[0, 1]`. Nonzero mixes require a `survival_v1` checkpoint and the existing
+`--q-survival-target event-td` path, and are rejected on legacy models.
+Resuming preserves the objective: an explicit value that differs from the
+stored mix raises `OnlineQError` before training starts. To change objectives,
+start a new branch with `--checkpoint` (fresh optimizer). The mix is stored in
+`checkpoint.pt`/`best.pt` `extra`, `summary.json`, the `run_start` event, and
+the `QLearner`.
+
+`mix=0.0` is exactly the existing event-TD objective: no MC targets are built
+and no MC loss is computed. `mix=1.0` is a pure-MC endpoint for diagnostics; it
+skips `compute_survival_targets` entirely and needs no TD targets. Intermediate
+values (the first experiment uses `0.2`, leaving `0.8` on event-TD) run the
+existing TD scanner plus a CPU-only MC target builder, then combine
+`(1 - mix) * L_td + mix * L_mc`. If one component has no valid weighted label,
+the other is used alone and the remaining coefficient is renormalized to one.
+If neither has labels, the survival update is skipped. The overall
+`--q-survival-weight` is applied once after the mix.
+
+MC labels come from the episode's last validated transition, using
+`cleared_through_after` and `outcome_kind` rather than `final_ante` (which is
+`None` on truncation and can lag a displayed ante). A sampled row masks horizons
+already cleared at its starting state. Verified clears are `1`. A genuine loss
+labels unresolved horizons up to the configured cap `0`; truncation and
+unfinished metadata retain verified successes and mask unknown horizons, with
+no fabricated negatives. A successful shorter-cap episode censors horizons
+above the cap. Missing or evicted episode references and malformed metadata mask
+the row and are counted.
+
+MC loss is **episode-balanced**, not row-weighted: for each episode `e` and
+horizon `k`, the pair weight is `alpha[k] / n[e,k]`, where `n[e,k]` is the
+number of sampled rows with a valid MC label at that pair. Each
+episode-horizon pair therefore receives equal total weight regardless of
+episode length or replay multiplicity; a single-episode batch with uniform
+per-horizon support matches row weighting. A valid MC row without an episode ID
+is masked and counted instead of silently falling back to row weighting.
+`positive_class_weight` is not applied to MC, and Watkins correction remains on
+event-TD only.
+
+Metrics include `q_survival_td_loss`, `q_survival_mc_loss`,
+`q_survival_loss` (combined before the overall weight; identical to the TD loss
+at `mix=0`), `q_survival_mc_mix`, `q_survival_mc_mix_effective`,
+`q_survival_mc_valid_count`, `q_survival_mc_weight_sum`,
+`q_survival_mc_fallback_batches`, `q_survival_td_mc_abs_diff`, and per-ante MC
+loss/probability means. The MC target builder reports `q_survival_mc_build_ms`,
+`q_survival_mc_missing_episode`, `q_survival_mc_malformed`,
+`q_survival_mc_episode_horizons`, `q_survival_mc_episode_rows`,
+`q_survival_mc_valid_fraction`, and per-ante valid/positive/negative/target-mean
+counts. `q_survival_mc_valid_fraction` is unique valid episode-horizon pairs
+over eligible pairs (`horizon > cleared_through_before` at the sampled row), not
+replay-row duplicates.
+
+MC adds no model forward pass: it reuses the chosen-action survival logits from
+the existing training forward and performs only CPU-side target construction.
+A controlled 64-sample synthetic update measured 15.6 ms at mix 0 and 17.2 ms at
+mix 0.2 (about 10%); the MC target builder itself is ~0.03 ms. The extra cost is
+the MC BCE plus per-horizon metric reduction. Two-episode cap-8 smokes with the
+same 104 decisions/updates measured 7.52s at mix 0 and 7.27s at mix 0.2, so the
+real run overhead is within noise. Note that MC is an auxiliary
+historical-behavior estimate, not an off-policy corrected or counterfactual
+action-ranking signal. Because the same episode
+outcome supervises many chosen actions, the model can reduce MC BCE without
+improving rankings or gameplay. Keep the mix small, track TD/MC
+action-ranking diagnostics and actual clears, and revert if only the auxiliary
+loss improves.
+
+First-experiment settings (see the roadmap for the full protocol): source is
+the current best compatible cap-8 `survival_v1` checkpoint; budget 10,000
+episodes with reviews at 1k/2k/5k; `--ante-cap 8`; MC mix `0.20` (TD `0.80`);
+policy weights `0.05,0.05,0.10,0.15,0.35,0.15,0.10,0.05`; horizon loss weights
+`1,1,1,1,1,1,1,1`; event kind/count/max `boundary / 1 / 64`; Watkins enabled
+with the existing tolerance; network, AMP, and the four-stratum replay
+unchanged. The documented lower update-to-data ratio
+(`--train-every 8`) is a throughput-oriented follow-up, not an MC correctness
+requirement; use `--train-every 2` for a strictly isolated MC test. Evaluate on
+fixed seeds and compare actual survival/final-ante distributions, not BCE alone.
+
 Run-money metrics are written per episode as `final_money` and `money_spent`
 (shop purchases/rerolls/pack costs), with summary means `mean_final_money`,
 `mean_money_spent`, `mean_money_at_clear`, `mean_money_at_death`,
