@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
@@ -74,7 +75,9 @@ from jimbo_rl.online_q import (  # noqa: E402
     q_win_episode_diagnostics,
     q_win_ranking_metrics,
     q_win_values,
+    q_return_values,
     q_survival_values,
+    BatchedEntityScorer,
     reward_statistics,
     rolling_episode_stats,
     score_probe_win_targets,
@@ -5044,3 +5047,200 @@ class SurvivalTrainValidationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BatchedInferenceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        build = load_runs([FIXTURE])
+        cls.vocab = EntityVocab.from_runs(build.runs)
+        observations = [record.observation for record in build.runs[0].records]
+        cls.tokens = [tokenize_observation(obs, cls.vocab) for obs in observations[:3]]
+        cls.row = (0.0,) * ACTION_FEATURE_DIM
+        cls.rows = (cls.row, cls.row)
+        cls.rows_three = (cls.row, cls.row, cls.row)
+
+    def _model(self) -> EntityTransformer:
+        config = EntityTransformerConfig.from_vocab(
+            self.vocab,
+            d_model=32,
+            nhead=2,
+            layers=1,
+            ff=64,
+            dropout=0.0,
+            q_survival_mode="survival_v1",
+        )
+        torch.manual_seed(0)
+        model = EntityTransformer(config).eval()
+        return model
+
+    def _close(self, scorer: BatchedEntityScorer) -> None:
+        scorer.close()
+
+    def test_batched_scores_match_sequential_heads(self) -> None:
+        model = self._model()
+        scorer = BatchedEntityScorer(
+            model, torch.device("cpu"), max_batch=8, wait_ms=20.0
+        )
+        try:
+            for q_head in ("win", "return", "survival"):
+                with self.subTest(q_head=q_head):
+                    first = scorer.score(
+                        tokens=self.tokens[0],
+                        action_features=self.rows,
+                        positions=(0, 1),
+                        references=None,
+                        cleared=4,
+                        q_head=q_head,
+                    )
+                    second = scorer.score(
+                        tokens=self.tokens[1],
+                        action_features=self.rows_three,
+                        positions=(0, 2),
+                        references=None,
+                        cleared=0,
+                        q_head=q_head,
+                    )
+                    if q_head == "win":
+                        expected_first = q_win_values(
+                            model, self.tokens[0], self.rows,
+                            device=torch.device("cpu"), positions=(0, 1),
+                        )
+                        expected_second = q_win_values(
+                            model, self.tokens[1], self.rows_three,
+                            device=torch.device("cpu"), positions=(0, 2),
+                        )
+                    elif q_head == "return":
+                        expected_first = q_return_values(
+                            model, self.tokens[0], self.rows,
+                            device=torch.device("cpu"), positions=(0, 1),
+                        )
+                        expected_second = q_return_values(
+                            model, self.tokens[1], self.rows_three,
+                            device=torch.device("cpu"), positions=(0, 2),
+                        )
+                    else:
+                        expected_first = q_survival_values(
+                            model, self.tokens[0], self.rows,
+                            cleared=4,
+                            policy_weights=DEFAULT_POLICY_WEIGHTS,
+                            device=torch.device("cpu"),
+                            positions=(0, 1),
+                        )
+                        expected_second = q_survival_values(
+                            model, self.tokens[1], self.rows_three,
+                            cleared=0,
+                            policy_weights=DEFAULT_POLICY_WEIGHTS,
+                            device=torch.device("cpu"),
+                            positions=(0, 2),
+                        )
+                    self.assertEqual(len(first), 2)
+                    self.assertEqual(len(second), 3)
+                    for actual, expected in zip(first, expected_first):
+                        self.assertAlmostEqual(actual, expected, places=6)
+                    for actual, expected in zip(second, expected_second):
+                        self.assertAlmostEqual(actual, expected, places=6)
+        finally:
+            self._close(scorer)
+
+    def test_concurrent_requests_are_batched_and_match(self) -> None:
+        model = self._model()
+        scorer = BatchedEntityScorer(
+            model, torch.device("cpu"), max_batch=4, wait_ms=50.0
+        )
+        try:
+            def one(index: int) -> list[float]:
+                return scorer.score(
+                    tokens=self.tokens[index % len(self.tokens)],
+                    action_features=self.rows,
+                    positions=(0, 1),
+                    references=None,
+                    cleared=index % 5,
+                    q_head="win",
+                )
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(one, range(4)))
+            for index, values in enumerate(results):
+                expected = q_win_values(
+                    model,
+                    self.tokens[index % len(self.tokens)],
+                    self.rows,
+                    device=torch.device("cpu"),
+                    positions=(0, 1),
+                )
+                for actual, value in zip(values, expected):
+                    self.assertAlmostEqual(actual, value, places=6)
+            stats = scorer.stats()
+            self.assertEqual(stats["requests"], 4)
+            self.assertGreaterEqual(stats["batches"], 1)
+            self.assertLessEqual(stats["max_batch"], 4)
+        finally:
+            self._close(scorer)
+
+    def test_close_is_idempotent_and_rejects_new_work(self) -> None:
+        model = self._model()
+        scorer = BatchedEntityScorer(
+            model, torch.device("cpu"), max_batch=2, wait_ms=0.0
+        )
+        scorer.close()
+        scorer.close()
+        with self.assertRaisesRegex(OnlineQError, "closed"):
+            scorer.score(
+                tokens=self.tokens[0],
+                action_features=self.rows,
+                positions=(0, 1),
+                references=None,
+                cleared=0,
+                q_head="win",
+            )
+
+    def test_cli_batch_flags_default_off(self) -> None:
+        args = build_arg_parser().parse_args([])
+        self.assertEqual(args.inference_batch_size, 0)
+        self.assertEqual(args.inference_batch_wait_ms, 2.0)
+        enabled = build_arg_parser().parse_args(
+            [
+                "--inference-batch-size",
+                "64",
+                "--inference-batch-wait-ms",
+                "5",
+            ]
+        )
+        self.assertEqual(enabled.inference_batch_size, 64)
+        self.assertEqual(enabled.inference_batch_wait_ms, 5.0)
+
+    def test_make_select_action_uses_shared_scorer(self) -> None:
+        model = self._model()
+        scorer = BatchedEntityScorer(
+            model, torch.device("cpu"), max_batch=2, wait_ms=0.0
+        )
+        try:
+            decision = {
+                "stage": "shop",
+                "ante": 5,
+                "cleared_through": 4,
+                "legal_actions": [
+                    {"index": 0, "key": "leave_shop"},
+                    {"index": 1, "key": "reroll"},
+                ],
+                "observation": {"ante": 5},
+            }
+            selector = make_select_action(
+                model=model,
+                device=torch.device("cpu"),
+                epsilon=0.0,
+                rng=random.Random(7),
+                counts=ActionCounts(),
+                shop_explore=0.0,
+                blind_explore=0.0,
+                count_bonus=0.0,
+                q_head="survival",
+                policy_weights=DEFAULT_POLICY_WEIGHTS,
+                scorer=scorer,
+            )
+            chosen = selector(decision, self.tokens[0], self.rows, (0, 1))
+            self.assertIn(chosen, (0, 1))
+            self.assertEqual(scorer.stats()["requests"], 1)
+        finally:
+            self._close(scorer)

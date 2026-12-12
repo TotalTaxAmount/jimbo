@@ -22,6 +22,7 @@ import atexit
 import json
 import math
 import os
+import queue
 import random
 import statistics
 import subprocess
@@ -1492,6 +1493,297 @@ def q_survival_values(
     return floats
 
 
+@dataclass
+class _InferenceRequest:
+    tokens: EntityTokens
+    action_features: tuple[tuple[float, ...], ...]
+    positions: tuple[int, ...]
+    references: tuple[ActionEntityRefs, ...] | None
+    cleared: int
+    q_head: str
+    event: threading.Event = field(default_factory=threading.Event)
+    values: list[float] | None = None
+    error: BaseException | None = None
+
+
+_INFERENCE_STOP = object()
+
+
+class BatchedEntityScorer:
+    """Batch macro-decision scoring across episode workers.
+
+    Worker threads enqueue one decision request and block until a single
+    inference thread has run a batched model forward. Requests are accumulated
+    up to ``max_batch`` or ``wait_ms`` milliseconds, then scored together. The
+    returned values are identical to the per-decision ``q_*_values`` paths for
+    the same model and inputs, subject only to normal batched floating-point
+    variation.
+    """
+
+    def __init__(
+        self,
+        model: EntityTransformer,
+        device: torch.device,
+        *,
+        policy_weights: Sequence[float] = DEFAULT_POLICY_WEIGHTS,
+        amp_enabled: bool = False,
+        max_batch: int = 64,
+        wait_ms: float = 2.0,
+    ) -> None:
+        if isinstance(max_batch, bool) or not isinstance(max_batch, int):
+            raise TypeError("inference batch size must be an integer")
+        if max_batch < 1:
+            raise ValueError("inference batch size must be positive")
+        if not math.isfinite(wait_ms) or wait_ms < 0.0:
+            raise ValueError("inference batch wait must be finite and non-negative")
+        self.model = model
+        self.device = device
+        self.policy_weights = tuple(float(value) for value in policy_weights)
+        self.amp_enabled = bool(amp_enabled and device.type == "cuda")
+        self.max_batch = max_batch
+        self.wait_s = wait_ms / 1000.0
+        self._queue: queue.Queue[Any] = queue.Queue()
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._requests = 0
+        self._batches = 0
+        self._max_observed_batch = 0
+        self._thread = threading.Thread(
+            target=self._loop,
+            name="jimbo-batched-inference",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def score(
+        self,
+        *,
+        tokens: EntityTokens,
+        action_features: Sequence[Sequence[float]],
+        positions: Sequence[int],
+        references: Sequence[ActionEntityRefs] | None,
+        cleared: int,
+        q_head: str,
+    ) -> list[float]:
+        """Score one decision through the shared batched forward."""
+
+        if q_head not in ("return", "win", "survival"):
+            raise ValueError(
+                f"q_head must be 'return', 'win' or 'survival', got {q_head!r}"
+            )
+        rows = tuple(tuple(row) for row in action_features)
+        active = tuple(int(position) for position in positions)
+        request = _InferenceRequest(
+            tokens=tokens,
+            action_features=rows,
+            positions=active,
+            references=(
+                tuple(references) if references is not None else None
+            ),
+            cleared=int(cleared),
+            q_head=q_head,
+        )
+        with self._lock:
+            if self._closed:
+                raise OnlineQError("batched inference scorer is closed")
+            self._requests += 1
+        self._queue.put(request)
+        if not request.event.wait(timeout=300.0):
+            raise OnlineQError("batched inference request timed out")
+        if request.error is not None:
+            raise OnlineQError(
+                f"batched inference failed: {request.error}"
+            ) from request.error
+        if request.values is None:  # pragma: no cover - inference invariant
+            raise OnlineQError("batched inference returned no values")
+        return request.values
+
+    def _loop(self) -> None:
+        while True:
+            try:
+                first = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                if self._stop.is_set():
+                    return
+                continue
+            if first is _INFERENCE_STOP:
+                return
+            batch = [first]
+            if self.max_batch > 1 and self.wait_s > 0.0:
+                deadline = time.monotonic() + self.wait_s
+                while len(batch) < self.max_batch:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    try:
+                        item = self._queue.get(timeout=remaining)
+                    except queue.Empty:
+                        break
+                    if item is _INFERENCE_STOP:
+                        self._stop.set()
+                        break
+                    batch.append(item)
+            else:
+                while len(batch) < self.max_batch:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is _INFERENCE_STOP:
+                        self._stop.set()
+                        break
+                    batch.append(item)
+            self._run_batch(batch)
+
+    def _run_batch(self, batch: Sequence[_InferenceRequest]) -> None:
+        if not batch:
+            return
+        was_training = self.model.training
+        try:
+            self.model.eval()
+            observations = [request.tokens for request in batch]
+            masks = []
+            for request in batch:
+                active = set(request.positions)
+                masks.append(
+                    tuple(
+                        index in active
+                        for index in range(len(request.action_features))
+                    )
+                )
+            state_tensors = entity_states_to_tensors(
+                observations, device=self.device
+            )
+            actions, action_mask = _pad_action_features(
+                [request.action_features for request in batch],
+                masks,
+                device=self.device,
+            )
+            primary_refs, secondary_refs = None, None
+            if getattr(self.model.config, "action_link_mode", "none") != "none":
+                references = []
+                for request in batch:
+                    if request.references is None:
+                        raise OnlineQError(
+                            "linked model needs action references for "
+                            "batched inference"
+                        )
+                    references.append(request.references)
+                primary_refs, secondary_refs = pad_action_references(
+                    references,
+                    secondary_slots=self.model.config.action_secondary_slots,
+                    device=self.device,
+                )
+            with torch.no_grad(), _autocast(
+                self.device, self.amp_enabled
+            ):
+                output = self.model(
+                    **state_tensors,
+                    action_features=actions,
+                    action_mask=action_mask,
+                    action_primary_refs=primary_refs,
+                    action_secondary_refs=secondary_refs,
+                )
+            for index, request in enumerate(batch):
+                count = len(request.action_features)
+                if request.q_head == "survival":
+                    logits = getattr(output, "q_survival_logits", None)
+                    if logits is None:
+                        raise OnlineQError(
+                            "model did not return q_survival_logits"
+                        )
+                    probabilities = torch.sigmoid(
+                        logits[index, :count].float()
+                    )
+                    weights = torch.tensor(
+                        normalized_policy_weights(
+                            request.cleared, self.policy_weights
+                        ),
+                        dtype=torch.float32,
+                        device=probabilities.device,
+                    )
+                    scores = (probabilities * weights).sum(dim=-1)
+                    request.values = [
+                        float(value) for value in scores.detach().cpu().tolist()
+                    ]
+                elif request.q_head == "win":
+                    rows_out = output.q_win_logits[index, :count]
+                    request.values = [
+                        float(value)
+                        for value in rows_out.float().detach().cpu().tolist()
+                    ]
+                else:
+                    rows_out = output.q_return[index, :count]
+                    request.values = [
+                        float(value)
+                        for value in rows_out.float().detach().cpu().tolist()
+                    ]
+                if len(request.values) != count:
+                    raise OnlineQError(
+                        "batched inference returned an unexpected row count"
+                    )
+                if any(
+                    not math.isfinite(value) for value in request.values
+                ):
+                    raise OnlineQError(
+                        "batched inference returned a non-finite score"
+                    )
+        except BaseException as error:
+            for request in batch:
+                request.error = error
+        finally:
+            with self._lock:
+                self._batches += 1
+                self._max_observed_batch = max(
+                    self._max_observed_batch, len(batch)
+                )
+            self.model.train(was_training)
+            for request in batch:
+                request.event.set()
+
+    def stats(self) -> dict[str, float | int | bool]:
+        with self._lock:
+            mean_batch = (
+                float(self._requests) / self._batches
+                if self._batches
+                else 0.0
+            )
+            return {
+                "enabled": True,
+                "requests": self._requests,
+                "batches": self._batches,
+                "mean_batch": mean_batch,
+                "max_batch": self._max_observed_batch,
+                "batch_limit": self.max_batch,
+                "wait_ms": self.wait_s * 1000.0,
+            }
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._stop.set()
+        self._queue.put(_INFERENCE_STOP)
+        self._thread.join(timeout=2.0)
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is _INFERENCE_STOP:
+                continue
+            item.error = OnlineQError("batched inference scorer closed")
+            item.event.set()
+
+    def __enter__(self) -> "BatchedEntityScorer":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
 def hint_choice_scores(
     model: EntityTransformer,
     observation: EntityTokens,
@@ -1968,6 +2260,7 @@ def make_select_action(
     skip_min_ante: int = 0,
     q_head: str = "return",
     policy_weights: Sequence[float] = DEFAULT_POLICY_WEIGHTS,
+    scorer: "BatchedEntityScorer | None" = None,
     on_select: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> SelectAction:
     """Build one episode's exploration-aware macro-Q selector.
@@ -2110,39 +2403,49 @@ def make_select_action(
                 )
                 for entry in legal
             )
-        values = (
-            q_survival_values(
-                model,
-                tokens,
-                rows,
+        if scorer is not None:
+            values = scorer.score(
+                tokens=tokens,
+                action_features=rows,
+                positions=active_positions,
+                references=references,
                 cleared=cleared,
-                policy_weights=policy_weights,
-                device=device,
-                positions=active_positions,
-                references=references,
-                amp_enabled=amp_enabled,
+                q_head=q_head,
             )
-            if q_head == "survival"
-            else q_win_values(
-                model,
-                tokens,
-                rows,
-                device=device,
-                positions=active_positions,
-                references=references,
-                amp_enabled=amp_enabled,
+        else:
+            values = (
+                q_survival_values(
+                    model,
+                    tokens,
+                    rows,
+                    cleared=cleared,
+                    policy_weights=policy_weights,
+                    device=device,
+                    positions=active_positions,
+                    references=references,
+                    amp_enabled=amp_enabled,
+                )
+                if q_head == "survival"
+                else q_win_values(
+                    model,
+                    tokens,
+                    rows,
+                    device=device,
+                    positions=active_positions,
+                    references=references,
+                    amp_enabled=amp_enabled,
+                )
+                if q_head == "win"
+                else q_return_values(
+                    model,
+                    tokens,
+                    rows,
+                    device=device,
+                    positions=active_positions,
+                    references=references,
+                    amp_enabled=amp_enabled,
+                )
             )
-            if q_head == "win"
-            else q_return_values(
-                model,
-                tokens,
-                rows,
-                device=device,
-                positions=active_positions,
-                references=references,
-                amp_enabled=amp_enabled,
-            )
-        )
         model_values = [float(value) for value in values]
         if count_bonus > 0.0:
             values = list(values)
@@ -6669,6 +6972,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"(default {DEFAULT_STATE_TENSOR_CACHE_CAPACITY})"
         ),
     )
+    parser.add_argument(
+        "--inference-batch-size",
+        type=int,
+        default=0,
+        help=(
+            "maximum macro-decision requests per batched GPU forward; 0 "
+            "keeps the legacy per-decision forward path (default: 0)"
+        ),
+    )
+    parser.add_argument(
+        "--inference-batch-wait-ms",
+        type=float,
+        default=2.0,
+        help=(
+            "extra milliseconds to accumulate concurrent decision requests "
+            "before running a batched forward (default: 2.0)"
+        ),
+    )
     parser.add_argument("--torch-threads", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument(
@@ -6983,6 +7304,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         raise OnlineQError("--amp requires --device cuda")
     if args.state_tensor_cache < 0:
         raise OnlineQError("--state-tensor-cache must be non-negative")
+    if args.inference_batch_size < 0:
+        raise OnlineQError("--inference-batch-size must be non-negative")
+    if (
+        not math.isfinite(args.inference_batch_wait_ms)
+        or args.inference_batch_wait_ms < 0.0
+    ):
+        raise OnlineQError(
+            "--inference-batch-wait-ms must be finite and non-negative"
+        )
     configure_entity_tensor_cache(args.state_tensor_cache)
     if args.torch_threads is not None:
         torch.set_num_threads(args.torch_threads)
@@ -7621,6 +7951,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "fixture": fixture,
             "replay_size": len(replay),
             "state_tensor_cache": entity_tensor_cache().stats(),
+            "batched_inference": (
+                batched_scorer.stats()
+                if batched_scorer is not None
+                else {
+                    "enabled": False,
+                    "requests": 0,
+                    "batches": 0,
+                    "mean_batch": 0.0,
+                    "max_batch": 0,
+                    "batch_limit": 0,
+                    "wait_ms": 0.0,
+                }
+            ),
             "replay_stratification": args.replay_stratification,
             "replay_live": (
                 replay.live_counts()
@@ -7897,6 +8240,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         }
     )
 
+    batched_scorer: BatchedEntityScorer | None = None
+    if args.inference_batch_size > 0:
+        batched_scorer = BatchedEntityScorer(
+            model,
+            device,
+            policy_weights=survival_policy_weights,
+            amp_enabled=args.amp,
+            max_batch=args.inference_batch_size,
+            wait_ms=args.inference_batch_wait_ms,
+        )
+        atexit.register(batched_scorer.close)
+
     start_episode = episodes_run
     while start_episode < args.episodes:
         count = min(args.episode_workers, args.episodes - start_episode)
@@ -7931,6 +8286,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 skip_min_ante=args.skip_min_ante,
                 q_head=args.train_q_head,
                 policy_weights=survival_policy_weights,
+                scorer=batched_scorer,
                 on_select=on_select,
             )
         batch_start = time.perf_counter()

@@ -787,6 +787,36 @@ tensors and are padded per batch, producing exactly the same tensors as
 local cap-5 benchmark with an identical 592-step trajectory, enabling the cache
 reduced wall time from 114.9s to 86.8–89.1s (about 24%), with a 98% hit rate.
 
+### Batched macro inference (opt-in)
+
+`--inference-batch-size N` routes macro-decision scoring through one shared
+inference thread. Episode workers enqueue requests and block; the inference
+thread accumulates up to `N` requests for `--inference-batch-wait-ms`
+milliseconds, pads the states/actions/references, runs one model forward, and
+returns per-request values. It supports the `return`, `win`, and `survival`
+heads and preserves the effective action mask, action references, deck context,
+and survival cleared-horizon weighting. `0` disables it (default). The path is
+mathematically identical to the per-decision `q_*_values` calls up to normal
+batched floating-point variation; tests compare all three heads and mixed
+action counts against the sequential path.
+
+On the laptop RTX 4070, 20-episode collection-only cap-5 A/B with 12 workers:
+
+```text
+per-decision forwards: 12.42s / 20 episodes
+batched (wait 2ms):     9.85s
+batched (wait 5ms):     9.51s
+max observed batch:     12; mean batch 4.3
+```
+
+That is about a 20–23% collection speedup. A 10-episode run with training and
+event targets was 51.7s -> 49.4s (about 4.5%), because target construction and
+the Q update still dominate. Batched inference does not batch training forwards
+or event-target scans. `summary.json` reports `batched_inference` request,
+batch, mean/max batch, limit, and wait statistics. Use
+`--inference-batch-size 64 --inference-batch-wait-ms 5` on a multi-worker run;
+disable it when comparing strict sequential numerics.
+
 ### Multi-horizon survival Q (`survival_v1`)
 
 `--q-survival-mode survival_v1` adds an eight-output `q_survival_head` whose
